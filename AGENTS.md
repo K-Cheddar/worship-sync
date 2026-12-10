@@ -82,6 +82,10 @@ A missing or failing required check is a blocker. Do not claim broader integrati
 
 ## Review and completion
 
+### External review boundary
+
+Complete implementation verification and the independent review required by [$code-review](.agents/skills/code-review/SKILL.md) before any external review. Treat Greptile as supplementary evidence. Limit external review to one review of the consolidated, independently verified changes, after checking that the intended commit has not already been reviewed and no review is pending. Never use automated review-and-fix loops such as Greploop without explicit repository-owner authorization. Any additional manually triggered paid review requires explicit repository-owner authorization. Follow the skill for finding validation and review-trigger configuration. Preserve required branch protections and CI checks.
+
 Review the complete relevant change and immediate consumers, not only changed lines. Review depth follows the modes above. Resolve material defects introduced by this change and existing defects that prevent the requested outcome. When evidence shows a shared failure mechanism, inspect relevant siblings. Report unrelated pre-existing defects without automatically expanding scope; escalate serious security or data-integrity findings.
 
 Do not repeat generic review-and-hardening cycles without a concrete material finding or required evidence gap. Keep production-context verification, implementation self-review, fix verification, affected-workflow review, CI, and release readiness distinct.

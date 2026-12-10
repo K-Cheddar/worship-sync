@@ -32,6 +32,24 @@ Escalate when review reveals a broader boundary or repeated defects. Review dept
 5. Test expectations are evidence, not proof. Verify that changed tests retain the original failure condition and assert meaningful persisted or user-visible outcomes when practical. Treat an expectation change as a contract change, not cleanup.
 6. Apply the relevant specialist guidance and failure references only where their mechanisms reach the change. The skill adds the domain constraints; it does not require repeating the planning investigation or generic verification commands.
 
+## External review workflow and credit control
+
+An external reviewer supplements this independent review; it never substitutes for it. Use this sequence:
+
+1. Finish implementation and focused verification, then review the complete change independently using the depth appropriate to its failure mechanisms.
+2. For substantive or high-risk work, prefer a fresh reviewer context or independent review agent when available. Resolve internal findings before considering an external review.
+3. For every correction, inspect the production path and verify the original failure condition with code tracing and the appropriate regression evidence. Consolidate all corrections before external review.
+4. Before any external request, inspect the target PR's current head SHA, completed reviews, comments, and review/check status. Do not request a review if that same SHA has already been reviewed or a review is pending. Do not claim an external reviewer covered a newer commit unless its recorded reviewed SHA confirms it.
+5. Use at most one external review of the consolidated, independently verified change. Greptile is supplementary evidence. Do not trigger it repeatedly during implementation, ask it to confirm individual fixes, or request another review solely to raise a confidence score. Automated review-and-fix loops such as Greploop require explicit repository-owner authorization. Any additional manually triggered paid review also requires explicit repository-owner authorization.
+
+### Greptile trigger configuration
+
+Before changing or relying on Greptile triggers, inspect root `greptile.json`, root and nested `.greptile/config.json` files, and the Greptile dashboard settings. Dashboard settings are not visible in this repository and may enable automatic reviews even when no repository config exists. As inspected on 2026-12-10, this repository has no checked-in Greptile config, so its repository files do not establish whether ordinary PR pushes trigger reviews. PR #472's Greptile summary reports six reviews; the visible re-review requests were explicit `@greptileai` comments.
+
+Greptile supports automatic reviews on PR open, pushes that add commits, and rebases/history-rewriting pushes. The `push` and `rebase` triggers can consume credits during ordinary iteration; legacy `triggerOnUpdates: true` enables all three. To prevent automatic re-reviews, recommend `.greptile/config.json` with `{"autoReview": []}` (or the dashboard's **Automatic reviews: Never**). Manual review commands remain possible and must follow the boundary above. If repository owners instead want one automatic review at PR readiness, `{"autoReview": ["open"]}` omits push and rebase triggers; keep work in draft until internal review and correction verification are complete. Do not change dashboard, account, or billing settings without authorization.
+
+When Greptile does report findings, independently classify each as valid, invalid, or unresolved. Fix legitimate defects, add or update regression evidence that preserves the reported failure condition, then independently verify the correction through code inspection and production-path tracing. Report each correction with exact code references, regression evidence, and the independent verification result. Do not automatically request another Greptile review to confirm individual fixes; report the commit Greptile actually reviewed and keep its result separate from our own findings and verification.
+
 ## Route the references by failure mechanism
 
 - Use [cross-boundary review](references/cross-boundary-review.md) for relevant identity, lifetime, persistence/publication, durable retry, compatibility, validate/use, or preview/commit boundaries.
