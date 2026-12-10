@@ -99,6 +99,7 @@ try {
   });
   assert.ok(outcome.ok, `Browser recovery proof failed: ${JSON.stringify(outcome)}`);
   const safetyRegression = await page.evaluate(() => window.runRecoverySafetyRegressionProof());
+  const healthRevalidation = await page.evaluate(() => window.runRecoveryHealthRevalidationProof());
   assert.deepEqual(pageErrors, [], "Chromium reported an uncaught browser error");
   const productionFixtureResult = fixtureRaw
     ? await page.evaluate(async () => {
@@ -111,6 +112,7 @@ try {
     localStorageCoordination: "same-profile context deferred; independent profile acquired exclusive lock",
     result: outcome.result,
     safetyRegression,
+    healthRevalidation,
     productionShapedFixture: productionFixtureResult,
   }, null, 2));
 } finally {

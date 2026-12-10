@@ -14,13 +14,31 @@ export type RevisionTreeMetrics = {
 export type ContentRecoveryMetrics = {
   documentCount: number;
   metadataBytes: number;
+  maxMetadataBytesPerDocument: number;
   nodeEntries: number;
+  maxNodeEntriesPerDocument: number;
   uniqueRevisionCount: number;
   duplicateNodeEntries: number;
+  maxDuplicateNodeEntriesPerDocument: number;
+  maxDuplicateRatioPerDocument: number;
   leafEntries: number;
   uniqueLeafCount: number;
   duplicateLeafEntries: number;
   complexDocumentCount: number;
+};
+
+export type ContentDatabaseHealthClassification =
+  | "healthy"
+  | "unknown"
+  | "abnormal-but-stable"
+  | "recovery-required";
+
+export const classifyContentDatabaseHealth = (
+  metrics: ContentRecoveryMetrics,
+): ContentDatabaseHealthClassification => {
+  if (metrics.complexDocumentCount > 0) return "recovery-required";
+  if (metrics.duplicateNodeEntries > 0) return "abnormal-but-stable";
+  return "healthy";
 };
 
 export type LocalRevisionLeaf = {
@@ -145,9 +163,13 @@ const countRepeatedLeaves = (tree: unknown) => {
 export const emptyContentRecoveryMetrics = (): ContentRecoveryMetrics => ({
   documentCount: 0,
   metadataBytes: 0,
+  maxMetadataBytesPerDocument: 0,
   nodeEntries: 0,
+  maxNodeEntriesPerDocument: 0,
   uniqueRevisionCount: 0,
   duplicateNodeEntries: 0,
+  maxDuplicateNodeEntriesPerDocument: 0,
+  maxDuplicateRatioPerDocument: 0,
   leafEntries: 0,
   uniqueLeafCount: 0,
   duplicateLeafEntries: 0,

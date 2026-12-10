@@ -1,7 +1,9 @@
 import PouchDB from "pouchdb-browser";
 import { recordVerifiedInitialContentReplication } from "./contentReplicationActivity";
 import {
+  classifyContentDatabaseHealth,
   isPathologicalRevisionTree,
+  type ContentDatabaseHealthClassification,
   type ContentRecoveryMetrics,
   type LocalRevisionLeaf,
   type RevisionTreeMetrics,
@@ -68,6 +70,7 @@ export type ContentDatabaseRecoveryRecord = {
   baseDatabaseName: string;
   version: number;
   status: "healthy" | "unknown" | "eligible" | "running" | "complete" | "deferred";
+  healthClassification?: ContentDatabaseHealthClassification;
   phase?: "audit" | "media" | "replication" | "verification";
   startedAt?: number;
   reason?: ContentRecoveryReason;
@@ -75,6 +78,7 @@ export type ContentDatabaseRecoveryRecord = {
   replacementDatabaseName?: string;
   originalMetrics?: ContentRecoveryMetrics;
   replacementMetrics?: ContentRecoveryMetrics;
+  lastInspectedMetrics?: ContentRecoveryMetrics;
   auditCompleted?: boolean;
   missingRevisionCount?: number;
   originalUpdateSequence?: unknown;
@@ -83,6 +87,7 @@ export type ContentDatabaseRecoveryRecord = {
   attemptCount: number;
   lastSuccessfulInspectionAt?: number;
   lastInspectionAttemptAt?: number;
+  lastEligibilityRevalidationAt?: number;
   generationId?: string;
   completedAt?: number;
   cleanupAfter?: number;
@@ -90,6 +95,7 @@ export type ContentDatabaseRecoveryRecord = {
   originalRetainedBecauseChanged?: boolean;
   legacyContextPreparedAt?: number;
 };
+
 
 export type ContentRecoveryInspection = {
   kind: "complete" | "missing" | "incomplete";
@@ -343,7 +349,15 @@ export const getPersistedContentDatabaseRecovery = async (
     const record = storedRecord?.status === "complete"
       ? await resolveLatestSelectedGeneration(tenantId, storedRecord)
       : storedRecord;
-    if (!record || record.status === "healthy") return undefined;
+    if (!record) return undefined;
+    if (record.status === "healthy") {
+      return {
+        enabled: false,
+        selectedDatabaseName: record.selectedDatabaseName,
+        status: "healthy",
+        record,
+      };
+    }
     if (record.status === "unknown") {
       return {
         enabled: false,
@@ -437,7 +451,7 @@ export const prepareContentDatabaseRecovery = async ({
 }): Promise<PreparedContentDatabase> => {
   try {
     const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
-    const current = stored?.status === "complete"
+    let current = stored?.status === "complete"
       ? await resolveLatestSelectedGeneration(tenantId, stored)
       : stored;
     if (current?.status === "complete") {
@@ -490,10 +504,14 @@ export const prepareContentDatabaseRecovery = async ({
             baseDatabaseName: current.selectedDatabaseName,
             version: CONTENT_DATABASE_RECOVERY_VERSION,
             status: "eligible",
+            healthClassification: "recovery-required",
             selectedDatabaseName: current.selectedDatabaseName,
             originalMetrics: inspection.metrics,
+            lastInspectedMetrics: inspection.metrics,
             attemptCount: 0,
             generationId: crypto.randomUUID(),
+            lastInspectionAttemptAt: Date.now(),
+            lastEligibilityRevalidationAt: Date.now(),
           };
           await writeRecoveryRecord(nextGeneration);
           return {
@@ -505,6 +523,8 @@ export const prepareContentDatabaseRecovery = async ({
         }
         const inspected: ContentDatabaseRecoveryRecord = {
           ...current,
+          healthClassification: classifyContentDatabaseHealth(inspection.metrics),
+          lastInspectedMetrics: inspection.metrics,
           lastSuccessfulInspectionAt: Date.now(),
           lastInspectionAttemptAt: Date.now(),
         };
@@ -528,7 +548,7 @@ export const prepareContentDatabaseRecovery = async ({
       current.lastSuccessfulInspectionAt &&
       Date.now() - current.lastSuccessfulInspectionAt < CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
     ) {
-      return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: current };
+      return { enabled: true, selectedDatabaseName: current.selectedDatabaseName, status: "healthy", record: current };
     }
     if (
       current?.status === "unknown" &&
@@ -536,6 +556,63 @@ export const prepareContentDatabaseRecovery = async ({
       Date.now() - current.lastInspectionAttemptAt < CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
     ) {
       return { enabled: true, selectedDatabaseName: current.selectedDatabaseName, status: "unknown", record: current };
+    }
+    const prerequisiteDeferred = current?.status === "deferred" && [
+      "single-context-prerequisite",
+      "multiple-contexts",
+      "recovery-disabled-after-deferral",
+    ].includes(current.reason ?? "");
+    if (
+      current && (current.status === "eligible" || prerequisiteDeferred) &&
+      Date.now() - (current.lastEligibilityRevalidationAt ?? 0) >= CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
+    ) {
+      const inspectionDatabaseName = current.selectedDatabaseName;
+      const inspection = await inspectContentDatabaseInWorker(inspectionDatabaseName);
+      const inspectedAt = Date.now();
+      const completeInspection = inspection.kind === "complete" &&
+        Boolean(inspection.metrics && inspection.leaves && inspection.localDocumentIds);
+      if (!completeInspection || !inspection.metrics) {
+        current = {
+          ...current,
+          lastEligibilityRevalidationAt: inspectedAt,
+        };
+        await writeRecoveryRecord(current);
+      } else {
+        const classification = classifyContentDatabaseHealth(inspection.metrics);
+        if (classification === "healthy" || classification === "abnormal-but-stable") {
+          if (current.status === "eligible" || prerequisiteDeferred) {
+            const healthyRecord: ContentDatabaseRecoveryRecord = {
+              ...current,
+              status: "healthy",
+              reason: undefined,
+              healthClassification: classification,
+              selectedDatabaseName: inspectionDatabaseName,
+              lastInspectedMetrics: inspection.metrics,
+              lastInspectionAttemptAt: inspectedAt,
+              lastSuccessfulInspectionAt: inspectedAt,
+              lastEligibilityRevalidationAt: inspectedAt,
+            };
+            await writeRecoveryRecord(healthyRecord);
+            return {
+              enabled: true,
+              selectedDatabaseName: inspectionDatabaseName,
+              status: "healthy",
+              record: healthyRecord,
+            };
+          }
+        } else {
+          current = {
+            ...current,
+            ...(current.status === "eligible" ? { status: "eligible" as const } : {}),
+            healthClassification: "recovery-required",
+            originalMetrics: inspection.metrics,
+            lastInspectedMetrics: inspection.metrics,
+            lastInspectionAttemptAt: inspectedAt,
+            lastEligibilityRevalidationAt: inspectedAt,
+          };
+          await writeRecoveryRecord(current);
+        }
+      }
     }
     if (current?.status === "deferred") {
       return {
@@ -564,53 +641,60 @@ export const prepareContentDatabaseRecovery = async ({
       };
     }
 
-    const inspection = await inspectContentDatabaseInWorker(baseDatabaseName);
+    const activeDatabaseName = current?.selectedDatabaseName ?? baseDatabaseName;
+    const inspection = await inspectContentDatabaseInWorker(activeDatabaseName);
     const baseRecord: ContentDatabaseRecoveryRecord = {
-      key: recoveryStateKey(tenantId, baseDatabaseName),
+      key: recoveryStateKey(tenantId, activeDatabaseName),
       tenantId,
-      baseDatabaseName,
+      baseDatabaseName: activeDatabaseName,
       version: CONTENT_DATABASE_RECOVERY_VERSION,
       status: "healthy",
-      selectedDatabaseName: baseDatabaseName,
+      selectedDatabaseName: activeDatabaseName,
       attemptCount: current?.attemptCount ?? 0,
     };
     if (inspection.kind === "missing") {
       baseRecord.lastSuccessfulInspectionAt = Date.now();
       baseRecord.lastInspectionAttemptAt = Date.now();
       await writeRecoveryRecord(baseRecord);
-      return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
+      return { enabled: true, selectedDatabaseName: activeDatabaseName, status: "healthy", record: baseRecord };
     }
     if (inspection.kind !== "complete" || !inspection.metrics || !inspection.leaves || !inspection.localDocumentIds) {
       const unknownHealthRecord: ContentDatabaseRecoveryRecord = {
         ...baseRecord,
         status: "unknown",
+        healthClassification: "unknown",
         lastInspectionAttemptAt: Date.now(),
       };
       await writeRecoveryRecord(unknownHealthRecord);
       return {
         enabled: true,
-        selectedDatabaseName: baseDatabaseName,
+        selectedDatabaseName: activeDatabaseName,
         status: "unknown",
         record: unknownHealthRecord,
       };
     }
     if (inspection.metrics.complexDocumentCount === 0) {
+      baseRecord.healthClassification = classifyContentDatabaseHealth(inspection.metrics);
+      baseRecord.lastInspectedMetrics = inspection.metrics;
       baseRecord.lastSuccessfulInspectionAt = Date.now();
       baseRecord.lastInspectionAttemptAt = Date.now();
       await writeRecoveryRecord(baseRecord);
-      return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
+      return { enabled: true, selectedDatabaseName: activeDatabaseName, status: "healthy", record: baseRecord };
     }
 
     const eligibleRecord: ContentDatabaseRecoveryRecord = {
       ...baseRecord,
       status: "eligible",
+      healthClassification: "recovery-required",
+      lastInspectedMetrics: inspection.metrics,
       originalMetrics: inspection.metrics,
       lastInspectionAttemptAt: Date.now(),
+      lastEligibilityRevalidationAt: Date.now(),
     };
     await writeRecoveryRecord(eligibleRecord);
     return {
       enabled: true,
-      selectedDatabaseName: baseDatabaseName,
+      selectedDatabaseName: activeDatabaseName,
       status: "optimizing",
       record: eligibleRecord,
     };
@@ -659,7 +743,11 @@ export const requestContentDatabaseHealthInspection = async (
             record.selectedDatabaseName === activeDatabaseName) &&
           (record.status === "healthy" || record.status === "complete")
         ) {
-          cursor.update({ ...record, lastSuccessfulInspectionAt: 0 });
+          cursor.update({
+            ...record,
+            lastSuccessfulInspectionAt: 0,
+            lastInspectionAttemptAt: 0,
+          });
           updated = true;
         }
         cursor.continue();
@@ -949,8 +1037,10 @@ export const verifyRevisionBodiesAndAttachments = async (
   replacementDb: PouchDB.Database,
   leaves: LocalRevisionLeaf[],
   pathologicalDocumentIds: ReadonlySet<string>,
+  onProgress?: (completed: number, total: number) => void,
 ) => {
   let attachmentBytes = 0;
+  let completed = 0;
   for (let offset = 0; offset < leaves.length;) {
     // A bulkGet for an incident document expands its entire stored ancestry.
     // Read those leaves individually so a batch cannot multiply that peak.
@@ -1005,6 +1095,8 @@ export const verifyRevisionBodiesAndAttachments = async (
         ) return false;
       }
     }
+    completed += batch.length;
+    onProgress?.(completed, leaves.length);
   }
   return true;
 };
@@ -1035,7 +1127,9 @@ export const runContentDatabaseRecovery = async ({
   isCurrent,
   signal,
   onPhase,
+  onAuditProgress,
   onReplicationProgress,
+  onVerificationProgress,
 }: {
   tenantId: string;
   baseDatabaseName: string;
@@ -1047,7 +1141,9 @@ export const runContentDatabaseRecovery = async ({
   isCurrent: () => boolean;
   signal?: AbortSignal;
   onPhase?: (phase: ContentDatabaseRecoveryRecord["phase"]) => void;
+  onAuditProgress?: (completed: number, total: number) => void;
   onReplicationProgress?: (docsRead: number, docsWritten: number) => void;
+  onVerificationProgress?: (completed: number, total: number) => void;
 }): Promise<RunContentRecoveryResult> => {
   let record = await readRecoveryRecord(tenantId, baseDatabaseName);
   if (!record || (record.status !== "eligible" && record.status !== "running")) {
@@ -1123,6 +1219,7 @@ export const runContentDatabaseRecovery = async ({
       remoteDb,
       originalSnapshot.leaves,
       () => isCurrent() && isExclusive(),
+      onAuditProgress,
     );
     record = {
       ...record,
@@ -1229,6 +1326,7 @@ export const runContentDatabaseRecovery = async ({
           replacementDb,
           originalSnapshot.leaves,
           new Set(originalSnapshot.complexDocuments?.map(({ documentId }) => documentId) ?? []),
+          onVerificationProgress,
         );
       } catch {
         revisionContentAvailable = false;
@@ -1250,7 +1348,11 @@ export const runContentDatabaseRecovery = async ({
         replacementDatabaseName,
         originalMetrics: originalSnapshot.metrics,
         replacementMetrics: replacementSnapshot.metrics,
+        lastInspectedMetrics: replacementSnapshot.metrics,
+        healthClassification: classifyContentDatabaseHealth(replacementSnapshot.metrics),
         lastSuccessfulInspectionAt: now,
+        lastInspectionAttemptAt: now,
+        lastEligibilityRevalidationAt: now,
         retryAfter: undefined,
         auditCompleted: true,
         missingRevisionCount: 0,

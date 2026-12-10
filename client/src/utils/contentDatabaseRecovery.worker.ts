@@ -63,9 +63,13 @@ const inspect = async ({ indexedDbName }: WorkerRequest): Promise<WorkerResult> 
     const metrics: ContentRecoveryMetrics = {
       documentCount: 0,
       metadataBytes: 0,
+      maxMetadataBytesPerDocument: 0,
       nodeEntries: 0,
+      maxNodeEntriesPerDocument: 0,
       uniqueRevisionCount: 0,
       duplicateNodeEntries: 0,
+      maxDuplicateNodeEntriesPerDocument: 0,
+      maxDuplicateRatioPerDocument: 0,
       leafEntries: 0,
       uniqueLeafCount: 0,
       duplicateLeafEntries: 0,
@@ -137,9 +141,16 @@ const inspect = async ({ indexedDbName }: WorkerRequest): Promise<WorkerResult> 
           const documentMetrics = summarizeRevisionTree(row.id, metadata.rev_tree, metadataBytes);
           metrics.documentCount += 1;
           metrics.metadataBytes += documentMetrics.metadataBytes;
+          metrics.maxMetadataBytesPerDocument = Math.max(metrics.maxMetadataBytesPerDocument, documentMetrics.metadataBytes);
           metrics.nodeEntries += documentMetrics.nodeEntries;
+          metrics.maxNodeEntriesPerDocument = Math.max(metrics.maxNodeEntriesPerDocument, documentMetrics.nodeEntries);
           metrics.uniqueRevisionCount += documentMetrics.uniqueRevisionCount;
           metrics.duplicateNodeEntries += documentMetrics.duplicateNodeEntries;
+          metrics.maxDuplicateNodeEntriesPerDocument = Math.max(metrics.maxDuplicateNodeEntriesPerDocument, documentMetrics.duplicateNodeEntries);
+          metrics.maxDuplicateRatioPerDocument = Math.max(
+            metrics.maxDuplicateRatioPerDocument,
+            documentMetrics.nodeEntries > 0 ? documentMetrics.duplicateNodeEntries / documentMetrics.nodeEntries : 0,
+          );
           metrics.leafEntries += documentMetrics.leafEntries;
           metrics.uniqueLeafCount += documentMetrics.uniqueLeafCount;
           metrics.duplicateLeafEntries += documentMetrics.duplicateLeafEntries;

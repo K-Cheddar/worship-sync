@@ -152,9 +152,19 @@ export type ControllerStartupInfo = {
 
 export type ContentDatabaseRecoveryUi = {
   status: ContentRecoveryStatus;
+  savedContentAvailable?: boolean;
   reason?: ContentRecoveryReason;
   message?: string;
   record?: ContentDatabaseRecoveryRecord;
+  progress?: ContentDatabaseRecoveryProgress;
+  completedAt?: number;
+};
+
+export type ContentDatabaseRecoveryProgress = {
+  stage: "checking" | "refreshing" | "verifying";
+  completed?: number;
+  total?: number;
+  downloadedCount?: number;
 };
 
 export type StartupActivitySubscription = (
@@ -187,34 +197,34 @@ export const getContentDatabaseRecoveryMessage = (
   recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record">,
 ) => {
   if (recovery.status === "optimizing") {
-    return "WorshipSync is refreshing your local content database to improve performance.";
+    return "WorshipSync is refreshing saved content on this device. Your saved content remains here while it works.";
   }
   if (recovery.status !== "deferred") return undefined;
   if (recovery.reason === "multiple-contexts") {
-    return "Another WorshipSync session is using this church. Close the other sessions, then retry.";
+    return "Another WorshipSync tab or window may be using saved content in this same browser profile or Electron installation. Save any open edits and close the other windows that share this storage, then try again. Saved content remains available here, but changes from this device are paused. Other church devices can keep working normally.";
   }
   if (recovery.reason === "single-context-prerequisite") {
-    return "Before recovery, save drafts, close every other WorshipSync tab or window in this browser profile or Electron installation, and reopen this updated app. This app version cannot detect older sessions that do not participate in recovery coordination.";
+    return "To safely refresh saved content here, save any open edits and close other WorshipSync tabs or windows using this same browser profile or Electron installation, then reopen WorshipSync and try again. Saved content remains available here, but changes from this device are paused. Other church devices can keep working normally.";
   }
   if (recovery.reason === "local-revisions-not-acknowledged") {
-    return "WorshipSync couldn't confirm that all local changes are on the server. Your original database is still in place. Contact support before clearing this browser's data.";
+    return "Some changes may not have reached the server. Saved content on this device remains available, but changes from this device are paused. Check your connection and try again; contact support before clearing this browser's data. Other church devices can keep working normally.";
   }
   if (recovery.reason === "replacement-missing-after-cutover") {
-    return "WorshipSync couldn't find the recovered local database. It has kept the retained database untouched. Contact support before retrying or clearing this browser's data.";
+    return "WorshipSync couldn't reopen refreshed saved content on this device. The previous saved copy has been kept, but changes here aren't syncing. Other church devices can keep working normally. Contact support before trying again or clearing this browser's data.";
   }
   if (recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete") {
-    return "WorshipSync couldn't verify that the recovered local database is available. It has kept the retained database untouched. Contact support before retrying or clearing this browser's data.";
+    return "WorshipSync couldn't confirm refreshed saved content on this device. The previous saved copy has been kept, but changes here aren't syncing. Other church devices can keep working normally. Contact support before trying again or clearing this browser's data.";
   }
   if (recovery.reason === "recovery-disabled-after-deferral") {
-    return "Recovery is paused for this startup mode. Your selected local content remains available; return to normal startup and retry to resume synchronization.";
+    return "The saved content refresh is paused in this startup mode. Your saved content on this device remains available, but changes from this device are paused too. Return to normal startup and try again; other church devices can keep working normally.";
   }
   if (recovery.reason === "network-or-authentication") {
-    return "Connect to the internet, then retry. Your original local content is still in place.";
+    return "WorshipSync couldn't reach the server. Saved content on this device remains available, but changes from this device aren't syncing right now. Check your connection, then try again. Other church devices can keep working normally.";
   }
   if (recovery.reason === "revision-content-unavailable") {
-    return "WorshipSync couldn't verify that saved content and attachments are available in the refreshed database. Your original database is still in place. Contact support before clearing this browser's data.";
+    return "WorshipSync couldn't verify that all saved items and attachments are ready. Your saved content on this device remains available, but changes from this device are paused. Other church devices can keep working normally. Contact support before clearing this browser's data.";
   }
-  return "WorshipSync couldn't safely refresh the local content database. Your original database is still in place. Try again or contact support.";
+  return "WorshipSync couldn't safely refresh saved content. Your saved content on this device remains available, but changes from this device are paused. Try again or contact support. Other church devices can keep working normally.";
 };
 
 type ControllerInfoContextType = {
@@ -233,7 +243,7 @@ type ControllerInfoContextType = {
   connectionStatus: ConnectionStatus;
   startupInfo: ControllerStartupInfo;
   contentDatabaseRecovery?: ContentDatabaseRecoveryUi;
-  retryContentDatabaseRecovery?: () => Promise<void>;
+  retryContentDatabaseRecovery?: () => Promise<boolean>;
   bibleStartupFailure: StartupFailure | null;
   subscribeToStartupActivity: StartupActivitySubscription;
   setIsMobile: (val: boolean) => void;
@@ -589,6 +599,8 @@ const ControllerInfoProvider = ({ children }: any) => {
     status: ContentRecoveryStatus;
     reason?: ContentRecoveryReason;
     record?: ContentDatabaseRecoveryRecord;
+    progress?: ContentDatabaseRecoveryProgress;
+    completedAt?: number;
   }>({ sessionKey: "", status: "disabled" });
   const contentRecoveryLeaseRef = useRef<ContentRecoveryLockLease | null>(null);
   const contentRecoverySourceDbRef = useRef<PouchDB.Database | null>(null);
@@ -599,12 +611,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   const activeContentRecovery = contentRecoverySession.sessionKey === databaseSessionKey
     ? contentRecoverySession
     : { sessionKey: databaseSessionKey, status: "disabled" as const };
-  const selectedLocalContentDatabaseName =
-    activeContentRecovery.status === "complete"
-      ? activeContentRecovery.record?.selectedDatabaseName ?? `worship-sync-${activeDatabaseKey}`
-      : isGuestSession
-        ? GUEST_DATABASE_NAME
-        : `worship-sync-${activeDatabaseKey}`;
+  const selectedLocalContentDatabaseName = isGuestSession
+    ? GUEST_DATABASE_NAME
+    : activeContentRecovery.record?.selectedDatabaseName ?? `worship-sync-${activeDatabaseKey}`;
   const isContentDatabaseRecoveryEnabled =
     shouldInitializeContentDatabase &&
     isAuthenticatedSession &&
@@ -1564,25 +1573,26 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
   const retryCurrentContentDatabaseRecovery = useCallback(async () => {
-    if (activeContentRecovery.status !== "deferred") return;
+    if (activeContentRecovery.status !== "deferred") return false;
     if (
       activeContentRecovery.reason === "replacement-missing-after-cutover" ||
       (
         activeContentRecovery.reason === "recovery-unsupported" &&
         activeContentRecovery.record?.status === "complete"
       )
-    ) return;
+    ) return false;
     if (!window.confirm(
-      "Save any edits and drafts, then close every other WorshipSync tab or window that shares this storage. Continue to reload and retry recovery?",
-    )) return;
+      "Save any open edits. To safely refresh saved content here, close other WorshipSync tabs or windows using this same browser profile or Electron installation. WorshipSync on other church devices can keep working normally. Reload and try again?",
+    )) return false;
     if (activeContentRecovery.record) {
       const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
-      if (!accepted) return;
+      if (!accepted) return false;
     }
     recordStartupDiagnostic("content", "recovery.retry.requested", {
       attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
     });
     window.location.reload();
+    return true;
   }, [
     activeContentRecovery.status,
     activeContentRecovery.reason,
@@ -1865,7 +1875,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             );
             if (cleanupLease) {
               const legacyContextsClosed = window.confirm(
-                "WorshipSync can now remove the retained rollback database. Save any open drafts and close every other WorshipSync tab or window in this storage area. Continue with cleanup? Cancel keeps the retained database.",
+                "WorshipSync can remove an older saved copy from this device. Save any open edits and close other WorshipSync tabs or windows using this same browser profile or Electron installation. Other church devices can stay open. Remove the older copy? Cancel keeps it.",
               );
               const canCleanup = () => isCurrentSession() &&
                 cleanupLease.mode === "exclusive" &&
@@ -1888,10 +1898,32 @@ const ControllerInfoProvider = ({ children }: any) => {
           if (!isCurrentSession()) return;
           recordStartupDiagnostic("content", "recovery.eligibility", {
             eligible: prepared.status === "optimizing",
+            healthClassification: prepared.record?.healthClassification ?? "unknown",
+            selectedDatabaseName: prepared.selectedDatabaseName,
             reason: prepared.reason ?? prepared.status,
-            metadataBytes: prepared.record?.originalMetrics?.metadataBytes ?? null,
-            duplicateNodeEntries: prepared.record?.originalMetrics?.duplicateNodeEntries ?? null,
-            complexDocumentCount: prepared.record?.originalMetrics?.complexDocumentCount ?? null,
+            metadataBytes: prepared.record?.lastInspectedMetrics?.metadataBytes ?? prepared.record?.originalMetrics?.metadataBytes ?? null,
+            nodeEntries: prepared.record?.lastInspectedMetrics?.nodeEntries ?? prepared.record?.originalMetrics?.nodeEntries ?? null,
+            duplicateNodeEntries: prepared.record?.lastInspectedMetrics?.duplicateNodeEntries ?? prepared.record?.originalMetrics?.duplicateNodeEntries ?? null,
+            duplicateRatio: (() => {
+              const metrics = prepared.record?.lastInspectedMetrics ?? prepared.record?.originalMetrics;
+              return metrics && metrics.nodeEntries > 0
+                ? metrics.duplicateNodeEntries / metrics.nodeEntries
+                : null;
+            })(),
+            maxMetadataBytesPerDocument:
+              prepared.record?.lastInspectedMetrics?.maxMetadataBytesPerDocument ??
+              prepared.record?.originalMetrics?.maxMetadataBytesPerDocument ?? null,
+            maxNodeEntriesPerDocument:
+              prepared.record?.lastInspectedMetrics?.maxNodeEntriesPerDocument ??
+              prepared.record?.originalMetrics?.maxNodeEntriesPerDocument ?? null,
+            maxDuplicateNodeEntriesPerDocument:
+              prepared.record?.lastInspectedMetrics?.maxDuplicateNodeEntriesPerDocument ??
+              prepared.record?.originalMetrics?.maxDuplicateNodeEntriesPerDocument ?? null,
+            maxDuplicateRatioPerDocument:
+              prepared.record?.lastInspectedMetrics?.maxDuplicateRatioPerDocument ??
+              prepared.record?.originalMetrics?.maxDuplicateRatioPerDocument ?? null,
+            documentCount: prepared.record?.lastInspectedMetrics?.documentCount ?? prepared.record?.originalMetrics?.documentCount ?? null,
+            complexDocumentCount: prepared.record?.lastInspectedMetrics?.complexDocumentCount ?? prepared.record?.originalMetrics?.complexDocumentCount ?? null,
           });
 
           if (prepared.status === "optimizing" && !prepared.record?.legacyContextPreparedAt) {
@@ -1903,9 +1935,10 @@ const ControllerInfoProvider = ({ children }: any) => {
               churchId || activeDatabaseKey,
             );
             if (exclusiveLease && isCurrentSession()) {
+              const sourceDatabaseName = prepared.selectedDatabaseName;
               let sourceDb: PouchDB.Database | undefined;
               try {
-                sourceDb = new PouchDB(baseDbName);
+                sourceDb = new PouchDB(sourceDatabaseName);
                 await sourceDb.info();
               } catch (error) {
                 exclusiveLease.release();
@@ -1921,7 +1954,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               const activeDatabase = activeOwner
                 ? getContentDatabaseForOwner(activeOwner)
                 : undefined;
-              if (activeOwner && activeDatabase?.name === baseDbName) {
+              if (activeOwner && activeDatabase?.name === sourceDatabaseName) {
                 setGlobalContentDatabase(undefined);
                 try {
                   await flushContentDatabaseBeforeTeardown(activeOwner, activeDatabase);
@@ -2297,7 +2330,17 @@ const ControllerInfoProvider = ({ children }: any) => {
   const contentDatabaseRecovery = useMemo<ContentDatabaseRecoveryUi>(
     () => ({
       status: activeContentRecovery.status,
+      savedContentAvailable: activeContentRecovery.status === "deferred" && Boolean(
+        db &&
+        activeContentRecovery.record?.selectedDatabaseName === db.name &&
+        db.name === selectedLocalContentDatabaseName &&
+        (bootstrapReady || (
+          dbProgressSessionRef.current === databaseSessionKey && dbProgress === 100
+        )),
+      ),
       reason: activeContentRecovery.reason,
+      progress: activeContentRecovery.progress,
+      completedAt: activeContentRecovery.completedAt,
       message: getContentDatabaseRecoveryMessage({
         status: activeContentRecovery.status,
         reason: activeContentRecovery.reason,
@@ -2308,7 +2351,14 @@ const ControllerInfoProvider = ({ children }: any) => {
     [
       activeContentRecovery.status,
       activeContentRecovery.reason,
+      activeContentRecovery.progress,
+      activeContentRecovery.completedAt,
       activeContentRecovery.record,
+      db,
+      selectedLocalContentDatabaseName,
+      bootstrapReady,
+      dbProgress,
+      databaseSessionKey,
     ],
   );
   const readyDiagnosticSessionRef = useRef<string | null>(null);
@@ -2640,6 +2690,29 @@ const ControllerInfoProvider = ({ children }: any) => {
           recordStartupDiagnostic("content", "recovery.audit.started", {
             attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
           });
+          let lastRecoveryProgressPublishedAt = 0;
+          let lastRecoveryProgressKey = "";
+          let lastRecoveryCounterStage: ContentDatabaseRecoveryProgress["stage"] | null = null;
+          const publishRecoveryProgress = (
+            progress: ContentDatabaseRecoveryProgress,
+            force = false,
+          ) => {
+            const key = JSON.stringify(progress);
+            const now = Date.now();
+            if (key === lastRecoveryProgressKey) return false;
+            const hasCounter = progress.completed !== undefined || progress.downloadedCount !== undefined;
+            const firstCounterInStage = hasCounter && lastRecoveryCounterStage !== progress.stage;
+            if (!force && !firstCounterInStage && now - lastRecoveryProgressPublishedAt < 200) return false;
+            lastRecoveryProgressKey = key;
+            lastRecoveryProgressPublishedAt = now;
+            if (hasCounter) lastRecoveryCounterStage = progress.stage;
+            setContentRecoverySession((current) =>
+              current.sessionKey === sessionAtStart && current.status === "optimizing"
+                ? { ...current, progress }
+                : current,
+            );
+            return true;
+          };
           const recoveryResult = await runContentDatabaseRecovery({
             tenantId: churchId || activeDatabaseKey,
             baseDatabaseName: localDb.name,
@@ -2655,17 +2728,46 @@ const ControllerInfoProvider = ({ children }: any) => {
               contentRecoverySourceDbRef.current === localDb &&
               !abortController.signal.aborted,
             onPhase: (phase) => {
+              const stage = phase === "audit"
+                ? "checking"
+                : phase === "verification"
+                  ? "verifying"
+                  : "refreshing";
+              publishRecoveryProgress({ stage }, true);
               recordStartupDiagnostic("content", "recovery.phase", {
                 phase: phase ?? "unknown",
               });
               noteStartupActivity(sessionAtStart);
             },
+            onAuditProgress: (completed, total) => {
+              if (publishRecoveryProgress({ stage: "checking", completed, total })) {
+                recordStartupDiagnostic("content", "recovery.audit.progress", {
+                  completed,
+                  total,
+                });
+                noteStartupActivity(sessionAtStart);
+              }
+            },
             onReplicationProgress: (docsRead, docsWritten) => {
-              recordStartupDiagnostic("content", "recovery.replication.progress", {
-                docsRead,
-                docsWritten,
-              });
-              noteStartupActivity(sessionAtStart);
+              if (publishRecoveryProgress({
+                stage: "refreshing",
+                downloadedCount: docsRead,
+              })) {
+                recordStartupDiagnostic("content", "recovery.replication.progress", {
+                  docsRead,
+                  docsWritten,
+                });
+                noteStartupActivity(sessionAtStart);
+              }
+            },
+            onVerificationProgress: (completed, total) => {
+              if (publishRecoveryProgress({ stage: "verifying", completed, total })) {
+                recordStartupDiagnostic("content", "recovery.verification.progress", {
+                  completed,
+                  total,
+                });
+                noteStartupActivity(sessionAtStart);
+              }
             },
           });
           contentRecoveryAbortRef.current = null;
@@ -2712,6 +2814,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               sessionKey: sessionAtStart,
               status: "complete",
               record: recoveryResult.record,
+              completedAt: Date.now(),
             });
             setInitialPullRestartVersion((current) => current + 1);
             setConnectionStatus({ status: "connecting", retryCount: 0 });
@@ -2821,6 +2924,14 @@ const ControllerInfoProvider = ({ children }: any) => {
               if (outcome === "failure" && metrics.failedDocumentCount > 0 && complexBatch) {
                 consecutiveComplexityFailures += 1;
                 if (consecutiveComplexityFailures >= 2 && isContentDatabaseRecoveryEnabled) {
+                  recordStartupDiagnostic("content", "recovery.health-inspection.requested", {
+                    reason: "repeated-complex-write-failures",
+                    consecutiveFailures: consecutiveComplexityFailures,
+                    maxLeafCountPerDocument: summary.maxLeafCountPerDocument,
+                    estimatedMetadataComplexity: summary.estimatedMetadataComplexity,
+                    maxRevisionHistoryDepth: summary.maxRevisionHistoryDepth,
+                    failedDocumentCount: metrics.failedDocumentCount,
+                  });
                   void requestContentDatabaseHealthInspection(
                     churchId || activeDatabaseKey,
                     localDb.name,

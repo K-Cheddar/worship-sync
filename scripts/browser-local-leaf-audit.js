@@ -1,15 +1,20 @@
 /*
  * Read-only export of unique local PouchDB leaf revision IDs for _revs_diff.
- * Set DATABASE_NAME, then paste this file in the affected profile's DevTools
+ * Set DATABASE_NAME to the physical IndexedDB name, REMOTE_DATABASE_NAME to
+ * the CouchDB name, then paste this file in the affected profile's DevTools
  * Console after content sync and application edits have been quiesced.
  */
 (async () => {
   const DATABASE_NAME = "_pouch_worship-sync-eliathah";
+  const REMOTE_DATABASE_NAME = "worship-sync-eliathah";
   const fail = (message) => {
     throw new Error(`[local leaf audit] ${message}`);
   };
   if (!DATABASE_NAME || DATABASE_NAME.includes("REPLACE_WITH")) {
     fail("Set DATABASE_NAME to the exact local content database name first.");
+  }
+  if (!REMOTE_DATABASE_NAME || REMOTE_DATABASE_NAME.includes("REPLACE_WITH")) {
+    fail("Set REMOTE_DATABASE_NAME to the exact CouchDB content database name.");
   }
   if (typeof indexedDB.databases !== "function") {
     fail(
@@ -198,10 +203,12 @@
       String(left.documentId).localeCompare(String(right.documentId)),
     );
     const exportData = {
-      format: "worship-sync-eliathah",
+      format: "worship-sync-local-leaf-audit-v1",
       capturedAt: new Date().toISOString(),
       readOnly: true,
-      databaseName: DATABASE_NAME,
+      indexedDbName: DATABASE_NAME,
+      localDatabaseName: DATABASE_NAME.replace(/^_pouch_/, ""),
+      remoteDatabaseName: REMOTE_DATABASE_NAME,
       snapshot:
         "One IndexedDB readonly transaction over document-store; excludes application memory, queued writes, and drafts.",
       summary: {
@@ -226,14 +233,16 @@
     );
     const link = document.createElement("a");
     link.href = blobUrl;
-    link.download = `worship-sync-local-leaves-${DATABASE_NAME}-${new Date().toISOString().replaceAll(":", "-")}.json`;
+    link.download = `worship-sync-local-leaves-${exportData.localDatabaseName}-${new Date().toISOString().replaceAll(":", "-")}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     console.log(
       JSON.stringify(
         {
           ...exportData.summary,
-          databaseName: DATABASE_NAME,
+          indexedDbName: DATABASE_NAME,
+          localDatabaseName: exportData.localDatabaseName,
+          remoteDatabaseName: REMOTE_DATABASE_NAME,
           downloadedFile: link.download,
           readOnly: true,
         },

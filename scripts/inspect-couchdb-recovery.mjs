@@ -174,19 +174,25 @@ const inspectRemoteDocument = async (request, database, documentId) => {
   };
 };
 
-const readLocalAudit = async (file, database) => {
+export const readLocalAudit = async (file, database) => {
   if (!file) return null;
   const parsed = JSON.parse(await readFile(file, "utf8"));
   if (parsed?.format !== "worship-sync-local-leaf-audit-v1" || !Array.isArray(parsed.documents)) {
     throw new Error("--local-audit is not a browser-local-leaf-audit-v1 export.");
   }
-  if (parsed.databaseName !== database) {
-    throw new Error(`Browser export database ${parsed.databaseName} does not match requested CouchDB database ${database}.`);
+  const remoteDatabaseName = parsed.remoteDatabaseName ?? parsed.databaseName;
+  if (remoteDatabaseName !== database) {
+    throw new Error(`Browser export CouchDB database ${remoteDatabaseName} does not match requested CouchDB database ${database}.`);
   }
+  if (parsed.remoteDatabaseName && (
+    typeof parsed.indexedDbName !== "string" ||
+    !parsed.indexedDbName.startsWith("_pouch_") ||
+    parsed.localDatabaseName !== parsed.indexedDbName.slice("_pouch_".length)
+  )) throw new Error("Browser export must distinguish its IndexedDB and local PouchDB names.");
   return parsed;
 };
 
-const compareLocalLeaves = async (request, database, audit, batchSize, commandLineExclusions) => {
+export const compareLocalLeaves = async (request, database, audit, batchSize, commandLineExclusions) => {
   const excludedIds = new Set(commandLineExclusions);
   const documents = new Map();
   const exclusions = [...(audit.exclusions ?? [])];
@@ -278,7 +284,7 @@ const compareLocalLeaves = async (request, database, audit, batchSize, commandLi
   return {
     input: {
       capturedAt: audit.capturedAt ?? null,
-      localDatabaseName: audit.databaseName,
+      localDatabaseName: audit.localDatabaseName ?? audit.databaseName,
       localMetadataRows: audit.summary?.metadataRowsRead ?? null,
       localDocuments: audit.documents.length,
       excludedRows: exclusions,
