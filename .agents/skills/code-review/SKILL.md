@@ -22,6 +22,10 @@ Review as if you did not write the code. Do not assume passing tests prove corre
 9. Independently trace the production entry point/runtime and compare its providers, authentication/permissions, data sources, working directory, module loader, dependencies, initialization sequence, mocks, fixtures, and wrapper with the tests. Follow interactive actions that mount deferred content. Require representative integration-level coverage when a composition gap creates meaningful risk, and check that regression tests retain the original failure condition when practical.
    For shared providers, enumerate controller, paired display (monitor/projector/stream), human, and workstation consumers as applicable. Trace credential transport and server authorization as well as provider inclusion; an authorized hook mock does not establish that the production session can obtain its data.
 
+## User-Facing Copy and UX Review
+
+For substantive user-facing changes, apply [`$brand-voice`](../brand-voice/SKILL.md). Review whether each message communicates information that matters to the user's decision, not only whether it is grammatical or easy to read. Evaluate the complete interaction from a first-time, nontechnical operator's perspective: initial message, action label, confirmation, progress, errors, cancellation, retry or backoff, and completion. Check that buttons describe understandable outcomes, safety instructions appear at the point they are needed, and status claims are supported by an observed state. Identify technical details, repeated explanations, ambiguous terms, and misleading or premature messages. Inspect the rendered UI where practical at relevant desktop and mobile sizes. Passing tests or successful implementation alone does not complete the UX review. Keep the detailed copy standard in `$brand-voice`; use this section to enforce its application without duplicating it.
+
 ## Product approval check
 
 For every behavior-affecting change, ask:

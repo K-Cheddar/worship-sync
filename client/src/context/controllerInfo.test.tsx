@@ -21,7 +21,10 @@ import {
 } from "../utils/contentReplicationActivity";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
-import { getContentDatabaseRecoveryAction } from "../utils/contentDatabaseRecoveryUi";
+import {
+  getContentDatabaseRecoveryCopy,
+  retainedContentDatabaseCleanupConfirmationMessage,
+} from "../utils/contentDatabaseRecoveryUi";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -218,6 +221,7 @@ const Probe = () => {
       <div data-testid="recovery-status">{context?.contentDatabaseRecovery?.status}</div>
       <div data-testid="recovery-message">{context?.contentDatabaseRecovery?.message}</div>
       <div data-testid="recovery-content-available">{String(context?.contentDatabaseRecovery?.savedContentAvailable ?? false)}</div>
+      <div data-testid="recovery-sync-resumed">{String(context?.contentDatabaseRecovery?.syncResumed ?? false)}</div>
       <div data-testid="recovery-progress">{JSON.stringify(context?.contentDatabaseRecovery?.progress ?? null)}</div>
       <div data-testid="bootstrap-ready">{context?.bootstrapReady ? "yes" : "no"}</div>
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
@@ -229,23 +233,43 @@ const Probe = () => {
 };
 
 describe("ControllerInfoProvider", () => {
-  it("explains the same-storage prerequisite without implying independent devices must close", () => {
+  it("uses the approved brief copy for the ordinary recovery prerequisite", () => {
     const message = getContentDatabaseRecoveryMessage({
       status: "deferred",
       reason: "multiple-contexts",
     });
 
-    expect(message).toContain("same browser profile or Electron installation");
-    expect(message).toMatch(/other church devices can keep working normally/i);
-    expect(message).toContain("changes from this device are paused");
-    expect(message).not.toContain("close the other sessions");
+    expect(message).toBe("WorshipSync needs to fix an issue on this device before your changes can sync.");
+    expect(message).not.toMatch(/browser profile|Electron|other church devices|revision/i);
   });
 
-  it("shows a reason-specific next step without sending network failures to close windows", () => {
-    expect(getContentDatabaseRecoveryAction("network-or-authentication")).toMatch(/check your connection/i);
-    expect(getContentDatabaseRecoveryAction("network-or-authentication")).not.toMatch(/close other/i);
-    expect(getContentDatabaseRecoveryAction("local-revisions-not-acknowledged")).toMatch(/changes may not have reached the server/i);
-    expect(getContentDatabaseRecoveryAction("single-context-prerequisite")).toMatch(/windows sharing this storage/i);
+  it("provides reason-specific next steps and keeps the same-storage confirmation separate", () => {
+    const network = getContentDatabaseRecoveryCopy("network-or-authentication");
+    expect(network.message).toMatch(/reconnect to the internet and sign in if asked/i);
+    expect(network.message).not.toMatch(/close other/i);
+
+    const unsynced = getContentDatabaseRecoveryCopy("local-revisions-not-acknowledged");
+    expect(unsynced.message).toMatch(/Some changes haven't synced yet/i);
+    expect(unsynced.message).toMatch(/keep this window open/i);
+
+    const ordinary = getContentDatabaseRecoveryCopy("single-context-prerequisite");
+    expect(ordinary.title).toBe("Sync paused");
+    expect(ordinary.actionLabel).toBe("Fix sync");
+    expect(ordinary.confirmation).toEqual({
+      title: "Fix synchronization",
+      message: "WorshipSync needs to repair how content is stored on this device.",
+      safetyMessage: "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.",
+      confirmLabel: "Fix and restart",
+    });
+
+    expect(getContentDatabaseRecoveryCopy("replacement-missing-after-cutover").actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-unsupported", true).actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-disabled-after-deferral").actionLabel).toBeUndefined();
+    expect(retainedContentDatabaseCleanupConfirmationMessage).toContain(
+      "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.",
+    );
+    expect(retainedContentDatabaseCleanupConfirmationMessage).toContain("Cancel keeps it.");
+    expect(retainedContentDatabaseCleanupConfirmationMessage).not.toMatch(/browser profile|Electron|other church devices/i);
   });
 
   const renderAuthenticatedStartup = (path = "/workstation/operator") => render(
@@ -538,8 +562,7 @@ describe("ControllerInfoProvider", () => {
     renderAuthenticatedStartup();
 
     await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
-    expect(screen.getByTestId("recovery-message")).toHaveTextContent("same browser profile or Electron installation");
-    expect(screen.getByTestId("recovery-message")).toHaveTextContent("Other church devices can keep working normally");
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("WorshipSync needs to fix an issue on this device before your changes can sync.");
     expect(recovery.runContentDatabaseRecovery).not.toHaveBeenCalled();
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
   });
@@ -569,6 +592,9 @@ describe("ControllerInfoProvider", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
 
     expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(
+      "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing. Continue?",
+    );
     expect(recovery.retryContentDatabaseRecovery).not.toHaveBeenCalled();
     expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration);
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
@@ -708,6 +734,9 @@ describe("ControllerInfoProvider", () => {
       selector: { _id: { $ne: "media" } },
     });
     const liveSync = liveSyncHandles.find(({ databaseName }) => databaseName === selectedGeneration)!;
+    expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("false");
+    act(() => liveSync.emit("active"));
+    expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("true");
     const replacementDb = mockPouchInstances.find(({ name }) => name === selectedGeneration)!;
     const remoteDb = mockPouchInstances.find(({ name }) => name.includes(`/${baseDatabase}`))!;
     expect(replicationCalls.some(({ name, options }) =>
@@ -1024,7 +1053,9 @@ describe("controller replication 413 batch policy", () => {
       selector: { _id: { $ne: "media" } },
     }));
     expect(smallestBatch.cancel).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("message")).toHaveTextContent("one database document is too large");
+    expect(screen.getByTestId("message")).toHaveTextContent("Some changes may not have synced yet");
+    expect(screen.getByTestId("message")).toHaveTextContent("contact support before clearing saved content");
+    expect(screen.getByTestId("message")).not.toHaveTextContent("database document");
     expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 

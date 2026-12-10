@@ -66,3 +66,51 @@ These are anchors, not fixed strings.
 - No filler words or unnecessary qualifiers
 - Consistent terminology across all surfaces
 - Always provide next steps when reporting errors or blocked states
+
+## User-Centered Copy Standard
+
+### Start with the user's perspective
+
+Before writing or reviewing copy, determine:
+
+1. What is the user trying to accomplish?
+2. What is happening that matters to them?
+3. What does the current condition prevent them from doing?
+4. What action, if any, should they take?
+5. What information do they need to make that decision safely?
+
+Start with the user's experience, impact, and intended outcome. Do not begin with implementation details and translate them into simpler words.
+
+### Include only relevant information
+
+Every sentence should serve a meaningful purpose. Remove details that do not affect the user's decision, describe implementation rather than outcome, explain unrelated system behavior, introduce terminology the user must learn, or repeat information already shown. Technical accuracy alone is not a reason to put information in the interface.
+
+### Match detail to the surface
+
+- **Banners:** immediate impact and necessary action.
+- **Buttons:** the outcome the user wants to accomplish.
+- **Confirmations:** necessary consequences, prerequisites, and decisions.
+- **Progress:** what is happening and meaningful, accurate progress.
+- **Errors:** what could not happen and what to do next.
+- **Help documentation:** additional explanation when it helps the user.
+- **Developer diagnostics:** technical measurements, internal identifiers, and implementation details.
+
+Do not turn banners, toasts, or dialogs into technical support documents. Use progressive disclosure only when the additional information is genuinely useful to the intended user; do not expose developer diagnostics through a generic “More details” section.
+
+### Label actions by their outcome
+
+Prefer the user's intended outcome over the internal operation. Examples:
+
+| Avoid | Prefer |
+|---|---|
+| Refresh saved content | Fix sync |
+| Retry recovery | Try again, or Fix sync where appropriate |
+| Reinitialize the local database | Restore sync |
+| Local revisions are not acknowledged | Some changes haven't synced |
+| Close windows sharing this storage | Close any other open WorshipSync tabs |
+
+These examples illustrate the principle; they are not universal replacement strings. Choose wording that accurately describes the current state and what the action will do.
+
+### Plain-language acceptance check
+
+Before approving copy, ask whether a first-time, nontechnical church volunteer can immediately understand what happened, why it matters, what to do, and what pressing the button will accomplish. If they must understand WorshipSync's internal architecture to interpret the message, revise it. Prefer the shortest wording that remains accurate, actionable, and safe.

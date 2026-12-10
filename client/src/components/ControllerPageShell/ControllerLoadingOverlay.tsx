@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   BOOTSTRAP_LOADING_MESSAGES,
   RotatingLoadingMessage,
@@ -11,8 +11,9 @@ import {
   getStartupStageLabel,
 } from "./DbStartupStatusUi";
 import Button from "../Button/Button";
+import ConfirmDialog from "../Modal/ConfirmDialog";
 import { ControllerInfoContext } from "../../context/controllerInfo";
-import { getContentDatabaseRecoveryAction } from "../../utils/contentDatabaseRecoveryUi";
+import { getContentDatabaseRecoveryCopy } from "../../utils/contentDatabaseRecoveryUi";
 import type {
   ConnectionStatus,
   ContentDatabaseRecoveryProgress,
@@ -32,8 +33,8 @@ type ControllerLoadingOverlayProps = {
 
 const recoveryStageLabels: Record<ContentDatabaseRecoveryProgress["stage"], string> = {
   checking: "Checking saved content",
-  refreshing: "Refreshing saved content",
-  verifying: "Verifying everything is ready",
+  refreshing: "Restoring saved content",
+  verifying: "Checking restored content",
 };
 
 const RecoveryProgress = ({ progress }: { progress?: ContentDatabaseRecoveryProgress }) => {
@@ -44,12 +45,12 @@ const RecoveryProgress = ({ progress }: { progress?: ContentDatabaseRecoveryProg
   const completed = isDeterminate ? Math.min(progress?.completed ?? 0, progress?.total ?? 0) : 0;
   const total = isDeterminate ? progress?.total ?? 0 : 0;
   const activity = stage === "checking"
-    ? "Comparing saved versions already on this device."
+    ? "Checking saved content before restoring sync."
     : stage === "verifying"
-      ? "Checking the refreshed items and attachments."
+      ? "Checking that restored content is ready to sync."
       : progress?.downloadedCount
-        ? `Downloaded ${progress.downloadedCount} items from the server.`
-        : "Refreshing saved content on this device.";
+        ? `Downloaded ${progress.downloadedCount} items so far.`
+        : "Restoring saved content from the server.";
 
   return (
     <div className="w-full max-w-md space-y-2 text-left" data-testid="content-recovery-progress">
@@ -63,7 +64,7 @@ const RecoveryProgress = ({ progress }: { progress?: ContentDatabaseRecoveryProg
         aria-valuemin={isDeterminate ? 0 : undefined}
         aria-valuemax={isDeterminate ? total : undefined}
         aria-valuenow={isDeterminate ? completed : undefined}
-        aria-valuetext={isDeterminate ? `${completed} of ${total} saved versions` : activity}
+        aria-valuetext={isDeterminate ? `${completed} of ${total}` : activity}
         className="h-2 overflow-hidden rounded-full bg-white/20"
       >
         {isDeterminate ? (
@@ -86,31 +87,62 @@ const ControllerLoadingOverlay = ({
   const controllerInfo = useContext(ControllerInfoContext);
   const [retryingRecovery, setRetryingRecovery] = useState(false);
   const [retryFeedback, setRetryFeedback] = useState("");
+  const [showRecoveryConfirmation, setShowRecoveryConfirmation] = useState(false);
   const [showRecoverySuccess, setShowRecoverySuccess] = useState(false);
+  const lastRecoverySuccessShownRef = useRef<number | null>(null);
   const recovery = controllerInfo?.contentDatabaseRecovery;
+  const recoveryCopy = recovery?.status === "deferred"
+    ? getContentDatabaseRecoveryCopy(
+        recovery.reason,
+        recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete",
+      )
+    : undefined;
+  const confirmedRecoveryAt = recovery?.status === "complete" &&
+    recovery.completedAt &&
+    recovery.syncResumed &&
+    dbProgress === 100 &&
+    connectionStatus?.status === "connected"
+      ? recovery.completedAt
+      : null;
   useEffect(() => {
-    if (!recovery?.completedAt || recovery.status !== "complete") return;
+    if (!confirmedRecoveryAt) {
+      setShowRecoverySuccess(false);
+      return;
+    }
+    if (lastRecoverySuccessShownRef.current === confirmedRecoveryAt) return;
+    lastRecoverySuccessShownRef.current = confirmedRecoveryAt;
     setShowRecoverySuccess(true);
     const timeout = window.setTimeout(() => setShowRecoverySuccess(false), 4500);
     return () => window.clearTimeout(timeout);
-  }, [recovery?.completedAt, recovery?.status]);
-  const retryRecovery = async () => {
+  }, [confirmedRecoveryAt]);
+  const retryRecovery = async (safetyPrerequisiteAcknowledged = false) => {
     if (!controllerInfo?.retryContentDatabaseRecovery || retryingRecovery) return;
     setRetryFeedback("");
     setRetryingRecovery(true);
     let reloadStarting = false;
     try {
-      const reloading = await controllerInfo.retryContentDatabaseRecovery();
+      const reloading = await controllerInfo.retryContentDatabaseRecovery(
+        safetyPrerequisiteAcknowledged,
+      );
       reloadStarting = reloading;
       const retryAfter = recovery?.record?.retryAfter;
       if (!reloading && retryAfter && retryAfter > Date.now()) {
         setRetryFeedback(`Try again after ${new Date(retryAfter).toLocaleTimeString()}.`);
       }
     } catch {
-      setRetryFeedback("WorshipSync couldn't start refreshing saved content. Please try again.");
+      setRetryFeedback("WorshipSync couldn't restart sync. Please try again.");
     } finally {
       if (!reloadStarting) setRetryingRecovery(false);
     }
+  };
+  const requestRecoveryRetry = () => {
+    if (!recoveryCopy?.confirmation || retryingRecovery) return;
+    setRetryFeedback("");
+    setShowRecoveryConfirmation(true);
+  };
+  const confirmRecoveryRetry = () => {
+    setShowRecoveryConfirmation(false);
+    void retryRecovery(true);
   };
   const fallbackStartupInfo = useMemo(() => {
     const now = Date.now();
@@ -148,10 +180,9 @@ const ControllerLoadingOverlay = ({
         aria-busy="true"
         className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-4 bg-homepage-canvas/85 px-4 text-center text-white backdrop-blur-[2px]"
       >
-        <WorshipSyncLoadingContent>
-          <p className="text-base font-semibold">Getting saved content ready</p>
+        <WorshipSyncLoadingContent title="Restoring sync">
           <p className="max-w-lg text-sm leading-5 text-gray-200">
-            Your saved content stays safely on this device while WorshipSync works. Other church devices can keep working normally.
+            WorshipSync is restoring saved content on this device so your changes can sync again.
           </p>
           <RecoveryProgress progress={recovery.progress} />
         </WorshipSyncLoadingContent>
@@ -160,86 +191,50 @@ const ControllerLoadingOverlay = ({
   }
 
   if (recovery?.status === "deferred") {
-    const missingSelectedReplacement = recovery.reason === "replacement-missing-after-cutover" ||
-      (recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
-    let message = "WorshipSync couldn't confirm saved content on this device yet. This screen will stay open until it can verify a saved copy. Check your connection, then try again or contact support. Other church devices can keep working normally.";
-    if (recovery.savedContentAvailable) {
-      message = recovery.message || "WorshipSync couldn't safely refresh saved content. Your saved content on this device remains available. Try again or contact support.";
-    } else if (missingSelectedReplacement && recovery.message) {
-      message = recovery.message;
-    }
-    const metrics = recovery.record?.lastInspectedMetrics ?? recovery.record?.originalMetrics;
-    const maxNodes = metrics?.maxNodeEntriesPerDocument ?? metrics?.nodeEntries;
-    const maxDuplicates = metrics?.maxDuplicateNodeEntriesPerDocument ?? metrics?.duplicateNodeEntries;
-    const maxMetadataBytes = metrics?.maxMetadataBytesPerDocument ?? metrics?.metadataBytes;
-    const hasPerDocumentMetrics = typeof metrics?.maxNodeEntriesPerDocument === "number";
-    const measuredRatio = metrics
-      ? (hasPerDocumentMetrics
-        ? metrics.maxDuplicateRatioPerDocument
-        : metrics.nodeEntries > 0 ? metrics.duplicateNodeEntries / metrics.nodeEntries : 0)
-      : null;
-    const duplicateRatio = measuredRatio !== null
-      ? `${(measuredRatio * 100).toFixed(1)}%`
-      : null;
-    const healthClassification = recovery.record?.healthClassification ?? (
-      (metrics?.complexDocumentCount ?? 0) > 0
-        ? "recovery-required"
-        : metrics && metrics.duplicateNodeEntries > 0
-          ? "abnormal-but-stable"
-          : "unknown"
-    );
-    const healthFinding = healthClassification === "recovery-required"
-      ? "Recovery required"
-      : healthClassification === "abnormal-but-stable"
-        ? "Repeated entries below recovery criteria"
-        : healthClassification === "healthy"
-          ? "No repeated revision-tree entries found"
-          : "Health could not be confirmed";
-    const canRetryRecovery = recovery.reason !== "replacement-missing-after-cutover" &&
-      !(recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
+    const copy = recoveryCopy!;
+    const canRetryRecovery = Boolean(copy.actionLabel && controllerInfo?.retryContentDatabaseRecovery);
     if (recovery.savedContentAvailable) {
       return (
-        <div
-          data-testid="content-database-recovery-deferred-banner"
-          role="alert"
-          className="relative z-[60] grid w-full shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-b border-yellow-400/40 bg-yellow-950 px-3 py-2 text-left text-xs leading-4 text-white shadow-lg sm:px-4 sm:text-sm sm:leading-5"
-        >
-          <div className="min-w-0">
-            <p>
-              <strong>Saved content needs attention.</strong>{" "}
-              {getContentDatabaseRecoveryAction(recovery.reason)}
-            </p>
-            <p className="mt-0.5 text-[11px] leading-4 text-yellow-100 sm:text-xs">
-              Changes here are paused; other church devices can keep working normally.
-            </p>
-            {retryFeedback && <p role="status" className="mt-0.5">{retryFeedback}</p>}
-          </div>
-          {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
-            <Button
-              onClick={() => void retryRecovery()}
-              disabled={retryingRecovery}
-              variant="cta"
-              padding="px-2 py-1"
-            >
-              {retryingRecovery ? "Getting ready…" : "Refresh content"}
-            </Button>
-          )}
-          <details className="col-span-2 text-xs text-gray-200">
-            <summary className="cursor-pointer text-left underline underline-offset-2">More details</summary>
-            <div className="mt-1 space-y-1 rounded border border-yellow-400/30 bg-black/20 p-2">
-              <p>{message}</p>
-              <p>Health finding: {healthFinding}. Status reason: <code>{recovery.reason ?? "not recorded"}</code></p>
-              {metrics && (
-                <p>
-                  {hasPerDocumentMetrics ? "Most affected item" : "Last check total"}: {(maxNodes ?? 0).toLocaleString()} saved version entries;{" "}
-                  {(maxDuplicates ?? 0).toLocaleString()} repeated entries ({duplicateRatio});{" "}
-                  {((maxMetadataBytes ?? 0) / (1024 * 1024)).toFixed(2)} MB of revision metadata. Across{" "}
-                  {" "}{metrics.documentCount.toLocaleString()} items, {metrics.complexDocumentCount} met recovery criteria.
-                </p>
-              )}
+        <>
+          <div
+            data-testid="content-database-recovery-deferred-banner"
+            role="alert"
+            className="relative z-[60] flex w-full shrink-0 items-center gap-3 border-b border-yellow-400/40 bg-yellow-950 px-3 py-2 text-left text-white shadow-lg sm:px-4"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-sm font-semibold leading-5">{copy.title}</p>
+              <p className="text-xs leading-4 text-yellow-100 sm:text-sm sm:leading-5">{copy.message}</p>
+              {retryFeedback && <p role="status" className="mt-1 text-xs leading-4">{retryFeedback}</p>}
             </div>
-          </details>
-        </div>
+            {canRetryRecovery && (
+              <Button
+                onClick={requestRecoveryRetry}
+                disabled={retryingRecovery}
+                variant="cta"
+                padding="px-2 py-1"
+                className="shrink-0"
+              >
+                {retryingRecovery ? "Restarting…" : copy.actionLabel}
+              </Button>
+            )}
+          </div>
+          {copy.confirmation && (
+            <ConfirmDialog
+              open={showRecoveryConfirmation}
+              title={copy.confirmation.title}
+              descriptionId="content-recovery-confirmation-copy"
+              confirmLabel={copy.confirmation.confirmLabel}
+              busy={retryingRecovery}
+              onCancel={() => setShowRecoveryConfirmation(false)}
+              onConfirm={confirmRecoveryRetry}
+            >
+              <div id="content-recovery-confirmation-copy" className="space-y-3 text-sm leading-5 text-gray-200">
+                <p>{copy.confirmation.message}</p>
+                <p>{copy.confirmation.safetyMessage}</p>
+              </div>
+            </ConfirmDialog>
+          )}
+        </>
       );
     }
     return (
@@ -247,39 +242,19 @@ const ControllerLoadingOverlay = ({
         data-testid="content-database-recovery-deferred"
         className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-5 bg-homepage-canvas/90 px-4 text-center text-white backdrop-blur-[2px]"
       >
-        <WorshipSyncLoadingContent>
+        <WorshipSyncLoadingContent title={copy.title}>
           <div role="alert" className="space-y-2">
-            <p className="text-base font-semibold">Saved content refresh paused</p>
-            <p className="max-w-lg text-sm leading-5 text-gray-200">{message}</p>
-            {!recovery.savedContentAvailable && !missingSelectedReplacement && (
-              <p className="max-w-lg text-sm leading-5 text-gray-200">
-                {getContentDatabaseRecoveryAction(recovery.reason)}
-              </p>
-            )}
+            <p className="max-w-lg text-sm leading-5 text-gray-200">{copy.message}</p>
             {retryFeedback && <p role="status" className="max-w-lg text-sm leading-5 text-gray-200">{retryFeedback}</p>}
-            <details className="mx-auto max-w-lg text-left text-xs text-gray-300">
-              <summary className="cursor-pointer underline underline-offset-2">Show technical details</summary>
-              <div className="mt-1 space-y-1 rounded border border-gray-600 bg-black/20 p-2">
-                <p>Status reason: <code>{recovery.reason ?? "not recorded"}</code></p>
-                {metrics && (
-                  <p>
-                    {(hasPerDocumentMetrics ? "Most affected item" : "Last check total")}: {(maxNodes ?? 0).toLocaleString()} version entries,{" "}
-                    {(maxDuplicates ?? 0).toLocaleString()} repeated ({duplicateRatio}),{" "}
-                    {((maxMetadataBytes ?? 0) / (1024 * 1024)).toFixed(2)} MB metadata;{" "}
-                    {metrics.complexDocumentCount} items met recovery criteria.
-                  </p>
-                )}
-              </div>
-            </details>
           </div>
-          {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
+          {canRetryRecovery && (
             <Button
               onClick={() => void retryRecovery()}
               disabled={retryingRecovery}
               variant="cta"
               padding="px-4 py-2"
             >
-              {retryingRecovery ? "Getting ready…" : "Try again"}
+              {retryingRecovery ? "Restarting…" : copy.actionLabel}
             </Button>
           )}
         </WorshipSyncLoadingContent>
@@ -287,10 +262,10 @@ const ControllerLoadingOverlay = ({
     );
   }
 
-  if (showRecoverySuccess && recovery?.status === "complete") {
+  if (showRecoverySuccess && confirmedRecoveryAt) {
     return (
       <div role="status" aria-live="polite" className="relative z-[60] w-full shrink-0 border-b border-green-400/40 bg-green-950 px-4 py-2 text-center text-sm text-white shadow-lg">
-        Saved content is ready. WorshipSync is starting sync again.
+        Sync restored. Your changes can sync again.
       </div>
     );
   }
@@ -304,8 +279,8 @@ const ControllerLoadingOverlay = ({
       >
         {connectionStatus?.message ||
           (connectionStatus?.status === "failed"
-            ? "Saved content on this device is available, but changes aren't syncing right now. Check your connection, then try again."
-            : "Saved content on this device is available. WorshipSync is reconnecting; recent changes may not be syncing yet.")}
+            ? "WorshipSync couldn't sync your changes. Check your connection, then reload to try again."
+            : "WorshipSync is reconnecting. Your changes may not sync until the connection returns.")}
       </div>
     );
   }
