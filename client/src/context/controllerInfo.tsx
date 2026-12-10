@@ -2333,7 +2333,10 @@ const ControllerInfoProvider = ({ children }: any) => {
       savedContentAvailable: activeContentRecovery.status === "deferred" && Boolean(
         db &&
         activeContentRecovery.record?.selectedDatabaseName === db.name &&
-        db.name === selectedLocalContentDatabaseName,
+        db.name === selectedLocalContentDatabaseName &&
+        (bootstrapReady || (
+          dbProgressSessionRef.current === databaseSessionKey && dbProgress === 100
+        )),
       ),
       reason: activeContentRecovery.reason,
       progress: activeContentRecovery.progress,
@@ -2353,6 +2356,9 @@ const ControllerInfoProvider = ({ children }: any) => {
       activeContentRecovery.record,
       db,
       selectedLocalContentDatabaseName,
+      bootstrapReady,
+      dbProgress,
+      databaseSessionKey,
     ],
   );
   const readyDiagnosticSessionRef = useRef<string | null>(null);

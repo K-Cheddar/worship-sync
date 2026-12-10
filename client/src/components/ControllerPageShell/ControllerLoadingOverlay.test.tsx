@@ -167,6 +167,45 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByText(/single-context-prerequisite/)).toBeInTheDocument();
   });
 
+  it("keeps the screen blocked until the selected copy has passed the offline readiness check", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: false,
+          reason: "network-or-authentication",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred")).toBeInTheDocument();
+    expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
+    expect(screen.getByText(/couldn't confirm saved content on this device yet/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
+  it("shows a connection-specific action when saved content is available", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: true,
+          reason: "network-or-authentication",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).toHaveTextContent("Check your connection");
+    expect(screen.queryByText(/close other WorshipSync windows sharing this storage/i)).toBeNull();
+    expect(screen.getByText(/Changes here are paused/)).toHaveTextContent("other church devices can keep working normally");
+  });
+
   it("shows a brief success confirmation and then removes it", () => {
     render(
       <ControllerInfoContext.Provider value={{
@@ -236,6 +275,7 @@ describe("ControllerLoadingOverlay", () => {
       <ControllerInfoContext.Provider value={{
         contentDatabaseRecovery: {
           status: "deferred",
+          savedContentAvailable: true,
           reason: "multiple-contexts",
           message: "Another WorshipSync session is using this church. Close the other sessions, then retry.",
         },
@@ -260,7 +300,7 @@ describe("ControllerLoadingOverlay", () => {
     }));
     render(
       <ControllerInfoContext.Provider value={{
-        contentDatabaseRecovery: { status: "deferred", reason: "multiple-contexts" },
+        contentDatabaseRecovery: { status: "deferred", savedContentAvailable: true, reason: "multiple-contexts" },
         retryContentDatabaseRecovery,
       } as never}>
         <ControllerLoadingOverlay
@@ -281,7 +321,7 @@ describe("ControllerLoadingOverlay", () => {
     const retryContentDatabaseRecovery = jest.fn().mockResolvedValue(true);
     render(
       <ControllerInfoContext.Provider value={{
-        contentDatabaseRecovery: { status: "deferred", reason: "multiple-contexts" },
+        contentDatabaseRecovery: { status: "deferred", savedContentAvailable: true, reason: "multiple-contexts" },
         retryContentDatabaseRecovery,
       } as never}>
         <ControllerLoadingOverlay
@@ -304,6 +344,7 @@ describe("ControllerLoadingOverlay", () => {
       <ControllerInfoContext.Provider value={{
         contentDatabaseRecovery: {
           status: "deferred",
+          savedContentAvailable: true,
           reason: "network-or-authentication",
           record: { retryAfter },
         },
@@ -349,6 +390,7 @@ describe("ControllerLoadingOverlay", () => {
       <ControllerInfoContext.Provider value={{
         contentDatabaseRecovery: {
           status: "deferred",
+          savedContentAvailable: true,
           reason: "recovery-disabled-after-deferral",
           message: "The saved content refresh is paused. Saved content remains available on this device, but changes from this device are paused too.",
         },

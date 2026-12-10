@@ -41,8 +41,10 @@ const ControllerPageShell = ({
   layoutRef,
 }: ControllerPageShellProps) => {
   const controllerInfo = useContext(ControllerInfoContext);
+  const recovery = controllerInfo?.contentDatabaseRecovery;
   const isStartupLoading =
-    (dbProgress !== 100 && !controllerInfo?.contentDatabaseRecovery?.savedContentAvailable) ||
+    (dbProgress !== 100 && !recovery?.savedContentAvailable) ||
+    (recovery?.status === "deferred" && !recovery.savedContentAvailable) ||
     startupInfo?.stage === "optimizing-offline-content";
 
   return (

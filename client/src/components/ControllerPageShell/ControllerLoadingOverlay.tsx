@@ -12,6 +12,7 @@ import {
 } from "./DbStartupStatusUi";
 import Button from "../Button/Button";
 import { ControllerInfoContext } from "../../context/controllerInfo";
+import { getContentDatabaseRecoveryAction } from "../../utils/contentDatabaseRecoveryUi";
 import type {
   ConnectionStatus,
   ContentDatabaseRecoveryProgress,
@@ -159,8 +160,14 @@ const ControllerLoadingOverlay = ({
   }
 
   if (recovery?.status === "deferred") {
-    const message = recovery.message ||
-      "WorshipSync couldn't safely refresh saved content. Your saved content on this device remains available. Try again or contact support.";
+    const missingSelectedReplacement = recovery.reason === "replacement-missing-after-cutover" ||
+      (recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
+    let message = "WorshipSync couldn't confirm saved content on this device yet. This screen will stay open until it can verify a saved copy. Check your connection, then try again or contact support. Other church devices can keep working normally.";
+    if (recovery.savedContentAvailable) {
+      message = recovery.message || "WorshipSync couldn't safely refresh saved content. Your saved content on this device remains available. Try again or contact support.";
+    } else if (missingSelectedReplacement && recovery.message) {
+      message = recovery.message;
+    }
     const metrics = recovery.record?.lastInspectedMetrics ?? recovery.record?.originalMetrics;
     const maxNodes = metrics?.maxNodeEntriesPerDocument ?? metrics?.nodeEntries;
     const maxDuplicates = metrics?.maxDuplicateNodeEntriesPerDocument ?? metrics?.duplicateNodeEntries;
@@ -190,7 +197,7 @@ const ControllerLoadingOverlay = ({
           : "Health could not be confirmed";
     const canRetryRecovery = recovery.reason !== "replacement-missing-after-cutover" &&
       !(recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
-    if (dbProgress === 100 || recovery.savedContentAvailable) {
+    if (recovery.savedContentAvailable) {
       return (
         <div
           data-testid="content-database-recovery-deferred-banner"
@@ -200,15 +207,11 @@ const ControllerLoadingOverlay = ({
           <div className="min-w-0">
             <p>
               <strong>Saved content needs attention.</strong>{" "}
-              {recovery.savedContentAvailable
-                ? "Save your work and close other WorshipSync windows sharing this storage, then try again."
-                : "WorshipSync couldn't confirm the saved content on this device. Please contact support before clearing browser data."}
+              {getContentDatabaseRecoveryAction(recovery.reason)}
             </p>
-            {recovery.savedContentAvailable && (
-              <p className="mt-0.5 text-[11px] leading-4 text-yellow-100 sm:text-xs">
-                Changes here are paused; other church devices can keep working normally.
-              </p>
-            )}
+            <p className="mt-0.5 text-[11px] leading-4 text-yellow-100 sm:text-xs">
+              Changes here are paused; other church devices can keep working normally.
+            </p>
             {retryFeedback && <p role="status" className="mt-0.5">{retryFeedback}</p>}
           </div>
           {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (

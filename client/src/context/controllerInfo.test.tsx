@@ -21,6 +21,7 @@ import {
 } from "../utils/contentReplicationActivity";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
+import { getContentDatabaseRecoveryAction } from "../utils/contentDatabaseRecoveryUi";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -131,7 +132,7 @@ jest.mock("pouchdb-browser", () => {
           return {
             _id: id,
             localDatabaseName: name,
-            sourceDatabaseName: name,
+            sourceDatabaseName: name.replace(/-recovery-generation-\d+$/, ""),
             complete: true,
           };
         }
@@ -238,6 +239,13 @@ describe("ControllerInfoProvider", () => {
     expect(message).toMatch(/other church devices can keep working normally/i);
     expect(message).toContain("changes from this device are paused");
     expect(message).not.toContain("close the other sessions");
+  });
+
+  it("shows a reason-specific next step without sending network failures to close windows", () => {
+    expect(getContentDatabaseRecoveryAction("network-or-authentication")).toMatch(/check your connection/i);
+    expect(getContentDatabaseRecoveryAction("network-or-authentication")).not.toMatch(/close other/i);
+    expect(getContentDatabaseRecoveryAction("local-revisions-not-acknowledged")).toMatch(/changes may not have reached the server/i);
+    expect(getContentDatabaseRecoveryAction("single-context-prerequisite")).toMatch(/windows sharing this storage/i);
   });
 
   const renderAuthenticatedStartup = (path = "/workstation/operator") => render(
@@ -459,6 +467,7 @@ describe("ControllerInfoProvider", () => {
   it("opens the persisted selected generation during diagnostic startup after a deferred subsequent generation", async () => {
     const recovery = jest.requireMock("../utils/contentDatabaseRecovery");
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    verifiedCheckpointDatabaseNames.add("worship-sync-startup-test-church-recovery-generation-2");
     recovery.getPersistedContentDatabaseRecovery.mockResolvedValue({
       enabled: false,
       selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
@@ -562,6 +571,34 @@ describe("ControllerInfoProvider", () => {
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(recovery.retryContentDatabaseRecovery).not.toHaveBeenCalled();
     expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration);
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+  });
+
+  it("does not label a partial selected database as saved content available", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "deferred",
+      reason: "network-or-authentication",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: selectedGeneration,
+        status: "deferred",
+        selectedDatabaseName: selectedGeneration,
+        attemptCount: 1,
+      },
+    });
+    mockLocalItemDocs = [{ _id: "partial-local-song", type: "song", name: "Partial download" }];
+    completeInitialPullAutomatically = false;
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    expect(screen.getByTestId("progress")).not.toHaveTextContent("100");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("false");
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
   });
 
@@ -713,6 +750,7 @@ describe("ControllerInfoProvider", () => {
     unmountReloaded();
 
     await replacementDb.put({ _id: "saved-in-generation-a", type: "song", name: "Saved in generation A" });
+    verifiedCheckpointDatabaseNames.add(selectedGeneration);
     mockLocalItemDocs = [{ _id: "saved-in-generation-a", type: "song", name: "Saved in generation A" }];
     recovery.prepareContentDatabaseRecovery.mockResolvedValue({
       enabled: true,

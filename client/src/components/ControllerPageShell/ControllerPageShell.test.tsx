@@ -113,4 +113,28 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(screen.getByRole("button", { name: "Select Stream from toolbar" })).toBeEnabled();
     expect(screen.getByTestId("content-database-recovery-deferred-banner")).not.toHaveClass("fixed");
   });
+
+  it("keeps the controller blocked when the selected copy has not passed offline readiness checks", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: false,
+          reason: "network-or-authentication",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerPageShell
+          dbProgress={100}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        >
+          <div data-testid="controller-page-content">Partial controller content</div>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+    expect(screen.getByTestId("content-database-recovery-deferred")).toBeInTheDocument();
+    expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
+  });
 });
