@@ -407,6 +407,56 @@ try {
       await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "");
       assert.equal(await sourceTitle.isVisible(), true, `${runtime}: source preview returns after Stop`);
       assert.equal(await stagedTitle.isVisible(), false, `${runtime}: staged preview hides after Stop`);
+
+      // Compare shared-source renderer fan-out after a fresh mount. Each
+      // destination may inspect the same source independently, but unopened
+      // tiles should not create secondary renderers or media elements.
+      const tv2ControllerCard = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TV2$/ }).locator("xpath=ancestor::section[1]");
+      await tv2ControllerCard.getByRole("button", { name: "Stop mirroring" }).click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "");
+      await page.getByRole("button", { name: "Open display configuration" }).click();
+      const sharedSourceConfiguration = page.getByTestId("display-configuration");
+      for (const outputId of ["out_tvs", "out_tv2"]) {
+        const row = sharedSourceConfiguration.getByLabel(`Name for ${outputId === "out_tvs" ? "TVs" : "TV2"}`).locator("xpath=ancestor::li[1]");
+        await row.getByRole("combobox", { name: "Mirror source" }).click();
+        await page.getByRole("option", { name: "Sanctuary" }).click();
+      }
+      await page.waitForFunction(async (runtimeName) => {
+        const settings = await window.__multiDisplayReadRemote(`churches/multi-display-${runtimeName}-fixture/data/displayMirrorSettings`);
+        return settings?.out_tvs?.sourceIds?.[0] === "projector" &&
+          settings?.out_tv2?.sourceIds?.[0] === "projector";
+      }, runtime.toLowerCase());
+      await page.getByRole("button", { name: "Close display configuration" }).click();
+      await page.reload();
+      await page.getByRole("heading", { name: "Multi-display fixture" }).waitFor({ timeout: 15000 });
+      const reopenedTvsCard = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TVs$/ }).locator("xpath=ancestor::section[1]");
+      const reopenedTv2Card = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TV2$/ }).locator("xpath=ancestor::section[1]");
+      assert.equal(await reopenedTvsCard.getByRole("button", { name: "Expand mirror display preview" }).getAttribute("aria-expanded"), "false", `${runtime}: TVs preview resets collapsed on page mount`);
+      assert.equal(await reopenedTv2Card.getByRole("button", { name: "Expand mirror display preview" }).getAttribute("aria-expanded"), "false", `${runtime}: TV2 preview resets collapsed on page mount`);
+      assert.equal(await page.getByTestId("mirror-preview-frame").count(), 0, `${runtime}: unopened destinations mount no secondary preview renderers`);
+      assert.equal(await page.locator('[data-testid^="mirror-source-preview-"] video[data-testid="hls-video-player"]').count(), 0, `${runtime}: unopened destinations mount no source video players`);
+      await reopenedTvsCard.getByRole("button", { name: "Expand mirror display preview" }).click();
+      await reopenedTv2Card.getByRole("button", { name: "Expand mirror display preview" }).click();
+      const tvsSourceVideo = page.getByTestId("mirror-source-preview-out_tvs").locator('video[data-testid="hls-video-player"]');
+      const tv2SourceVideo = page.getByTestId("mirror-source-preview-out_tv2").locator('video[data-testid="hls-video-player"]');
+      await tvsSourceVideo.waitFor();
+      await tv2SourceVideo.waitFor();
+      await page.waitForFunction(() => ["out_tvs", "out_tv2"].every((outputId) => {
+        const video = document.querySelector(`[data-testid="mirror-source-preview-${outputId}"] video[data-testid="hls-video-player"]`);
+        return video?.readyState >= 2 && !video.paused && video.currentTime > 0.25;
+      }), null, { timeout: 10000 });
+      assert.equal(await page.getByRole("heading", { name: "Mirror source: Sanctuary", exact: true }).count(), 2, `${runtime}: each expanded destination has its own inspectable source renderer`);
+      assert.equal(await page.locator('[data-testid^="mirror-source-preview-"] video[data-testid="hls-video-player"]').count(), 2, `${runtime}: two expanded destinations create two source video elements`);
+      assert.equal(await page.getByTestId("mirror-preview-frame").count(), 4, `${runtime}: two destinations each retain one source and one staged preview renderer`);
+      await tvsSourceVideo.evaluate((video) => { window.__multiDisplayRetainedVideo = video; });
+      const tvsPositionBeforeCollapse = await tvsSourceVideo.evaluate((video) => video.currentTime);
+      await reopenedTvsCard.getByRole("button", { name: "Collapse mirror display preview" }).click();
+      assert.equal(await tv2SourceVideo.isVisible(), true, `${runtime}: collapsing TVs leaves TV2's independent source preview visible`);
+      await reopenedTvsCard.getByRole("button", { name: "Expand mirror display preview" }).click();
+      const tvsVideoRetained = await tvsSourceVideo.evaluate((video) => video === window.__multiDisplayRetainedVideo);
+      assert.equal(tvsVideoRetained, true, `${runtime}: collapse and reopen retain the same source video element`);
+      const tvsPositionAfterReopen = await tvsSourceVideo.evaluate((video) => video.currentTime);
+      assert.ok(tvsPositionAfterReopen >= tvsPositionBeforeCollapse - 0.1, `${runtime}: collapse and reopen do not reset the source playhead`);
       assert.deepEqual(errors, [], `${runtime}: no browser runtime errors during real preview layout`);
       return;
     }
