@@ -220,6 +220,94 @@ describe("presentation output registry lifecycle", () => {
     expect(store.getState().presentation.outputs.out_tv2.info.name).toBe("Projector staged");
   });
 
+  it("keeps an established second eligible legacy source live through registry reordering", () => {
+    const withLegacySources = [
+      ...registry,
+      { id: "out_first", type: "projector", name: "First eligible", order: 4 },
+      { id: "out_second", type: "projector", name: "Second eligible", order: 5 },
+    ];
+    loadRegistry(withLegacySources);
+    store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church-a", data: null }));
+    store.dispatch(updateOutputsFromRemote({
+      out_first: {
+        type: "projector",
+        info: { displayType: "projector", name: "First slide", type: "song", time: 10, slide: { id: "first", name: "First", type: "Verse", boxes: [] } },
+      },
+      out_second: {
+        type: "projector",
+        info: { displayType: "projector", name: "Second slide 1", type: "song", time: 20, slide: { id: "second-1", name: "Second 1", type: "Verse", boxes: [] } },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "TV2 staged", type: "song", time: 1, slide: null },
+        followingOutputId: "out_second",
+        followingOutputName: "Second eligible",
+      },
+    }));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("out_second");
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Second slide 1");
+
+    store.dispatch(setDisplayOutputsForChurch({
+      churchId: "church-a",
+      data: withLegacySources.map((output) => ({
+        ...output,
+        order: output.id === "out_second" ? 4 : output.id === "out_first" ? 5 : output.order,
+      })),
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_second: {
+        type: "projector",
+        info: { displayType: "projector", name: "Second slide 2", type: "song", time: 21, slide: { id: "second-2", name: "Second 2", type: "Verse", boxes: [] } },
+      },
+    }));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("out_second");
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot).toBeUndefined();
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Second slide 2");
+  });
+
+  it("recovers an established legacy mirror when its held source becomes available", () => {
+    const unavailableSourceRegistry = [
+      ...registry,
+      { id: "out_first", type: "projector", name: "First eligible", order: 4, enabled: true },
+      { id: "out_second", type: "projector", name: "Second eligible", order: 5, enabled: false },
+    ];
+    loadRegistry(unavailableSourceRegistry);
+    store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church-a", data: null }));
+    store.dispatch(updateOutputsFromRemote({
+      out_second: {
+        type: "projector",
+        info: { displayType: "projector", name: "Recovered live frame", type: "song", time: 30, slide: null },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "TV2 staged", type: "song", time: 10, slide: null },
+        followingOutputId: "out_second",
+        followingOutputName: "Second eligible",
+        followingSnapshot: {
+          id: "out_second",
+          type: "projector",
+          info: { displayType: "projector", name: "Saved held frame", type: "song", slide: null },
+          prevInfo: { displayType: "projector", name: "Saved held frame", type: "song", slide: null },
+          itemContentBlocked: false,
+          boardAliasId: "",
+        },
+      },
+    }));
+
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Saved held frame");
+    store.dispatch(setDisplayOutputsForChurch({
+      churchId: "church-a",
+      data: unavailableSourceRegistry.map((output) => output.id === "out_second"
+        ? { ...output, enabled: true }
+        : output),
+    }));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot).toBeUndefined();
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Recovered live frame");
+  });
+
   it("holds remote mirror validation until the church display and mirror registries load", () => {
     store.dispatch(updateOutputsFromRemote({
       out_tv2: {

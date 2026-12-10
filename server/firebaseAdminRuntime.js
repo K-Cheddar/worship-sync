@@ -26,13 +26,9 @@ export const getFirebaseAdminRuntime = ({ onInvalidCredentials } = {}) => {
     process.env.FIREBASE_CLIENT_EMAIL &&
     normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
   );
-  if (
-    process.env.NODE_ENV === "test" &&
-    hasServiceAccount &&
-    process.env.WORSHIPSYNC_ALLOW_REMOTE_TEST_SERVICES !== "1"
-  ) {
+  if (process.env.NODE_ENV === "test" && hasServiceAccount) {
     throw new Error(
-      "Firebase Admin service-account initialization is disabled for hermetic server tests. Set WORSHIPSYNC_ALLOW_REMOTE_TEST_SERVICES=1 only for an explicitly authorized external integration run.",
+      "Firebase Admin service-account initialization is disabled during server tests.",
     );
   }
   if (runtimeLoaded) return runtime;

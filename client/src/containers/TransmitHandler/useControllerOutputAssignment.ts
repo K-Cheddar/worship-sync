@@ -5,7 +5,8 @@ import { GlobalInfoContext } from "../../context/globalInfo";
 import { useToast } from "../../context/toastContext";
 import {
   selectControllerProfiles,
-  setControllerProfileOutputs,
+  selectControllerProfilesRemoteRevision,
+  setControllerProfileOutputAssignment,
 } from "../../store/controllerProfilesSlice";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
 import type { RootState } from "../../store/store";
@@ -19,8 +20,7 @@ const DEFAULT_SAVE_ERROR =
 const useControllerOutputAssignment = () => {
   const dispatch = useDispatch();
   const store = useStore<RootState>();
-  const { firebaseDb, churchId } = useContext(GlobalInfoContext) || {};
-  const { access } = useContext(GlobalInfoContext) || {};
+  const { firebaseDb, churchId, userId, sharedDataReady, access } = useContext(GlobalInfoContext) || {};
   const canConfigure = access === "full" || access === "music";
   const { showToast } = useToast();
   const profilesLoaded = useSelector(
@@ -30,8 +30,25 @@ const useControllerOutputAssignment = () => {
     (state: RootState) => state.displayOutputs?.isLoaded ?? false,
   );
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set());
-  const ownerRef = useRef({ churchId, firebaseDb });
-  ownerRef.current = { churchId, firebaseDb };
+  const pendingKeysRef = useRef(new Set<string>());
+  const ownerRef = useRef({ churchId, firebaseDb, userId, access, sharedDataReady, generation: 0 });
+  const previousOwner = ownerRef.current;
+  if (
+    previousOwner.churchId !== churchId ||
+    previousOwner.firebaseDb !== firebaseDb ||
+    previousOwner.userId !== userId ||
+    previousOwner.access !== access ||
+    previousOwner.sharedDataReady !== sharedDataReady
+  ) {
+    ownerRef.current = {
+      churchId,
+      firebaseDb,
+      userId,
+      access,
+      sharedDataReady,
+      generation: previousOwner.generation + 1,
+    };
+  }
 
   const isPending = useCallback(
     (profileId: string, outputId: string) =>
@@ -50,7 +67,7 @@ const useControllerOutputAssignment = () => {
         return false;
       }
       const key = `${profileId}:${outputId}`;
-      if (pendingKeys.has(key)) return false;
+      if (pendingKeysRef.current.has(key)) return false;
       const state = store.getState();
       const profile = selectControllerProfiles(state).find(
         (candidate) => candidate.id === profileId,
@@ -59,7 +76,26 @@ const useControllerOutputAssignment = () => {
       const outputs = selectDisplayOutputs(state).filter((output) =>
         isPushOutputType(output.type),
       );
-      const startedFor = { churchId, firebaseDb };
+      const startedFor = ownerRef.current;
+      const remoteRevision = selectControllerProfilesRemoteRevision(state);
+      const isCurrentOperationOwner = () =>
+        ownerRef.current.generation === startedFor.generation &&
+        (ownerRef.current.access === "full" || ownerRef.current.access === "music") &&
+        ownerRef.current.sharedDataReady === true;
+      const canCommit = () => {
+        if (!isCurrentOperationOwner()) return false;
+        const latest = store.getState();
+        const currentProfile = selectControllerProfiles(latest).find((candidate) => candidate.id === profileId);
+        return Boolean(
+          currentProfile?.enabled &&
+          latest.displayOutputs?.isLoaded &&
+          latest.displayOutputs.list.some((output) => output.id === outputId) &&
+          latest.controllerProfiles?.isLoaded &&
+          latest.controllerProfiles.syncedChurchId === churchId &&
+          latest.displayOutputs.syncedChurchId === churchId
+        );
+      };
+      pendingKeysRef.current.add(key);
       setPendingKeys((current) => new Set(current).add(key));
       try {
         const savedProfile = await writeControllerOutputAssignment(
@@ -69,27 +105,31 @@ const useControllerOutputAssignment = () => {
           outputId,
           assigned,
           outputs,
+          canCommit,
         );
         if (!savedProfile) {
-          showToast(failureMessage, "error");
+          if (isCurrentOperationOwner()) showToast(failureMessage, "error");
           return false;
         }
         // A transaction belongs to the church and database that started it.
         // It may finish after navigation, but its result must never hydrate the
         // newly active church's Redux state.
         if (
-          ownerRef.current.churchId === startedFor.churchId &&
-          ownerRef.current.firebaseDb === startedFor.firebaseDb
+          isCurrentOperationOwner() &&
+          canCommit() &&
+          selectControllerProfilesRemoteRevision(store.getState()) === remoteRevision
         ) {
           dispatch(
-            setControllerProfileOutputs({
+            setControllerProfileOutputAssignment({
               id: profileId,
-              outputIds: savedProfile.outputIds,
+              outputId,
+              assigned,
             }),
           );
         }
         return true;
       } finally {
+        pendingKeysRef.current.delete(key);
         setPendingKeys((current) => {
           const next = new Set(current);
           next.delete(key);
@@ -103,7 +143,6 @@ const useControllerOutputAssignment = () => {
       dispatch,
       firebaseDb,
       outputsLoaded,
-      pendingKeys,
       profilesLoaded,
       showToast,
       store,

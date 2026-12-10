@@ -12,7 +12,7 @@ import { MemoryRouter } from "react-router-dom";
 import { combineReducers, configureStore } from "@reduxjs/toolkit";
 import DisplayOutputsPanel from "./DisplayOutputsPanel";
 import { presentationSlice } from "../../store/presentationSlice";
-import { controllerProfilesSlice, setControllerProfilesForChurch } from "../../store/controllerProfilesSlice";
+import { controllerProfilesSlice, setControllerProfileDefaultSend, setControllerProfilesForChurch } from "../../store/controllerProfilesSlice";
 import { displayMirrorSettingsSlice, setDisplayMirrorSettingsForChurch } from "../../store/displayMirrorSettingsSlice";
 import { toggleControllerOutput, type ControllerProfile } from "../../utils/controllerProfiles";
 import type { DisplayOutput } from "../../utils/displayOutputs";
@@ -55,7 +55,7 @@ jest.mock("../../context/toastContext", () => ({
 }));
 
 jest.mock("../../context/globalInfo", () => ({
-  GlobalInfoContext: require("react").createContext({ firebaseDb: {}, churchId: "church", access: "full", churchBranding: { colors: [] } }),
+  GlobalInfoContext: require("react").createContext({ firebaseDb: {}, churchId: "church", access: "full", sharedDataReady: true, churchBranding: { colors: [] } }),
 }));
 
 const REGISTRY = {
@@ -96,7 +96,7 @@ const createStore = () => {
 
 const renderPanel = (store: ReturnType<typeof createStore>, activeControllerId: string | null = "presentation", access: "full" | "music" | "view" = "full", scope: "controller" | "registry" = "controller") =>
   render(
-    <GlobalInfoContext.Provider value={{ firebaseDb: {}, churchId: "church", access } as never}>
+    <GlobalInfoContext.Provider value={{ firebaseDb: {}, churchId: "church", access, userId: "user", sharedDataReady: true } as never}>
       <MemoryRouter>
         <Provider store={store}>
           {activeControllerId ? (
@@ -373,6 +373,62 @@ describe("DisplayOutputsPanel", () => {
 
     await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).not.toContain("projector"));
     expect(store.getState().displayOutputs.list.some((output) => output.id === "projector")).toBe(true);
+  });
+
+  it("does not let a late assignment acknowledgement replace a newer profile snapshot", async () => {
+    let resolveAssignment!: (profile: ControllerProfile) => void;
+    const acknowledgement = new Promise<ControllerProfile>((resolve) => { resolveAssignment = resolve; });
+    writeAssignment.mockReturnValueOnce(acknowledgement);
+    const store = createStore();
+    store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["projector", "monitor"] }));
+    const profileBefore = store.getState().controllerProfiles.list.find((entry) => entry.id === "ctrl_visual")!;
+    store.dispatch({ type: "controllerProfiles/setControllerProfileDefaultSends", payload: { id: "ctrl_visual", outputIds: ["projector"] } });
+    const user = userEvent.setup();
+    renderPanel(store, "ctrl_visual");
+
+    await user.click(screen.getByRole("button", { name: "More options for Main" }));
+    await user.click(screen.getByRole("menuitem", { name: "Remove from this controller" }));
+    await waitFor(() => expect(writeAssignment).toHaveBeenCalledTimes(1));
+
+    act(() => store.dispatch(setControllerProfilesForChurch({
+      churchId: "church",
+      data: store.getState().controllerProfiles.list.map((profile) => profile.id === "ctrl_visual"
+        ? { ...profile, outputIds: ["monitor"], defaultSendOutputIds: ["monitor"] }
+        : profile),
+    })));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "More options for Main" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "More options for Stage" })).toBeInTheDocument();
+    await act(async () => {
+      resolveAssignment({ ...profileBefore, outputIds: ["monitor"], defaultSendOutputIds: [] });
+      await acknowledgement;
+    });
+
+    await waitFor(() => expect(store.getState().controllerProfiles.remoteRevision).toBeGreaterThan(1));
+    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual"))
+      .toMatchObject({ outputIds: ["monitor"], defaultSendOutputIds: ["monitor"] }));
+  });
+
+  it("preserves a newer default-send choice when an assignment acknowledgement arrives", async () => {
+    let resolveAssignment!: (profile: ControllerProfile) => void;
+    const acknowledgement = new Promise<ControllerProfile>((resolve) => { resolveAssignment = resolve; });
+    writeAssignment.mockReturnValueOnce(acknowledgement);
+    const store = createStore();
+    store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["projector", "monitor"] }));
+    const profileBefore = store.getState().controllerProfiles.list.find((entry) => entry.id === "ctrl_visual")!;
+    const user = userEvent.setup();
+    renderPanel(store, "ctrl_visual");
+
+    await user.click(screen.getByRole("button", { name: "More options for Main" }));
+    await user.click(screen.getByRole("menuitem", { name: "Remove from this controller" }));
+    await waitFor(() => expect(writeAssignment).toHaveBeenCalledTimes(1));
+    act(() => store.dispatch(setControllerProfileDefaultSend({ id: "ctrl_visual", outputId: "monitor", enabled: true })));
+    await act(async () => {
+      resolveAssignment({ ...profileBefore, outputIds: ["monitor"], defaultSendOutputIds: [] });
+      await acknowledgement;
+    });
+
+    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual"))
+      .toMatchObject({ outputIds: ["monitor"], defaultSendOutputIds: ["monitor"] }));
   });
 
   it("shows other controllers using a shared display as read-only context", () => {

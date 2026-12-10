@@ -14,6 +14,7 @@ import reducer, {
   setControllerProfileAppearance,
   setControllerProfileHomeIcon,
   setControllerProfileOutputs,
+  setControllerProfileOutputAssignment,
   setControllerProfilesFromRemote,
   setControllerProfilesForChurch,
 } from "./controllerProfilesSlice";
@@ -250,6 +251,24 @@ describe("editing a controller", () => {
     expect(profilesOf(store).find((p) => p.id === id)!.defaultSendOutputIds).toEqual([
       "b",
     ]);
+  });
+
+  it("applies overlapping assignment acknowledgements to only their display and preserves defaults", () => {
+    const store = createStore();
+    store.dispatch(addControllerProfile({ name: "Lobby" }));
+    const id = auxIdOf(store);
+    store.dispatch(setControllerProfileOutputs({ id, outputIds: ["a"] }));
+    store.dispatch(setControllerProfileDefaultSends({ id, outputIds: ["a"] }));
+    store.dispatch(setControllerProfileOutputAssignment({ id, outputId: "b", assigned: true }));
+    store.dispatch(setControllerProfileOutputAssignment({ id, outputId: "c", assigned: true }));
+    store.dispatch(setControllerProfileDefaultSend({ id, outputId: "b", enabled: true }));
+    store.dispatch(setControllerProfileOutputAssignment({ id, outputId: "a", assigned: false }));
+
+    expect(profilesOf(store).find((profile) => profile.id === id)).toMatchObject({
+      outputIds: ["b", "c"],
+      defaultSendOutputIds: ["b"],
+      outputsConfigured: true,
+    });
   });
 
   it("does not add a default for a display that was unassigned before acknowledgement", () => {

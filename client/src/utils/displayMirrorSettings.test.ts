@@ -1,6 +1,6 @@
 import type { DisplayOutput } from "./displayOutputs";
 import type { ControllerProfile } from "./controllerProfiles";
-import { normalizeDisplayMirrorSetting } from "./displayMirrorSettings";
+import { isConfiguredMirrorSource, normalizeDisplayMirrorSetting } from "./displayMirrorSettings";
 
 const destination: DisplayOutput = {
   id: "out_tv2",
@@ -61,6 +61,13 @@ describe("per-display mirror configuration", () => {
         "out_tvs",
       ),
     ).toEqual({ configured: false, sourceIds: ["out_tvs"], preferredSourceId: "out_tvs" });
+  });
+
+  it("does not treat a proposed legacy source as the established active relationship", () => {
+    expect(isConfiguredMirrorSource(undefined, destination, "out_tvs", outputs, [auxProfile]))
+      .toBe(false);
+    expect(isConfiguredMirrorSource(undefined, destination, "out_tvs", outputs, [auxProfile], auxProfile.id, "out_tvs"))
+      .toBe(true);
   });
 
   it("preserves an explicitly empty source list", () => {

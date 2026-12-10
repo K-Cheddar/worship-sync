@@ -6024,6 +6024,8 @@ listenerMiddleware.startListening({
             destination,
             outputs,
             state.controllerProfiles.list,
+            undefined,
+            slot.followingOutputId,
           ).sourceIds.includes(slot.followingOutputId),
       );
       if (allowed) {
@@ -7600,6 +7602,8 @@ export const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAc
           destination,
           outputs,
           controllerProfiles,
+          undefined,
+          followingOutputId,
         ).sourceIds.includes(followingOutputId);
       if (allowed && data.followingSnapshot) {
         // Once the pair is allowed again, resume the live source and discard

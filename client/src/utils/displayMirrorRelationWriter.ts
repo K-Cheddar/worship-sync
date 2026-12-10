@@ -69,6 +69,7 @@ const isAuthoritativelyAllowed = async (
   sourceId: string,
   controllerId: string | undefined,
   deadline: number,
+  establishedSourceId?: string,
 ): Promise<boolean> => {
   const outputsPath = getChurchDataPath(churchId, "displayOutputs");
   const profilesPath = getChurchDataPath(churchId, "controllerProfiles");
@@ -117,6 +118,7 @@ const isAuthoritativelyAllowed = async (
     outputs,
     profiles,
     controllerId,
+    establishedSourceId,
   ).sourceIds.includes(sourceId);
 };
 
@@ -219,6 +221,8 @@ export const writeActiveDisplayMirrorRelation = async (
   }
 
   const deadline = Date.now() + MIRROR_OPERATION_TIMEOUT_MS;
+  const establishedSourceId =
+    sourceId && expectedFollowingOutputId === sourceId ? sourceId : undefined;
   let previousFollowingId = expectedFollowingOutputId;
   let previousFollowingName = "";
   let previousFollowingSnapshot: unknown = null;
@@ -232,6 +236,7 @@ export const writeActiveDisplayMirrorRelation = async (
       sourceId,
       controllerId,
       deadline,
+      establishedSourceId,
     );
     if (!allowedBeforeWrite) return { status: "rejected", operationId };
 
@@ -371,6 +376,7 @@ export const writeActiveDisplayMirrorRelation = async (
         sourceId,
         controllerId,
         deadline,
+        establishedSourceId,
       );
     } catch {
       return { status: "unconfirmed", operationId, revision };
@@ -460,6 +466,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
         sourceId,
         undefined,
         deadline,
+        sourceId,
       ) !== expectedAllowed
     ) return false;
     let previousSnapshot: unknown = null;
@@ -539,6 +546,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
       sourceId,
       undefined,
       deadline,
+      sourceId,
     );
     if (allowedAfterWrite === expectedAllowed) return true;
 

@@ -127,5 +127,5 @@ export const isConfiguredMirrorSource = (
   outputs,
   profiles,
   controllerId,
-  activeSourceId ?? sourceId,
+  activeSourceId,
 ).sourceIds.includes(sourceId);

@@ -209,6 +209,24 @@ export const controllerProfilesSlice = createSlice({
         outputIds.includes(id),
       );
     },
+    /** Apply one acknowledged assignment without replacing concurrent profile fields. */
+    setControllerProfileOutputAssignment: (
+      state,
+      action: PayloadAction<{ id: string; outputId: string; assigned: boolean }>,
+    ) => {
+      const profile = state.list.find((p) => p.id === action.payload.id);
+      if (!profile) return;
+      const outputIds = new Set(profile.outputIds);
+      if (action.payload.assigned) outputIds.add(action.payload.outputId);
+      else outputIds.delete(action.payload.outputId);
+      profile.outputIds = Array.from(outputIds);
+      profile.outputsConfigured = true;
+      if (!action.payload.assigned) {
+        profile.defaultSendOutputIds = profile.defaultSendOutputIds.filter(
+          (id) => id !== action.payload.outputId,
+        );
+      }
+    },
     /** Displays new items on this controller target by default. */
     setControllerProfileDefaultSends: (
       state,
@@ -307,6 +325,7 @@ export const {
   setControllerProfileHomeIcon,
   setControllerProfileEnabled,
   setControllerProfileOutputs,
+  setControllerProfileOutputAssignment,
   setControllerProfileDefaultSends,
   setControllerProfileDefaultSend,
   removeControllerProfile,

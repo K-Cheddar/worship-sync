@@ -226,9 +226,10 @@ export const writeControllerOutputAssignment = async (
   outputId: string,
   assigned: boolean,
   outputs: DisplayOutput[],
+  canCommit: () => boolean = () => true,
 ): Promise<ControllerProfile | null> => {
   const path = getChurchDataPath(churchId, "controllerProfiles");
-  if (!db || !path) return null;
+  if (!db || !path || !canCommit()) return null;
   try {
     // Warm RTDB's cache before a custom-profile transaction, while retaining
     // compatibility with registries stored as arrays by older clients.
@@ -237,6 +238,7 @@ export const writeControllerOutputAssignment = async (
     const { target, isRegistry, stopListening } = transactionTarget;
     try {
       const result = await runTransaction(target, (current) => {
+        if (!canCommit()) return;
         const transactionProfile = getProfileForTransaction(current, profile, isRegistry);
         if (!transactionProfile) return;
         const { raw, latest, replace } = transactionProfile;

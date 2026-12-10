@@ -136,6 +136,44 @@ describe("writeActiveDisplayMirrorRelation", () => {
     expect(mockRunTransaction).not.toHaveBeenCalled();
   });
 
+  it("does not let a new legacy relationship select a non-default source", async () => {
+    values.set("churches/church/data/controllerProfiles", [auxProfile]);
+    values.set("churches/church/data/displayMirrorSettings", null);
+
+    const result = await writeActiveDisplayMirrorRelation(
+      db,
+      "church",
+      "out_tv2",
+      "out_tvs",
+      "",
+    );
+
+    expect(result.status).toBe("rejected");
+    expect(mockRunTransaction).not.toHaveBeenCalled();
+  });
+
+  it("keeps an already established second legacy source valid during relation revalidation", async () => {
+    values.set("churches/church/data/controllerProfiles", [auxProfile]);
+    values.set("churches/church/data/displayMirrorSettings", null);
+    values.set(path, {
+      out_tv2: { type: "projector", info: { name: "TV2" }, followingOutputId: "out_tvs" },
+      out_tvs: { type: "projector", info: { name: "TVs" }, followingOutputId: "" },
+    });
+
+    const result = await writeActiveDisplayMirrorRelation(
+      db,
+      "church",
+      "out_tv2",
+      "out_tvs",
+      "out_tvs",
+    );
+
+    expect(result.status).toBe("committed");
+    expect(values.get(path)).toMatchObject({
+      out_tv2: { followingOutputId: "out_tvs", followingSnapshot: null },
+    });
+  });
+
   it("commits an explicitly allowed Projector-to-Monitor relationship", async () => {
     values.set("churches/church/data/displayMirrorSettings", {
       out_tv2: {
