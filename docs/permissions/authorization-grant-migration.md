@@ -2,7 +2,7 @@
 
 ## Scope and rollout boundary
 
-AUTH-004 establishes persisted, validated grants and a per-membership migration path for isolated development. It does not enable production migration or granular production enforcement, deploy candidate rules, merge PR #462, or implement TEAM-002. Production cutover remains blocked until the endpoint, client, security, and release gates in the [implementation tracker](implementation-tracker.md) are satisfied.
+AUTH-004 establishes persisted, validated grants and a per-membership migration path for isolated development. It does not enable production migration or granular production enforcement, deploy candidate rules, or merge PR #462. The isolated TEAM-002 implementation is documented separately in [Team Leadership Foundation](team-leadership.md). Production cutover remains blocked until the endpoint, client, security, and release gates in the [implementation tracker](implementation-tracker.md) are satisfied.
 
 The migration CLI accepts only a loopback Firestore emulator using project `demo-worshipsync`. Apply work must use a disposable emulator fixture; there is no supported remote-project mode in this increment.
 
@@ -28,14 +28,14 @@ The mapper is `shared/authorization/legacyCompatibility.js`; the migration valid
 
 | Existing field or authority | Durable result |
 | --- | --- |
-| Active church admin | Non-expiring reserved `church.admin` grant scoped to that church. The last-admin invariant remains transactionally enforced. |
+| Active church admin | Non-expiring reserved `church.admin` grant plus explicit `boards.view`, `boards.moderate`, and `boards.administer` grants scoped to that church. The last-admin invariant remains transactionally enforced. |
 | Ordinary member | No implicit management grants. Self-service and roster-derived access continue to use current verified identity and membership facts. |
 | Global Teams `edit` / `view` | Church-scoped Teams capabilities matching the existing edit or read behavior. View never maps to assignment writes. |
 | `permissions.teamScopes[teamId]` edit / view | The corresponding management or read capabilities scoped only to that owned team. |
 | Services `edit` / `view` | Independent church-scoped planning, participant, template and operations capabilities matching the existing level. No Teams or Controller authority is inferred. |
 | Controller `full`, `music`, `view` | Existing Controller capabilities remain separate. Full maps to operate/content capabilities; music and view remain narrower. |
-| Explicit Board moderation/administration | Independent Board capabilities only when the corresponding Board field explicitly grants them. |
-| Controller Full's historical Board moderation side effect | Not copied. The migration records the known access reduction for shadow review; the owner-directed policy approves removing this legacy vulnerability. |
+| Explicit Board moderation | Independent `boards.view` and `boards.moderate` grants only when the corresponding explicit Board moderation field grants them. |
+| Inherited Board authority | Preserve the approved policy for church administrators, human Controller Full operators, and eligible paired Full workstations with `boards.view`, `boards.moderate`, and `boards.administer` grants. These are compatibility grants, not a new destructive grant. `boards.delete` remains separate and is not implied by Controller Full or workstation pairing. |
 | Category/position leadership, qualifications, or schedule history | No authority is inferred. Existing explicit category/position grants are ownership-validated and preserved only when their provenance is known. |
 | Service participation | No service-type grant is inferred. |
 | Paired workstation/display | Remains device authorization and is not converted into human grants. |
@@ -66,7 +66,9 @@ The transaction rechecks the current membership fingerprint and current resource
 
 Before authority cutover, `rollbackPreparedMembership` can return a `shadow-prepared` membership to `legacy-authoritative`. It increments the revision and writes audit/outbox atomically while retaining grant documents as inert records. It refuses a `grant-authoritative` membership; it cannot silently restore legacy access or reactivate a revoked grant. Corrections after cutover require a new authorized higher-revision mutation. A stale backup or old authorization record must never be replayed as a rollback.
 
-Activation requires a current admin, an unchanged prepared fingerprint and revision, validated grant ownership, a non-indeterminate shadow comparison, resolved mismatch approvals, and verification of every required endpoint family. Both grant mutation and activation are explicitly unavailable when `NODE_ENV=production` in this increment. No production cutover was run.
+Grant modification and revocation require the expected `grantRevision`. Stale submissions return a structured `409 AUTHORIZATION_CONFLICT`; exact retries of a committed modification or revocation remain idempotent. Permission changes still use the membership permission revision, transactional audit, outbox, and restrictive fence.
+
+Activation requires a current admin, an unchanged prepared fingerprint and revision, validated grant ownership, and a server-controlled verification record bound to the church, membership, prepared grant fingerprint, permission revision, authorization schema and policy versions, verified endpoint-family coverage, reviewed mismatch results, and applicable approval references. Caller-supplied family lists or mismatch assertions are not activation evidence. Any relevant grant or policy change makes the record stale. Both grant mutation and activation are explicitly unavailable when `NODE_ENV=production` in this increment. No production cutover was run.
 
 ## Invitations and account continuity
 
@@ -78,13 +80,13 @@ Grant-bearing pending invitations are reported for grant-aware review and are no
 
 Shadow mode remains opt-in and production-default-off. Selected Controller, Board, membership-admin, Teams, Services, schedule-detail, and SSE observations compare the actual legacy guard decision with the evaluator using the current principal and resource facts available on those paths. Comparison is asynchronous, mismatch-only, deduplicated, bounded, redacted, and cannot change route enforcement. It distinguishes intended compatibility, confirmed legacy vulnerabilities, unexpected expansions/reductions, and indeterminate context. Full endpoint coverage and sustained staging evidence remain required before any cutover; no broad shadow logging was enabled.
 
-The known Controller Full to Board Moderation coupling is reported as an intentional reduction and is not reproduced. Dynamic self-service and roster behavior remains separate from management-grant comparisons. AUTH-003 still requires current application-credential and trusted-device binding, temporary conflict-lookup error preservation, and complete assignment mutation-path integration before normal schedule endpoint integration or production enforcement.
+Controller Full to Board Moderation is expected compatibility: shadow comparison now requires `boards.moderate` to allow for Controller Full humans and eligible paired workstations. Board-only moderators remain moderation-only. Dynamic self-service and roster behavior remains separate from management-grant comparisons. AUTH-003 still requires current application-credential and trusted-device binding, temporary conflict-lookup error preservation, and complete assignment mutation-path integration before normal schedule endpoint integration or production enforcement.
 
-## TEAM-001 follow-ups and TEAM-002 readiness
+## TEAM-001 follow-ups and TEAM-002 relationship
 
 The TEAM-001 category migration now reports unresolved ambiguous/malformed labels and exits non-successfully while any remain. Position category reassignment and category archival create their security events inside the same Firestore transaction as the authority-changing category update.
 
-The lifecycle foundation is ready for a separately scoped TEAM-002 design and implementation. TEAM-002 must add ownership-specific leadership policy, roster/read projections, and transaction-time checks without inferring grants from labels. This document does not authorize or begin that work.
+TEAM-001 provides stable category identity and ownership for the separate TEAM-002 leadership foundation. TEAM-002 now adds versioned leadership grant groups, scoped roster access, and transaction-time credential, device, membership, grant, and resource checks. Its normal schedule/read paths and final management UI remain separate work; the management UI is waiting for the owner’s A/B/C choice. None of this enables production migration or granular enforcement.
 
 ## Verification and representative measurements
 

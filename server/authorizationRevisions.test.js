@@ -38,7 +38,7 @@ test("membership records bind the stable church membership and contain no grant 
   });
   assert.deepEqual(record, {
     schemaVersion: 1,
-    policyVersion: "auth-001.1",
+    policyVersion: "auth-001.3",
     membershipId: "church-a_user-a",
     churchId: "church-a",
     userId: "user-a",
@@ -62,7 +62,7 @@ test("device records include active state, revision and assigned output", () => 
     updatedAt: "2026-12-06T12:00:00.000Z",
   }), {
     schemaVersion: 1,
-    policyVersion: "auth-001.1",
+    policyVersion: "auth-001.3",
     churchId: "church-a",
     deviceId: "display-a",
     authUid: "display_display-a",
@@ -252,7 +252,7 @@ test("trusted device records have a global revisioned authorization boundary", (
   });
   assert.deepEqual(record, {
     schemaVersion: 1,
-    policyVersion: "auth-001.1",
+    policyVersion: "auth-001.3",
     trustedDeviceId: "trusted-a",
     userId: "user-a",
     active: false,

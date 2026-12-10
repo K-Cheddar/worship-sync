@@ -433,6 +433,9 @@ export type TeamQualificationArea = {
   areaId: string;
   churchId: string;
   teamId: string;
+  /** Optional qualification scope. Omitted means team-wide; only one may be set. */
+  categoryId?: string;
+  positionId?: string;
   name: string;
   description?: string;
   /** Optional structured icon ref; legacy Lucide export-name strings remain supported. */

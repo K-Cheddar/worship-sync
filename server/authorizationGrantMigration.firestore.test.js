@@ -368,13 +368,21 @@ test("grant lifecycle validates admin actors and scopes, commits audit and outbo
     const createMetrics = measuredTransactions.takeMetrics();
     const modified = await lifecycle.mutateGrant({
       action: "modify", churchId, membershipId: targetId, actorMembershipId: actorId, actorUid: "actor-user",
-      grantId: "service-plan-view", expiresAt: new Date(now + 86_400_000).toISOString(),
+      grantId: "service-plan-view", expectedGrantRevision: 1,
+      expiresAt: new Date(now + 86_400_000).toISOString(),
     });
     assert.equal(modified.status, "committed");
     const modifyMetrics = measuredTransactions.takeMetrics();
+    await assert.rejects(lifecycle.mutateGrant({
+      action: "modify", churchId, membershipId: targetId, actorMembershipId: actorId, actorUid: "actor-user",
+      grantId: "service-plan-view", expectedGrantRevision: 1, expiresAt: null,
+    }), { statusCode: 409, code: "AUTHORIZATION_CONFLICT" });
+    const afterStaleModify = await db.collection("memberships").doc(targetId).get();
+    assert.equal(afterStaleModify.get("authorizationGrants").find((grant) => grant.id === "service-plan-view")
+      .expiresAt, new Date(now + 86_400_000).toISOString());
     const revoked = await lifecycle.mutateGrant({
       action: "revoke", churchId, membershipId: targetId, actorMembershipId: actorId, actorUid: "actor-user",
-      grantId: "service-plan-view",
+      grantId: "service-plan-view", expectedGrantRevision: 2,
     });
     assert.equal(revoked.status, "committed");
     const revokeMetrics = measuredTransactions.takeMetrics();
@@ -410,7 +418,7 @@ test("grant lifecycle validates admin actors and scopes, commits audit and outbo
     }), { code: "AUTHORIZATION_CONFLICT" });
     await assert.rejects(lifecycle.mutateGrant({
       action: "revoke", churchId, membershipId: actorId, actorMembershipId: actorId, actorUid: "actor-user",
-      grantId: "actor-admin",
+      grantId: "actor-admin", expectedGrantRevision: 1,
     }), { code: "AUTHORIZATION_CONFLICT" });
     await assert.rejects(lifecycle.rollbackPreparedMembership({
       churchId, membershipId: targetId, actorMembershipId: actorId, actorUid: "actor-user",
@@ -422,6 +430,138 @@ test("grant lifecycle validates admin actors and scopes, commits audit and outbo
       action: "create", churchId, membershipId: targetId, actorMembershipId: `${churchId}_non-admin`, actorUid: "non-admin",
       grantId: "unauthorized", capability: "teams.view", scope: { type: "church", id: churchId },
     }), { statusCode: 403 });
+  }, { realtime: true });
+});
+
+test("cutover evidence is server-recorded, revision-bound, consumed once, and invalidated by remigration", { skip: !emulatorEnabled }, async () => {
+  await withFirestore(async ({ db, rtdb }) => {
+    const churchId = `auth004_verify_${randomUUID().replaceAll("-", "")}`;
+    const actorId = `${churchId}_actor`;
+    const readyId = `${churchId}_ready`;
+    const staleId = `${churchId}_stale`;
+    const fixedNow = Date.parse("2026-12-10T12:00:00.000Z");
+    await db.collection("churches").doc(churchId).set(churchRow(churchId));
+    await db.collection("memberships").doc(actorId).set(baseMembership(churchId, actorId, {
+      role: "admin",
+      userId: "verification-admin",
+      authorizationState: membershipState("grant-authoritative"),
+      authorizationGrants: [adminGrant(churchId, "verification-admin")],
+    }));
+    await Promise.all([readyId, staleId].map((membershipId) =>
+      db.collection("memberships").doc(membershipId).set(baseMembership(churchId, membershipId))));
+
+    const migration = createAuthorizationGrantMigration({ firestore: db, clock: () => fixedNow });
+    const prepared = await migration.run({ churchId, dryRun: false });
+    assert.equal(prepared.successful, true);
+    assert.equal(prepared.membershipsPrepared, 2);
+
+    const fences = createRestrictiveAuthorizationFenceCoordinator({
+      getFirestore: () => db,
+      getRealtimeDatabase: () => rtdb,
+      loadAuthorizationEvent: async (scope) => {
+        const snapshot = await db.collection("memberships").doc(scope.subjectId).get();
+        const membership = { id: snapshot.id, ...snapshot.data() };
+        const record = buildMembershipAuthorizationRecord({ membership, membershipId: scope.subjectId, churchId });
+        return buildAuthorizationOutboxEvent({ kind: "membership", churchId, subjectId: scope.subjectId,
+          revision: membership.permissionsRevision, record, createdAt: new Date(fixedNow).toISOString() });
+      },
+      now: () => fixedNow,
+    });
+    const worker = createAuthorizationOutboxWorker({
+      getFirestore: () => db,
+      getRealtimeDatabase: () => rtdb,
+      now: () => fixedNow,
+      finalizeRestrictiveFence: (event) => fences.finalizeEvent(event),
+    });
+    const lifecycle = createMembershipGrantLifecycle({
+      firestore: db,
+      restrictiveAuthorizationFences: fences,
+      dispatchOutboxBestEffort: async (eventId) => worker.processEvent(eventId),
+      clock: () => fixedNow,
+      environment: { NODE_ENV: "test" },
+      verificationProvider: {
+        verifyPreparedMembership: async (context) => ({
+          verificationRunId: `checks-${context.membershipId}`,
+          verifierId: "checks-workflow",
+          verifiedBy: "checks-service",
+          verifiedAt: new Date(fixedNow).toISOString(),
+          preparedGrantFingerprint: context.preparedGrantFingerprint,
+          permissionRevision: context.permissionRevision,
+          authorizationSchemaVersion: context.authorizationSchemaVersion,
+          grantSchemaVersion: context.grantSchemaVersion,
+          migrationVersion: context.migrationVersion,
+          authorizationPolicyVersion: context.authorizationPolicyVersion,
+          endpointFamilyCoverage: context.requiredEndpointFamilies,
+          legacyDecisions: 0,
+          grantDecisions: 0,
+          mismatches: 0,
+          classificationCounts: {
+            intendedCompatibility: 0,
+            confirmedLegacyVulnerability: 0,
+            unexpectedAccessExpansion: 0,
+            unexpectedAccessReduction: 0,
+            indeterminate: 0,
+          },
+          mismatchReview: {
+            reviewed: true,
+            reviewedBy: context.actorUid,
+            reviewedAt: new Date(fixedNow).toISOString(),
+            results: [],
+          },
+          approvalReferences: [],
+        }),
+      },
+    });
+
+    const readyMembership = await db.collection("memberships").doc(readyId).get();
+    const readyRevision = readyMembership.get("permissionsRevision");
+    const evidence = await lifecycle.prepareMembershipVerification({
+      churchId, membershipId: readyId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: readyRevision,
+    });
+    assert.equal(evidence.status, "verified");
+    const verificationRecord = await db.collection("authorizationVerificationRecords").doc(evidence.verificationRecordId).get();
+    assert.equal(verificationRecord.get("status"), "ready");
+    assert.equal(verificationRecord.get("permissionRevision"), readyRevision);
+    assert.equal(verificationRecord.get("preparedGrantFingerprint"), evidence.preparedGrantFingerprint);
+    assert.equal(verificationRecord.get("authorizationPolicyVersion"), "auth-001.3");
+
+    await assert.rejects(lifecycle.activatePreparedMembership({
+      churchId, membershipId: readyId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: readyRevision,
+      verification: { endpointFamilyCoverage: ["teams", "services"] },
+      adoptedEndpointFamilies: ["teams", "services", "controller", "board-moderation", "membership-administration",
+        "volunteer-self-service", "notifications", "schedule-publication"],
+    }), { code: "VERIFICATION_RECORD_REQUIRED" });
+
+    const activated = await lifecycle.activatePreparedMembership({
+      churchId, membershipId: readyId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: readyRevision, verificationRecordId: evidence.verificationRecordId,
+    });
+    assert.equal(activated.status, "committed");
+    assert.equal((await db.collection("memberships").doc(readyId).get()).get("authorizationState.source"), "grant-authoritative");
+    assert.equal((await db.collection("authorizationVerificationRecords").doc(evidence.verificationRecordId).get()).get("status"), "consumed");
+    const retry = await lifecycle.activatePreparedMembership({
+      churchId, membershipId: readyId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: readyRevision, verificationRecordId: evidence.verificationRecordId,
+    });
+    assert.equal(retry.status, "already-activated");
+
+    const staleMembership = await db.collection("memberships").doc(staleId).get();
+    const staleRevision = staleMembership.get("permissionsRevision");
+    const staleEvidence = await lifecycle.prepareMembershipVerification({
+      churchId, membershipId: staleId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: staleRevision,
+    });
+    await db.collection("memberships").doc(staleId).update({ controllerAccess: "view" });
+    const remigrated = await migration.run({ churchId, dryRun: false });
+    assert.equal(remigrated.successful, true);
+    const staleRecord = await db.collection("authorizationVerificationRecords").doc(staleEvidence.verificationRecordId).get();
+    assert.equal(staleRecord.get("status"), "stale");
+    await assert.rejects(lifecycle.activatePreparedMembership({
+      churchId, membershipId: staleId, actorMembershipId: actorId, actorUid: "verification-admin",
+      expectedPermissionRevision: staleRevision, verificationRecordId: staleEvidence.verificationRecordId,
+    }), { code: "AUTHORIZATION_CONFLICT" });
   }, { realtime: true });
 });
 

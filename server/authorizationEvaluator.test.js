@@ -83,7 +83,7 @@ test("registry covers the approved authorization domains and scope vocabulary", 
   const expected = [
     "church.admin", "church.accounts.manage", "church.memberships.manage", "church.invitations.manage",
     "church.permissions.assign", "church.devices.manage", "church.settings.manage",
-    "teams.view", "teams.admin", "teams.roster.view", "teams.volunteers.manage", "teams.categories.manage",
+    "teams.view", "teams.admin", "teams.roster.view", "teams.participation.manage", "teams.volunteers.manage", "teams.categories.manage",
     "teams.positions.manage", "teams.qualifications.manage", "teams.training.manage", "teams.availability.view",
     "teams.schedule.viewPublished", "teams.schedule.viewDraft", "teams.schedule.assignments.create",
     "teams.schedule.assignments.edit", "teams.schedule.assignments.remove", "teams.schedule.generate",
@@ -100,7 +100,7 @@ test("registry covers the approved authorization domains and scope vocabulary", 
   ].sort();
   assert.deepEqual(CAPABILITY_IDS, expected);
   assert.deepEqual(AUTHORIZATION_SCOPE_TYPES, ["church", "team", "category", "position", "serviceType", "self"]);
-  assert.equal(AUTHORIZATION_POLICY_VERSION, "auth-001.1");
+  assert.equal(AUTHORIZATION_POLICY_VERSION, "auth-001.3");
   assert.equal(Object.isFrozen(CAPABILITY_REGISTRY["teams.view"].inheritTo.church), true);
   assert.equal(Object.isFrozen(CAPABILITY_REGISTRY["teams.view"].grantScopes), true);
 });
@@ -305,6 +305,38 @@ test("position lead cannot edit sibling positions", () => {
   const grant = makeGrant("teams.schedule.assignments.edit", "position", "cameraOperator");
   assert.equal(evaluate({ principal: principal([grant]), capability: grant.capability, resource: makeResource("position", "cameraOperator") }).status, "allow");
   assert.equal(evaluate({ principal: principal([grant]), capability: grant.capability, resource: makeResource("position", "audioOperator") }).status, "deny");
+});
+
+test("schedule generation inherits category authority to its current positions", () => {
+  const grant = makeGrant("teams.schedule.generate", "category", "camera");
+  assert.equal(evaluate({
+    principal: principal([grant]),
+    capability: "teams.schedule.generate",
+    resource: makeResource("position", "cameraOperator"),
+  }).status, "allow");
+  assert.equal(evaluate({
+    principal: principal([grant]),
+    capability: "teams.schedule.generate",
+    resource: makeResource("position", "audioOperator"),
+  }).status, "deny");
+});
+
+test("position leadership ownership binding prevents cross-team transfers", () => {
+  const grant = makeGrant("teams.schedule.assignments.edit", "position", "cameraOperator", {
+    provenance: { type: "leadership-preset", field: "position-leader", version: 1, actorId: "admin", reference: "camera-lead" },
+    scopeBinding: { teamId: "media" },
+  });
+  assert.equal(evaluate({ principal: principal([grant]), capability: grant.capability, resource: makeResource("position", "cameraOperator") }).status, "allow");
+  const movedOwnership = {
+    ...ownership,
+    positions: { ...ownership.positions, cameraOperator: { teamId: "worship", categoryId: "vocal", status: "active" } },
+  };
+  assert.equal(evaluate({
+    principal: principal([grant]),
+    capability: grant.capability,
+    resource: { churchId, scope: { type: "position", id: "cameraOperator" } },
+    ownership: movedOwnership,
+  }).status, "deny");
 });
 
 test("service-type grants do not imply Teams access or sibling service types", () => {

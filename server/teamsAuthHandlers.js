@@ -306,6 +306,9 @@ export const createTeamsAuthHandlers = ({
   linkVolunteerRosterMember,
   unlinkVolunteerRosterMember,
   deleteVolunteerRosterMember,
+  teamLeadershipManager,
+  teamLeadershipRosterService,
+  assertScopedScheduleMutationAuthority,
   logAuthEvent,
 }) => {
   const legacyRequireTeamsEdit = requireTeamsEditSession || requireAdminSession;
@@ -6502,9 +6505,39 @@ export const createTeamsAuthHandlers = ({
         label: "Team",
       },
     );
+    const resolveScopeId = (key) => {
+      if (Object.hasOwn(body || {}, key)) {
+        const id = body[key] === null || body[key] === "" ? null : normalizeShortText(body[key], { max: 200 });
+        if (id && /[\/\u0000-\u001f]/.test(id)) throw httpError(400, "Qualification area scope ID is invalid.");
+        return id;
+      }
+      return existingArea?.[key] || null;
+    };
+    const categoryId = resolveScopeId("categoryId");
+    const positionId = resolveScopeId("positionId");
+    if (categoryId && positionId) {
+      throw httpError(400, "A qualification area can be scoped to a category or position, not both.");
+    }
+    if (categoryId || positionId) {
+      if (categoryId) {
+        const category = await getDoc("teamCategories", categoryId);
+        if (!category || category.churchId !== churchId || category.teamId !== team.teamId ||
+            category.status !== "active" || category.archivedAt) {
+          throw httpError(400, "Qualification area category must be active and belong to the selected team.");
+        }
+      } else {
+        const position = await assertTeamEntityInChurch("position", positionId, churchId, { label: "Position" });
+        if (position.teamId !== team.teamId || position.status === "archived" || position.status === "deleted" ||
+            position.archivedAt || position.deletedAt || position.active === false) {
+          throw httpError(400, "Qualification area position must be active and belong to the selected team.");
+        }
+      }
+    }
     const icon = validateEntityIcon(body?.icon, existingArea?.icon, "Qualification area");
     return {
       teamId: team.teamId,
+      ...(categoryId ? { categoryId } : {}),
+      ...(positionId ? { positionId } : {}),
       name,
       description: normalizeLongText(body?.description),
       ...(icon !== undefined ? { icon } : {}),
@@ -14406,6 +14439,7 @@ export const createTeamsAuthHandlers = ({
     assertNoCrossTeamScheduleAssignmentConflicts,
     assertNoDuplicateScheduleMembersForService,
     prunedResponsesForAssignments,
+    assertCurrentAuthority: assertScopedScheduleMutationAuthority,
     nowIso,
   });
 
@@ -18586,6 +18620,89 @@ export const createTeamsAuthHandlers = ({
         return res.json({ success: true, ...result });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not save this team profile.");
+      }
+    },
+
+    async getTeamLeadershipAssignments(req, res) {
+      try {
+        const { churchId, membershipId } = req.params;
+        const actor = await requireAdminSession(req, churchId);
+        if (!teamLeadershipManager?.listAssignments) throw httpError(503, "Leadership management is unavailable.");
+        const actorMembershipId = String(actor.membership?.membershipId || "").trim();
+        const actorUid = String(actor.user?.uid || "").trim();
+        return res.json(await teamLeadershipManager.listAssignments({
+          churchId, membershipId, actorMembershipId, actorUid, securityContext: { req, session: actor },
+        }));
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load leadership assignments.");
+      }
+    },
+
+    async mutateTeamLeadershipAssignment(req, res) {
+      try {
+        await assertCsrf(req);
+        const { churchId, membershipId } = req.params;
+        const actor = await requireAdminSession(req, churchId);
+        if (!teamLeadershipManager?.mutate) throw httpError(503, "Leadership management is unavailable.");
+        const result = await teamLeadershipManager.mutate({
+          action: req.body?.action,
+          churchId,
+          membershipId,
+          actorMembershipId: String(actor.membership?.membershipId || "").trim(),
+          actorUid: String(actor.user?.uid || "").trim(),
+          assignmentId: req.body?.assignmentId,
+          presetId: req.body?.presetId,
+          scope: req.body?.scope,
+          expectedPermissionRevision: req.body?.expectedPermissionRevision,
+          expectedAssignmentFingerprint: req.body?.expectedAssignmentFingerprint,
+          operationId: req.body?.operationId,
+          securityContext: { req, session: actor },
+        });
+        return res.json({ success: true, ...result });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not update leadership assignments.");
+      }
+    },
+
+    async getTeamLeadershipRoster(req, res) {
+      try {
+        const session = await requireHumanSession(req);
+        if (!teamLeadershipRosterService?.getRoster) throw httpError(503, "Scoped roster access is unavailable.");
+        const result = await teamLeadershipRosterService.getRoster({
+          churchId: req.params.churchId,
+          teamId: req.params.teamId,
+          scope: { type: req.params.scopeType, id: req.params.scopeId },
+          actorUserId: String(session.user?.uid || "").trim(),
+          actorMembershipId: String(session.membership?.membershipId || "").trim(),
+          securityContext: { req, session },
+        });
+        return res.json(result);
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load this scoped roster.");
+      }
+    },
+
+    async updateTeamLeadershipRosterMember(req, res) {
+      try {
+        await assertCsrf(req);
+        const session = await requireHumanSession(req);
+        if (!teamLeadershipRosterService?.updateMember) throw httpError(503, "Scoped roster access is unavailable.");
+        const result = await teamLeadershipRosterService.updateMember({
+          churchId: req.params.churchId,
+          teamId: req.params.teamId,
+          memberId: req.params.memberId,
+          scope: { type: req.params.scopeType, id: req.params.scopeId },
+          actorUserId: String(session.user?.uid || "").trim(),
+          actorMembershipId: String(session.membership?.membershipId || "").trim(),
+          operationId: req.body?.operationId,
+          expectedScopeFingerprint: req.body?.expectedScopeFingerprint,
+          positionIds: req.body?.positionIds,
+          qualificationChanges: req.body?.qualificationChanges,
+          securityContext: { req, session },
+        });
+        return res.json({ success: true, ...result });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not update this scoped roster member.");
       }
     },
 
@@ -24773,7 +24890,11 @@ export const createTeamsAuthHandlers = ({
         const result = await executeScopedScheduleMutation({
           churchId,
           scheduleId: req.params.scheduleId,
-          actor: { userId, membershipId },
+          actor: {
+            userId,
+            membershipId,
+            securityContext: { req, session },
+          },
           body: req.body,
         });
         if (result.status === "applied") {
@@ -24799,7 +24920,8 @@ export const createTeamsAuthHandlers = ({
         }
         const scopedCodes = new Set([
           "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE",
-          "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED",
+          "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED", "CONFLICT_LOOKUP_UNAVAILABLE",
+          "SCHEDULE_CONFLICT",
         ]);
         let failure;
         if (scopedCodes.has(error?.code)) {
@@ -24818,6 +24940,8 @@ export const createTeamsAuthHandlers = ({
           INVALID_ASSIGNMENT: "One or more assignments are not valid.",
           UNAUTHORIZED_OPERATION: "This assignment change is outside your current access.",
           AUTHORIZATION_UNAVAILABLE: "Could not verify current access. Try again.",
+          CONFLICT_LOOKUP_UNAVAILABLE: "Schedule conflicts could not be checked. Try again.",
+          SCHEDULE_CONFLICT: error?.message || "Review the schedule conflicts before continuing.",
           RESOURCE_CHANGED: "The schedule or one of its resources changed. Refresh and try again.",
           STALE_CELL_CONFLICT: "One or more assignment cells changed. Refresh and try again.",
           OPERATION_ID_REUSED: "This operation ID was already used for a different request.",
@@ -24830,6 +24954,10 @@ export const createTeamsAuthHandlers = ({
           ...(Array.isArray(error?.cellIndexes) && error.cellIndexes.length
             ? { failedCellIndexes: error.cellIndexes }
             : {}),
+          ...(error?.code === "SCHEDULE_CONFLICT" ? {
+            conflictFingerprint: error.conflictFingerprint || "",
+            occurrenceConflicts: error.occurrenceConflicts || [],
+          } : {}),
           ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && error?.metrics
             ? { metrics: error.metrics }
             : {}),

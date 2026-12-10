@@ -14,7 +14,6 @@ export const createAppSessionGuards = ({
 }) => {
   const compareShadow = (req, capability, legacyAllowed, route) => {
     if (!shadowAuthorization || !req?.appSession?.churchId) return;
-    const membershipFacts = req.appSession[AUTHORIZATION_SHADOW_FACTS];
     try {
       void Promise.resolve(shadowAuthorization({
         principal: req.appSession,
@@ -34,12 +33,6 @@ export const createAppSessionGuards = ({
               serviceTypes: {},
             }
           : undefined,
-        ...(capability === "boards.moderate" && legacyAllowed === true &&
-            req.appSession.sessionKind === "human" && req.appSession.controllerAccess === "full" &&
-            req.appSession.role !== "admin" && req.appSession.permissions?.boards?.moderate !== true &&
-            membershipFacts?.source !== "grant-authoritative"
-          ? { classificationHint: "confirmed-legacy-vulnerability" }
-          : {}),
         route,
       })).catch(() => {});
     } catch {

@@ -6,7 +6,7 @@ The AUTH-003 prototype implements server-mediated, cell-scoped assignment edits 
 
 The prototype route is `POST /api/churches/:churchId/team-schedules/:scheduleId/assignments/scoped`. It requires the normal app session and CSRF validation, and is hidden unless `AUTHZ_GRANULAR_ENFORCEMENT=true` is valid for the runtime. Production also requires the existing explicit approval flag; that flag has not been enabled. Existing single-cell, batch, publication and notification paths retain their current team-level behavior and are not redirected through this endpoint.
 
-Category ownership comes from authoritative `teamCategories/{categoryId}` documents and position `categoryId` references. Service-type ownership remains in `scheduleMutationPrototypeServiceTypes`; emulator fixtures seed those synthetic service-type documents. The evaluator does not infer category scope from names, qualifications, or free-text labels. It reads current position/category ownership and category status in the mutation transaction, so a renamed category retains its identity, a moved position uses its current category, and an archived or cross-team category conflicts. The prototype consumes current `memberships/{membershipId}` legacy role/permissions plus optional `authorizationGrants` and `permissionsRevision`. It does not add a grant-management UI or production grant migration.
+Category ownership comes from authoritative `teamCategories/{categoryId}` documents and position `categoryId` references. Service-type ownership remains in `scheduleMutationPrototypeServiceTypes`; emulator fixtures seed those synthetic service-type documents. The evaluator does not infer category scope from names, qualifications, or free-text labels. It reads current position/category ownership and category status in the mutation transaction, so a renamed category retains its identity, a moved position uses its current category, and an archived or cross-team category conflicts. The prototype reads the membership's selected authority source: `grant-authoritative` memberships use durable grants only and never union legacy permissions; `legacy-authoritative` memberships retain legacy behavior. It binds the current application credential and trusted-device record/revision to the same transaction. No grant-management UI or production grant migration is enabled.
 
 ## Proposed mutation envelope
 
@@ -66,12 +66,12 @@ Local Firestore emulator measurements (Node 24.12.0, cached local Firebase CLI; 
 
 | Case | Schedule size | Latency | Transaction reads/queries | Attempts | Final-attempt writes |
 |---|---:|---:|---:|---:|---:|
-| Single cell | 1,107 bytes after write | 142 ms | 12 document reads, 1 query | 1 | 2 |
-| Five cells | 21,049 bytes before write; 40 occurrences | 138 ms | 13 document reads, 1 query | 1 | 2 |
-| Independent concurrent edit A | Same schedule | 2,680 ms for pair | 22 reads across 2 attempts, 2 queries | 2 | 2 |
-| Independent concurrent edit B | Same schedule | 2,680 ms for pair | 11 reads, 1 query | 1 | 2 |
-| Same-cell winner | Same schedule | 3,560 ms for pair | 11 reads, 1 query | 1 | 2 |
-| Same-cell stale loser | Same schedule | 3,560 ms for pair | 19 reads across 2 attempts, 1 query | 2 | 0 |
+| Single cell | 1,107 bytes after write | 204 ms | 14 document reads, 1 query | 1 | 2 |
+| Five cells | 21,049 bytes before write; 40 occurrences | 186 ms | 15 document reads, 1 query | 1 | 2 |
+| Independent concurrent edit A | Same schedule | 3,585 ms for pair | 13 reads, 1 query, 1 attempt | 1 | 2 |
+| Independent concurrent edit B | Same schedule | 3,585 ms for pair | 26 reads across 2 attempts, 2 queries | 2 | 2 |
+| Same-cell winner | Same schedule | 3,166 ms for pair | 26 reads across 2 attempts, 1 query | 2 | 2 |
+| Same-cell stale loser | Same schedule | 3,166 ms for pair | 23 reads across 2 attempts, 1 query | 2 | 0 |
 
 These are synthetic emulator observations, not production latency, billing or capacity evidence. Document read counts are returned transaction snapshots; query counts are separate query operations. Production-shaped p50/p95 latency, larger contention groups, active editor counts and schedule document growth remain unmeasured.
 
@@ -80,9 +80,9 @@ The prototype patches the current schedule document and relies on Firestore tran
 ## Explicit boundaries and follow-up
 
 - This route does not make granular authority safe across every existing schedule write path. Keep it isolated until all protected routes and read projections are reviewed in later increments.
-- Before eventual scheduling endpoint integration, bind the current application credential and, where applicable, trusted-device authority to the schedule mutation transaction. The prototype's request-time human session check is not evidence that those authorities remain current at commit time.
+- Before eventual scheduling endpoint integration, retain the prototype's transaction-time application-credential and trusted-device checks on every adopted path. Emulator coverage verifies that revocation prevents the write and that a stale membership revision fails closed with a retryable authorization-unavailable response.
 - Preserve temporary infrastructure failures from schedule-conflict lookups as unavailable/retryable errors. Do not turn a failed lookup into `INVALID_ASSIGNMENT`.
 - Route every applicable existing assignment mutation path through scoped authorization before enabling granular enforcement; the gated prototype endpoint alone does not provide complete path coverage.
 - Scoped read projections are not implemented. This route returns result metadata only and never returns a schedule, volunteer data, restricted fields or conflict candidates.
 - Publication, unpublication, membership management, permission management, notifications and auto-scheduling are outside this route.
-- TEAM-001 stable categories precedes AUTH-004 grant migration; TEAM-002 leadership management follows both. These remain isolated increments, with production migration, rollout and staged verification requiring their own approval. Do not start follow-on work automatically.
+- TEAM-001 stable categories, AUTH-004 grants, and the isolated TEAM-002 leadership foundation are implemented on this branch. Production migration, rollout, broad schedule-path integration, scoped schedule reads, and staged verification still require their own review and release gates. TEAM-002's final management UI waits for the owner’s choice in [the responsive prototypes](team-leadership-ui-options.html).

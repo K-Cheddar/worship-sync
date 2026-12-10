@@ -1621,6 +1621,22 @@ app.patch(
   "/api/churches/:churchId/teams/:teamId/roster/:memberId/team-profile",
   authHandlers.updateTeamRosterMemberProfile,
 );
+app.get(
+  "/api/churches/:churchId/memberships/:membershipId/team-leadership",
+  authHandlers.getTeamLeadershipAssignments,
+);
+app.post(
+  "/api/churches/:churchId/memberships/:membershipId/team-leadership",
+  authHandlers.mutateTeamLeadershipAssignment,
+);
+app.get(
+  "/api/churches/:churchId/teams/:teamId/leadership-roster/:scopeType/:scopeId",
+  authHandlers.getTeamLeadershipRoster,
+);
+app.patch(
+  "/api/churches/:churchId/teams/:teamId/leadership-roster/:scopeType/:scopeId/members/:memberId",
+  authHandlers.updateTeamLeadershipRosterMember,
+);
 app.post(
   "/api/churches/:churchId/teams/:teamId/roster/:memberId",
   authHandlers.addTeamRosterMember,

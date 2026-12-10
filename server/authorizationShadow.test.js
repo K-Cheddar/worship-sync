@@ -7,6 +7,7 @@ import {
   createLegacyShadowEvaluator,
 } from "./authorizationShadow.js";
 import { AUTHORIZATION_SHADOW_FACTS } from "./authorizationShadowFacts.js";
+import { adaptLegacyPrincipal } from "../shared/authorization/legacyCompatibility.js";
 
 const churchId = "church-private-id";
 const churchResource = { churchId, scope: { type: "church", id: churchId } };
@@ -152,21 +153,29 @@ test("grant-authoritative shadow uses durable grants even when legacy fields den
   assert.equal(events[0].classification, "unexpected-access-expansion");
 });
 
-test("Controller Full board carryover is recorded as a confirmed legacy vulnerability", async () => {
+test("Controller Full Board authority is classified as intended compatibility", async () => {
   const events = [];
   const recorder = createAuthorizationShadowRecorder({ enabled: true, logger: (event) => events.push(event) });
   const evaluate = createLegacyShadowEvaluator({ enabled: true, recorder, route: "boards.moderate" });
+  const grants = adaptLegacyPrincipal({
+    ...completeHuman,
+    controllerAccess: "full",
+    role: "member",
+  }).grants;
+  const principal = { ...completeHuman, appAccess: "full", controllerAccess: "full" };
+  Object.defineProperty(principal, AUTHORIZATION_SHADOW_FACTS, {
+    value: { source: "grant-authoritative", grants },
+  });
   const result = await evaluate({
-    principal: { ...completeHuman, appAccess: "full", controllerAccess: "full" },
+    principal,
     churchId,
     capability: "boards.moderate",
     legacyDecision: true,
-    classificationHint: "confirmed-legacy-vulnerability",
     resource: churchResource,
     ownership: completeOwnership,
   });
-  assert.equal(result.status, "deny");
-  assert.equal(events[0].classification, "confirmed-legacy-vulnerability");
+  assert.equal(result.status, "allow");
+  assert.deepEqual(events, []);
 });
 
 test("shadow-only adapter returns the legacy decision without waiting for context reads", async () => {

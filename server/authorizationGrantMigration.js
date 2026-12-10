@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { FieldPath } from "firebase-admin/firestore";
 import { resolveMembershipAuthorizationState } from "../shared/authorization/membershipState.js";
 import {
+  AUTHORIZATION_POLICY_VERSION,
   validateAuthorizationGrant,
   validateAuthorizationGrantScopeOwnership,
 } from "../shared/authorization/evaluator.js";
@@ -13,9 +14,13 @@ import {
   nextMembershipPermissionRevision,
 } from "./authorizationRevisions.js";
 import { TEAM_CATEGORY_COLLECTION } from "./teamCategories.js";
+import {
+  AUTHORIZATION_VERIFICATION_COLLECTION,
+  authorizationVerificationRecordId,
+} from "./authorizationVerificationEvidence.js";
 
 export const AUTHORIZATION_GRANT_SCHEMA_VERSION = 1;
-export const AUTHORIZATION_GRANT_MIGRATION_VERSION = 1;
+export const AUTHORIZATION_GRANT_MIGRATION_VERSION = 2;
 export const AUTHORIZATION_GRANT_MIGRATION_NAME = "AUTH-004";
 export const AUTHORIZATION_GRANT_MAX_MEMBERSHIP_BYTES = 900_000;
 
@@ -97,8 +102,20 @@ const provenanceFieldFor = (grant, membership) => {
     return membership.controllerAccess !== undefined ? "controllerAccess" : "appAccess";
   }
   if (grant.capability.startsWith("boards.")) {
-    if (membership.permissions?.boards?.moderate === true) return "permissions.boards.moderate";
-    return `boardAccess.${grant.capability === "boards.moderate" ? "moderate" : "administer"}`;
+    const boardAction = ["boards.administer", "boards.delete"].includes(grant.capability)
+      ? "administer"
+      : "moderate";
+    if (boardAction === "moderate" && membership.permissions?.boards?.moderate === true) {
+      return "permissions.boards.moderate";
+    }
+    if (membership.boardAccess?.[boardAction] === true) {
+      return `boardAccess.${boardAction}`;
+    }
+    if (membership.role === "admin") return "role";
+    if ((membership.controllerAccess ?? membership.appAccess) === "full") {
+      return membership.controllerAccess !== undefined ? "controllerAccess" : "appAccess";
+    }
+    return `boardAccess.${boardAction}`;
   }
   return "legacy-permission";
 };
@@ -181,13 +198,10 @@ export const mapLegacyMembershipToDurableGrants = ({ membership, ownership, now 
 };
 
 const knownLegacyBehaviorDifferences = (membership) => {
-  if (membership.role === "admin") return [];
-  const controller = membership.controllerAccess ?? membership.appAccess;
-  const explicitBoardModeration = membership.permissions?.boards?.moderate === true ||
-    membership.boardAccess?.moderate === true;
-  return controller === "full" && !explicitBoardModeration
-    ? [{ code: "legacy-controller-full-implied-board-moderation", family: "boards", direction: "reduction" }]
-    : [];
+  // The migration now preserves the approved inherited Board policy, so
+  // Controller Full is compatibility rather than an intentional reduction.
+  void membership;
+  return [];
 };
 
 const familyOf = (capability) => capability.split(".")[0] || "unknown";
@@ -657,8 +671,12 @@ const readOwnershipInTransaction = async ({ transaction, firestore, churchId, me
 
 const applyMembershipMigration = async ({ firestore, membershipId, churchId, expectedFingerprint, clock }) => {
   const membershipRef = firestore.collection("memberships").doc(membershipId);
+  const verificationRef = firestore.collection(AUTHORIZATION_VERIFICATION_COLLECTION)
+    .doc(authorizationVerificationRecordId(churchId, membershipId));
   return firestore.runTransaction(async (transaction) => {
-    const membershipSnapshot = await transaction.get(membershipRef);
+    const [membershipSnapshot, verificationSnapshot] = await Promise.all([
+      transaction.get(membershipRef), transaction.get(verificationRef),
+    ]);
     if (!membershipSnapshot.exists) return { status: "missing" };
     const membership = { id: membershipSnapshot.id, ...membershipSnapshot.data() };
     if (membership.churchId !== churchId || membership.membershipId && membership.membershipId !== membershipSnapshot.id) {
@@ -696,7 +714,7 @@ const applyMembershipMigration = async ({ firestore, membershipId, churchId, exp
         preparedBy: MIGRATION_ACTOR,
       },
       permissionsRevision: revision,
-      authorizationPolicyVersion: "auth-001.1",
+      authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
       authorizationUpdatedAt: now,
     };
     const subjectId = membership.membershipId || membershipSnapshot.id;
@@ -720,9 +738,16 @@ const applyMembershipMigration = async ({ firestore, membershipId, churchId, exp
       transaction.get(auditRef),
       transaction.get(outboxRef),
     ]);
-    if (auditSnapshot.exists || outboxSnapshot.exists) return { status: "idempotent-conflict", reads: ownershipResult.reads + 4 };
+    if (auditSnapshot.exists || outboxSnapshot.exists) return { status: "idempotent-conflict", reads: ownershipResult.reads + 5 };
     const { id: _id, ...persistedMembership } = nextMembership;
     transaction.update(membershipRef, persistedMembership);
+    if (verificationSnapshot.exists && verificationSnapshot.get("status") === "ready") {
+      transaction.update(verificationRef, {
+        status: "stale",
+        staleAt: now,
+        staleReason: "membership-grants-prepared-again",
+      });
+    }
     transaction.create(outboxRef, event);
     transaction.create(auditRef, {
       eventId: auditId,
@@ -736,7 +761,7 @@ const applyMembershipMigration = async ({ firestore, membershipId, churchId, exp
       permissionsRevision: revision,
       createdAt: now,
     });
-    return { status: "prepared", grants: candidate.grants.length, revision, eventId: event.eventId, reads: ownershipResult.reads + 4 };
+    return { status: "prepared", grants: candidate.grants.length, revision, eventId: event.eventId, reads: ownershipResult.reads + 5 };
   });
 };
 

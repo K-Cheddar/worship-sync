@@ -322,6 +322,7 @@ export const createScopedScheduleMutationExecutor = ({
   assertNoCrossTeamScheduleAssignmentConflicts,
   assertNoDuplicateScheduleMembersForService,
   prunedResponsesForAssignments,
+  assertCurrentAuthority,
   nowIso,
 }) => {
   const canonicalStoredCell = (value) => {
@@ -405,6 +406,16 @@ export const createScopedScheduleMutationExecutor = ({
             currentMembership.churchId !== normalizedChurchId || currentMembership.userId !== userId) {
           throw unauthorized();
         }
+        if (typeof assertCurrentAuthority !== "function") throw authorizationUnavailable();
+        await assertCurrentAuthority({
+          transaction,
+          db,
+          currentMembership,
+          churchId: normalizedChurchId,
+          userId,
+          membershipId,
+          securityContext: actor?.securityContext,
+        });
         if (currentMembership.permissionsRevision != null &&
             (!Number.isSafeInteger(currentMembership.permissionsRevision) || currentMembership.permissionsRevision < 1)) {
           throw authorizationUnavailable();
@@ -674,6 +685,13 @@ export const createScopedScheduleMutationExecutor = ({
               schedule,
               occurrenceIds: targetOccurrenceIds,
             });
+          } catch (error) {
+            if ([400, 409].includes(Number(error?.statusCode || error?.status))) {
+              throw resourceChanged(envelope.changes.map(({ index }) => index));
+            }
+            throw mutationError(503, "CONFLICT_LOOKUP_UNAVAILABLE", "Schedule conflicts could not be checked. Try again.");
+          }
+          try {
             assertNoCrossTeamScheduleAssignmentConflicts({
               schedule,
               assignments,
@@ -687,6 +705,12 @@ export const createScopedScheduleMutationExecutor = ({
             });
           } catch (error) {
             if (error?.code === "STALE_CELL_CONFLICT") throw error;
+            if (error?.conflictFingerprint || Array.isArray(error?.occurrenceConflicts)) {
+              const conflict = mutationError(409, "SCHEDULE_CONFLICT", error.message || "Review the schedule conflicts before continuing.", envelope.changes.map(({ index }) => index));
+              conflict.conflictFingerprint = error.conflictFingerprint || "";
+              conflict.occurrenceConflicts = error.occurrenceConflicts || [];
+              throw conflict;
+            }
             throw invalidAssignment(envelope.changes.map(({ index }) => index));
           }
         }
@@ -756,7 +780,7 @@ export const createScopedScheduleMutationExecutor = ({
 
 export const classifyScopedScheduleMutationError = (error) => {
   if ([
-    "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE",
+    "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE", "CONFLICT_LOOKUP_UNAVAILABLE", "SCHEDULE_CONFLICT",
     "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED",
   ].includes(error?.code)) return error;
   return authorizationUnavailable();

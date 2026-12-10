@@ -28,6 +28,9 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
 
   if (type === "human" && legacy.role === "admin") {
     add("church.admin", churchScope);
+    add("boards.view", churchScope);
+    add("boards.moderate", churchScope);
+    add("boards.administer", churchScope);
     return grants;
   }
 
@@ -45,6 +48,12 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
       add("controller.presentation.operate");
       add("controller.presentation.content.edit");
       add("controller.liveOutput.control");
+      // The approved legacy policy grants Board moderation and administration
+      // to human Full operators and eligible paired Full workstations. The
+      // separate human-only boards.delete capability is not implied here.
+      add("boards.view", churchScope);
+      add("boards.moderate", churchScope);
+      add("boards.administer", churchScope);
       if (type === "human") {
         add("controller.library.manage");
         add("controller.music.edit");
@@ -61,9 +70,8 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
       add("controller.presentation.view");
     }
 
-    // Board authority is a separate permission family. Historical UI guards
-    // also granted moderation to Controller Full users; the durable policy
-    // intentionally does not carry that coupling forward.
+    // Explicit Board moderation remains independent of Controller, Teams,
+    // and Services permissions.
     const boardAccess = legacy.boardAccess;
     if (boardAccess?.moderate === true ||
         (type === "human" && permissions.boards?.moderate === true)) {
@@ -79,6 +87,7 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
     const teamCapabilities = [
       "teams.view",
       "teams.roster.view",
+      "teams.participation.manage",
       "teams.volunteers.manage",
       "teams.categories.manage",
       "teams.positions.manage",

@@ -3,7 +3,7 @@ import {
   getCapabilityDefinition,
 } from "./capabilities.js";
 
-export const AUTHORIZATION_POLICY_VERSION = "auth-001.1";
+export const AUTHORIZATION_POLICY_VERSION = "auth-001.3";
 export const AUTHORIZATION_STATUSES = Object.freeze(["allow", "deny", "indeterminate"]);
 
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -72,8 +72,16 @@ const validateScopeOwnership = (grant, churchId, directory) => {
   return { valid: false, reasonCode: "INVALID_SCOPE" };
 };
 
-export const validateAuthorizationGrantScopeOwnership = (grant, churchId, directory) =>
-  validateScopeOwnership(grant, churchId, directory);
+export const validateAuthorizationGrantScopeOwnership = (grant, churchId, directory) => {
+  const ownership = validateScopeOwnership(grant, churchId, directory);
+  if (!ownership.valid || grant?.scopeBinding === undefined) return ownership;
+  const position = grant?.scope?.type === "position"
+    ? byId(directory?.positions, grant.scope.id) : null;
+  return position && grant.provenance?.type === "leadership-preset" &&
+    position.teamId === grant.scopeBinding.teamId
+    ? { valid: true }
+    : { valid: false, reasonCode: "SCOPE_OWNERSHIP_CHANGED" };
+};
 
 const decision = (status, reasonCode, extra = {}) => ({
   status,
@@ -107,7 +115,7 @@ export const validateAuthorizationGrant = (grant, churchId, directory, now, { al
   const allowedKeys = new Set([
     "id", "capability", "scope", "restrictions", "expiresAt", "status", "revision", "source",
     "grantRevision", "createdAt", "updatedAt", "createdBy", "updatedBy", "revokedAt", "revokedBy",
-    "provenance", "migration",
+    "provenance", "migration", "scopeBinding",
   ]);
   if (Object.keys(grant).some((key) => !allowedKeys.has(key))) {
     return { valid: false, reasonCode: "MALFORMED_GRANT" };
@@ -146,6 +154,18 @@ export const validateAuthorizationGrant = (grant, churchId, directory, now, { al
       !hasId(grant.migration.name) || !Number.isSafeInteger(grant.migration.version) || grant.migration.version < 1 ||
       (grant.migration.sourceFingerprint !== undefined && !hasId(grant.migration.sourceFingerprint)))) {
     return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.scopeBinding !== undefined && (!isRecord(grant.scopeBinding) ||
+      Object.keys(grant.scopeBinding).some((key) => key !== "teamId") ||
+      !hasResourceId(grant.scopeBinding.teamId) || grant.scope?.type !== "position" ||
+      grant.provenance?.type !== "leadership-preset")) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.scopeBinding !== undefined) {
+    const boundPosition = byId(directory?.positions, grant.scope.id);
+    if (!boundPosition || boundPosition.teamId !== grant.scopeBinding.teamId) {
+      return { valid: false, reasonCode: "SCOPE_OWNERSHIP_CHANGED" };
+    }
   }
   const definition = getCapabilityDefinition(grant.capability);
   if (!definition) return { valid: false, reasonCode: "UNKNOWN_CAPABILITY" };

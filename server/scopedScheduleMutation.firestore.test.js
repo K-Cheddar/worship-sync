@@ -10,9 +10,10 @@ process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED = "false";
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { createTeamLeadershipManager } from "./teamLeadership.js";
 
 const {
   authHandlers,
@@ -74,12 +75,14 @@ const scheduleCapabilities = (scope, restrictions) => [
 
 const createContext = async ({ db, churchId, suffix, role = "member", grants = [] }) => {
   const userId = `auth003-user-${suffix}`;
+  const deviceId = `auth003-device-${suffix}`;
   const session = createSession();
   const seeded = await seedActiveHumanBearerForServerTests({
     req: createReq({ session }),
     userId,
     email: `auth003-${suffix}@example.test`,
     churchId,
+    deviceId,
     role,
     appAccess: "none",
     permissions: { teams: "none", teamScopes: {} },
@@ -108,10 +111,26 @@ const createContext = async ({ db, churchId, suffix, role = "member", grants = [
     headers: { authorization: `Bearer ${seeded.humanApiToken}` },
   }), me);
   assert.equal(me.statusCode, 200, JSON.stringify(me.payload));
+  const credentialId = `hac_${createHash("sha256").update(seeded.humanApiToken).digest("hex")}`;
+  const now = new Date().toISOString();
+  await Promise.all([
+    db.collection(COLLECTIONS.trustedHumanDevices).doc(deviceId).set({
+      deviceId, userId, authorizationRevision: 1, revokedAt: null,
+    }),
+    db.collection(COLLECTIONS.humanApiCredentials).doc(credentialId).set({
+      credentialHash: createHash("sha256").update(seeded.humanApiToken).digest("hex"),
+      userId, churchId, deviceId,
+      applicationCredentialId: me.payload.authorizationScope.applicationCredentialId,
+      authorizationRevision: me.payload.authorizationScope.applicationCredentialRevision,
+      createdAt: now, lastActivityAt: now, revokedAt: null, pendingHandover: false,
+    }),
+  ]);
   return {
     churchId,
     userId,
     membershipId: seeded.membershipId,
+    deviceId,
+    credentialId,
     session,
     headers: {
       authorization: `Bearer ${seeded.humanApiToken}`,
@@ -119,6 +138,86 @@ const createContext = async ({ db, churchId, suffix, role = "member", grants = [
     },
   };
 };
+
+test("Firestore emulator consumes persisted category leadership grants for schedule mutations", { skip: !emulatorEnabled }, async () => {
+  await withFirestore(async (db) => {
+    const suffix = randomUUID();
+    const fixture = await createCoreFixture(db, suffix);
+    const admin = await createContext({ db, churchId: fixture.churchA, suffix: `preset-admin-${suffix}`, role: "admin" });
+    const leader = await createContext({ db, churchId: fixture.churchA, suffix: `preset-leader-${suffix}` });
+    await db.collection(COLLECTIONS.memberships).doc(leader.membershipId).update({
+      authorizationState: {
+        version: 1, source: "grant-authoritative", grantSchemaVersion: 1, migrationVersion: 1,
+        updatedAt: new Date().toISOString(), updatedBy: admin.userId,
+      },
+    });
+    const leadership = createTeamLeadershipManager({ firestore: db, environment: { NODE_ENV: "test" } });
+    const assigned = await leadership.mutate({
+      churchId: fixture.churchA,
+      actorMembershipId: admin.membershipId,
+      actorUid: admin.userId,
+      membershipId: leader.membershipId,
+      action: "assign",
+      assignmentId: `camera-preset-${suffix}`,
+      presetId: "category-leader",
+      scope: { type: "category", id: fixture.cameraCategoryA },
+      expectedPermissionRevision: 1,
+      operationId: `assign-camera-preset-${suffix}`,
+    });
+    assert.equal(assigned.status, "committed");
+    const refreshed = createRes();
+    await authHandlers.getAuthMe(createReq({
+      session: leader.session,
+      headers: leader.headers,
+    }), refreshed);
+    assert.equal(refreshed.statusCode, 200, JSON.stringify(refreshed.payload));
+
+    const allowed = await callScoped(leader, fixture.scheduleA, envelope("stored-category-lead-camera", [operation(
+      "assign", fixture.occurrencesA.get("camera-scope"), fixture.cameraA, null, fixture.members.camera,
+    )]));
+    assert.equal(allowed.statusCode, 200, JSON.stringify(allowed.payload));
+    const denied = await callScoped(leader, fixture.scheduleA, envelope("stored-category-lead-audio", [operation(
+      "assign", fixture.occurrencesA.get("audio"), fixture.audioA, null, fixture.members.audio,
+    )]));
+    assert.equal(denied.statusCode, 403, JSON.stringify(denied.payload));
+
+    await db.collection(COLLECTIONS.trustedHumanDevices).doc(leader.deviceId).update({ revokedAt: new Date().toISOString() });
+    const revokedDevice = await callScoped(leader, fixture.scheduleA, envelope("revoked-device-schedule-write", [operation(
+      "assign", fixture.occurrencesA.get("offline"), fixture.cameraA, null, fixture.members.camera2,
+    )]));
+    assert.equal(revokedDevice.statusCode, 401, JSON.stringify(revokedDevice.payload));
+    assert.equal(await assignmentAt(db, fixture.scheduleA, fixture.occurrencesA.get("offline"), fixture.cameraA), "");
+
+    const credentialLeader = await createContext({ db, churchId: fixture.churchA, suffix: `revoked-credential-${suffix}` });
+    await db.collection(COLLECTIONS.memberships).doc(credentialLeader.membershipId).update({
+      authorizationState: {
+        version: 1, source: "grant-authoritative", grantSchemaVersion: 1, migrationVersion: 1,
+        updatedAt: new Date().toISOString(), updatedBy: admin.userId,
+      },
+    });
+    await leadership.mutate({
+      churchId: fixture.churchA,
+      actorMembershipId: admin.membershipId,
+      actorUid: admin.userId,
+      membershipId: credentialLeader.membershipId,
+      action: "assign",
+      assignmentId: `credential-camera-preset-${suffix}`,
+      presetId: "category-leader",
+      scope: { type: "category", id: fixture.cameraCategoryA },
+      expectedPermissionRevision: 1,
+      operationId: `assign-credential-camera-preset-${suffix}`,
+    });
+    const credentialSession = createRes();
+    await authHandlers.getAuthMe(createReq({ session: credentialLeader.session, headers: credentialLeader.headers }), credentialSession);
+    assert.equal(credentialSession.statusCode, 200, JSON.stringify(credentialSession.payload));
+    await db.collection(COLLECTIONS.humanApiCredentials).doc(credentialLeader.credentialId).update({ revokedAt: new Date().toISOString() });
+    const revokedCredential = await callScoped(credentialLeader, fixture.scheduleA, envelope("revoked-credential-schedule-write", [operation(
+      "assign", fixture.occurrencesA.get("offline"), fixture.cameraA, null, fixture.members.camera2,
+    )]));
+    assert.equal(revokedCredential.statusCode, 401, JSON.stringify(revokedCredential.payload));
+    assert.equal(await assignmentAt(db, fixture.scheduleA, fixture.occurrencesA.get("offline"), fixture.cameraA), "");
+  });
+});
 
 const callScoped = async (context, scheduleId, body, churchId = context.churchId) => {
   const response = createRes();
@@ -669,8 +768,8 @@ test("Firestore emulator reads current authorization and ownership before commit
     releaseResolve();
     const revokedDuringTransaction = await pendingMutation;
     setServerFirestoreForTests(db);
-    assert.equal(revokedDuringTransaction.statusCode, 403, JSON.stringify(revokedDuringTransaction.payload));
-    assert.equal(revokedDuringTransaction.payload.code, "UNAUTHORIZED_OPERATION");
+    assert.equal(revokedDuringTransaction.statusCode, 503, JSON.stringify(revokedDuringTransaction.payload));
+    assert.equal(revokedDuringTransaction.payload.code, "AUTHORIZATION_UNAVAILABLE");
     assert.equal(await assignmentAt(db, fixture.scheduleA, fixture.occurrencesA.get("camera-scope"), fixture.cameraA), "");
     assert.ok((revokedDuringTransaction.payload.metrics?.attempts || 0) >= 1);
 

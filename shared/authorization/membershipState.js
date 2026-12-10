@@ -57,13 +57,27 @@ export const resolveMembershipAuthorizationState = (membership) => {
     return { valid: false, reasonCode: "INVALID_AUTHORIZATION_STATE" };
   }
   if (state.verification !== undefined && (!isRecord(state.verification) ||
-      Object.keys(state.verification).some((key) => !["verifiedAt", "verifiedBy", "legacyDecisions", "grantDecisions", "mismatches", "approvalReference", "classificationCounts"].includes(key)) ||
+      Object.keys(state.verification).some((key) => ![
+        "verifiedAt", "verifiedBy", "legacyDecisions", "grantDecisions", "mismatches", "approvalReference",
+        "classificationCounts", "verificationRecordId", "preparedGrantFingerprint", "preparedPermissionRevision",
+        "authorizationSchemaVersion", "authorizationPolicyVersion", "endpointFamilyCoverage",
+      ].includes(key)) ||
       !hasId(state.verification.verifiedAt) || !Number.isFinite(Date.parse(state.verification.verifiedAt)) ||
       !hasId(state.verification.verifiedBy) ||
       !Number.isSafeInteger(state.verification.legacyDecisions) || state.verification.legacyDecisions < 0 ||
       !Number.isSafeInteger(state.verification.grantDecisions) || state.verification.grantDecisions < 0 ||
       !Number.isSafeInteger(state.verification.mismatches) || state.verification.mismatches < 0 ||
       (state.verification.approvalReference !== undefined && !hasId(state.verification.approvalReference)) ||
+      (state.verification.verificationRecordId !== undefined && !hasId(state.verification.verificationRecordId)) ||
+      (state.verification.preparedGrantFingerprint !== undefined && !/^[a-f0-9]{64}$/.test(state.verification.preparedGrantFingerprint)) ||
+      (state.verification.preparedPermissionRevision !== undefined &&
+        (!Number.isSafeInteger(state.verification.preparedPermissionRevision) || state.verification.preparedPermissionRevision < 1)) ||
+      (state.verification.authorizationSchemaVersion !== undefined &&
+        (!Number.isSafeInteger(state.verification.authorizationSchemaVersion) || state.verification.authorizationSchemaVersion < 1)) ||
+      (state.verification.authorizationPolicyVersion !== undefined && !hasId(state.verification.authorizationPolicyVersion)) ||
+      (state.verification.endpointFamilyCoverage !== undefined && (!Array.isArray(state.verification.endpointFamilyCoverage) ||
+        state.verification.endpointFamilyCoverage.some((family) => !hasId(family)) ||
+        new Set(state.verification.endpointFamilyCoverage).size !== state.verification.endpointFamilyCoverage.length)) ||
       (state.verification.classificationCounts !== undefined && (!isRecord(state.verification.classificationCounts) ||
         Object.keys(state.verification.classificationCounts).some((key) => !AUTHORIZATION_SHADOW_CLASSIFICATIONS.includes(key)) ||
         AUTHORIZATION_SHADOW_CLASSIFICATIONS.some((key) =>

@@ -112,6 +112,8 @@ import {
   normalizeCurrentServiceWorkspacePatch,
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
+import { createTeamLeadershipManager } from "./server/teamLeadership.js";
+import { createTeamLeadershipRosterService } from "./server/teamLeadershipRoster.js";
 import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
 import { AUTHORIZATION_SHADOW_FACTS } from "./server/authorizationShadowFacts.js";
 import {
@@ -2448,18 +2450,22 @@ const assertHardenedHumanTokenAuthorityIsCurrent = async ({
   membership,
   credentialClaims,
   trustedDevice,
+  transaction: suppliedTransaction = null,
+  currentMembership: suppliedMembership = null,
 }) => {
   if (!db || !resolution?.id || !resolution.rawToken || !membership?.membershipId ||
       !credentialClaims?.applicationCredentialId || !trustedDevice?.deviceId) {
     throw authorizationStateUnavailable();
   }
-  return db.runTransaction(async (transaction) => {
+  const verifyInTransaction = async (transaction) => {
     const credentialRef = db.collection(COLLECTIONS.humanApiCredentials).doc(resolution.id);
-    const membershipRef = db.collection(COLLECTIONS.memberships).doc(membership.membershipId);
     const trustedDeviceRef = db.collection(COLLECTIONS.trustedHumanDevices).doc(trustedDevice.deviceId);
+    const membershipRead = suppliedMembership ? Promise.resolve(null) : transaction.get(
+      db.collection(COLLECTIONS.memberships).doc(membership.membershipId),
+    );
     const [credentialSnapshot, membershipSnapshot, deviceSnapshot] = await Promise.all([
       transaction.get(credentialRef),
-      transaction.get(membershipRef),
+      membershipRead,
       transaction.get(trustedDeviceRef),
     ]);
     if (!credentialSnapshot.exists) throw httpError(401, "Authentication required.");
@@ -2472,8 +2478,8 @@ const assertHardenedHumanTokenAuthorityIsCurrent = async ({
     ) {
       throw httpError(401, "Authentication required.");
     }
-    if (!membershipSnapshot.exists) throw httpError(403, "Current membership access is not available.");
-    const currentMembership = membershipSnapshot.data();
+    if (!suppliedMembership && !membershipSnapshot?.exists) throw httpError(403, "Current membership access is not available.");
+    const currentMembership = suppliedMembership || membershipSnapshot.data();
     if (currentMembership.status !== "active" || currentMembership.churchId !== churchId || currentMembership.userId !== userId) {
       throw httpError(403, "Current membership access is not available.");
     }
@@ -2491,7 +2497,10 @@ const assertHardenedHumanTokenAuthorityIsCurrent = async ({
       throw authorizationStateUnavailable();
     }
     return true;
-  });
+  };
+  return suppliedTransaction
+    ? verifyInTransaction(suppliedTransaction)
+    : db.runTransaction(verifyInTransaction);
 };
 
 const assertHardenedDeviceTokenAuthorityIsCurrent = async ({
@@ -9604,6 +9613,50 @@ export const setScheduleAssignmentResponseDigestForServerTests = (handler = null
 };
 
 const authorizationShadow = authorizationShadowRuntime();
+const assertCurrentHumanCredentialAuthority = async ({ securityContext, transaction, currentMembership, userId, churchId }) => {
+  const req = securityContext?.req;
+  const session = securityContext?.session;
+  const resolution = req?.[HUMAN_CREDENTIAL_RESOLUTION];
+  const authorizationScope = session?.authorizationScope;
+  const membership = session?.membership;
+  const deviceId = authorizationScope?.trustedDeviceId || session?.device?.deviceId;
+  if (!resolution?.id || !resolution.rawToken || !membership?.membershipId ||
+      !authorizationScope?.applicationCredentialId ||
+      !Number.isSafeInteger(authorizationScope.applicationCredentialRevision) ||
+      !deviceId || !Number.isSafeInteger(authorizationScope.trustedDeviceRevision)) {
+    throw authorizationStateUnavailable();
+  }
+  return assertHardenedHumanTokenAuthorityIsCurrent({
+    db: requireFirestore(),
+    resolution,
+    userId,
+    churchId,
+    membership,
+    credentialClaims: {
+      applicationCredentialId: authorizationScope.applicationCredentialId,
+      applicationCredentialRevision: authorizationScope.applicationCredentialRevision,
+    },
+    trustedDevice: {
+      deviceId,
+      authorizationRevision: authorizationScope.trustedDeviceRevision,
+    },
+    transaction,
+    currentMembership,
+  });
+};
+const assertScopedScheduleMutationAuthority = assertCurrentHumanCredentialAuthority;
+const teamLeadershipManager = createTeamLeadershipManager({
+  firestore: requireFirestore,
+  restrictiveAuthorizationFences,
+  assertCurrentAuthority: assertCurrentHumanCredentialAuthority,
+  dispatchOutboxBestEffort: dispatchAuthorizationOutboxBestEffort,
+  environment: process.env,
+});
+const teamLeadershipRosterService = createTeamLeadershipRosterService({
+  firestore: requireFirestore,
+  assertCurrentAuthority: assertCurrentHumanCredentialAuthority,
+  environment: process.env,
+});
 const teamsAuthHandlers = createTeamsAuthHandlers({
   COLLECTIONS,
   scheduleIntakeSubmissionDigest,
@@ -9649,6 +9702,9 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   linkVolunteerRosterMember: volunteerIdentityOperations.linkRosterMember,
   unlinkVolunteerRosterMember: volunteerIdentityOperations.unlinkRosterMember,
   deleteVolunteerRosterMember: volunteerIdentityOperations.deleteRosterMember,
+  teamLeadershipManager,
+  teamLeadershipRosterService,
+  assertScopedScheduleMutationAuthority,
   requireScheduleMicrophoneEditSession,
   requireTeamsViewSession,
   requireBroadTeamsViewSession,

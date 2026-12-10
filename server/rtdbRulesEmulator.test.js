@@ -95,7 +95,7 @@ const humanToken = (uid, claims = {}) => {
   const trustedDeviceRevision = claims.trustedDeviceRevision ?? 1;
   trustedDeviceRows[trustedDeviceId] = {
     schemaVersion: 1,
-    policyVersion: "auth-001.1",
+    policyVersion: "auth-001.3",
     trustedDeviceId,
     userId: uid,
     active: true,
@@ -103,7 +103,7 @@ const humanToken = (uid, claims = {}) => {
   };
   applicationCredentialRows[applicationCredentialId] = {
     schemaVersion: 1,
-    policyVersion: "auth-001.1",
+    policyVersion: "auth-001.3",
     applicationCredentialId,
     churchId: "church-a",
     userId: uid,
@@ -210,7 +210,7 @@ users.mismatchedCredentialDevice = tokenFor("user-full", {
 });
 trustedDeviceRows["another-trusted-device"] = {
   schemaVersion: 1,
-  policyVersion: "auth-001.1",
+  policyVersion: "auth-001.3",
   trustedDeviceId: "another-trusted-device",
   userId: "user-full",
   active: true,

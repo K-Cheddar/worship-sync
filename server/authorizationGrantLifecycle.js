@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  AUTHORIZATION_POLICY_VERSION,
   validateAuthorizationGrant,
   validateAuthorizationGrantScopeOwnership,
 } from "../shared/authorization/evaluator.js";
@@ -14,6 +15,15 @@ import {
   nextMembershipPermissionRevision,
 } from "./authorizationRevisions.js";
 import { membershipPermissionSourceFingerprint } from "./authorizationGrantMigration.js";
+import {
+  AUTHORIZATION_VERIFICATION_COLLECTION,
+  authorizationGrantFingerprint,
+  authorizationVerificationRecordId,
+} from "./authorizationVerificationEvidence.js";
+import {
+  AUTHORIZATION_GRANT_MIGRATION_VERSION,
+  AUTHORIZATION_GRANT_SCHEMA_VERSION,
+} from "./authorizationGrantMigration.js";
 
 const SERVICE_TYPE_COLLECTION = "scheduleMutationPrototypeServiceTypes";
 const MAX_GRANT_SCOPE_RESOURCES = 200;
@@ -33,6 +43,11 @@ const REQUIRED_SHADOW_CLASSIFICATIONS = Object.freeze([
   "unexpectedAccessExpansion",
   "unexpectedAccessReduction",
   "indeterminate",
+]);
+const MISMATCH_CLASSIFICATIONS = new Set([
+  "confirmedLegacyVulnerability",
+  "unexpectedAccessExpansion",
+  "unexpectedAccessReduction",
 ]);
 const sha256 = (value) => createHash("sha256").update(String(value)).digest("hex");
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -124,11 +139,26 @@ const sameGrantContent = (left, right) => {
     id: value.id,
     capability: value.capability,
     scope: value.scope,
+    scopeBinding: value.scopeBinding || null,
     restrictions: value.restrictions || {},
     expiresAt: value.expiresAt || null,
     status: value.status,
   });
   return comparable(left) === comparable(right);
+};
+
+const preparedGrantSetIsValid = ({ grants, churchId, directory, now }) => {
+  if (!Array.isArray(grants)) return false;
+  const ids = new Set();
+  return !grants.some((grant) => {
+    if (!grant || typeof grant.id !== "string" || ids.has(grant.id)) return true;
+    ids.add(grant.id);
+    const checked = validateAuthorizationGrant(grant, churchId, directory, now, { allowRevoked: true });
+    const scope = grant.status === "revoked"
+      ? { valid: true }
+      : validateAuthorizationGrantScopeOwnership(grant, churchId, directory);
+    return (!checked.valid && !checked.revoked) || !scope.valid;
+  });
 };
 
 const assertAdminCount = async ({ transaction, firestore, churchId, directory, now, targetMembershipId, nextTargetGrants, nextTargetState, targetRole }) => {
@@ -165,10 +195,103 @@ const makeAudit = ({ action, churchId, targetMembershipId, actorUid, grant, revi
   };
 };
 
+const validTimestamp = (value) => typeof value === "string" && Number.isFinite(Date.parse(value));
+const validEvidenceId = (value) => safeDocumentId(value) && value.length <= 200;
+
+const normalizeServerVerificationEvidence = ({
+  evidence,
+  actorUid,
+  preparedGrantFingerprint,
+  permissionRevision,
+  grantSchemaVersion,
+  migrationVersion,
+} = {}) => {
+  if (!isRecord(evidence) ||
+      !validEvidenceId(evidence.verificationRunId) || !validEvidenceId(evidence.verifierId) ||
+      !validEvidenceId(evidence.verifiedBy) || !validTimestamp(evidence.verifiedAt) ||
+      evidence.preparedGrantFingerprint !== preparedGrantFingerprint ||
+      evidence.permissionRevision !== permissionRevision ||
+      evidence.authorizationSchemaVersion !== AUTHORIZATION_GRANT_SCHEMA_VERSION ||
+      evidence.grantSchemaVersion !== grantSchemaVersion ||
+      evidence.migrationVersion !== migrationVersion || migrationVersion !== AUTHORIZATION_GRANT_MIGRATION_VERSION ||
+      evidence.authorizationPolicyVersion !== AUTHORIZATION_POLICY_VERSION ||
+      !Array.isArray(evidence.endpointFamilyCoverage) ||
+      REQUIRED_CUTOVER_FAMILIES.some((family) => !evidence.endpointFamilyCoverage.includes(family)) ||
+      new Set(evidence.endpointFamilyCoverage).size !== evidence.endpointFamilyCoverage.length ||
+      !Number.isSafeInteger(evidence.legacyDecisions) || evidence.legacyDecisions < 0 ||
+      !Number.isSafeInteger(evidence.grantDecisions) || evidence.grantDecisions < 0 ||
+      evidence.legacyDecisions !== evidence.grantDecisions ||
+      !Number.isSafeInteger(evidence.mismatches) || evidence.mismatches < 0 ||
+      !isRecord(evidence.classificationCounts) ||
+      Object.keys(evidence.classificationCounts).some((key) => !REQUIRED_SHADOW_CLASSIFICATIONS.includes(key)) ||
+      REQUIRED_SHADOW_CLASSIFICATIONS.some((key) => !Number.isSafeInteger(evidence.classificationCounts[key] || 0) ||
+        (evidence.classificationCounts[key] || 0) < 0) ||
+      evidence.classificationCounts.indeterminate !== 0 ||
+      REQUIRED_SHADOW_CLASSIFICATIONS.reduce((sum, key) => sum + (evidence.classificationCounts[key] || 0), 0) !== evidence.legacyDecisions ||
+      evidence.mismatches !== [...MISMATCH_CLASSIFICATIONS].reduce((sum, key) => sum + (evidence.classificationCounts[key] || 0), 0) ||
+      !isRecord(evidence.mismatchReview) || evidence.mismatchReview.reviewed !== true ||
+      evidence.mismatchReview.reviewedBy !== actorUid || !validTimestamp(evidence.mismatchReview.reviewedAt) ||
+      !Array.isArray(evidence.mismatchReview.results) || evidence.mismatchReview.results.length !== evidence.mismatches ||
+      !Array.isArray(evidence.approvalReferences)) {
+    throw conflict("Cutover verification evidence is incomplete or stale.");
+  }
+
+  const seenResults = new Set();
+  const reviewedResults = evidence.mismatchReview.results.map((result) => {
+    if (!isRecord(result) || !validEvidenceId(result.resultId) || seenResults.has(result.resultId) ||
+        !MISMATCH_CLASSIFICATIONS.has(result.classification) || result.approved !== true ||
+        !validEvidenceId(result.approvalReference) || !evidence.approvalReferences.includes(result.approvalReference)) {
+      throw conflict("Cutover mismatch review is incomplete or unapproved.");
+    }
+    seenResults.add(result.resultId);
+    return {
+      resultId: result.resultId,
+      classification: result.classification,
+      approvalReference: result.approvalReference,
+    };
+  });
+  if ([...MISMATCH_CLASSIFICATIONS].some((classification) =>
+    reviewedResults.filter((result) => result.classification === classification).length !==
+    (evidence.classificationCounts[classification] || 0)) ||
+      evidence.approvalReferences.some((reference) => !validEvidenceId(reference)) ||
+      new Set(evidence.approvalReferences).size !== evidence.approvalReferences.length ||
+      (evidence.mismatches === 0 && reviewedResults.length !== 0)) {
+    throw conflict("Cutover mismatch review does not match the recorded results.");
+  }
+
+  return {
+    verificationRunId: evidence.verificationRunId,
+    verifierId: evidence.verifierId,
+    verifiedBy: evidence.verifiedBy,
+    verifiedAt: new Date(evidence.verifiedAt).toISOString(),
+    authorizationSchemaVersion: evidence.authorizationSchemaVersion,
+    grantSchemaVersion: evidence.grantSchemaVersion,
+    migrationVersion: evidence.migrationVersion,
+    authorizationPolicyVersion: evidence.authorizationPolicyVersion,
+    preparedGrantFingerprint,
+    permissionRevision,
+    endpointFamilyCoverage: [...evidence.endpointFamilyCoverage],
+    legacyDecisions: evidence.legacyDecisions,
+    grantDecisions: evidence.grantDecisions,
+    mismatches: evidence.mismatches,
+    classificationCounts: Object.fromEntries(REQUIRED_SHADOW_CLASSIFICATIONS.map((key) => [
+      key, evidence.classificationCounts[key] || 0,
+    ])),
+    mismatchReview: {
+      reviewed: true,
+      reviewedBy: evidence.mismatchReview.reviewedBy,
+      reviewedAt: new Date(evidence.mismatchReview.reviewedAt).toISOString(),
+      results: reviewedResults,
+    },
+    approvalReferences: [...evidence.approvalReferences],
+  };
+};
+
 export const createMembershipGrantLifecycle = ({
   firestore,
   restrictiveAuthorizationFences,
   dispatchOutboxBestEffort = async () => {},
+  verificationProvider,
   clock = () => Date.now(),
   environment = process.env,
 } = {}) => {
@@ -181,6 +304,7 @@ export const createMembershipGrantLifecycle = ({
     actorMembershipId,
     actorUid,
     grantId,
+    expectedGrantRevision,
     capability,
     scope,
     restrictions,
@@ -188,6 +312,12 @@ export const createMembershipGrantLifecycle = ({
   } = {}) => {
     if (!new Set(["create", "modify", "revoke"]).has(action) || !churchId || !membershipId ||
         !actorMembershipId || !actorUid || !grantId) throw new TypeError("Grant mutation identity is incomplete.");
+    if (action !== "create" && (!Number.isSafeInteger(expectedGrantRevision) || expectedGrantRevision < 1)) {
+      throw Object.assign(new Error("The expected grant revision is required."), {
+        statusCode: 400,
+        code: "EXPECTED_GRANT_REVISION_REQUIRED",
+      });
+    }
     if (environment.NODE_ENV === "production") {
       throw Object.assign(new Error("Membership grant mutation is not available in production during AUTH-004."), {
         statusCode: 503,
@@ -196,6 +326,8 @@ export const createMembershipGrantLifecycle = ({
     }
     const targetRef = firestore.collection("memberships").doc(membershipId);
     const actorRef = firestore.collection("memberships").doc(actorMembershipId);
+    const verificationRef = firestore.collection(AUTHORIZATION_VERIFICATION_COLLECTION)
+      .doc(authorizationVerificationRecordId(churchId, membershipId));
     const restrictive = action === "revoke" || action === "modify";
     const fenceOperation = restrictive
       ? await restrictiveAuthorizationFences?.begin({ kind: "membership", churchId, subjectId: membershipId })
@@ -264,12 +396,20 @@ export const createMembershipGrantLifecycle = ({
           }
         } else {
           if (!existing) throw conflict("Grant not found.");
+          if (existing.provenance?.type === "leadership-preset") {
+            throw conflict("Leadership preset grants must be changed as one leadership assignment.");
+          }
+          const currentGrantRevision = Number.isSafeInteger(existing.grantRevision) ? existing.grantRevision : 1;
           const validation = validateAuthorizationGrant(existing, churchId, targetOwnershipResult.directory, clock(), { allowRevoked: true });
           if (!validation.valid && !validation.revoked && action !== "revoke") throw unavailable();
           if (action === "revoke" && existing.status === "revoked") {
-            return { status: "already-revoked", permissionsRevision: membershipPermissionRevision(target) };
+            if (currentGrantRevision === expectedGrantRevision + 1) {
+              return { status: "already-revoked", permissionsRevision: membershipPermissionRevision(target) };
+            }
+            throw conflict();
           }
           if (action === "modify" && existing.status !== "active") throw conflict("A revoked grant cannot be restored.");
+          if (currentGrantRevision !== expectedGrantRevision) throw conflict();
           if (action === "modify" && existing.capability === "church.admin" && expiresAt) {
             throw conflict("The reserved church administrator grant cannot expire.");
           }
@@ -369,9 +509,10 @@ export const createMembershipGrantLifecycle = ({
         const audit = makeAudit({ action, churchId, targetMembershipId: targetSnapshot.id, actorUid, grant: changedGrant, revision, now });
         const auditRef = firestore.collection("securityEvents").doc(audit.eventId);
         const outboxRef = firestore.collection("authorizationOutbox").doc(event.eventId);
-        const [auditSnapshot, outboxSnapshot] = await Promise.all([
+        const [auditSnapshot, outboxSnapshot, verificationSnapshot] = await Promise.all([
           transaction.get(auditRef),
           transaction.get(outboxRef),
+          transaction.get(verificationRef),
         ]);
         if (auditSnapshot.exists || outboxSnapshot.exists) throw conflict("Grant mutation receipt already exists without matching membership state.");
         const churchRef = firestore.collection("churches").doc(churchId);
@@ -381,6 +522,13 @@ export const createMembershipGrantLifecycle = ({
         } else transaction.create(outboxRef, event);
         const { id: _targetId, ...persistedTarget } = updatedTarget;
         transaction.update(targetRef, persistedTarget);
+        if (verificationSnapshot.exists && verificationSnapshot.get("status") === "ready") {
+          transaction.update(verificationRef, {
+            status: "stale",
+            staleAt: now,
+            staleReason: "membership-grant-changed",
+          });
+        }
         transaction.create(auditRef, audit);
         if (adminCount) transaction.update(churchRef, {
           adminCount: adminCount.count,
@@ -400,6 +548,189 @@ export const createMembershipGrantLifecycle = ({
     }
   };
 
+  const prepareMembershipVerification = async ({
+    churchId,
+    membershipId,
+    actorMembershipId,
+    actorUid,
+    expectedPermissionRevision,
+  } = {}) => {
+    if (environment.NODE_ENV === "production") {
+      throw Object.assign(new Error("Membership grant cutover is disabled in production during AUTH-004."), {
+        statusCode: 503,
+        code: "AUTHORIZATION_PRODUCTION_CUTOVER_DISABLED",
+      });
+    }
+    if (!churchId || !membershipId || !actorMembershipId || !actorUid ||
+        !Number.isSafeInteger(expectedPermissionRevision) || expectedPermissionRevision < 1) {
+      throw Object.assign(new Error("Membership verification identity and expected permission revision are required."), {
+        statusCode: 400,
+        code: "EXPECTED_PERMISSION_REVISION_REQUIRED",
+      });
+    }
+    if (typeof verificationProvider?.verifyPreparedMembership !== "function") throw unavailable();
+
+    const targetRef = firestore.collection("memberships").doc(membershipId);
+    const actorRef = firestore.collection("memberships").doc(actorMembershipId);
+    const verificationRecordId = authorizationVerificationRecordId(churchId, membershipId);
+    const verificationRef = firestore.collection(AUTHORIZATION_VERIFICATION_COLLECTION).doc(verificationRecordId);
+    const preflight = await firestore.runTransaction(async (transaction) => {
+      const [targetSnapshot, actorSnapshot, existingEvidence] = await Promise.all([
+        transaction.get(targetRef), transaction.get(actorRef), transaction.get(verificationRef),
+      ]);
+      if (!targetSnapshot.exists || !actorSnapshot.exists) throw conflict("Membership not found.");
+      const target = { id: targetSnapshot.id, ...targetSnapshot.data() };
+      const actor = { id: actorSnapshot.id, ...actorSnapshot.data() };
+      const [targetOwnership, actorOwnership] = await Promise.all([
+        ownershipFor({ transaction, firestore, churchId, grants: target.authorizationGrants || [] }),
+        ownershipFor({ transaction, firestore, churchId, grants: actor.authorizationGrants || [] }),
+      ]);
+      if (!targetOwnership.complete || !actorOwnership.complete) throw unavailable();
+      if (actor.userId !== actorUid || !currentChurchAdmin({
+        membership: actor, churchId, directory: actorOwnership.directory, now: clock(),
+      })) throw Object.assign(new Error("A current church administrator is required."), { statusCode: 403, code: "ADMIN_REQUIRED" });
+      const state = resolveMembershipAuthorizationState(target);
+      const permissionRevision = membershipPermissionRevision(target);
+      if (!state.valid || state.source !== "shadow-prepared" || target.status !== "active" ||
+          target.churchId !== churchId || state.state.preparedPermissionRevision !== permissionRevision ||
+          state.state.preparedSourceFingerprint !== membershipPermissionSourceFingerprint(target) ||
+          permissionRevision !== expectedPermissionRevision || !preparedGrantSetIsValid({
+            grants: target.authorizationGrants,
+            churchId,
+            directory: targetOwnership.directory,
+            now: clock(),
+          })) throw conflict("Prepared grants changed or failed current ownership validation.");
+      const preparedGrantFingerprint = authorizationGrantFingerprint(target.authorizationGrants);
+      const currentEvidence = existingEvidence.exists ? existingEvidence.data() : null;
+      if (currentEvidence?.status === "ready" &&
+          currentEvidence.permissionRevision === permissionRevision &&
+          currentEvidence.preparedGrantFingerprint === preparedGrantFingerprint &&
+          currentEvidence.authorizationPolicyVersion === AUTHORIZATION_POLICY_VERSION) {
+        return { status: "already-verified", verificationRecordId, permissionRevision, preparedGrantFingerprint };
+      }
+      return {
+        status: "collect-evidence",
+        verificationRecordId,
+        permissionRevision,
+        preparedGrantFingerprint,
+        grantSchemaVersion: state.state.grantSchemaVersion,
+        migrationVersion: state.state.migrationVersion,
+      };
+    });
+    if (preflight.status === "already-verified") return preflight;
+
+    const providedEvidence = await verificationProvider.verifyPreparedMembership({
+      churchId,
+      membershipId,
+      actorUid,
+      preparedGrantFingerprint: preflight.preparedGrantFingerprint,
+      permissionRevision: preflight.permissionRevision,
+      authorizationSchemaVersion: AUTHORIZATION_GRANT_SCHEMA_VERSION,
+      grantSchemaVersion: preflight.grantSchemaVersion,
+      migrationVersion: preflight.migrationVersion,
+      authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+      requiredEndpointFamilies: REQUIRED_CUTOVER_FAMILIES,
+    });
+    const evidence = normalizeServerVerificationEvidence({
+      evidence: providedEvidence,
+      actorUid,
+      preparedGrantFingerprint: preflight.preparedGrantFingerprint,
+      permissionRevision: preflight.permissionRevision,
+      grantSchemaVersion: preflight.grantSchemaVersion,
+      migrationVersion: preflight.migrationVersion,
+    });
+    const now = new Date(clock()).toISOString();
+    const auditId = `authz_verification_${sha256(`${churchId}\0${membershipId}\0${evidence.verificationRunId}`).slice(0, 40)}`;
+    const audit = {
+      eventId: auditId,
+      type: "authorization_cutover_verification_prepared",
+      churchId,
+      userId: actorUid,
+      targetMembershipRef: sha256(`${churchId}\0${membershipId}`).slice(0, 20),
+      verificationRecordId,
+      verificationRunId: evidence.verificationRunId,
+      permissionsRevision: preflight.permissionRevision,
+      preparedGrantFingerprint: preflight.preparedGrantFingerprint,
+      authorizationSchemaVersion: evidence.authorizationSchemaVersion,
+      authorizationPolicyVersion: evidence.authorizationPolicyVersion,
+      endpointFamilyCoverage: evidence.endpointFamilyCoverage,
+      mismatchCount: evidence.mismatches,
+      approvalReferences: evidence.approvalReferences,
+      createdAt: now,
+    };
+    const auditRef = firestore.collection("securityEvents").doc(auditId);
+    return firestore.runTransaction(async (transaction) => {
+      const [targetSnapshot, actorSnapshot, existingEvidence, auditSnapshot] = await Promise.all([
+        transaction.get(targetRef), transaction.get(actorRef),
+        transaction.get(verificationRef), transaction.get(auditRef),
+      ]);
+      if (!targetSnapshot.exists || !actorSnapshot.exists) throw conflict("Membership not found.");
+      const target = { id: targetSnapshot.id, ...targetSnapshot.data() };
+      const actor = { id: actorSnapshot.id, ...actorSnapshot.data() };
+      const [targetOwnership, actorOwnership] = await Promise.all([
+        ownershipFor({ transaction, firestore, churchId, grants: target.authorizationGrants || [] }),
+        ownershipFor({ transaction, firestore, churchId, grants: actor.authorizationGrants || [] }),
+      ]);
+      if (!targetOwnership.complete || !actorOwnership.complete) throw unavailable();
+      if (actor.userId !== actorUid || !currentChurchAdmin({
+        membership: actor, churchId, directory: actorOwnership.directory, now: clock(),
+      })) throw Object.assign(new Error("A current church administrator is required."), { statusCode: 403, code: "ADMIN_REQUIRED" });
+      const state = resolveMembershipAuthorizationState(target);
+      const permissionRevision = membershipPermissionRevision(target);
+      const grantFingerprint = authorizationGrantFingerprint(target.authorizationGrants);
+      if (!state.valid || state.source !== "shadow-prepared" || target.status !== "active" ||
+          target.churchId !== churchId || state.state.preparedPermissionRevision !== permissionRevision ||
+          state.state.preparedSourceFingerprint !== membershipPermissionSourceFingerprint(target) ||
+          permissionRevision !== preflight.permissionRevision || grantFingerprint !== preflight.preparedGrantFingerprint ||
+          !preparedGrantSetIsValid({ grants: target.authorizationGrants, churchId, directory: targetOwnership.directory, now: clock() })) {
+        throw conflict("Prepared grants changed while verification evidence was being collected.");
+      }
+      const currentEvidence = existingEvidence.exists ? existingEvidence.data() : null;
+      if (currentEvidence?.status === "ready" && currentEvidence.permissionRevision === permissionRevision &&
+          currentEvidence.preparedGrantFingerprint === grantFingerprint &&
+          currentEvidence.authorizationPolicyVersion === AUTHORIZATION_POLICY_VERSION) {
+        return { status: "already-verified", verificationRecordId, permissionRevision, preparedGrantFingerprint: grantFingerprint };
+      }
+      if (auditSnapshot.exists) throw conflict("Verification audit receipt already exists without matching evidence.");
+      const record = {
+        verificationRecordId,
+        recordSchemaVersion: 1,
+        status: "ready",
+        churchId,
+        membershipId,
+        preparedGrantFingerprint: grantFingerprint,
+        permissionRevision,
+        grantSchemaVersion: state.state.grantSchemaVersion,
+        migrationVersion: state.state.migrationVersion,
+        authorizationSchemaVersion: evidence.authorizationSchemaVersion,
+        authorizationPolicyVersion: evidence.authorizationPolicyVersion,
+        endpointFamilyCoverage: evidence.endpointFamilyCoverage,
+        legacyDecisions: evidence.legacyDecisions,
+        grantDecisions: evidence.grantDecisions,
+        mismatches: evidence.mismatches,
+        classificationCounts: evidence.classificationCounts,
+        mismatchReview: evidence.mismatchReview,
+        approvalReferences: evidence.approvalReferences,
+        verificationRunId: evidence.verificationRunId,
+        verifierId: evidence.verifierId,
+        verifiedBy: evidence.verifiedBy,
+        verifiedAt: evidence.verifiedAt,
+        reviewedBy: evidence.mismatchReview.reviewedBy,
+        reviewedAt: evidence.mismatchReview.reviewedAt,
+        createdBy: actorUid,
+        createdAt: now,
+      };
+      transaction.set(verificationRef, record);
+      transaction.create(auditRef, audit);
+      return {
+        status: "verified",
+        verificationRecordId,
+        permissionRevision,
+        preparedGrantFingerprint: grantFingerprint,
+      };
+    });
+  };
+
   const rollbackPreparedMembership = async ({ churchId, membershipId, actorMembershipId, actorUid } = {}) => {
     if (environment.NODE_ENV === "production") {
       throw Object.assign(new Error("Membership grant rollback is not available in production during AUTH-004."), {
@@ -412,9 +743,11 @@ export const createMembershipGrantLifecycle = ({
     }
     const targetRef = firestore.collection("memberships").doc(membershipId);
     const actorRef = firestore.collection("memberships").doc(actorMembershipId);
+    const verificationRef = firestore.collection(AUTHORIZATION_VERIFICATION_COLLECTION)
+      .doc(authorizationVerificationRecordId(churchId, membershipId));
     const result = await firestore.runTransaction(async (transaction) => {
-      const [targetSnapshot, actorSnapshot] = await Promise.all([
-        transaction.get(targetRef), transaction.get(actorRef),
+      const [targetSnapshot, actorSnapshot, verificationSnapshot] = await Promise.all([
+        transaction.get(targetRef), transaction.get(actorRef), transaction.get(verificationRef),
       ]);
       if (!targetSnapshot.exists || !actorSnapshot.exists) throw conflict("Membership not found.");
       const target = { id: targetSnapshot.id, ...targetSnapshot.data() };
@@ -485,6 +818,13 @@ export const createMembershipGrantLifecycle = ({
       if (auditSnapshot.exists || outboxSnapshot.exists) throw conflict("Rollback receipt already exists without matching membership state.");
       const { id: _targetId, ...persistedTarget } = next;
       transaction.update(targetRef, persistedTarget);
+      if (verificationSnapshot.exists && verificationSnapshot.get("status") === "ready") {
+        transaction.update(verificationRef, {
+          status: "stale",
+          staleAt: now,
+          staleReason: "prepared-membership-rolled-back",
+        });
+      }
       transaction.create(outboxRef, event);
       transaction.create(auditRef, audit);
       return { status: "committed", permissionsRevision: revision, eventId: event.eventId, auditEventId: auditId };
@@ -500,8 +840,8 @@ export const createMembershipGrantLifecycle = ({
     membershipId,
     actorMembershipId,
     actorUid,
-    verification,
-    adoptedEndpointFamilies = [],
+    expectedPermissionRevision,
+    verificationRecordId,
   } = {}) => {
     if (environment.NODE_ENV === "production") {
       throw Object.assign(new Error("Membership grant cutover is disabled in production during AUTH-004."), {
@@ -509,40 +849,24 @@ export const createMembershipGrantLifecycle = ({
         code: "AUTHORIZATION_PRODUCTION_CUTOVER_DISABLED",
       });
     }
-    if (!churchId || !membershipId || !actorMembershipId || !actorUid || !isRecord(verification)) {
-      throw new TypeError("Membership cutover identity and verification are required.");
-    }
-    if (!Array.isArray(adoptedEndpointFamilies) || REQUIRED_CUTOVER_FAMILIES.some((family) => !adoptedEndpointFamilies.includes(family))) {
-      throw conflict("All affected endpoint families must adopt grants before cutover.");
-    }
-    if (!Number.isSafeInteger(verification.legacyDecisions) || !Number.isSafeInteger(verification.grantDecisions) ||
-        !Number.isSafeInteger(verification.mismatches) || verification.mismatches < 0 ||
-        !verification.verifiedBy || verification.verifiedBy !== actorUid ||
-        typeof verification.verifiedAt !== "string" || !Number.isFinite(Date.parse(verification.verifiedAt)) ||
-        !isRecord(verification.classificationCounts) ||
-        Object.keys(verification.classificationCounts).some((key) => !REQUIRED_SHADOW_CLASSIFICATIONS.includes(key)) ||
-        REQUIRED_SHADOW_CLASSIFICATIONS.some((key) => !Number.isSafeInteger(verification.classificationCounts[key] || 0) ||
-          (verification.classificationCounts[key] || 0) < 0) ||
-        verification.classificationCounts.indeterminate !== 0 ||
-        verification.legacyDecisions !== verification.grantDecisions ||
-        verification.classificationCounts.intendedCompatibility +
-          verification.classificationCounts.confirmedLegacyVulnerability +
-          verification.classificationCounts.unexpectedAccessExpansion +
-          verification.classificationCounts.unexpectedAccessReduction !== verification.legacyDecisions ||
-        verification.mismatches !== verification.classificationCounts.confirmedLegacyVulnerability +
-          verification.classificationCounts.unexpectedAccessExpansion +
-          verification.classificationCounts.unexpectedAccessReduction ||
-        (verification.mismatches > 0 && !verification.approvalReference)) {
-      throw conflict("Cutover verification is incomplete or has unapproved mismatches.");
+    const expectedRecordId = authorizationVerificationRecordId(churchId, membershipId);
+    if (!churchId || !membershipId || !actorMembershipId || !actorUid ||
+        !Number.isSafeInteger(expectedPermissionRevision) || expectedPermissionRevision < 1 ||
+        verificationRecordId !== expectedRecordId) {
+      throw Object.assign(new Error("A current server verification record and expected permission revision are required."), {
+        statusCode: 400,
+        code: "VERIFICATION_RECORD_REQUIRED",
+      });
     }
     const fenceOperation = await restrictiveAuthorizationFences?.begin({ kind: "membership", churchId, subjectId: membershipId });
     if (!fenceOperation) throw unavailable();
     const targetRef = firestore.collection("memberships").doc(membershipId);
     const actorRef = firestore.collection("memberships").doc(actorMembershipId);
+    const verificationRef = firestore.collection(AUTHORIZATION_VERIFICATION_COLLECTION).doc(verificationRecordId);
     try {
       const result = await firestore.runTransaction(async (transaction) => {
-        const [targetSnapshot, actorSnapshot] = await Promise.all([
-          transaction.get(targetRef), transaction.get(actorRef),
+        const [targetSnapshot, actorSnapshot, verificationSnapshot] = await Promise.all([
+          transaction.get(targetRef), transaction.get(actorRef), transaction.get(verificationRef),
         ]);
         if (!targetSnapshot.exists || !actorSnapshot.exists) throw conflict("Membership not found.");
         const target = { id: targetSnapshot.id, ...targetSnapshot.data() };
@@ -555,21 +879,37 @@ export const createMembershipGrantLifecycle = ({
           throw Object.assign(new Error("A current church administrator is required."), { statusCode: 403, code: "ADMIN_REQUIRED" });
         }
         const state = resolveMembershipAuthorizationState(target);
+        const verification = verificationSnapshot.exists ? verificationSnapshot.data() : null;
+        const currentPermissionRevision = membershipPermissionRevision(target);
+        const currentGrantFingerprint = authorizationGrantFingerprint(target.authorizationGrants);
+        if (state.valid && state.source === "grant-authoritative" &&
+            state.state.verification?.verificationRecordId === verificationRecordId &&
+            currentPermissionRevision === expectedPermissionRevision + 1 &&
+            verification?.status === "consumed") {
+          return { status: "already-activated", permissionsRevision: currentPermissionRevision };
+        }
         if (!state.valid || state.source !== "shadow-prepared" ||
-            state.state.preparedPermissionRevision !== membershipPermissionRevision(target) ||
+            currentPermissionRevision !== expectedPermissionRevision ||
+            state.state.preparedPermissionRevision !== currentPermissionRevision ||
             state.state.preparedSourceFingerprint !== membershipPermissionSourceFingerprint(target) ||
-            !Array.isArray(target.authorizationGrants)) throw conflict("Prepared grants are stale or incomplete.");
-        const grantIds = new Set();
-        const invalid = target.authorizationGrants.some((grant) => {
-          if (!grant || typeof grant.id !== "string" || grantIds.has(grant.id)) return true;
-          grantIds.add(grant.id);
-          const checked = validateAuthorizationGrant(grant, churchId, ownership.directory, clock(), { allowRevoked: true });
-          const scopeChecked = grant?.status === "revoked"
-            ? { valid: true }
-            : validateAuthorizationGrantScopeOwnership(grant, churchId, ownership.directory);
-          return (!checked.valid && !checked.revoked) || !scopeChecked.valid;
-        });
-        if (invalid) throw conflict("Prepared grants no longer match current resource ownership.");
+            !Array.isArray(target.authorizationGrants) || !verificationSnapshot.exists ||
+            verification?.recordSchemaVersion !== 1 || verification.status !== "ready" ||
+            verification.churchId !== churchId || verification.membershipId !== membershipId ||
+            verification.permissionRevision !== currentPermissionRevision ||
+            verification.preparedGrantFingerprint !== currentGrantFingerprint ||
+            verification.grantSchemaVersion !== state.state.grantSchemaVersion ||
+            verification.migrationVersion !== state.state.migrationVersion ||
+            verification.authorizationSchemaVersion !== AUTHORIZATION_GRANT_SCHEMA_VERSION ||
+            verification.authorizationPolicyVersion !== AUTHORIZATION_POLICY_VERSION ||
+            REQUIRED_CUTOVER_FAMILIES.some((family) => !verification.endpointFamilyCoverage?.includes(family)) ||
+            verification.classificationCounts?.indeterminate !== 0 ||
+            verification.mismatches !== verification.mismatchReview?.results?.length ||
+            verification.mismatchReview?.reviewed !== true ||
+            !verification.reviewedBy || !validTimestamp(verification.reviewedAt) ||
+            (verification.mismatches > 0 && !verification.approvalReferences?.length) ||
+            !preparedGrantSetIsValid({ grants: target.authorizationGrants, churchId, directory: ownership.directory, now: clock() })) {
+          throw conflict("Prepared grants or server verification evidence are stale or incomplete.");
+        }
         const adminGrant = hasChurchAdminGrant({ grants: target.authorizationGrants, churchId, directory: ownership.directory, now: clock() });
         if ((target.role === "admin") !== adminGrant) throw conflict("Administrator role and reserved administrator grant do not match.");
         const now = new Date(clock()).toISOString();
@@ -588,9 +928,15 @@ export const createMembershipGrantLifecycle = ({
             grantDecisions: verification.grantDecisions,
             mismatches: verification.mismatches,
             classificationCounts: Object.fromEntries(REQUIRED_SHADOW_CLASSIFICATIONS.map((key) => [key, verification.classificationCounts[key] || 0])),
-            ...(verification.approvalReference ? { approvalReference: String(verification.approvalReference) } : {}),
+            ...(verification.approvalReferences?.[0] ? { approvalReference: verification.approvalReferences[0] } : {}),
+            verificationRecordId,
+            preparedGrantFingerprint: verification.preparedGrantFingerprint,
+            preparedPermissionRevision: verification.permissionRevision,
+            authorizationSchemaVersion: verification.authorizationSchemaVersion,
+            authorizationPolicyVersion: verification.authorizationPolicyVersion,
+            endpointFamilyCoverage: verification.endpointFamilyCoverage,
           },
-          endpointFamilyCoverage: REQUIRED_CUTOVER_FAMILIES,
+          endpointFamilyCoverage: verification.endpointFamilyCoverage,
         };
         const next = {
           ...target,
@@ -615,6 +961,7 @@ export const createMembershipGrantLifecycle = ({
           targetMembershipRef: sha256(`${churchId}\0${membershipId}`).slice(0, 20),
           permissionsRevision: revision,
           grantCount: target.authorizationGrants.length,
+          verificationRecordId,
           verification: stateNext.verification,
           createdAt: now,
         };
@@ -628,11 +975,19 @@ export const createMembershipGrantLifecycle = ({
         } else transaction.create(outboxRef, event);
         const { id: _id, ...persisted } = next;
         transaction.update(targetRef, persisted);
+        transaction.update(verificationRef, {
+          status: "consumed",
+          consumedBy: actorUid,
+          consumedAt: now,
+          activatedPermissionRevision: revision,
+        });
         transaction.create(auditRef, audit);
         return { status: "committed", permissionsRevision: revision, eventId: event.eventId };
       });
       if (result.status === "committed") {
         try { await dispatchOutboxBestEffort(result.eventId); } catch { /* The authority transition already committed. */ }
+      } else if (fenceOperation) {
+        await restrictiveAuthorizationFences.recoverOperation(fenceOperation, { force: true }).catch(() => {});
       }
       return result;
     } catch (error) {
@@ -641,7 +996,7 @@ export const createMembershipGrantLifecycle = ({
     }
   };
 
-  return Object.freeze({ mutateGrant, rollbackPreparedMembership, activatePreparedMembership });
+  return Object.freeze({ mutateGrant, prepareMembershipVerification, rollbackPreparedMembership, activatePreparedMembership });
 };
 
 export { REQUIRED_CUTOVER_FAMILIES };

@@ -48,6 +48,7 @@ const definitions = {
   "teams.view": capability("teams", organizational, { inheritTo: descendants }),
   "teams.admin": capability("teams", ["church", "team"], { inheritTo: { church: ["team"] } }),
   "teams.roster.view": capability("teams", organizational, { inheritTo: descendants }),
+  "teams.participation.manage": capability("teams", organizational, { inheritTo: descendants }),
   "teams.volunteers.manage": capability("teams", ["church", "team"], { inheritTo: { church: ["team"] } }),
   "teams.categories.manage": capability("teams", ["church", "team"], { inheritTo: { church: ["team"] } }),
   "teams.positions.manage": capability("teams", ["church", "team"], { inheritTo: { church: ["team"] } }),
@@ -78,7 +79,7 @@ const definitions = {
     serviceTypeRestriction: true,
   }),
   "teams.schedule.generate": capability("teams", ["church", "team", "category", "position"], {
-    inheritTo: { church: ["team", "category", "position"], team: ["category", "position"] },
+    inheritTo: { church: ["team", "category", "position"], team: ["category", "position"], category: ["position"] },
     serviceTypeRestriction: true,
   }),
   "teams.schedule.publish": capability("teams", ["church", "team"], {

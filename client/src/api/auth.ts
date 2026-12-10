@@ -1473,6 +1473,8 @@ export type TeamRolePayload = {
 
 export type TeamQualificationAreaPayload = {
   teamId: string;
+  categoryId?: string | null;
+  positionId?: string | null;
   name: string;
   description?: string;
   icon?: import("../components/icons/iconTypes").EntityIcon;

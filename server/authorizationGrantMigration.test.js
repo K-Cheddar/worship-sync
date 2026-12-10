@@ -4,6 +4,7 @@ import {
   legacyMembershipPermissionIssues,
   mapLegacyMembershipToDurableGrants,
 } from "./authorizationGrantMigration.js";
+import { mapLegacyPrincipalToGrants } from "../shared/authorization/legacyCompatibility.js";
 
 const churchId = "auth004-map-church";
 const ownership = {
@@ -35,9 +36,11 @@ test("ordinary membership receives no implicit management grant", () => {
   assert.deepEqual(capabilities(result), []);
 });
 
-test("administrator role maps only to reserved church-wide authority", () => {
+test("administrator role maps reserved church authority and preserves approved Board authority", () => {
   const result = map(membership("admin", { role: "admin" }));
-  assert.deepEqual(capabilities(result), ["church.admin"]);
+  assert.deepEqual(new Set(capabilities(result)), new Set([
+    "church.admin", "boards.view", "boards.moderate", "boards.administer",
+  ]));
   assert.deepEqual(result.grants[0].scope, { type: "church", id: churchId });
 });
 
@@ -77,14 +80,26 @@ test("Services, Controller, and Board grants remain independent", () => {
   assert.deepEqual(new Set(capabilities(board)), new Set(["boards.view", "boards.moderate"]));
 });
 
-test("Controller Full's inherited Board access is reported without becoming a grant", () => {
+test("Controller Full retains approved Board moderation and administration grants", () => {
   const result = map(membership("controller-full", { controllerAccess: "full" }));
-  assert.equal(capabilities(result).some((capability) => capability.startsWith("boards.")), false);
-  assert.deepEqual(result.knownDifferences, [{
-    code: "legacy-controller-full-implied-board-moderation",
-    family: "boards",
-    direction: "reduction",
-  }]);
+  assert.deepEqual(new Set(capabilities(result).filter((capability) => capability.startsWith("boards."))),
+    new Set(["boards.view", "boards.moderate", "boards.administer"]));
+  assert.deepEqual(result.knownDifferences, []);
+  assert.equal(capabilities(result).includes("boards.delete"), false);
+});
+
+test("only eligible paired Full workstations receive Board authority", () => {
+  const workstation = mapLegacyPrincipalToGrants({
+    type: "workstation", churchId, controllerAccess: "full", device: { eligible: true },
+  }).map((grant) => grant.capability);
+  assert.deepEqual(new Set(workstation.filter((capability) => capability.startsWith("boards."))),
+    new Set(["boards.view", "boards.moderate", "boards.administer"]));
+  const ineligible = mapLegacyPrincipalToGrants({
+    type: "workstation", churchId, controllerAccess: "full", device: { eligible: false },
+  }).map((grant) => grant.capability);
+  assert.equal(ineligible.some((capability) => capability.startsWith("boards.")), false);
+  const ordinaryController = map(membership("controller-view", { controllerAccess: "view" }));
+  assert.equal(capabilities(ordinaryController).some((capability) => capability.startsWith("boards.")), false);
 });
 
 test("invalid role and scope permissions are surfaced rather than normalized into authority", () => {

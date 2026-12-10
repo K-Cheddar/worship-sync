@@ -1,6 +1,6 @@
 # Permissions Implementation Tracker
 
-**Updated:** 2026-12-07 (America/New_York)
+**Updated:** 2026-12-10 (America/New_York)
 **Checkout:** `worship-sync-4`, branch `in-progress-4`  
 **Phase 0 starting HEAD:** `755d53d576e8617ed0a030e3a62700f2c5e37595`
 **Integration branch:** `staging` (this branch descends from the existing shared base and has not been merged).
@@ -12,7 +12,7 @@ Implementation progress is separate from security severity. A Critical or High f
 
 - **Existing production security exposure:** SEC-001 remains Critical because `/api/getDbSession` still issues the shared CouchDB identity and direct PouchDB replication can bypass tenant policy. SEC-002's REST projection does not close that independent database path. SEC-008 now records owner-supplied Firestore and RTDB rules evidence plus local emulator results; deployed project/ruleset identity and other providers remain unverified, and no RTDB vulnerability is inferred beyond the supplied rules.
 - **Feature-specific release blockers:** SEC-001 blocks release of any feature whose confidentiality depends on CouchDB tenant isolation. SEC-003 board-only account acceptance and paired-workstation compatibility remain application release evidence. Production release decisions must be made per affected feature and boundary.
-- **Development blockers:** No open source dependency blocks this isolated AUTH-001 increment. The previous Phase 0 closeout records focused Firestore emulator and client/Electron evidence; for this increment the RTDB rules emulator, client lint/type-check/Vite build and compatibility regressions are independently recorded below. The requested additional Firestore emulator run could not download its emulator JAR in this network-restricted environment. The broad local sequential server runner was not reported as passing. Outstanding production evidence does not indefinitely block isolated evaluator development.
+- **Development blockers:** Current work has focused local Firestore emulator evidence using the cached emulator, but full pushed-commit Checks for AUTH-004 and TEAM-002 are still pending. The browser preview for the three responsive UI options has been inspected locally. Outstanding production evidence does not indefinitely block isolated authorization development.
 - **Unverified deployment configuration:** SEC-008 remains open until an authorized owner verifies the supplied screenshots against the deployed project, confirms current credentials/claims, and reviews CouchDB/storage-provider policies. No production or staging console was accessed.
 - **Deferred improvements:** Representative production-shaped performance, cross-instance targeted schedule detail, and authorization-revision propagation reliability remain tracked work. Do not expand Phase 0 into transport redesign.
 - **Production feature policy:** Granular AUTH-001 enforcement stays disabled in production unless both `AUTHZ_GRANULAR_ENFORCEMENT=true` and `AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED=true` are explicitly configured after review. No production config was changed.
@@ -240,14 +240,14 @@ Implementation progress is separate from security severity. A Critical or High f
 
 - **Description:** Server-side team/category/position-scoped schedule cell edits with transaction-time authorization, explicit expected-cell checks, validation, and idempotency.
 - **Priority:** High; bounded isolated development increment.
-- **Implementation status:** Implemented on `in-progress-4` behind `AUTHZ_GRANULAR_ENFORCEMENT`; new endpoint only. Existing single-cell, batch, publication, membership, and notification paths retain their existing behavior.
-- **Verification status:** Scoped Firestore emulator suite passed **5/5** with required-emulator enforcement; baseline RTDB passed **4/4**; candidate RTDB passed **19/19**, including the interrupted protocol-v1 dry-run regression. `authLifecycleGuards` passed **128/128** after preserving its existing CSRF error response. Initial CI run [#564](https://github.com/K-Cheddar/worship-sync/actions/runs/47939236104) exposed that compatibility assertion; the follow-up fix is on `in-progress-4`. Full Checks workflow [#572](https://github.com/K-Cheddar/worship-sync/actions/runs/47983439797) passed on verified commit `66289da`. Local synthetic measurements are recorded in [the prototype contract](schedule-mutation-prototype.md).
+- **Implementation status:** Implemented on `in-progress-4` behind `AUTHZ_GRANULAR_ENFORCEMENT`; new endpoint only. It selects legacy or durable grant authority without unioning them and binds the current application credential, trusted device, and revisions to the transaction. Existing single-cell, batch, publication, membership, and notification paths retain their existing behavior.
+- **Verification status:** Earlier prototype checks and workflow #572 passed on `66289da`. This follow-up's schedule emulator tests passed within the focused **11/11** TEAM-002/schedule emulator run, including a persisted Category Leader, grant-authoritative schedule permission, a category boundary denial, revoked device and app credential denial, and no-write confirmation. A revoked grant with stale session revision fails closed with retryable `503 AUTHORIZATION_UNAVAILABLE`. Updated synthetic measurements are in [the prototype contract](schedule-mutation-prototype.md); full current-commit Checks remain pending.
 - **Deployment status:** Not deployed. Production granular enforcement remains disabled; no production data or configuration was accessed.
-- **Dependencies:** AUTH-001 evaluator/capability registry, AUTH-002 membership revisions, and TEAM-001 stable category identities. Production rollout still depends on AUTH-004 grant migration, TEAM-002 leadership management, and complete route coverage.
+- **Dependencies:** AUTH-001 evaluator/capability registry, AUTH-002 membership revisions, TEAM-001 stable category identities, and AUTH-004 grant source selection. Production rollout still depends on complete mutation and read-projection coverage.
 - **Acceptance:** Individual cells and all move/swap endpoints are authorized; mixed unauthorized batches reject atomically; transaction retries re-read authority/ownership; same-cell stale edits conflict; replay, undo and redo use current authority.
 - **Source evidence:** [schedule mutation prototype](schedule-mutation-prototype.md), [mutation architecture](mutation-architecture.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on the dependencies above and coverage of every schedule write/read path. Eventual endpoint integration must bind current application credential and applicable trusted-device authority at transaction time, preserve temporary conflict-lookup infrastructure errors, and route every applicable existing assignment mutation path through scoped authorization before granular enforcement; see the [prototype integration follow-up](schedule-mutation-prototype.md#explicit-boundaries-and-follow-up).
+- **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on every schedule write/read path and staging evidence; see the [prototype integration follow-up](schedule-mutation-prototype.md#explicit-boundaries-and-follow-up).
 - **Relevant commits:** `ac64ced7` (scoped schedule mutation prototype), `d8d31f33` (CSRF compatibility correction).
 
 ## TEAM-001 — Stable category entities
@@ -268,30 +268,30 @@ Implementation progress is separate from security severity. A Critical or High f
 
 - **Description:** Safely migrate legacy role and permission fields into durable grants with dry-run, conflict reporting, rollback, and audit.
 - **Priority:** High before evaluator rollout.
-- **Implementation status:** Implemented on `in-progress-4`. Versioned membership source state prevents legacy/grant unions; deterministic migration prepares inert grants; protected grant lifecycle supports create, modify, revoke, safe pre-cutover rollback, and guarded activation.
-- **Verification status:** Focused authorization unit suites passed **26/26**. Required Firestore/Auth/RTDB emulator suite passed **7/7**, including dry-run zero writes, ten-membership cohort apply, explicit-grant preservation, unsafe scope/provenance/invitation review, resume/idempotence, concurrent edit conflict, audit failure rollback, grant ownership, last-admin, restrictive fence, legacy writer rejection, and invite reactivation. TEAM-001 category emulator suite passed **5/5**, including transactional position-category and archive audit. Final pushed-commit Checks are pending.
+- **Implementation status:** Implemented on `in-progress-4`. Versioned membership source state prevents legacy/grant unions; deterministic migration prepares inert grants; protected grant lifecycle supports create, modify, revoke, safe pre-cutover rollback, and guarded activation. Board compatibility grants preserve church-admin, Controller Full human, and eligible paired Full workstation Board authority without inferring `boards.delete`. Activation evidence is server controlled, fingerprint/revision/policy/coverage bound, and production disabled.
+- **Verification status:** Earlier focused authorization unit suites passed **26/26** and required Firestore/Auth/RTDB emulator suite **7/7**. The expanded current unit run passed **39** with **5 emulator-only skips**; focused Firestore/RTDB/Auth emulator run including schedule and TEAM-002/roster passed **12/12**, including current admin credential checks, Team Leader qualification access, and persisted Category Leader schedule permissions. TEAM-001 category emulator suite previously passed **5/5**. Current pushed-commit Checks remain pending.
 - **Deployment status:** Not deployed. Migration CLI is limited to loopback Firestore emulator project `demo-worshipsync`; production migration, granular enforcement, rule activation, and membership cutover remain disabled.
 - **Dependencies:** AUTH-001 evaluator and AUTH-002 revision/fencing foundation; completed TEAM-001 stable category identities; owner-approved AUTH-004 mapping. AUTH-003 remains a prototype only.
 - **Acceptance:** Migration is church-scoped, dry-run by default, bounded, resumable, idempotent, transactionally verified, and reports unresolved rows without treating pagination completion as success. Legacy, prepared, and grant-authoritative membership states never union management authority. Valid independent grants outside legacy mapping are listed as potential cutover expansions by family and scope type and require shadow verification; mismatch approval is required before activation.
 - **Source evidence:** [AUTH-004 migration and lifecycle runbook](authorization-grant-migration.md), `scripts/migrate-authorization-grants.js`, `server/authorizationGrantMigration.js`, `server/authorizationGrantLifecycle.js`, and `shared/authorization/membershipState.js`.
 - **Representative emulator measurements:** 15 memberships inspected, 10 prepared and 6 unresolved; 89 Firestore reads, 30 writes, 10 migration transactions, about **0.9 s**. Prepared document sizes averaged **4,061 B before / 47,565 B estimated after** across the cohort, with a maximum **16,141 B** after. Grant counts were 0 minimum, 2 median, and 25 maximum. Lifecycle create/modify/revoke main transactions used 7/8/8 reads and 3/4/4 writes; fencing and outbox delivery are additional. Synthetic evaluator/shadow timing and limitations are recorded in the runbook.
 - **Owner:** Unassigned; production rollout requires an assigned migration and release owner.
-- **Blockers / next gate:** Final pushed-commit Checks are pending. Complete endpoint/client coverage, supported-client policy, AUTH-003 credential/device/error-handling follow-ups, staging mismatch review, SEC-001 CouchDB isolation, and SEC-008 deployed-rule evidence remain production gates. Do not begin TEAM-002 automatically.
+- **Blockers / next gate:** Full pushed-commit Checks are pending. Endpoint/client coverage, supported-client policy, staging mismatch review, SEC-001 CouchDB isolation, and SEC-008 deployed-rule evidence remain production gates; production migration/enforcement stays disabled.
 - **Relevant commits:** Pending final commit.
 
-## TEAM-002 — Category and position leadership
+## TEAM-002 — Team, category, and position leadership
 
-- **Description:** Assign category/position leaders and authorize only their matching schedule, roster, and mutation projections.
+- **Description:** Assign Team, Category, and Position leaders with explicit scopes and authorize only their matching schedule, roster, and mutation projections.
 - **Priority:** High privacy/authorization work.
-- **Implementation status:** Not started.
-- **Verification status:** Not verified.
+- **Implementation status:** Isolated leadership grant groups and scoped roster services are implemented on `in-progress-4`; production migration/enforcement and final management UI are not enabled. Team, Category, and Position presets are versioned snapshots. Assignment/update/removal is administrator only, additive, revision/fingerprint bound, audited, fenced on restriction, and transactionally atomic. Position grants are bound to their original team. Qualification areas can be linked to one active Team, Category, or Position scope.
+- **Verification status:** Focused evaluator/migration/shadow and leadership/roster suites passed **39 tests** with **5 emulator-only skips** outside the emulator. Required local Firestore/Auth/RTDB run passed **12/12**, including scope/move/archive/tenant checks, overlap-safe removals, concurrent conflicts, grouped-write rollback, safe roster projection and partial updates, idempotent replay after current authorization, team-wide qualification edits, transaction-time admin credential checks, and schedule edits from an actual persisted Category Leader. Assignment of a Category Leader (14 grants) measured **9 reads / 0 queries / 4 writes**; team assignment (17 grants) shares the same transaction shape. Removal measured **7 reads / 0 queries / 5 writes**. A one-member Category roster read measured **7 transaction get operations, 2 queries, 9 returned docs, and 1 roster-member doc**. Full current-commit Checks are pending.
 - **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001, AUTH-003, TEAM-001, and AUTH-004. TEAM-002 remains out of scope for this increment.
+- **Dependencies:** AUTH-001, AUTH-002 revisions/fences, AUTH-003 schedule prototype, TEAM-001 stable categories, and AUTH-004 grant lifecycle.
 - **Acceptance:** No cross-category draft, contact, availability-reason, or write access; moves and revocations are rechecked at commit.
-- **Source evidence:** [authorization contract](authorization-contract.md), [data and revocation](data-and-revocation.md).
+- **Source evidence:** [TEAM-002 foundation](team-leadership.md), [responsive UI options](team-leadership-ui-options.html), [authorization contract](authorization-contract.md), and [data and revocation](data-and-revocation.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** Stable categories and evaluator are prerequisites.
-- **Relevant commits:** None.
+- **Blockers:** Owner must choose Option A, B, or C before final management UI implementation. Schedule reads and remaining schedule mutation paths also require separate review before granular enforcement.
+- **Relevant commits:** Pending current branch commit.
 
 ## SVC-001 — Service-type permissions
 
