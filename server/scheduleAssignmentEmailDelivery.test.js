@@ -13,6 +13,9 @@ import {
   isScheduleAssignmentCoverageAcceptedForChannel,
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentEmailIdentity,
+  scheduleAssignmentReservationRows,
+  claimScheduleAssignmentReservations,
+  updateScheduleAssignmentReservationState,
 } from "./scheduleAssignmentEmailDelivery.js";
 
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
@@ -184,6 +187,70 @@ test("overlapping manual or automatic claims cannot both acquire the same assign
   assert.equal(results.filter((row) => row.terminal === "in_progress").length, 1);
   const coverage = await coverageRows[0].ref.get();
   assert.equal(coverage.data().status, "sending");
+});
+
+test("transactional assignment reservations serialize cross-channel overlap and permit later reviewed updates", async () => {
+  const db = createMemoryFirestore();
+  const makeRows = (occurrenceId = "service") => scheduleAssignmentReservationRows({
+    churchId: "church", scheduleId: "schedule", memberId: "member", hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db,
+    slots: [{ occurrenceId, logicalOccurrenceId: occurrenceId === "service" ? "service-lineage" : `${occurrenceId}-lineage`, cellKey: "camera::0",
+      assignmentGeneration: "generation-1" }],
+  });
+  const rows = makeRows();
+  let arrivals = 0;
+  let release;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const claim = async (ownerOperationId, channel) => {
+    arrivals += 1;
+    if (arrivals === 2) release();
+    await barrier;
+    return claimScheduleAssignmentReservations({ db, rows, ownerOperationId,
+      intentId: ownerOperationId, channel, purpose: "schedule_change", timestamp,
+      state: "authorized" });
+  };
+  const [emailClaim, smsClaim] = await Promise.all([claim("review-email", "email"), claim("review-sms", "sms")]);
+  assert.equal([emailClaim, smsClaim].filter(Boolean).length, 1,
+    "a shared assignment row lets exactly one simultaneous cross-channel authorization through");
+  const winner = emailClaim ? "review-email" : "review-sms";
+  await updateScheduleAssignmentReservationState({ db, rows, ownerOperationId: winner,
+    intentId: winner, state: "accepted", timestamp: timestamp() });
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId: "later-reviewed-change",
+    intentId: "later-reviewed-change", channel: "email", purpose: "schedule_change", timestamp,
+    state: "authorized" }), true, "accepted evidence can be followed by a separately reviewed update");
+  const nonoverlappingRows = makeRows("different-service");
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows: nonoverlappingRows,
+    ownerOperationId: "nonoverlapping-change", intentId: "nonoverlapping-change",
+    channel: "sms", purpose: "schedule_change", timestamp, state: "authorized" }), true);
+});
+
+test("email provider gate owns the shared assignment reservation through acceptance", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("intent");
+  const coverageRows = makeCoverage(db).map((row) => ({ ...row, logicalOccurrenceId: "service-lineage",
+    positionId: "camera", assignmentGeneration: "generation-1", assignmentCreatedAt: timestamp() }));
+  const reservationRows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", slots: coverageRows, hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  await ref.set(makeIntent({ intentType: "schedule_assignment_email_notification", channel: "email" }));
+  const claim = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "send-claim", timestamp, now });
+  assert.equal(claim.terminal, "claimed");
+  const confirmed = await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows: claim.toSendRows,
+    claimToken: "send-claim", reservationRows, reservationOwnerOperationId: "initial-operation",
+    reservationIntentId: "initial-operation", now });
+  assert.equal(confirmed, true);
+  assert.equal((await reservationRows[0].ref.get()).data().state, "sending");
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows: reservationRows,
+    ownerOperationId: "overlapping-sms", intentId: "overlapping-sms", channel: "sms",
+    purpose: "schedule_change", timestamp, state: "authorized" }), false);
+  assert.equal(await acceptScheduleAssignmentEmail({ db, ref, coverageRows: claim.toSendRows, recipientId: "member",
+    claimToken: "send-claim", providerMessageId: "provider-1", timestamp,
+    reservationRows, reservationOwnerOperationId: "initial-operation", reservationIntentId: "initial-operation" }), true);
+  assert.equal((await reservationRows[0].ref.get()).data().state, "accepted");
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows: reservationRows,
+    ownerOperationId: "later-reviewed-change", intentId: "later-reviewed-change", channel: "sms",
+    purpose: "schedule_change", timestamp, state: "authorized" }), true);
 });
 
 test("a late provider acceptance repairs an expired uncertain intent and assignment coverage", async () => {

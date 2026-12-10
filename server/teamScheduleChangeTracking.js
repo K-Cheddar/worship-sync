@@ -6,7 +6,7 @@ export const TEAM_SCHEDULE_CHANGE_BASELINE_VERSION = 2;
 const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 const sortedStrings = (values) => [...new Set((Array.isArray(values) ? values : [])
   .map((value) => clean(value)).filter(Boolean))].sort((left, right) => left.localeCompare(right));
-const assignmentGenerationFor = (memberId, assignmentCreatedAt) => assignmentCreatedAt
+export const scheduleAssignmentGenerationFor = (memberId, assignmentCreatedAt) => assignmentCreatedAt
   ? createHash("sha256").update(JSON.stringify([memberId, assignmentCreatedAt])).digest("hex")
   : "";
 
@@ -118,7 +118,7 @@ export const createTeamScheduleChangeBaseline = ({
         ...(normalizedPositionNames[positionId] ? { positionName: normalizedPositionNames[positionId] } : {}),
         memberId,
         assignmentCreatedAt,
-        assignmentGeneration: assignmentGenerationFor(memberId, assignmentCreatedAt),
+        assignmentGeneration: scheduleAssignmentGenerationFor(memberId, assignmentCreatedAt),
         ...(guestsById.has(memberId) ? { guestName: guestsById.get(memberId) } : {}),
       });
     }

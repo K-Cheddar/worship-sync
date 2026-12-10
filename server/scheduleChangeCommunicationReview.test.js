@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createTeamScheduleChangeBaseline, diffTeamScheduleChangeBaseline } from "./teamScheduleChangeTracking.js";
 import { createScheduleCommunicationContentSnapshot } from "./scheduleCommunicatedState.js";
 import { createScheduleChangeReviewToken, reconcileScheduleCommunicationProposals, renderScheduleChangePreview,
-  verifyScheduleChangeReviewToken } from "./scheduleChangeCommunicationReview.js";
+  SCHEDULE_CHANGE_DURABLE_DOCUMENT_MAX_BYTES, scheduleChangeDurableDocumentFitsLimit,
+  scheduleChangeDurableDocumentSizeBytes, verifyScheduleChangeReviewToken } from "./scheduleChangeCommunicationReview.js";
 
 const occurrence = (changes = {}) => ({
   occurrenceId: "service-a@2026-12-13",
@@ -36,6 +37,13 @@ const schedule = ({ slots = [], occurrenceRow = occurrence(), updatedAt = "2026-
     primaryAssignmentCreatedAt,
   };
 };
+
+test("schedule change Firestore payload checks use UTF-8 byte size and leave document headroom", () => {
+  assert.equal(scheduleChangeDurableDocumentSizeBytes({ message: "é" }), Buffer.byteLength("{\"message\":\"é\"}", "utf8"));
+  assert.equal(SCHEDULE_CHANGE_DURABLE_DOCUMENT_MAX_BYTES, 700 * 1024);
+  assert.equal(scheduleChangeDurableDocumentFitsLimit({ payload: "x".repeat(700 * 1024 - 20) }), true);
+  assert.equal(scheduleChangeDurableDocumentFitsLimit({ payload: "x".repeat(700 * 1024 + 20) }), false);
+});
 
 const threeSabbathSchedule = ({ removedFirst = false, changedSecond = false } = {}) => {
   const occurrences = [1, 2, 3].map((index) => ({

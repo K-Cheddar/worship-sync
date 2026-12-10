@@ -26,6 +26,16 @@ test("a freshly minted token round-trips", () => {
   assert.deepEqual(result.payload, payload());
 });
 
+test("a schedule change token is bound to its durable operation", () => {
+  const token = mint({ operationId: "change-operation-1" });
+  const result = readAssignmentResponseToken(SECRET, token, NOW);
+  assert.equal(result.valid, true);
+  assert.deepEqual(result.payload, payload({ operationId: "change-operation-1" }));
+  const tampered = token.split(".");
+  tampered[3] = Buffer.from("other-operation").toString("base64url");
+  assert.equal(readAssignmentResponseToken(SECRET, tampered.join("."), NOW).reason, "signature");
+});
+
 test("a token signed with another secret is rejected", () => {
   const foreign = createAssignmentResponseToken(
     "other-secret",

@@ -509,6 +509,12 @@ export const renderScheduleChangePreview = ({ channel, model, responseUrl = "[sc
 };
 
 export const SCHEDULE_CHANGE_REVIEW_TTL_MS = SCHEDULE_EMAIL_REVIEW_TTL_MS;
+// Keep duplicated signed scopes, recipient outcomes, and SMS preparation data
+// comfortably below Firestore's 1 MiB document ceiling.
+export const SCHEDULE_CHANGE_DURABLE_DOCUMENT_MAX_BYTES = 700 * 1024;
+export const scheduleChangeDurableDocumentSizeBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+export const scheduleChangeDurableDocumentFitsLimit = (value) =>
+  scheduleChangeDurableDocumentSizeBytes(value) <= SCHEDULE_CHANGE_DURABLE_DOCUMENT_MAX_BYTES;
 
 const stableValue = (value) => {
   if (Array.isArray(value)) return value.map(stableValue);

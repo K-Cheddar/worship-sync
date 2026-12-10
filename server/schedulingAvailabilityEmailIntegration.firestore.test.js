@@ -1968,21 +1968,70 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(currentChangeDetails.statusCode, 200, JSON.stringify(currentChangeDetails.payload));
     const currentSamProposal = currentChangeDetails.payload.proposals.find((row) => row.memberId === samId);
     assert.ok(currentSamProposal?.items.some((item) => item.currentAssignments.some((row) => row.startsAt === staleTime)));
-    const currentChangeReview = await reviewPost({ body: { channel: "email", memberIds: [samId],
-      reviewContextFingerprint: currentChangeDetails.payload.reviewContextFingerprint } });
-    assert.equal(currentChangeReview.statusCode, 200, JSON.stringify(currentChangeReview.payload));
-    const changeReviewToken = currentChangeReview.payload.reviewToken;
-    const [confirmedChangeOne, confirmedChangeTwo] = await Promise.all([
-      confirmChangeReview(changeReviewToken), confirmChangeReview(changeReviewToken),
+    const [currentChangeReview, concurrentChangeReview] = await Promise.all([
+      reviewPost({ body: { channel: "email", memberIds: [samId],
+        reviewContextFingerprint: currentChangeDetails.payload.reviewContextFingerprint } }),
+      reviewPost({ body: { channel: "email", memberIds: [samId],
+        reviewContextFingerprint: currentChangeDetails.payload.reviewContextFingerprint } }),
     ]);
-    assert.equal(confirmedChangeOne.statusCode, 200, JSON.stringify(confirmedChangeOne.payload));
-    assert.equal(confirmedChangeTwo.statusCode, 200, JSON.stringify(confirmedChangeTwo.payload));
-    assert.equal(confirmedChangeOne.payload.operation.operationId, confirmedChangeTwo.payload.operation.operationId,
-      "concurrent confirmation resolves to the same deterministic durable operation");
-    assert.equal(confirmedChangeOne.payload.operation.progress.queued, 1);
+    assert.equal(currentChangeReview.statusCode, 200, JSON.stringify(currentChangeReview.payload));
+    assert.equal(concurrentChangeReview.statusCode, 200, JSON.stringify(concurrentChangeReview.payload));
+    const changeReviewToken = currentChangeReview.payload.reviewToken;
+    const concurrentChangeReviewToken = concurrentChangeReview.payload.reviewToken;
+    assert.notEqual(changeReviewToken, concurrentChangeReviewToken,
+      "independent review preparations mint distinct signed tokens for the same outstanding change");
+    const scheduleDocumentRef = db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId);
+    const documentReferencePrototype = Object.getPrototypeOf(scheduleDocumentRef);
+    const originalDocumentGet = Object.getOwnPropertyDescriptor(documentReferencePrototype, "get");
+    assert.equal(typeof originalDocumentGet?.value, "function",
+      "the emulator document read boundary is available for one-shot transient failure injection");
+    let failScheduleReadOnce = true;
+    Object.defineProperty(documentReferencePrototype, "get", { ...originalDocumentGet,
+      value: async function (...args) {
+        if (failScheduleReadOnce && this.path === scheduleDocumentRef.path) {
+          failScheduleReadOnce = false;
+          throw Object.assign(new Error("temporary Firestore schedule read failure"), { code: 14 });
+        }
+        return originalDocumentGet.value.apply(this, args);
+      } });
+    const revalidationArgs = { churchId, scheduleId: routeScheduleId, actorUid: adminUserId, memberId: samId,
+      reviewToken: changeReviewToken, operationId: "temporary-revalidation-retry",
+      responseUrl: `${process.env.APP_BASE_URL || "https://worshipsync.net"}/#/my-schedule` };
+    try {
+      const transientRevalidation = await authHandlers.revalidateScheduleChangeRecipient(revalidationArgs);
+      assert.equal(transientRevalidation.eligible, false);
+      assert.equal(transientRevalidation.outcome, "retryable",
+        "a temporary Firestore lookup outage does not become confirmed ineligibility");
+      const recoveredRevalidation = await authHandlers.revalidateScheduleChangeRecipient(revalidationArgs);
+      assert.equal(recoveredRevalidation.eligible, true,
+        "the same authorized recipient succeeds when the transient lookup recovers");
+    } finally {
+      Object.defineProperty(documentReferencePrototype, "get", originalDocumentGet);
+    }
+    let concurrentConfirmationArrivals = 0;
+    let releaseConcurrentConfirmations;
+    const concurrentConfirmationBarrier = new Promise((resolve) => { releaseConcurrentConfirmations = resolve; });
+    const confirmAfterBarrier = async (reviewToken) => {
+      concurrentConfirmationArrivals += 1;
+      if (concurrentConfirmationArrivals === 2) releaseConcurrentConfirmations();
+      await concurrentConfirmationBarrier;
+      return confirmChangeReview(reviewToken);
+    };
+    const [confirmedChangeOne, confirmedChangeTwo] = await Promise.all([
+      confirmAfterBarrier(changeReviewToken), confirmAfterBarrier(concurrentChangeReviewToken),
+    ]);
+    const concurrentConfirmations = [confirmedChangeOne, confirmedChangeTwo];
+    assert.deepEqual(concurrentConfirmations.map((result) => result.statusCode).sort(), [200, 409],
+      `different review tokens for the same scope serialize to one authorization and one conflict: ${JSON.stringify(concurrentConfirmations.map((result) => result.payload))}`);
+    const authorizedChange = concurrentConfirmations.find((result) => result.statusCode === 200);
+    const rejectedChange = concurrentConfirmations.find((result) => result.statusCode === 409);
+    const authorizedChangeReviewToken = confirmedChangeOne.statusCode === 200
+      ? changeReviewToken : concurrentChangeReviewToken;
+    assert.match(rejectedChange.payload.errorMessage, /already reserved/i);
+    assert.equal(authorizedChange.payload.operation.progress.queued, 1);
     assert.equal(providerCalls.length, callsBeforeChangeRead,
       "confirmation persists work without making an inline provider call");
-    const changeOperationId = confirmedChangeOne.payload.operation.operationId;
+    const changeOperationId = authorizedChange.payload.operation.operationId;
     const changeActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(changeOperationId);
     const durableChangeAction = await changeActionRef.get();
     assert.equal(durableChangeAction.exists, true);
@@ -1991,7 +2040,7 @@ test("published schedule email prepares durably, groups private assignments, rec
       "durable authorization preserves the exact selected recipient subset");
     assert.equal(JSON.stringify(durableChangeAction.data()).includes("sam@example.com"), false,
       "durable authorization stores destination fingerprints rather than contact addresses");
-    const recoveredChange = await confirmChangeReview(changeReviewToken, authHandlers.recoverTeamScheduleChangeOperation);
+    const recoveredChange = await confirmChangeReview(authorizedChangeReviewToken, authHandlers.recoverTeamScheduleChangeOperation);
     assert.equal(recoveredChange.statusCode, 200, JSON.stringify(recoveredChange.payload));
     assert.equal(recoveredChange.payload.found, true,
       "the signed review recovers an already-authorized operation after a lost confirmation response");
@@ -2022,24 +2071,112 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(JSON.stringify(changeHistory.payload).includes("sam@example.com"), false,
       "operation history does not expose destination addresses");
 
+    const multiRecipientIds = Array.from({ length: 11 }, (_, index) => `published-email-multi-${suffix}-${index}`);
+    const multiRecipientCells = multiRecipientIds.map((memberId, index) => ({
+      memberId, cellKey: `${positionId}::${20 + index}`,
+      createdAt: new Date(now.getTime() + index + 1).toISOString(),
+    }));
+    const multiTeam = (await db.collection(COLLECTIONS.teams).doc(teamId).get()).data();
+    const multiScheduleBefore = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
+    const multiOccurrence = multiScheduleBefore.occurrences.find((row) => row.occurrenceId === "first");
+    const multiStart = new Date(Date.parse(multiOccurrence.startsAt) + 15 * 60_000).toISOString();
+    const multiUpdatedAt = new Date(now.getTime() + 1_000).toISOString();
+    const multiAssignments = { ...(multiScheduleBefore.assignments.first || {}),
+      [`${positionId}::2`]: { primaryMemberId: accountlessId },
+      ...Object.fromEntries(multiRecipientCells.map(({ memberId, cellKey }) => [cellKey, { primaryMemberId: memberId }])) };
+    const multiCreatedAt = { ...(multiScheduleBefore.primaryAssignmentCreatedAt?.first || {}),
+      [`${positionId}::2`]: multiUpdatedAt,
+      ...Object.fromEntries(multiRecipientCells.map(({ cellKey, createdAt }) => [cellKey, createdAt])) };
+    await Promise.all([
+      db.collection(COLLECTIONS.teams).doc(teamId).update({ memberIds: [...new Set([
+        ...(multiTeam.memberIds || []), ...multiRecipientIds,
+      ])] }),
+      ...multiRecipientIds.map((memberId, index) => db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({
+        memberId, churchId, firstName: `Change${index}`, lastName: "Volunteer",
+        email: `change-${index}@example.com`, archivedAt: null,
+      })),
+      db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
+        occurrences: multiScheduleBefore.occurrences.map((row) => row.occurrenceId === "first"
+          ? { ...row, startsAt: multiStart } : row),
+        assignments: { ...multiScheduleBefore.assignments, first: multiAssignments },
+        primaryAssignmentCreatedAt: { ...(multiScheduleBefore.primaryAssignmentCreatedAt || {}), first: multiCreatedAt },
+        updatedAt: multiUpdatedAt,
+      }),
+    ]);
+    const multiDetails = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(multiDetails.statusCode, 200, JSON.stringify(multiDetails.payload));
+    // Sam's prior accepted proposal is already resolved and should not reappear
+    // in a later review. The active multi-recipient change remains independent.
+    const multiSelectedIds = [alexId, accountlessId, ...multiRecipientIds];
+    assert.deepEqual(new Set(multiDetails.payload.proposals.map((row) => row.memberId)), new Set(multiSelectedIds),
+      "the durable regression covers thirteen active recipient proposals while a prior accepted proposal stays resolved");
+    const multiReview = await reviewPost({ body: { channel: "email", memberIds: multiSelectedIds,
+      reviewContextFingerprint: multiDetails.payload.reviewContextFingerprint } });
+    assert.equal(multiReview.statusCode, 200, JSON.stringify(multiReview.payload));
+    const multiConfirmation = await confirmChangeReview(multiReview.payload.reviewToken);
+    assert.equal(multiConfirmation.statusCode, 200, JSON.stringify(multiConfirmation.payload));
+    const multiOperationId = multiConfirmation.payload.operation.operationId;
+    const multiActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(multiOperationId);
+    const callsBeforeMultiEmail = providerCalls.length;
+    const fakeNowBeforeMultiEmail = now;
+    now = new Date();
+    try { await run("live", 10, "2026-12"); }
+    finally { now = fakeNowBeforeMultiEmail; }
+    const partiallyDelivered = (await multiActionRef.get()).data();
+    assert.equal(partiallyDelivered.result.progress.accepted, 12, JSON.stringify(partiallyDelivered.result));
+    assert.equal(partiallyDelivered.result.progress.queued, 1, JSON.stringify(partiallyDelivered.result));
+    assert.equal(providerCalls.length, callsBeforeMultiEmail + 12,
+      "the shared live run budget stops a thirteen-recipient operation after twelve actual provider deliveries");
+    const fakeNowBeforeMultiEmailRecovery = now;
+    now = new Date(Date.parse(partiallyDelivered.nextAttemptAt || new Date().toISOString()));
+    try { await run("live", 10, "2026-12"); }
+    finally { now = fakeNowBeforeMultiEmailRecovery; }
+    const fullyDelivered = (await multiActionRef.get()).data();
+    assert.equal(fullyDelivered.state, "completed", JSON.stringify(fullyDelivered.result));
+    assert.equal(fullyDelivered.result.progress.accepted, 13, JSON.stringify(fullyDelivered.result));
+    assert.equal(providerCalls.length, callsBeforeMultiEmail + 13,
+      "a later processor invocation resumes the one queued recipient without repeating accepted messages");
+    const multiEmailRecipients = new Set(providerCalls.slice(callsBeforeMultiEmail)
+      .map((call) => call.to));
+    assert.deepEqual(multiEmailRecipients, new Set([
+      "alex@example.com", "accountless@example.com",
+      ...multiRecipientIds.map((_, index) => `change-${index}@example.com`),
+    ]));
+
     const smsPhoneNumber = "+19545551239";
+    const samSmsPhone = "+19545551240";
+    const accountlessSmsPhone = "+19545551241";
     await Promise.all([
       db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).update({ phoneNumber: smsPhoneNumber }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(samId).update({ phoneNumber: samSmsPhone }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ phoneNumber: accountlessSmsPhone }),
       db.collection(COLLECTIONS.churchMessagingConfigs).doc(churchId)
         .set(createReadyChurchMessagingConfig({ churchId })),
     ]);
-    await seedSmsConsentForServerTests({ churchId, phoneNumber: smsPhoneNumber, status: "opted_in" });
+    await Promise.all([smsPhoneNumber, samSmsPhone, accountlessSmsPhone].map((phoneNumber) =>
+      seedSmsConsentForServerTests({ churchId, phoneNumber, status: "opted_in" })));
+    let multiSmsProviderCall = 0;
     const smsProvider = createFakeSmsProvider({ sendMessage: async () => ({
-      providerMessageId: `SM_schedule_change_${suffix}`, status: "accepted",
+      providerMessageId: `SM_schedule_change_${suffix}_${++multiSmsProviderCall}`, status: "accepted",
     }) });
     setSmsProviderForServerTests(smsProvider);
     const smsScheduleBeforeEdit = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
     const smsOccurrence = smsScheduleBeforeEdit.occurrences.find((row) => row.occurrenceId === "first");
     const smsStartsAt = new Date(Date.parse(smsOccurrence.startsAt) + 30 * 60_000).toISOString();
+    const smsEditAt = new Date(now.getTime() + 2_000).toISOString();
     await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
       occurrences: smsScheduleBeforeEdit.occurrences.map((row) => row.occurrenceId === "first"
         ? { ...row, startsAt: smsStartsAt } : row),
-      updatedAt: new Date().toISOString(),
+      assignments: { ...smsScheduleBeforeEdit.assignments,
+        first: { ...(smsScheduleBeforeEdit.assignments.first || {}),
+          [`${positionId}::30`]: { primaryMemberId: alexId },
+          [`${positionId}::31`]: { primaryMemberId: samId },
+          [`${positionId}::32`]: { primaryMemberId: accountlessId } } },
+      primaryAssignmentCreatedAt: { ...(smsScheduleBeforeEdit.primaryAssignmentCreatedAt || {}), first: {
+        ...(smsScheduleBeforeEdit.primaryAssignmentCreatedAt?.first || {}),
+        [`${positionId}::30`]: smsEditAt, [`${positionId}::31`]: smsEditAt, [`${positionId}::32`]: smsEditAt,
+      } },
+      updatedAt: smsEditAt,
     });
     const smsChangeDetails = await getScheduleChangeRoute(routeScheduleId, true);
     assert.equal(smsChangeDetails.statusCode, 200, JSON.stringify(smsChangeDetails.payload));
@@ -2049,13 +2186,14 @@ test("published schedule email prepares durably, groups private assignments, rec
       blocked: smsChangeDetails.payload.blocked, detailCategories: smsChangeDetails.payload.details.map((row) => row.category),
       smsStartsAt, previousStartsAt: smsOccurrence.startsAt,
     })}`);
-    assert.ok(smsAlexProposal.items.some((item) => item.kind === "assignment_removal"),
-      "the SMS fixture covers a previously communicated assignment removal after the reassignment email");
-    assert.equal(smsChangeDetails.payload.blocked.find((row) => row.memberId === samId)?.state, "uncertain",
-      "the SMS review leaves the other recipient's unresolved email outcome protected");
+    assert.ok(smsAlexProposal.items.some((item) => item.kind === "initial_assignment"),
+      "the SMS fixture covers a restored current assignment after an accepted historical removal");
     assert.equal(smsAlexProposal.channels.sms.eligible, true,
       "the server checks configured church SMS, current phone uniqueness, and recorded consent");
-    const preparedSmsReview = await reviewPost({ body: { channel: "sms", memberIds: [alexId],
+    const smsSelectedIds = [alexId, samId, accountlessId];
+    assert.ok(smsSelectedIds.every((memberId) => smsChangeDetails.payload.proposals.some((row) => row.memberId === memberId)),
+      `the durable SMS review contains all three independently changed recipients: ${JSON.stringify(smsChangeDetails.payload.proposals.map((row) => row.memberId))}`);
+    const preparedSmsReview = await reviewPost({ body: { channel: "sms", memberIds: smsSelectedIds,
       reviewContextFingerprint: smsChangeDetails.payload.reviewContextFingerprint } });
     assert.equal(preparedSmsReview.statusCode, 200, JSON.stringify(preparedSmsReview.payload));
     assert.equal(preparedSmsReview.payload.channel, "sms");
@@ -2064,7 +2202,7 @@ test("published schedule email prepares durably, groups private assignments, rec
     const confirmedSmsReview = await confirmChangeReview(preparedSmsReview.payload.reviewToken);
     assert.equal(confirmedSmsReview.statusCode, 200, JSON.stringify(confirmedSmsReview.payload));
     assert.equal(confirmedSmsReview.payload.operation.state, "sms_queued");
-    assert.equal(confirmedSmsReview.payload.operation.progress.queued, 1);
+    assert.equal(confirmedSmsReview.payload.operation.progress.queued, 3);
     const smsOperationId = confirmedSmsReview.payload.operation.operationId;
     const smsActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(smsOperationId);
     const smsActionBeforeDispatch = await smsActionRef.get();
@@ -2081,47 +2219,78 @@ test("published schedule email prepares durably, groups private assignments, rec
     try {
       startScheduleInitialSmsBatchDispatcher();
       const intentSnapshot = await db.collection(COLLECTIONS.notificationIntents)
-        .where("operationId", "==", smsOperationId).limit(1).get();
-      assert.equal(intentSnapshot.size, 1, "the approved batch contains one durable schedule-change intent");
-      const smsIntentRef = intentSnapshot.docs[0].ref;
+        .where("operationId", "==", smsOperationId).get();
+      assert.equal(intentSnapshot.size, 3, "the approved batch contains three durable schedule-change intents");
       const sendDeadline = Date.now() + 15_000;
-      let sentIntent = null;
+      let sentIntents = [];
       while (Date.now() < sendDeadline) {
-        const current = await smsIntentRef.get();
-        sentIntent = current.data();
-        if (sentIntent?.status === "sent") break;
+        const current = await db.collection(COLLECTIONS.notificationIntents)
+          .where("operationId", "==", smsOperationId).get();
+        sentIntents = current.docs.map((doc) => doc.data());
+        if (sentIntents.length === 3 && sentIntents.every((intent) => intent.status === "sent")) break;
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      assert.equal(sentIntent?.status, "sent", JSON.stringify({
-        state: sentIntent?.status, failure: sentIntent?.lastErrorCode || "", outcome: sentIntent?.outcome || "",
-      }));
-      assert.equal(smsProvider.calls.length, 1, "the existing SMS dispatcher sends the confirmed schedule change once");
-      assert.equal(smsProvider.calls[0].to, smsPhoneNumber);
-      assert.match(smsProvider.calls[0].body, /Schedule has been updated|schedule has been updated/i);
-      assert.match(smsProvider.calls[0].body, /View your schedule: https?:\/\/\S+\/s#v_[A-Za-z0-9_-]{32}/,
-        "accepted removal SMS retains the existing secure personal schedule link");
-      assert.doesNotMatch(smsProvider.calls[0].body, /Confirm or decline:/,
-        "removal SMS does not offer obsolete assignment response actions");
-      assert.equal(sentIntent.providerMessageId, `SM_schedule_change_${suffix}`);
-      const acceptedSmsCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
-        .doc(sentIntent.assignmentCoverage[0].id).get();
-      const communicatedSms = acceptedSmsCoverage.data()?.communicatedContentByChannel?.sms;
-      assert.ok(communicatedSms?.messageFingerprint && communicatedSms?.acceptedAt,
-        "provider acceptance stores the dispatched SMS content fingerprint and acceptance time against its assignment coverage");
+      assert.equal(sentIntents.length, 3);
+      assert.ok(sentIntents.every((intent) => intent.status === "sent"), JSON.stringify(sentIntents.map((intent) => ({
+        memberId: intent.memberId, status: intent.status, failure: intent.lastErrorCode || "", outcome: intent.outcome || "",
+      }))));
+      assert.equal(smsProvider.calls.length, 3, "the existing SMS dispatcher sends every explicitly approved recipient");
+      assert.deepEqual(new Set(smsProvider.calls.map((call) => call.to)),
+        new Set([smsPhoneNumber, samSmsPhone, accountlessSmsPhone]));
+      for (const call of smsProvider.calls) {
+        assert.match(call.body, /Schedule has been updated|schedule has been updated/i);
+        assert.match(call.body, /View your schedule: https?:\/\/\S+\/s#v_[A-Za-z0-9_-]{32}/,
+          "each schedule-change SMS retains the existing secure personal schedule link");
+      }
+      const alexSms = smsProvider.calls.find((call) => call.to === smsPhoneNumber);
+      assert.match(alexSms.body, /Confirm or decline:/,
+        "a restored assignment includes response actions only for the newly approved current assignment");
+      const samSms = smsProvider.calls.find((call) => call.to === samSmsPhone);
+      assert.match(samSms.body, /Confirm or decline:/,
+        "a schedule-change SMS can answer assignments in its signed operation scope");
+      const samSmsIntent = sentIntents.find((intent) => intent.memberId === samId);
+      const samResponseToken = samSms.body.match(/schedule-response\/([^?\s]+)/)?.[1];
+      assert.ok(samResponseToken, "the SMS includes its signed response link");
+      const samResponseContext = makeResponse();
+      await authHandlers.getAssignmentResponseContext({ query: { token: samResponseToken }, headers: {} }, samResponseContext);
+      assert.equal(samResponseContext.statusCode, 200, JSON.stringify(samResponseContext.payload));
+      const approvedSamSlots = samSmsIntent.scheduleChangeAssignments
+        .filter((slot) => slot.assignmentStatus === "assigned")
+        .map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort();
+      assert.deepEqual(samResponseContext.payload.assignments
+        .map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort(), approvedSamSlots,
+      "the public response page lists only current assignments authorized by this schedule-change operation");
+      assert.ok(!samResponseContext.payload.assignments.some((slot) =>
+        slot.occurrenceId === "second" && slot.cellKey === `${positionId}::3`),
+      "the change link does not expose Sam's unrelated existing service assignment");
+      const unrelatedSamResponseBefore = smsScheduleBeforeEdit.responses?.second?.[`${positionId}::3`]?.response || "pending";
+      const samResponseWrite = makeResponse();
+      await authHandlers.respondToAssignmentByToken({ body: { token: samResponseToken, response: "accepted" }, headers: {} }, samResponseWrite);
+      assert.equal(samResponseWrite.statusCode, 200, JSON.stringify(samResponseWrite.payload));
+      const scheduleAfterScopedResponse = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
+      assert.equal(scheduleAfterScopedResponse.responses?.second?.[`${positionId}::3`]?.response || "pending",
+        unrelatedSamResponseBefore, "answering the consolidated change link leaves unrelated assignments untouched");
+      for (const sentIntent of sentIntents) {
+        assert.match(sentIntent.providerMessageId, new RegExp(`^SM_schedule_change_${suffix}_`));
+        const acceptedSmsCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
+          .doc(sentIntent.assignmentCoverage[0].id).get();
+        const communicatedSms = acceptedSmsCoverage.data()?.communicatedContentByChannel?.sms;
+        assert.ok(communicatedSms?.messageFingerprint && communicatedSms?.acceptedAt,
+          "provider acceptance stores the dispatched SMS content fingerprint and acceptance time against its assignment coverage");
+      }
       const smsOperationStatus = makeResponse();
       await authHandlers.getTeamScheduleChangeOperation({ params: { churchId, scheduleId: routeScheduleId,
         operationId: smsOperationId }, headers: {}, session: adminSession, body: {}, query: { refresh: "true" } },
       smsOperationStatus);
       assert.equal(smsOperationStatus.statusCode, 200, JSON.stringify(smsOperationStatus.payload));
-      assert.equal(smsOperationStatus.payload.operation.recipients[0].status, "accepted");
+      assert.equal(smsOperationStatus.payload.operation.progress.accepted, 3);
+      assert.ok(smsOperationStatus.payload.operation.recipients.every((row) => row.status === "accepted"));
       assert.equal(JSON.stringify(smsOperationStatus.payload).includes(smsPhoneNumber), false,
         "SMS operation history never returns the recipient phone number");
       const acceptedSmsDetails = await getScheduleChangeRoute(routeScheduleId, true);
       assert.equal(acceptedSmsDetails.statusCode, 200, JSON.stringify(acceptedSmsDetails.payload));
-      assert.equal(acceptedSmsDetails.payload.proposals.some((row) => row.memberId === alexId), false,
-        "authoritative SMS provider acceptance resolves the exact reviewed schedule difference");
-      assert.equal(acceptedSmsDetails.payload.blocked.find((row) => row.memberId === samId)?.state, "uncertain",
-        "SMS acceptance for another recipient cannot clear the unresolved email outcome");
+      assert.ok(smsSelectedIds.every((memberId) => !acceptedSmsDetails.payload.proposals.some((row) => row.memberId === memberId)),
+        "authoritative SMS provider acceptance resolves each recipient's exact reviewed schedule difference");
     } finally {
       await stopScheduleInitialSmsBatchDispatcher();
       setSmsProviderForServerTests(null);

@@ -29,7 +29,9 @@ import { publishedScheduleNotificationChannelIncludes, resolveAssignmentNotifica
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
-import { acceptedScheduleAssignmentCoveragePatch, isScheduleAssignmentCoverageAccepted, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
+import { acceptedScheduleAssignmentCoveragePatch, isScheduleAssignmentCoverageAccepted, scheduleAssignmentCoverageRows,
+  scheduleAssignmentReservationRows } from "./scheduleAssignmentEmailDelivery.js";
+import { scheduleChangeDurableDocumentFitsLimit } from "./scheduleChangeCommunicationReview.js";
 import { createScheduleCommunicationContentSnapshot, scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 import { evaluateUpcomingServiceReminderSpacing } from "./schedulingUpcomingServiceReminderPolicy.js";
@@ -1002,7 +1004,14 @@ export const createNotificationIntentHandlers = ({
           responseUrl: responseUrlOverride || intent.approvalSnapshot?.responseUrl || "",
           responseExpiresAt: Number(intent.scheduleChangeAuthorization.responseExpiresAt || 0),
         }) || {};
-        if (!sourceContext.eligible) throw httpError(409, sourceContext.reason || "This reviewed schedule update changed.");
+        if (!sourceContext.eligible) {
+          const outcome = sourceContext.outcome || "stale_review";
+          const statusCode = outcome === "permission_denied" ? 403
+            : outcome === "retryable" ? 503 : 409;
+          const error = httpError(statusCode, sourceContext.reason || "This reviewed schedule update changed.");
+          error.scheduleChangeOutcome = outcome;
+          throw error;
+        }
         schedule = sourceContext.schedule;
         member = member || sourceContext.member;
       } else if (records) {
@@ -1476,17 +1485,23 @@ export const createNotificationIntentHandlers = ({
         reviewedAt: action.authorizedAt,
         expiresAt: now + NOTIFICATION_PREVIEW_TTL_MS,
       };
+      const coverageRows = scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
+        memberId, recipientEmail: memberId, coverageRecipient: memberId, slots: scope.slots, hashValue,
+        collections: COLLECTIONS, db: { collection: () => ({ doc: () => ({}) }) }, schedule: validated.schedule });
+      const scheduleChangeAssignments = scope.slots.map((slot, index) => ({ ...slot,
+        assignmentGeneration: slot.assignmentGeneration || coverageRows[index]?.assignmentGeneration || "",
+        assignmentCreatedAt: slot.assignmentCreatedAt || coverageRows[index]?.assignmentCreatedAt || "" }));
       const assignedIntent = { ...intent, message: validated.message, approvalSnapshot,
-        assignmentCoverage: scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
-          memberId, recipientEmail: memberId, coverageRecipient: memberId, slots: scope.slots, hashValue, collections: COLLECTIONS,
-          db: { collection: () => ({ doc: () => ({}) }) } }).map((row, index) => ({
+        scheduleChangeAssignments,
+        assignmentCoverage: coverageRows.map((row, index) => ({
           id: row.id, deliveryKey: row.deliveryKey,
-          occurrenceId: scope.slots[index].occurrenceId,
-          logicalOccurrenceId: scope.slots[index].logicalOccurrenceId,
-          cellKey: scope.slots[index].cellKey, positionId: scope.slots[index].positionId,
-          assignmentStatus: scope.slots[index].assignmentStatus, purpose: scope.slots[index].purpose,
-          ...(scope.slots[index].assignmentGeneration ? { assignmentGeneration: scope.slots[index].assignmentGeneration,
-            assignmentCreatedAt: scope.slots[index].assignmentCreatedAt || "" } : {}),
+          occurrenceId: scheduleChangeAssignments[index].occurrenceId,
+          logicalOccurrenceId: scheduleChangeAssignments[index].logicalOccurrenceId,
+          cellKey: scheduleChangeAssignments[index].cellKey, positionId: scheduleChangeAssignments[index].positionId,
+          assignmentStatus: scheduleChangeAssignments[index].assignmentStatus, purpose: scheduleChangeAssignments[index].purpose,
+          ...(scheduleChangeAssignments[index].assignmentGeneration ? {
+            assignmentGeneration: scheduleChangeAssignments[index].assignmentGeneration,
+            assignmentCreatedAt: scheduleChangeAssignments[index].assignmentCreatedAt || "" } : {}),
         })) };
       intents.push(assignedIntent);
       approvedRecipients.push({ memberId, memberName: scope.memberName || "Volunteer", intentId,
@@ -1504,6 +1519,9 @@ export const createNotificationIntentHandlers = ({
       approvedAt: action.authorizedAt };
     batch.reviewVersion = notificationBatchReviewVersion(hashValue, batch);
     batch.approval.reviewVersion = batch.reviewVersion;
+    if (!scheduleChangeDurableDocumentFitsLimit(batch) || intents.some((intent) => !scheduleChangeDurableDocumentFitsLimit(intent))) {
+      throw httpError(413, "This reviewed text scope is too large to store safely. Select a smaller recipient or assignment scope and prepare a new review.");
+    }
     return { batch, intents };
   };
 
@@ -2569,7 +2587,8 @@ export const createNotificationIntentHandlers = ({
         validated = await validateIntent(current, { records,
           responseUrlOverride: automaticContext ? automaticAuthorization.responseUrl || "" : current.approvalSnapshot.responseUrl || "" });
       } catch (error) {
-        return { invalidated: true, errorMessage: safeErrorMessage(error, "The recipient or source changed. Review a fresh message preview."), statusCode: error.statusCode || 409 };
+        return { invalidated: true, errorMessage: safeErrorMessage(error, "The recipient or source changed. Review a fresh message preview."),
+          statusCode: error.statusCode || 409, scheduleChangeOutcome: error.scheduleChangeOutcome || "" };
       }
       validated.availabilityAccessFingerprint = authorizationFingerprint;
       if (automaticContext?.kind === "automatic_schedule") {
@@ -2752,7 +2771,31 @@ export const createNotificationIntentHandlers = ({
         }
         const result = await claim(current, records, transaction);
         if (result.invalidated) {
-          transaction.set(intentRef, { status: "preview", approvalSnapshot: null, updatedAt: nowIso() }, { merge: true });
+          if (current.intentType === "schedule_change" && current.assignmentCoverage?.length) {
+            const scheduleChangeOutcome = result.scheduleChangeOutcome || "stale_review";
+            const reservationOwnerOperationId = String(current.scheduleChangeOperationId || current.operationId || "");
+            const reservationRows = scheduleAssignmentReservationRows({ churchId, scheduleId: current.sourceId,
+              memberId: current.memberId, slots: current.assignmentCoverage, hashValue,
+              collections: COLLECTIONS, db, schedule: records?.schedule });
+            const reservationSnapshots = await Promise.all(reservationRows.map((row) => transaction.get(row.ref)));
+            if (scheduleChangeOutcome !== "retryable") {
+              const state = scheduleChangeOutcome === "already_addressed" ? "accepted"
+                : ["permission_denied", "confirmed_ineligible"].includes(scheduleChangeOutcome) ? "suppressed" : "released";
+              reservationSnapshots.forEach((snapshot, index) => {
+                if (!snapshot.exists || snapshot.data().ownerOperationId !== reservationOwnerOperationId ||
+                    snapshot.data().intentId !== reservationOwnerOperationId) return;
+                transaction.set(reservationRows[index].ref, { state, expiresAt: null, updatedAt: nowIso() }, { merge: true });
+              });
+            }
+            const status = scheduleChangeOutcome === "retryable" ? "ready"
+              : scheduleChangeOutcome === "already_addressed" || ["permission_denied", "confirmed_ineligible"].includes(scheduleChangeOutcome)
+                ? "suppressed" : "review_required";
+            transaction.set(intentRef, { status, scheduleChangeOutcome,
+              outcome: status === "suppressed" ? scheduleChangeOutcome : "",
+              ...(scheduleChangeOutcome === "retryable" ? {} : { approvalSnapshot: null }), updatedAt: nowIso() }, { merge: true });
+          } else {
+            transaction.set(intentRef, { status: "preview", approvalSnapshot: null, updatedAt: nowIso() }, { merge: true });
+          }
           return result;
         }
         const messageMeasure = measureSmsMessage(result.validated.message);
@@ -2792,7 +2835,11 @@ export const createNotificationIntentHandlers = ({
         }, { merge: false });
         return { ...result, attempt };
       });
-      if (result.invalidated) throw httpError(result.statusCode, result.errorMessage);
+      if (result.invalidated) {
+        const error = httpError(result.statusCode, result.errorMessage);
+        if (result.scheduleChangeOutcome) error.scheduleChangeOutcome = result.scheduleChangeOutcome;
+        throw error;
+      }
       return result;
     }
     const fallbackClaim = () => withSmsDeliveryLock(getDoc, `${churchId}|${intentId}`, async () => {
@@ -2864,7 +2911,11 @@ export const createNotificationIntentHandlers = ({
       ? await runMemoryClaim(availabilityDeliveryFenceIdFor({ hashValue, churchId,
           formId: fallbackSeed.formId, recipientId: fallbackSeed.recipientId, intentType: fallbackSeed.intentType }), fallbackClaim)
       : await fallbackClaim();
-    if (result.invalidated) throw httpError(result.statusCode, result.errorMessage);
+    if (result.invalidated) {
+      const error = httpError(result.statusCode, result.errorMessage);
+      if (result.scheduleChangeOutcome) error.scheduleChangeOutcome = result.scheduleChangeOutcome;
+      throw error;
+    }
     return result;
   };
 
@@ -3090,6 +3141,7 @@ export const createNotificationIntentHandlers = ({
           return snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null;
         });
       }
+      let reservationSchedule = null;
       if (intent?.intentType === "schedule_initial_notification") {
         const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(intent.sourceId);
         const scheduleSnapshot = await transaction.get(scheduleRef);
@@ -3098,6 +3150,7 @@ export const createNotificationIntentHandlers = ({
             schedule.archivedAt || schedule.published === false) {
           throw httpError(409, "The published schedule changed before SMS dispatch.");
         }
+        reservationSchedule = schedule;
         acceptedCoverage = initialScheduleSmsCoverageSnapshot({ churchId, scheduleId: intent.sourceId, schedule,
           memberId: intent.memberId, timeZone: assignmentTimeZone || schedule.serviceTimeZone || "UTC",
           hashValue, now: Date.now() });
@@ -3127,10 +3180,73 @@ export const createNotificationIntentHandlers = ({
             schedule.archivedAt || schedule.published === false || !intent.assignmentCoverage?.length) {
           throw httpError(409, "The published schedule changed before schedule update SMS dispatch.");
         }
+        reservationSchedule = schedule;
         acceptedCoverage = intent.assignmentCoverage;
         communicationContentSnapshot = makeScheduleChangeSmsCommunicationContentSnapshot({
           intent, message: renderedMessage,
         });
+      }
+      const assignmentSms = intent?.sourceType === "team_schedule" && intent?.channel === "sms" &&
+        (intent.intentType === "schedule_initial_notification" || intent.intentType === "schedule_change" ||
+          (intent.automaticAuthorization?.kind === "automatic_scheduling" &&
+            ["assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(intent.intentType)));
+      if (assignmentSms) {
+        const reservationScope = acceptedCoverage.length ? acceptedCoverage : intent.assignmentCoverage || [];
+        const reservationOwnerOperationId = String(intent.scheduleChangeOperationId || intent.operationId ||
+          intent.automaticAuthorization?.actionId || intent.batchId || intent.intentId || "");
+        if (reservationScope.length && reservationOwnerOperationId) {
+          const reservationRows = scheduleAssignmentReservationRows({ churchId, scheduleId: intent.sourceId,
+            memberId: intent.memberId, slots: reservationScope, hashValue,
+            collections: COLLECTIONS, db, schedule: reservationSchedule });
+          const reservationByAssignment = new Map(reservationRows.map((row) =>
+            [`${row.logicalOccurrenceId}\u0000${row.cellKey}`, row]));
+          if (acceptedCoverage.length) acceptedCoverage = acceptedCoverage.map((slot) => {
+            const reservation = reservationByAssignment.get(`${slot.logicalOccurrenceId || slot.occurrenceId}\u0000${slot.cellKey}`);
+            return reservation ? { ...slot, assignmentGeneration: slot.assignmentGeneration || reservation.assignmentGeneration || "",
+              assignmentCreatedAt: slot.assignmentCreatedAt || reservation.assignmentCreatedAt || "" } : slot;
+          });
+          const reservationSnapshots = await Promise.all(reservationRows.map((row) => transaction.get(row.ref)));
+          const expiredPreparingOwners = [...new Set(reservationSnapshots.flatMap((snapshot) => {
+            if (!snapshot.exists) return [];
+            const row = snapshot.data();
+            return row.state === "preparing" && Date.parse(row.expiresAt || "") <= Date.now() &&
+              row.ownerOperationId !== reservationOwnerOperationId && row.ownerOperationId ? [row.ownerOperationId] : [];
+          }))];
+          const ownerSnapshots = await Promise.all(expiredPreparingOwners.map((ownerId) =>
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingActions).doc(ownerId))));
+          const owners = new Map(expiredPreparingOwners.map((ownerId, index) => [ownerId, ownerSnapshots[index]]));
+          const terminalReservationStates = new Set(["accepted", "failed", "suppressed", "released"]);
+          const conflict = reservationSnapshots.some((snapshot) => {
+            if (!snapshot.exists) return false;
+            const row = snapshot.data();
+            if (row.ownerOperationId === reservationOwnerOperationId && row.intentId === reservationOwnerOperationId) return false;
+            if (terminalReservationStates.has(String(row.state || ""))) return false;
+            if (row.state === "preparing" && Date.parse(row.expiresAt || "") <= Date.now()) {
+              const owner = owners.get(row.ownerOperationId);
+              const active = owner?.exists && !["completed", "sent", "failed", "cancelled", "canceled",
+                "review_required", "suppressed"].includes(String(owner.data()?.state || ""));
+              return Boolean(active);
+            }
+            return true;
+          });
+          if (conflict) {
+            const error = httpError(409, "An overlapping assignment delivery is active or uncertain. Retry after it is reconciled.");
+            error.scheduleAssignmentReservationConflict = true;
+            if (intent.intentType === "schedule_change") error.scheduleChangeOutcome = "retryable";
+            if (["automatic_schedule", "automatic_scheduling"].includes(automaticContext?.kind)) {
+              error.automaticSmsDisposition = "deferred";
+              error.automaticSmsRetryAt = new Date(Date.now() + 30_000).toISOString();
+            }
+            throw error;
+          }
+          const timestamp = nowIso();
+          for (const row of reservationRows) transaction.set(row.ref, { churchId, scheduleId: intent.sourceId,
+            recipientId: intent.memberId, occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
+            cellKey: row.cellKey, assignmentGeneration: row.assignmentGeneration,
+            ownerOperationId: reservationOwnerOperationId, intentId: reservationOwnerOperationId,
+            channel: "sms", purpose: intent.intentType, state: "sending", expiresAt: null, updatedAt: timestamp },
+          { merge: true });
+        }
       }
       const patch = makePatch(intent, attempt, acceptedCoverage, communicationContentSnapshot);
       transaction.set(attemptRef, patch, { merge: true });
@@ -3560,6 +3676,23 @@ export const createNotificationIntentHandlers = ({
           if (retryableFailure) retryAt = automaticSmsRetryAt(attemptCount);
         }
       }
+      let scheduleChangeOutcome = "";
+      if (intent?.intentType === "schedule_change" && intent.scheduleChangeAuthorization &&
+          !providerCallStarted && !confirmedResult) {
+        scheduleChangeOutcome = String(error?.scheduleChangeOutcome || "");
+        if (scheduleChangeOutcome === "retryable" || error?.statusCode === 429 || error?.statusCode >= 500 ||
+            ["UNAVAILABLE", "DEADLINE_EXCEEDED", "ABORTED", "RESOURCE_EXHAUSTED"].includes(String(error?.code || "").toUpperCase())) {
+          retryableFailure = true;
+          retryAt = new Date(Date.now() + 60_000).toISOString();
+        } else if (scheduleChangeOutcome === "stale_review") {
+          reviewRequired = true;
+        }
+      }
+      if (error?.scheduleAssignmentReservationConflict && !providerCallStarted && !confirmedResult) {
+        retryableFailure = true;
+        workDeferred = true;
+        retryAt = error?.automaticSmsRetryAt || new Date(Date.now() + 30_000).toISOString();
+      }
       if (intent && attemptId) {
         failureReconciliation = await reconcileDelivery({ churchId: intent.churchId, intentId: intent.intentId, attemptId,
           update: confirmedResult || {
@@ -3567,6 +3700,7 @@ export const createNotificationIntentHandlers = ({
             outcome: providerCallStarted ? "unknown" : "not_sent",
             failureCode: String(error?.code || "dispatch_interrupted").slice(0, 80),
             failureMessage: safeIntentSendFailureMessage(error, "Could not send this message."),
+            ...(scheduleChangeOutcome ? { scheduleChangeOutcome } : {}),
             ...(retryableFailure ? { retryableFailure: true, automaticRetryAt: retryAt } : {}),
             ...(reviewRequired ? { reviewRequired: true } : {}),
           },

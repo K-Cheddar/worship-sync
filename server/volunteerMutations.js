@@ -8,7 +8,7 @@ import {
 // callers share these commit-time membership/publication checks.
 export const createVolunteerMutations = ({
   COLLECTIONS, requireFirestore, getDoc, updateDocFields, nowIso, httpError,
-  enqueueSchedule, enqueueMember,
+  enqueueSchedule, enqueueMember, scheduleAssignmentGenerationFor = () => "",
 }) => {
   const nextUpdatedAt = (previous) => {
     const current = nowIso();
@@ -55,9 +55,15 @@ export const createVolunteerMutations = ({
       if (member || actorUid || !(schedule.guests || []).some((guest) => guest.guestId === memberId)) {
         assertMember(member, { churchId, memberId, actorUid });
       }
-      const currentTargets = targets || Object.entries(schedule.assignments || {})
+      const currentTargets = (targets || Object.entries(schedule.assignments || {})
         .flatMap(([occurrenceId, row]) => Object.keys(row || {})
-          .map((cellKey) => ({ occurrenceId, cellKey })));
+          .map((cellKey) => ({ occurrenceId, cellKey }))))
+        .filter((target) => {
+          if (!target.assignmentGenerationBound) return true;
+          const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[target.occurrenceId]?.[target.cellKey] || "");
+          return scheduleAssignmentGenerationFor(memberId, assignmentCreatedAt) ===
+            String(target.assignmentGeneration || "");
+        });
       const { responses, applied, changed, changedTargets } = applyAssignmentResponses(schedule, {
         memberId, targets: currentTargets, response,
         respondedAt: nowIso(), readHolder: readAssignmentCellHolderId,

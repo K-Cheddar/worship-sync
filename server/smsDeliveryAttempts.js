@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { replacementVacancyClaimId } from "./replacementInvitationIdentity.js";
+import { scheduleAssignmentReservationRows, updateScheduleAssignmentReservationState } from "./scheduleAssignmentEmailDelivery.js";
 
 export const SMS_DELIVERY_STATUSES = [
   "pending",
@@ -120,6 +121,17 @@ export const createSmsDeliveryReconciler = ({
       if (!hasConfirmedSmsEvidence(attempt) && !intent.providerMessageId && intent.status !== "sent" && (intent.status !== "sending" || !isStaleSending(intent))) return ignored;
     }
     const now = nowIso();
+    const isScheduleAssignmentSms = intent?.channel === "sms" && intent?.sourceType === "team_schedule" &&
+      (intent.intentType === "schedule_initial_notification" || intent.intentType === "schedule_change" ||
+        (intent.automaticAuthorization?.kind === "automatic_scheduling" &&
+          ["assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(intent.intentType)));
+    const reservationScope = attempt?.assignmentCoverage?.length ? attempt.assignmentCoverage
+      : intent?.assignmentCoverage?.length ? intent.assignmentCoverage : intent?.scheduleChangeAssignments || [];
+    const reservationOwnerOperationId = String(intent?.scheduleChangeOperationId || intent?.operationId ||
+      intent?.automaticAuthorization?.actionId || intent?.batchId || intent?.intentId || "");
+    const reservationRows = isScheduleAssignmentSms && reservationScope.length && reservationOwnerOperationId
+      ? scheduleAssignmentReservationRows({ churchId: intent.churchId, scheduleId: intent.sourceId,
+        memberId: intent.memberId, slots: reservationScope, hashValue, collections: COLLECTIONS, db }) : [];
     const intentEvidence = intent?.attemptId === attemptId && Boolean(intent.providerMessageId || (intent.status === "sent" && (!intent.providerAcceptedAttemptId || intent.providerAcceptedAttemptId === attemptId)));
     // Absence or a legacy marker is ambiguous; only persisted false proves no provider call began.
     neverStarted = Boolean(attempt && attemptId && intent?.attemptId === attemptId &&
@@ -131,6 +143,7 @@ export const createSmsDeliveryReconciler = ({
       status: "failed", outcome: "not_sent",
       failureCode: "dispatch_interrupted_before_provider",
       failureMessage: "The message was not sent because sending stopped before contacting the provider.",
+      ...(update.scheduleChangeOutcome ? { scheduleChangeOutcome: update.scheduleChangeOutcome } : {}),
       ...(update.retryableFailure === true ? { retryableFailure: true } : {}),
       ...(update.reviewRequired === true ? { reviewRequired: true } : {}),
       ...(update.automaticRetryAt ? { automaticRetryAt: update.automaticRetryAt } : {}),
@@ -181,10 +194,12 @@ export const createSmsDeliveryReconciler = ({
         ...(intent.intentType === "schedule_initial_notification" && Array.isArray(nextAttempt?.assignmentCoverage)
           ? { assignmentCoverage: nextAttempt.assignmentCoverage } : {}),
       } : ["failed", "not_sent"].includes(outcome) ? {
-        status: effectiveUpdate.reviewRequired === true ? "review_required"
+        status: ["permission_denied", "confirmed_ineligible", "already_addressed"].includes(effectiveUpdate.scheduleChangeOutcome)
+          ? "suppressed" : effectiveUpdate.reviewRequired === true ? "review_required"
           : effectiveUpdate.retryableFailure === true ? "retryable_failure"
             : neverStarted ? "preview" : "failed",
         outcome,
+        ...(effectiveUpdate.scheduleChangeOutcome ? { scheduleChangeOutcome: effectiveUpdate.scheduleChangeOutcome } : {}),
         ...(neverStarted ? { providerDispatchClaimToken: null, providerDispatchClaimedAt: null,
           claimToken: null, sendLeaseExpiresAt: null } : {}),
         ...(effectiveUpdate.retryableFailure === true ? { automaticRetryAt: effectiveUpdate.automaticRetryAt || null } : {}),
@@ -252,6 +267,20 @@ export const createSmsDeliveryReconciler = ({
       attempt: nextAttempt, acceptedAt: nextAttempt.acceptedAt || nextIntent.providerAcceptedAt || nextIntent.sentAt || now,
       read, write, transaction });
     }
+    let reservationSettlement = null;
+    if (reservationRows.length) {
+      const reservationState = nextIntent?.scheduleChangeOutcome === "already_addressed" ? "accepted"
+        : nextIntent?.status === "sent" ? "accepted"
+          : nextIntent?.status === "unknown" || nextIntent?.status === "sending" ? "unknown"
+            : nextIntent?.status === "review_required"
+              ? attempt?.providerCallStarted === false ? "released" : "review_required"
+              : nextIntent?.status === "retryable_failure" ? "retryable_failure"
+                : nextIntent?.status === "suppressed" ? "suppressed"
+                  : nextIntent?.status === "failed" ? "failed"
+                    : nextIntent?.status === "preview" ? "released" : "sending";
+      reservationSettlement = { rows: reservationRows, ownerOperationId: reservationOwnerOperationId,
+        intentId: reservationOwnerOperationId, state: reservationState, timestamp: now };
+    }
     if (attemptPatchToWrite) await write(COLLECTIONS.smsDeliveryAttempts, attemptId, attemptPatchToWrite);
     if (intentPatchToWrite) await write(COLLECTIONS.notificationIntents, relatedId, intentPatchToWrite);
     if (isAvailabilitySms && nextIntent && attempt) {
@@ -272,16 +301,22 @@ export const createSmsDeliveryReconciler = ({
         });
       }
     }
-    return { updated: nextIntent !== intent || nextAttempt !== attempt, intent: nextIntent, attempt: nextAttempt };
+    return { updated: nextIntent !== intent || nextAttempt !== attempt, intent: nextIntent, attempt: nextAttempt,
+      ...(reservationSettlement ? { reservationSettlement } : {}) };
   };
-  if (db) return db.runTransaction(async (transaction) => apply(
-    async (collection, id) => {
-      const snapshot = await transaction.get(db.collection(collection).doc(id));
-      return snapshot.exists ? snapshot.data() : null;
-    },
-    (collection, id, patch) => transaction.set(db.collection(collection).doc(id), patch, { merge: true }),
-    transaction,
-  ));
+  if (db) {
+    const result = await db.runTransaction(async (transaction) => apply(
+      async (collection, id) => {
+        const snapshot = await transaction.get(db.collection(collection).doc(id));
+        return snapshot.exists ? snapshot.data() : null;
+      },
+      (collection, id, patch) => transaction.set(db.collection(collection).doc(id), patch, { merge: true }),
+      transaction,
+    ));
+    if (result.reservationSettlement) await updateScheduleAssignmentReservationState({ db, ...result.reservationSettlement });
+    const { reservationSettlement, ...publicResult } = result;
+    return publicResult;
+  }
   // SID lookup is attribution only; actual state is reread under the intent lock.
   const discovered = !intentId && attemptId ? await getDoc(COLLECTIONS.smsDeliveryAttempts, attemptId) : null;
   return withSmsDeliveryLock(getDoc, `${churchId || discovered?.churchId}|${intentId || discovered?.notificationIntentId || attemptId}`, () => apply(

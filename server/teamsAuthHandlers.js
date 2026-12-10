@@ -76,12 +76,14 @@ import {
   createTeamScheduleChangeBaseline,
   diffTeamScheduleChangeBaseline,
   MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS,
+  scheduleAssignmentGenerationFor,
   teamScheduleChangeBaselineId,
 } from "./teamScheduleChangeTracking.js";
 import { createScheduleCommunicationContentSnapshot, scheduleChangeReviewFingerprint,
   scheduleCommunicatedStateFingerprint } from "./scheduleCommunicatedState.js";
 import { buildScheduleChangeMessageModel, createScheduleChangeReviewToken, reconcileScheduleCommunicationProposals,
-  renderScheduleChangePreview, verifyScheduleChangeReviewToken } from "./scheduleChangeCommunicationReview.js";
+  renderScheduleChangePreview, scheduleChangeDurableDocumentFitsLimit,
+  verifyScheduleChangeReviewToken } from "./scheduleChangeCommunicationReview.js";
 import { measureSmsMessage } from "./smsMessage.js";
 import {
   createSchedulingPublishedScheduleNotificationOperation,
@@ -118,6 +120,9 @@ import {
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentCoverageRows,
   scheduleAssignmentEmailIdentity,
+  scheduleAssignmentReservationRows,
+  claimScheduleAssignmentReservations,
+  updateScheduleAssignmentReservationState,
 } from "./scheduleAssignmentEmailDelivery.js";
 import {
   buildAcceptedAssignmentConfirmationFollowUpWork,
@@ -711,6 +716,11 @@ export const createTeamsAuthHandlers = ({
         intentId: identity.intentId, slots: intentSlots })) return { pending: true, memberId };
       const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId: schedule.scheduleId,
         recipientEmail: email, memberId, slots: intentSlots, hashValue, collections: COLLECTIONS, db, schedule });
+      const reservationRows = scheduleAssignmentReservationRows({ churchId, scheduleId: schedule.scheduleId,
+        memberId, slots: intentSlots, hashValue, collections: COLLECTIONS, db, schedule });
+      const reservationOwnerOperationId = deliveryActionRef?.id || intentOperationId;
+      const reservationArgs = { reservationRows, reservationOwnerOperationId,
+        reservationIntentId: reservationOwnerOperationId };
       const deliveryAuthorization = { kind: "manual", actorUid: actorUid || null, authorizedAt: nowIso(), action: "send",
         ...(actionRefOverride ? { operationId: actionRefOverride.id } : {}) };
       let intentSnapshot = await ref.get();
@@ -798,7 +808,7 @@ export const createTeamsAuthHandlers = ({
             selectedSlots: claimed.toSendRows })) {
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken, status: "ready",
-          failureClassification: null, reviewReason: null, timestamp: nowIso });
+          failureClassification: null, reviewReason: null, timestamp: nowIso, ...reservationArgs });
         return { pending: true, memberId };
       }
       const latest = await revalidateRecipient({ memberId, expectedSlots: intentSlots, expectedEmail: email });
@@ -806,7 +816,7 @@ export const createTeamsAuthHandlers = ({
         const finalized = await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows,
           claimToken, actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken,
           status: "suppressed", failureClassification: "eligibility_changed_before_dispatch",
-          reviewReason: latest?.reason || "recipient_changed_before_dispatch", timestamp: nowIso });
+          reviewReason: latest?.reason || "recipient_changed_before_dispatch", timestamp: nowIso, ...reservationArgs });
         return finalized ? { skipped: true, memberId, reason: latest?.reason } : { pending: true, memberId };
       }
       ordered = latest.slots.filter((slot) => claimedSlotKeys.has(`${slot.occurrenceId}#${slot.cellKey}`))
@@ -819,7 +829,7 @@ export const createTeamsAuthHandlers = ({
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken, status: "review_required",
           failureClassification: "response_token_expired", reviewReason: "The response link expired before delivery.",
-          timestamp: nowIso });
+          timestamp: nowIso, ...reservationArgs });
         return { review: true };
       }
       const tokenPayload = { churchId, scheduleId: schedule.scheduleId, memberId };
@@ -848,14 +858,14 @@ export const createTeamsAuthHandlers = ({
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken, status: "failed",
           failureClassification: "manual_message_preparation_failed",
-          lastError: "The schedule email could not be prepared for delivery.", timestamp: nowIso });
+          lastError: "The schedule email could not be prepared for delivery.", timestamp: nowIso, ...reservationArgs });
         return { failed: true };
       }
       if (intent.messageFingerprint && intent.messageFingerprint !== fingerprint) {
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken, status: "review_required",
           failureClassification: "message_changed", reviewReason: "The email content changed after it was prepared.",
-          timestamp: nowIso });
+          timestamp: nowIso, ...reservationArgs });
         return { review: true };
       }
       const communicationContentSnapshot = createScheduleCommunicationContentSnapshot({
@@ -897,7 +907,8 @@ export const createTeamsAuthHandlers = ({
       });
       if (!await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows: claimed.toSendRows,
         actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken, claimToken,
-        allowManualFence })) return { pending: true };
+        allowManualFence, ...reservationArgs, reservationChannel: "email",
+        reservationPurpose: intent.intentType || "schedule_assignment_email_notification" })) return { pending: true };
 
       let providerResponse;
       try {
@@ -913,7 +924,7 @@ export const createTeamsAuthHandlers = ({
             actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken,
             status: "retryable_failure", nextAttemptAt: retryAt, safeToRetryUntil,
             failureClassification: "provider_rejected_retryable",
-            lastError: "Email provider asked the sender to retry later.", timestamp: nowIso });
+            lastError: "Email provider asked the sender to retry later.", timestamp: nowIso, ...reservationArgs });
           return { retryAt };
         }
         const definiteRejection = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
@@ -923,7 +934,7 @@ export const createTeamsAuthHandlers = ({
           failureClassification: definiteRejection ? "provider_rejected" : "provider_outcome_uncertain",
           reviewReason: definiteRejection ? null : "The provider outcome could not be confirmed; automatic resend is held.",
           lastError: definiteRejection ? "The email provider rejected the request." : "Email outcome could not be confirmed.",
-          timestamp: nowIso });
+          timestamp: nowIso, ...reservationArgs });
         return definiteRejection ? { failed: true } : { review: true };
       }
       const providerMessageId = String(providerResponse?.id || "").trim();
@@ -931,12 +942,13 @@ export const createTeamsAuthHandlers = ({
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken,
           status: "unknown", failureClassification: "missing_provider_receipt",
-          reviewReason: "The provider response did not include an acceptance receipt.", timestamp: nowIso });
+          reviewReason: "The provider response did not include an acceptance receipt.", timestamp: nowIso, ...reservationArgs });
         return { review: true };
       }
       try {
         const accepted = await acceptScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows,
           recipientId: memberId, claimToken, providerMessageId, timestamp: nowIso,
+          ...reservationArgs,
           buildConfirmationFollowUpWork: (args) => buildAcceptedAssignmentConfirmationFollowUpWork({
             ...args, collections: COLLECTIONS, hashValue,
           }) });
@@ -946,7 +958,7 @@ export const createTeamsAuthHandlers = ({
           actionRef: deliveryActionRef, actionClaimToken: deliveryActionClaimToken,
           status: "unknown", failureClassification: "acceptance_reconciliation_failed",
           reviewReason: "The provider accepted the email, but durable assignment coverage could not be reconciled.",
-          providerMessageId, timestamp: nowIso }).catch(() => {});
+          providerMessageId, timestamp: nowIso, ...reservationArgs }).catch(() => {});
         return { review: true };
       }
     });
@@ -1053,6 +1065,7 @@ export const createTeamsAuthHandlers = ({
    */
   const { writeAssignmentResponses, saveBlockouts, saveSchedulingPreferences } = createVolunteerMutations({
     COLLECTIONS, requireFirestore, getDoc, updateDocFields, nowIso, httpError,
+    scheduleAssignmentGenerationFor,
     enqueueSchedule: enqueueInMemoryScheduleSave,
     enqueueMember: enqueueInMemoryRosterMemberMutation,
   });
@@ -1625,6 +1638,40 @@ export const createTeamsAuthHandlers = ({
       },
     );
     return slots;
+  };
+
+  // A change message authorizes answers only for the assignment generations
+  // persisted in the operation that produced its links. Initial assignment
+  // links remain schedule-wide for backwards compatibility.
+  const assignmentResponseTargetsForToken = async ({ tokenPayload, schedule }) => {
+    if (!tokenPayload?.operationId) return null;
+    const operation = await getDoc(COLLECTIONS.teamSchedulingActions, tokenPayload.operationId);
+    if (!operation || operation.operationType !== "schedule_change" ||
+        operation.actionType !== MANUAL_SCHEDULE_EMAIL_ACTION_TYPE ||
+        operation.churchId !== tokenPayload.churchId || operation.scheduleId !== tokenPayload.scheduleId ||
+        !["email", "sms"].includes(operation.channel)) {
+      throw httpError(404, "The assignments in this response link are no longer available.");
+    }
+    const recipientScope = (operation.recipientScopes || []).find((row) => row.memberId === tokenPayload.memberId);
+    if (!recipientScope) throw httpError(404, "The assignments in this response link are no longer available.");
+    const targets = new Map();
+    for (const slot of recipientScope.slots || []) {
+      if (slot.assignmentStatus !== "assigned") continue;
+      const occurrenceId = String(slot.occurrenceId || "");
+      const cellKey = String(slot.cellKey || "");
+      if (!occurrenceId || !cellKey || readCellHolderId(schedule?.assignments?.[occurrenceId]?.[cellKey]) !== tokenPayload.memberId) continue;
+      const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
+      const generation = scheduleAssignmentGenerationFor(tokenPayload.memberId, assignmentCreatedAt);
+      if (generation !== String(slot.assignmentGeneration || "")) continue;
+      targets.set(`${occurrenceId}\u0000${cellKey}`, { occurrenceId, cellKey,
+        assignmentGenerationBound: true, assignmentGeneration: generation });
+    }
+    return [...targets.values()];
+  };
+  const filterAssignmentResponseRows = (rows, targets) => {
+    if (targets === null) return rows;
+    const allowed = new Set((targets || []).map((row) => `${row.occurrenceId}\u0000${row.cellKey}`));
+    return rows.filter((row) => allowed.has(`${row.occurrenceId}\u0000${row.cellKey}`));
   };
 
   /**
@@ -17189,6 +17236,11 @@ export const createTeamsAuthHandlers = ({
         status = intent.operationId === action.actionId ||
           intent.deliveryAuthorization?.operationId === action.actionId ||
           intent.scheduleChangeAuthorization?.operationId === action.actionId ? "accepted" : "alreadyCovered";
+      } else if (intent?.scheduleChangeOutcome === "already_addressed") {
+        status = "alreadyCovered";
+      } else if (["permission_denied", "confirmed_ineligible"].includes(intent?.scheduleChangeOutcome)) {
+        status = "suppressed";
+        reason = String(intent.scheduleChangeOutcome).slice(0, 120);
       } else if (externallyCoveredMembers.has(row.memberId)) {
         // A different authorized operation can resolve the exact assignment coverage
         // that held this operation. Its own predicted/actual intent ID is irrelevant.
@@ -17286,6 +17338,7 @@ export const createTeamsAuthHandlers = ({
     const alreadyCoveredRecipientIds = new Set(action.result?.alreadyCoveredRecipientIds || []);
     let processedRecipientCount = 0;
     let retryAt = "";
+    let preparedExecutionContext = null;
     for (const scope of action.recipientScopes.slice(0, MAX_SCHEDULE_EMAIL_RECIPIENTS)) {
       if (processedRecipientCount >= max) break;
       const previous = outcomeByMember.get(scope.memberId);
@@ -17294,13 +17347,28 @@ export const createTeamsAuthHandlers = ({
         if (!retryAt || Date.parse(previous.nextAttemptAt) < Date.parse(retryAt)) retryAt = previous.nextAttemptAt;
         continue;
       }
+      if (!preparedExecutionContext) preparedExecutionContext = await loadScheduleChangeReviewForActor({
+        churchId, scheduleId: action.scheduleId, actorUid: action.operatorUid, reviewToken: action.reviewToken,
+        excludeOperationId: action.actionId, executionContextOnly: true });
       const checked = await revalidateScheduleChangeRecipient({ churchId, scheduleId: action.scheduleId,
         actorUid: action.operatorUid, memberId: scope.memberId, reviewToken: action.reviewToken,
-        operationId: action.actionId, responseUrl: `${APP_BASE_URL}/#/my-schedule`, responseExpiresAt });
+        operationId: action.actionId, responseUrl: `${APP_BASE_URL}/#/my-schedule`, responseExpiresAt,
+        preparedExecutionContext });
       if (!checked?.eligible || checked.channel !== "email") {
         const reason = String(checked?.reason || "recipient_changed_after_review").slice(0, 140);
-        statusOverrides.set(scope.memberId, { status: "suppressed", reason });
-        suppressedRecipients.set(scope.memberId, { memberId: scope.memberId, reason });
+        if (checked?.outcome === "already_addressed") {
+          statusOverrides.set(scope.memberId, { status: "alreadyCovered", reason: "" });
+          alreadyCoveredRecipientIds.add(scope.memberId);
+        } else if (checked?.outcome === "retryable") {
+          const nextAttemptAt = new Date(nowMs + 60_000).toISOString();
+          statusOverrides.set(scope.memberId, { status: "waitingToRetry", reason: "temporary_revalidation_failure", nextAttemptAt });
+          if (!retryAt || Date.parse(nextAttemptAt) < Date.parse(retryAt)) retryAt = nextAttemptAt;
+        } else if (checked?.outcome === "stale_review") {
+          statusOverrides.set(scope.memberId, { status: "needsReview", reason: "reviewed_content_changed" });
+        } else {
+          statusOverrides.set(scope.memberId, { status: "suppressed", reason });
+          suppressedRecipients.set(scope.memberId, { memberId: scope.memberId, reason });
+        }
         processedRecipientCount += 1;
         continue;
       }
@@ -17322,6 +17390,10 @@ export const createTeamsAuthHandlers = ({
       const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId: action.scheduleId,
         recipientEmail: email, memberId: scope.memberId, slots, hashValue,
         collections: COLLECTIONS, db, schedule: checked.schedule });
+      const reservationRows = scheduleAssignmentReservationRows({ churchId, scheduleId: action.scheduleId,
+        memberId: scope.memberId, slots, hashValue, collections: COLLECTIONS, db, schedule: checked.schedule });
+      const reservationArgs = { reservationRows, reservationOwnerOperationId: action.actionId,
+        reservationIntentId: action.actionId };
       const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId);
       const deliveryAuthorization = { kind: "manual", actorUid: action.operatorUid,
         authorizedAt: action.authorizedAt, action: "send", operationId: action.actionId };
@@ -17334,26 +17406,32 @@ export const createTeamsAuthHandlers = ({
           cellKey: row.cellKey, positionId: row.positionId,
           assignmentGeneration: row.assignmentGeneration || "", assignmentCreatedAt: row.assignmentCreatedAt || "",
           purpose: slots[index]?.purpose || "schedule_change", assignmentStatus: slots[index]?.assignmentStatus || "assigned" }));
+        const preparedIntent = { intentId: identity.intentId,
+          churchId, teamId: action.teamId, scheduleId: action.scheduleId,
+          sourceType: "team_schedule", sourceId: action.scheduleId, sourceVersion: String(checked.schedule.updatedAt || ""),
+          intentType: "schedule_change", channel: "email", recipientId: scope.memberId, memberId: scope.memberId,
+          recipientType: scope.recipientType || "roster_member", recipientEmail: email,
+          idempotencyKey: identity.idempotencyKey, providerIdempotencyKey: identity.providerIdempotencyKey,
+          operationId: action.actionId, scheduleChangeOperationId: action.actionId,
+          purpose: "schedule_change", deliveryAuthorization,
+          scheduleChangeAuthorization: { actorUid: action.operatorUid, operationId: action.actionId,
+            reviewId: action.reviewId, reviewFingerprint: action.reviewFingerprint, reviewToken: action.reviewToken,
+            responseExpiresAt },
+          assignmentCoverage, assignmentSnapshotHash: hashValue(JSON.stringify(assignmentCoverage)),
+          messageFingerprint: "", approvedMessageFingerprint: initialMessageFingerprint,
+          status: "ready", attemptCount: 0, createdByAutomation: false,
+          createdAt: action.authorizedAt, updatedAt: action.authorizedAt };
+        if (!scheduleChangeDurableDocumentFitsLimit(preparedIntent)) {
+          statusOverrides.set(scope.memberId, { status: "needsReview", reason: "durable_intent_size_limit" });
+          processedRecipientCount += 1;
+          continue;
+        }
         await db.runTransaction(async (transaction) => {
           const [current, currentAction] = await Promise.all([transaction.get(intentRef), transaction.get(actionRef)]);
           if (!currentAction.exists || currentAction.data().state !== "claimed" ||
               currentAction.data().claimToken !== claimToken || Date.parse(currentAction.data().claimExpiresAt || "") <= nowMs) return;
           if (current.exists) return;
-          transaction.create(intentRef, { intentId: identity.intentId,
-            churchId, teamId: action.teamId, scheduleId: action.scheduleId,
-            sourceType: "team_schedule", sourceId: action.scheduleId, sourceVersion: String(checked.schedule.updatedAt || ""),
-            intentType: "schedule_change", channel: "email", recipientId: scope.memberId, memberId: scope.memberId,
-            recipientType: scope.recipientType || "roster_member", recipientEmail: email,
-            idempotencyKey: identity.idempotencyKey, providerIdempotencyKey: identity.providerIdempotencyKey,
-            operationId: action.actionId, scheduleChangeOperationId: action.actionId,
-            purpose: "schedule_change", deliveryAuthorization,
-            scheduleChangeAuthorization: { actorUid: action.operatorUid, operationId: action.actionId,
-              reviewId: action.reviewId, reviewFingerprint: action.reviewFingerprint, reviewToken: action.reviewToken,
-              responseExpiresAt },
-            assignmentCoverage, assignmentSnapshotHash: hashValue(JSON.stringify(assignmentCoverage)),
-            messageFingerprint: "", approvedMessageFingerprint: initialMessageFingerprint,
-            status: "ready", attemptCount: 0, createdByAutomation: false,
-            createdAt: action.authorizedAt, updatedAt: action.authorizedAt });
+          transaction.create(intentRef, preparedIntent);
         });
         intentSnapshot = await intentRef.get();
       }
@@ -17423,12 +17501,32 @@ export const createTeamsAuthHandlers = ({
         operationId: action.actionId, responseUrl: `${APP_BASE_URL}/#/my-schedule`, responseExpiresAt });
       if (!latest?.eligible || latest.channel !== "email" || normalizeEmail(latest.destination || "") !== email ||
           scheduleChangeReviewFingerprint(latest.slots) !== scheduleChangeReviewFingerprint(scope.slots)) {
+        const outcome = latest?.eligible ? "stale_review" : latest?.outcome || "confirmed_ineligible";
+        const retryable = outcome === "retryable";
+        const nextAttemptAt = retryable ? new Date(nowMs + 60_000).toISOString() : null;
+        const alreadyAddressed = outcome === "already_addressed";
+        const staleReview = outcome === "stale_review";
         await finishScheduleAssignmentEmail({ db, ref: intentRef, coverageRows: firstClaim.toSendRows,
-          claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, status: "suppressed",
-          failureClassification: "eligibility_changed_before_dispatch",
-          reviewReason: latest?.reason || "The reviewed recipient or assignment changed before delivery.", timestamp: nowIso });
-        statusOverrides.set(scope.memberId, { status: "suppressed", reason: "recipient_changed_before_dispatch" });
-        suppressedRecipients.set(scope.memberId, { memberId: scope.memberId, reason: "recipient_changed_before_dispatch" });
+          claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken,
+          status: retryable ? "retryable_failure" : staleReview ? "review_required" : "suppressed",
+          failureClassification: retryable ? "schedule_change_revalidation_retryable"
+            : staleReview ? "schedule_change_review_required" : "eligibility_changed_before_dispatch",
+          nextAttemptAt, safeToRetryUntil: retryable ? new Date(nowMs + SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS).toISOString() : null,
+          suppressionReason: alreadyAddressed ? "assignment_coverage_already_accepted" : null,
+          reviewReason: staleReview ? latest?.reason || "The reviewed recipient or assignment changed before delivery." : null,
+          timestamp: nowIso, ...reservationArgs });
+        if (alreadyAddressed) {
+          statusOverrides.set(scope.memberId, { status: "alreadyCovered", reason: "" });
+          alreadyCoveredRecipientIds.add(scope.memberId);
+        } else if (retryable) {
+          statusOverrides.set(scope.memberId, { status: "waitingToRetry", reason: "temporary_revalidation_failure", nextAttemptAt });
+          if (!retryAt || Date.parse(nextAttemptAt) < Date.parse(retryAt)) retryAt = nextAttemptAt;
+        } else if (staleReview) {
+          statusOverrides.set(scope.memberId, { status: "needsReview", reason: "reviewed_content_changed" });
+        } else {
+          statusOverrides.set(scope.memberId, { status: "suppressed", reason: "recipient_changed_before_dispatch" });
+          suppressedRecipients.set(scope.memberId, { memberId: scope.memberId, reason: "recipient_changed_before_dispatch" });
+        }
         processedRecipientCount += 1;
         continue;
       }
@@ -17444,7 +17542,8 @@ export const createTeamsAuthHandlers = ({
           communicationContentSnapshot, updatedAt: nowIso() }, { merge: true });
       });
       const dispatched = await confirmScheduleAssignmentEmailDispatch({ db, ref: intentRef, coverageRows: firstClaim.toSendRows,
-        actionRef, actionClaimToken: claimToken, claimToken: sendClaimToken });
+        actionRef, actionClaimToken: claimToken, claimToken: sendClaimToken, ...reservationArgs,
+        reservationChannel: "email", reservationPurpose: "schedule_change" });
       if (!dispatched) {
         statusOverrides.set(scope.memberId, { status: "processing", reason: "dispatch_fence_changed" });
         processedRecipientCount += 1;
@@ -17461,11 +17560,11 @@ export const createTeamsAuthHandlers = ({
           await finishScheduleAssignmentEmail({ db, ref: intentRef, coverageRows: firstClaim.toSendRows,
             claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, status: "unknown",
             failureClassification: "missing_provider_receipt",
-            reviewReason: "The email provider did not return an acceptance receipt.", timestamp: nowIso });
+            reviewReason: "The email provider did not return an acceptance receipt.", timestamp: nowIso, ...reservationArgs });
           statusOverrides.set(scope.memberId, { status: "needsReview", reason: "missing_provider_receipt" });
         } else {
           const accepted = await acceptScheduleAssignmentEmail({ db, ref: intentRef, coverageRows: firstClaim.toSendRows,
-            recipientId: scope.memberId, claimToken: sendClaimToken, providerMessageId, timestamp: nowIso });
+            recipientId: scope.memberId, claimToken: sendClaimToken, providerMessageId, timestamp: nowIso, ...reservationArgs });
           statusOverrides.set(scope.memberId, { status: accepted ? "accepted" : "needsReview",
             reason: accepted ? "" : "acceptance_reconciliation_failed",
             acceptedAssignmentCount: accepted ? slots.length : 0, deliveryAssignmentCount: slots.length });
@@ -17482,7 +17581,7 @@ export const createTeamsAuthHandlers = ({
           failureClassification: retryable ? "provider_rejected_retryable" : definiteRejection ? "provider_rejected" : "provider_outcome_uncertain",
           reviewReason: definiteRejection || retryable ? null : "The provider outcome could not be confirmed; automatic resend is held.",
           lastError: definiteRejection ? "The email provider rejected the request." : "Email outcome could not be confirmed.",
-          timestamp: nowIso });
+          timestamp: nowIso, ...reservationArgs });
         statusOverrides.set(scope.memberId, { status: retryable ? "waitingToRetry" : definiteRejection ? "failed" : "needsReview",
           reason: definiteRejection ? "provider_rejected" : retryable ? "retryable_provider_rejection" : "provider_outcome_uncertain",
           ...(nextAttemptAt ? { nextAttemptAt } : {}) });
@@ -17502,9 +17601,44 @@ export const createTeamsAuthHandlers = ({
     progress.total = recipientOutcomes.length;
     const pending = progress.queued + progress.processing + progress.waitingToRetry > 0;
     const reviewRequired = progress.needsReview > 0 && !pending;
-    const actionable = recipientOutcomes.some((row) => row.status === "queued" || row.status === "waitingToRetry" &&
-      Date.parse(row.nextAttemptAt || "") <= nowMs);
-    if (pending && !retryAt) retryAt = new Date(actionable ? nowMs + 30_000 : nowMs + 60_000).toISOString();
+    const retryCandidates = recipientOutcomes.flatMap((row) => {
+      if (row.status === "queued") return [nowMs + 30_000];
+      if (row.status === "waitingToRetry") {
+        const next = Date.parse(row.nextAttemptAt || "");
+        return [Number.isFinite(next) && next > nowMs ? next : nowMs + 30_000];
+      }
+      if (row.status === "processing") {
+        const lease = Date.parse(row.leaseExpiresAt || "");
+        return [Number.isFinite(lease) && lease > nowMs ? lease : nowMs + 30_000];
+      }
+      return [];
+    });
+    const existingRetry = Date.parse(retryAt || "");
+    if (Number.isFinite(existingRetry) && existingRetry > nowMs) retryCandidates.push(existingRetry);
+    retryAt = retryCandidates.length ? new Date(Math.min(...retryCandidates)).toISOString() : "";
+    const reservationRowsByState = new Map();
+    const operationReservationRows = await scheduleChangeReservationRowsForOperation({
+      ...action, recipientScopes: action.recipientScopes.slice(0, MAX_SCHEDULE_EMAIL_RECIPIENTS),
+    }, db);
+    const reservationRowsByMember = new Map();
+    for (const row of operationReservationRows) {
+      if (!reservationRowsByMember.has(row.memberId)) reservationRowsByMember.set(row.memberId, []);
+      reservationRowsByMember.get(row.memberId).push(row);
+    }
+    for (const scope of action.recipientScopes.slice(0, MAX_SCHEDULE_EMAIL_RECIPIENTS)) {
+      const outcome = recipientOutcomes.find((row) => row.memberId === scope.memberId);
+      const reservationState = outcome?.status === "accepted" || outcome?.status === "alreadyCovered" ? "accepted"
+        : outcome?.status === "suppressed" ? "suppressed"
+          : outcome?.status === "failed" ? "failed"
+            : outcome?.status === "needsReview" && Number(outcome.uncertainAssignmentCount || 0) > 0 ? "review_required"
+              : outcome?.status === "needsReview" ? "released" : "authorized";
+      if (!reservationRowsByState.has(reservationState)) reservationRowsByState.set(reservationState, []);
+      reservationRowsByState.get(reservationState).push(...(reservationRowsByMember.get(scope.memberId) || []));
+    }
+    for (const [reservationState, reservationRows] of reservationRowsByState) {
+      await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
+        ownerOperationId: action.actionId, intentId: action.actionId, state: reservationState, timestamp: nowIso() });
+    }
     return { completed: !pending && !reviewRequired, reviewRequired,
       retryAt: pending ? retryAt : null, releaseAttempt: pending,
       lifecycle: reviewRequired ? "schedule_change_email_review_required" : pending
@@ -18801,7 +18935,7 @@ export const createTeamsAuthHandlers = ({
     return { previews, recipients, reviewFingerprint };
   };
 
-  const scheduleChangeSlotsForProposal = (proposal) => {
+  const scheduleChangeSlotsForProposal = (proposal, schedule = null) => {
     const byIdentity = new Map();
     for (const item of proposal.items || []) {
       const purpose = item.purpose || (item.kind === "initial_assignment" ? "schedule_initial_notification"
@@ -18821,7 +18955,11 @@ export const createTeamsAuthHandlers = ({
         const positionId = String(assignment.positionId || cellKey.split(SCHEDULE_SLOT_KEY_SEPARATOR)[0] || "");
         const occurrenceId = String(assignment.occurrenceId || "");
         if (!occurrenceId || !cellKey || !positionId) continue;
-        const key = `${assignment.logicalOccurrenceId || occurrenceId}|${cellKey}|${assignment.assignmentGeneration || ""}`;
+        const assignmentCreatedAt = String(assignment.assignmentCreatedAt || (assignmentStatus === "assigned"
+          ? schedule?.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "" : ""));
+        const assignmentGeneration = String(assignment.assignmentGeneration || (assignmentCreatedAt
+          ? scheduleAssignmentGenerationFor(proposal.memberId, assignmentCreatedAt) : ""));
+        const key = `${assignment.logicalOccurrenceId || occurrenceId}|${cellKey}|${assignmentGeneration}`;
         byIdentity.set(key, {
           ...assignment,
           recipientId: proposal.memberId,
@@ -18830,8 +18968,8 @@ export const createTeamsAuthHandlers = ({
           logicalOccurrenceId: String(assignment.logicalOccurrenceId || occurrenceId),
           cellKey,
           positionId,
-          assignmentGeneration: String(assignment.assignmentGeneration || ""),
-          assignmentCreatedAt: String(assignment.assignmentCreatedAt || ""),
+          assignmentGeneration,
+          assignmentCreatedAt,
           assignmentStatus,
           purpose,
         });
@@ -18847,7 +18985,8 @@ export const createTeamsAuthHandlers = ({
       .map((assignment) => String(assignment.cellKey || "")).filter(Boolean))))];
 
   const loadScheduleChangeReviewForActor = async ({ req = null, churchId, scheduleId, actorUid,
-    reviewToken, excludeOperationId = "", memberId = "" } = {}) => {
+    reviewToken, excludeOperationId = "", memberId = "", executionContextOnly = false,
+    preparedExecutionContext = null } = {}) => {
     const token = verifyScheduleChangeReviewToken({ token: reviewToken,
       secret: String(process.env.AUTH_SESSION_SECRET || ""), allowExpired: true });
     if (!token || token.churchId !== churchId || token.scheduleId !== scheduleId || token.actorUid !== actorUid) {
@@ -18855,30 +18994,49 @@ export const createTeamsAuthHandlers = ({
     }
     const authorizationRecipients = memberId ? token.recipients.filter((recipient) => recipient.memberId === memberId) : token.recipients;
     if (memberId && !authorizationRecipients.length) throw httpError(403, "This volunteer is outside the approved schedule update scope.");
-    const cells = scheduleChangeScopeCellKeys(authorizationRecipients);
-    const reviewRequest = { ...(req || {}), params: { ...(req?.params || {}), churchId, scheduleId } };
-    const data = await loadPublishedScheduleChangeState(reviewRequest, { details: true, actorUid, cellKeys: cells });
-    if (data.state !== "ready" || !data.summary || data.schedule.teamId !== token.teamId) {
-      throw httpError(409, "Refresh the published schedule before confirming these updates.");
+    let data;
+    let evidence;
+    let audience;
+    if (preparedExecutionContext?.token?.reviewId === token.reviewId &&
+        preparedExecutionContext.token?.churchId === churchId && preparedExecutionContext.token?.scheduleId === scheduleId &&
+        preparedExecutionContext.token?.actorUid === actorUid &&
+        preparedExecutionContext.excludeOperationId === excludeOperationId) {
+      ({ data, evidence, audience } = preparedExecutionContext);
+    } else {
+      const cells = scheduleChangeScopeCellKeys(authorizationRecipients);
+      const reviewRequest = { ...(req || {}), params: { ...(req?.params || {}), churchId, scheduleId } };
+      data = await loadPublishedScheduleChangeState(reviewRequest, { details: true, actorUid, cellKeys: cells });
+      if (data.state !== "ready" || !data.summary || data.schedule.teamId !== token.teamId) {
+        throw httpError(409, "Refresh the published schedule before confirming these updates.");
+      }
+      evidence = await loadScheduleChangeCommunicationEvidence({ churchId, scheduleId,
+        changes: data.changes || [], schedule: data.schedule, baseline: data.baseline,
+        positionNames: data.positionNames, excludeOperationId });
+      if (!evidence.complete) throw httpError(409, "Communication history is incomplete. Refresh the review before confirming.");
+      audience = await loadScheduleChangeReviewAudience({ schedule: data.schedule, evidence });
+      if (audience.reviewUnavailableReason) throw httpError(409, audience.reviewUnavailableReason);
     }
-    const evidence = await loadScheduleChangeCommunicationEvidence({ churchId, scheduleId,
-      changes: data.changes || [], schedule: data.schedule, baseline: data.baseline,
-      positionNames: data.positionNames, excludeOperationId });
-    if (!evidence.complete) throw httpError(409, "Communication history is incomplete. Refresh the review before confirming.");
-    const audience = await loadScheduleChangeReviewAudience({ schedule: data.schedule, evidence });
-    if (audience.reviewUnavailableReason) throw httpError(409, audience.reviewUnavailableReason);
+    if (executionContextOnly) return { token, data, evidence, audience, selected: [], payload: null, excludeOperationId };
     const proposalById = new Map(audience.proposals.map((proposal) => [proposal.memberId, proposal]));
-    const selected = token.recipients.map((recipient) => proposalById.get(recipient.memberId));
+    // Confirmation validates the complete selected audience. During execution,
+    // a different recipient's proposal may already have resolved after their
+    // accepted message; reconstruct only the recipient currently being sent.
+    const selected = authorizationRecipients.map((recipient) => proposalById.get(recipient.memberId));
     if (selected.some((proposal) => !proposal) || selected.some((proposal) => !proposal.channels?.[token.channel]?.eligible)) {
-      throw httpError(409, "A reviewed update is no longer eligible. Refresh the review before confirming.");
+      const alreadyAddressed = memberId && !selected[0] && audience.addressed.some((row) => row.memberId === memberId);
+      const error = httpError(409, alreadyAddressed
+        ? "This reviewed update was already addressed."
+        : "A reviewed update is no longer eligible. Refresh the review before confirming.");
+      if (alreadyAddressed) error.scheduleChangeOutcome = "already_addressed";
+      throw error;
     }
     const secret = String(process.env.AUTH_SESSION_SECRET || "");
     const current = createScheduleChangeReviewPayload({ selected, channel: token.channel, evidence, audience, secret,
       reviewId: token.reviewId, actorUid, churchId, scheduleId });
-    const memberIndex = memberId ? token.recipients.findIndex((recipient) => recipient.memberId === memberId) : -1;
+    const memberIndex = memberId ? authorizationRecipients.findIndex((recipient) => recipient.memberId === memberId) : -1;
     const exactScopeChanged = memberId
       ? scheduleChangeReviewFingerprint(current.recipients[memberIndex]) !== scheduleChangeReviewFingerprint(
-        token.recipients[memberIndex])
+        authorizationRecipients[memberIndex])
       : current.reviewFingerprint !== token.reviewFingerprint ||
         scheduleChangeReviewFingerprint(current.recipients) !== scheduleChangeReviewFingerprint(token.recipients);
     if (exactScopeChanged) {
@@ -18888,15 +19046,17 @@ export const createTeamsAuthHandlers = ({
   };
 
   const revalidateScheduleChangeRecipient = async ({ churchId, scheduleId, actorUid, memberId,
-    reviewToken, operationId = "", responseUrl = "", responseLinks = "", responseExpiresAt = 0 } = {}) => {
+    reviewToken, operationId = "", responseUrl = "", responseLinks = "", responseExpiresAt = 0,
+    preparedExecutionContext = null } = {}) => {
     try {
       const review = await loadScheduleChangeReviewForActor({ churchId, scheduleId, actorUid, reviewToken,
-        excludeOperationId: operationId, memberId });
-      const index = review.token.recipients.findIndex((row) => row.memberId === memberId);
-      if (index < 0) return { eligible: false, reason: "recipient_outside_approved_scope" };
-      const proposal = review.selected[index];
-      const slots = scheduleChangeSlotsForProposal(proposal);
-      if (!slots.length) return { eligible: false, reason: "approved_assignment_scope_changed" };
+        excludeOperationId: operationId, memberId, preparedExecutionContext });
+      const signedIndex = review.token.recipients.findIndex((row) => row.memberId === memberId);
+      if (signedIndex < 0 || review.selected.length !== 1) return { eligible: false,
+        outcome: "permission_denied", reason: "recipient_outside_approved_scope" };
+      const proposal = review.selected[0];
+      const slots = scheduleChangeSlotsForProposal(proposal, review.data.schedule);
+      if (!slots.length) return { eligible: false, outcome: "stale_review", reason: "approved_assignment_scope_changed" };
       const member = review.audience.memberById.get(memberId) || null;
       const guest = review.audience.guestById.get(memberId) || null;
       const membership = member?.userId ? review.audience.membershipRows.get(`${churchId}_${member.userId}`) : null;
@@ -18911,33 +19071,64 @@ export const createTeamsAuthHandlers = ({
       } else {
         destination = String(review.audience.smsEligibilityById?.[memberId]?.phoneNumber || "");
       }
-      const signedRecipient = review.token.recipients[index];
-      const currentRecipient = review.payload.recipients[index];
+      const signedRecipient = review.token.recipients[signedIndex];
+      const currentRecipient = review.payload.recipients[0];
       if (!destination || !signedRecipient || scheduleChangeReviewFingerprint(currentRecipient) !==
           scheduleChangeReviewFingerprint(signedRecipient)) {
-        return { eligible: false, reason: "recipient_changed_after_review" };
+        return { eligible: false, outcome: "stale_review", reason: "recipient_changed_after_review" };
       }
       const model = buildScheduleChangeMessageModel({ churchName: review.audience.church?.name || "WorshipSync",
         teamName: review.audience.team?.name || "", recipientName: proposal.name, items: proposal.items });
       const needsResponses = proposal.items.some((item) => item.kind === "initial_assignment" && item.currentAssignments?.length);
       const expiresAt = Number(responseExpiresAt) > Date.now()
         ? Number(responseExpiresAt) : Date.now() + ASSIGNMENT_TOKEN_TTL_MS;
+      const responseTokenPayload = { churchId, scheduleId, memberId,
+        ...(operationId ? { operationId } : {}) };
       const links = responseLinks || (needsResponses
-        ? `Accept: ${buildAssignmentResponseUrl({ churchId, scheduleId, memberId }, "accepted", expiresAt)}; Decline: ${buildAssignmentResponseUrl({ churchId, scheduleId, memberId }, "declined", expiresAt)}`
+        ? `Accept: ${buildAssignmentResponseUrl(responseTokenPayload, "accepted", expiresAt)}; Decline: ${buildAssignmentResponseUrl(responseTokenPayload, "declined", expiresAt)}`
         : "");
       const rendered = renderScheduleChangePreview({ channel: review.token.channel, model,
         responseUrl: responseUrl || "[schedule link]", responseLinks: links || "[personal response links]",
         timeZone: review.audience.church?.serviceTimeZone || "" });
-      return { eligible: true, channel: review.token.channel, destination, member, guest, membership, user,
+      return { eligible: true, outcome: "eligible", channel: review.token.channel, destination, member, guest, membership, user,
         schedule: review.data.schedule, team: review.audience.team, church: review.audience.church,
-        proposal, slots, messagePreview: review.payload.previews[index], message: rendered.body,
+        proposal, slots, messagePreview: review.payload.previews[0], message: rendered.body,
         subject: rendered.subject, responseUrl,
         sourceFingerprint: scheduleChangeReviewFingerprint({ signedRecipient, slots, destination,
           channel: review.token.channel, message: rendered.body, responseUrl }),
         signedRecipient };
     } catch (error) {
-      return { eligible: false, reason: String(error?.message || "review_changed_after_authorization").slice(0, 160) };
+      const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
+      const errorCode = String(error?.code || "").toUpperCase();
+      const transientCodes = new Set(["2", "4", "8", "10", "13", "14", "UNAVAILABLE", "DEADLINE_EXCEEDED",
+        "ABORTED", "RESOURCE_EXHAUSTED", "INTERNAL", "UNKNOWN", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED"]);
+      const outcome = error?.scheduleChangeOutcome === "already_addressed" ? "already_addressed"
+        : statusCode === 401 || statusCode === 403 ? "permission_denied"
+          : statusCode === 400 || statusCode === 404 || statusCode === 410 ? "confirmed_ineligible"
+            : statusCode === 409 ? "stale_review"
+              : statusCode === 429 || statusCode >= 500 || transientCodes.has(errorCode) || !statusCode
+                ? "retryable" : "stale_review";
+      return { eligible: false, outcome, statusCode, retryable: outcome === "retryable",
+        reason: String(error?.message || "review_changed_after_authorization").replace(/https?:\/\/\S+/gi, "[URL]").slice(0, 160) };
     }
+  };
+
+  const scheduleChangeReservationRowsForOperation = async (action, db) => {
+    const needsScheduleGeneration = (action?.recipientScopes || []).some((scope) => (scope.slots || []).some((slot) =>
+      slot.assignmentStatus === "assigned" && !slot.assignmentGeneration && !slot.assignmentCreatedAt));
+    const schedule = needsScheduleGeneration ? await getDoc(COLLECTIONS.teamSchedules, action.scheduleId) : null;
+    return (action?.recipientScopes || []).flatMap((scope) => scheduleAssignmentReservationRows({
+      churchId: action.churchId, scheduleId: action.scheduleId, memberId: scope.memberId,
+      slots: scope.slots || [], hashValue, collections: COLLECTIONS, db, schedule }));
+  };
+  const reserveScheduleChangeOperationScope = async ({ action, db, state = "preparing" } = {}) => {
+    const rows = await scheduleChangeReservationRowsForOperation(action, db);
+    const claimed = await claimScheduleAssignmentReservations({ db, rows, ownerOperationId: action.actionId,
+      intentId: action.actionId, channel: action.channel, purpose: "schedule_change", state,
+      timestamp: action.authorizedAt || nowIso(), now: () => new Date(),
+      actionRefForId: (id) => db.collection(COLLECTIONS.teamSchedulingActions).doc(id) });
+    if (!claimed) throw httpError(409, "Some reviewed assignments are already reserved for another delivery operation. Refresh the review before confirming.");
+    return rows;
   };
 
   const authorizeScheduleChangeOperation = async ({ req, churchId, scheduleId, reviewToken, recoverOnly = false } = {}) => {
@@ -18963,13 +19154,20 @@ export const createTeamsAuthHandlers = ({
         existing.churchId !== churchId || existing.scheduleId !== scheduleId)) {
       throw httpError(409, "This schedule update review is already tied to a different operation.");
     }
-    if (existing) return summarizeScheduleEmailOperation(existing);
+    if (existing) {
+      if (["pending", "claimed", "retryable_failure", "sms_queued"].includes(existing.state)) {
+        const reservationRows = await reserveScheduleChangeOperationScope({ action: existing, db, state: "authorized" });
+        await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
+          ownerOperationId: operationId, intentId: operationId, state: "authorized", timestamp: nowIso() });
+      }
+      return summarizeScheduleEmailOperation(existing);
+    }
     if (recoverOnly) return null;
     if (token.expiresAt <= Date.now()) throw httpError(409, "This review expired before delivery was authorized. Refresh the review before confirming.");
     const review = await loadScheduleChangeReviewForActor({ req, churchId, scheduleId, actorUid, reviewToken });
     const recipientScopes = review.selected.map((proposal, index) => {
       const reviewedRecipient = review.token.recipients[index];
-      const slots = scheduleChangeSlotsForProposal(proposal);
+      const slots = scheduleChangeSlotsForProposal(proposal, review.data.schedule);
       const intentId = token.channel === "email"
         ? scheduleAssignmentEmailIdentity({ churchId, scheduleId, memberId: proposal.memberId, slots,
           purpose: "schedule_change", operationId, hashValue }).intentId
@@ -19015,6 +19213,9 @@ export const createTeamsAuthHandlers = ({
         })) },
       createdByAutomation: false, createdAt: authorizedAt, updatedAt: authorizedAt, lastError: null,
     };
+    if (!scheduleChangeDurableDocumentFitsLimit(operation)) {
+      throw httpError(413, "This reviewed scope is too large to authorize safely. Select a smaller recipient or assignment scope and prepare a new review.");
+    }
     const smsPreparation = token.channel === "sms"
       ? await prepareScheduleChangeSmsOperation({ action: operation, now: Date.now() }) : null;
     const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
@@ -19027,7 +19228,10 @@ export const createTeamsAuthHandlers = ({
     // overlaps before opening the write transaction; dispatch revalidation and
     // the existing per-assignment claims remain the final race-safe fence.
     const activeSnapshot = await activeOperationsQuery.get();
-    const committed = await db.runTransaction(async (transaction) => {
+    const reservationRows = await reserveScheduleChangeOperationScope({ action: operation, db, state: "preparing" });
+    let committed;
+    try {
+      committed = await db.runTransaction(async (transaction) => {
       const operationSnapshot = await transaction.get(operationRef);
       const scheduleSnapshot = await transaction.get(scheduleRef);
       if (operationSnapshot.exists) {
@@ -19078,7 +19282,14 @@ export const createTeamsAuthHandlers = ({
         }
       }
       return operation;
-    });
+      });
+    } catch (error) {
+      await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
+        ownerOperationId: operationId, intentId: operationId, state: "released", timestamp: nowIso() }).catch(() => undefined);
+      throw error;
+    }
+    await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
+      ownerOperationId: operationId, intentId: operationId, state: "authorized", timestamp: nowIso() });
     return summarizeScheduleEmailOperation(committed);
   };
 
@@ -24832,7 +25043,8 @@ export const createTeamsAuthHandlers = ({
           windowMs: 10 * 60 * 1000,
           blockMs: 10 * 60 * 1000,
         });
-        const { churchId, scheduleId, memberId } = assertAssignmentToken(token);
+        const tokenPayload = assertAssignmentToken(token);
+        const { churchId, scheduleId, memberId } = tokenPayload;
 
         const schedule = await getTeamEntity("schedule", scheduleId);
         if (schedule?.churchId !== churchId || !isVolunteerScheduleVisible(schedule)) {
@@ -24855,6 +25067,12 @@ export const createTeamsAuthHandlers = ({
           throw httpError(404, "That schedule is no longer available.");
         }
         const church = await getChurchById(churchId);
+        const responseTargets = await assignmentResponseTargetsForToken({ tokenPayload, schedule });
+        const assignments = filterAssignmentResponseRows(
+          await listMemberAssignmentsOnSchedule(schedule, memberId), responseTargets);
+        if (responseTargets !== null && !assignments.length) {
+          throw httpError(404, "The assignments in this response link are no longer available.");
+        }
 
         return res.json({
           success: true,
@@ -24865,10 +25083,7 @@ export const createTeamsAuthHandlers = ({
           firstName: String(member?.firstName || member?.name || "")
             .trim()
             .split(/\s+/)[0],
-          assignments: await listMemberAssignmentsOnSchedule(
-            schedule,
-            memberId,
-          ),
+          assignments,
         });
       } catch (error) {
         return sendTeamsJsonError(
@@ -24910,7 +25125,8 @@ export const createTeamsAuthHandlers = ({
         if (response === "pending") {
           throw httpError(400, "Choose accept or decline.");
         }
-        const { churchId, scheduleId, memberId } = assertAssignmentToken(token);
+        const tokenPayload = assertAssignmentToken(token);
+        const { churchId, scheduleId, memberId } = tokenPayload;
 
         const existing = await getTeamEntity("schedule", scheduleId);
         if (existing?.churchId !== churchId || !isVolunteerScheduleVisible(existing)) {
@@ -24920,13 +25136,23 @@ export const createTeamsAuthHandlers = ({
           max: 200,
         });
         const cellKey = normalizeShortText(req.body?.cellKey, { max: 200 });
+        const responseTargets = await assignmentResponseTargetsForToken({ tokenPayload, schedule: existing });
+        if (responseTargets !== null && !responseTargets.length) {
+          throw httpError(409, "The assignments in this response link are no longer available.");
+        }
         // Slot coordinates only — the enriched list needs every position in the
         // church, and that read is already paid for once when the answer is
         // returned below.
-        const targets =
-          occurrenceId && cellKey
-            ? [{ occurrenceId, cellKey }]
-            : listMemberSlotKeys(existing, memberId);
+        let targets;
+        if (occurrenceId && cellKey) {
+          const target = responseTargets === null
+            ? { occurrenceId, cellKey }
+            : responseTargets.find((row) => row.occurrenceId === occurrenceId && row.cellKey === cellKey);
+          if (!target) throw httpError(403, "That assignment is outside this response link's approved scope.");
+          targets = [target];
+        } else {
+          targets = responseTargets === null ? listMemberSlotKeys(existing, memberId) : responseTargets;
+        }
 
         const rosterMember = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
         if (rosterMember?.archivedAt) throw httpError(404, "That schedule is no longer available.");
@@ -24983,10 +25209,7 @@ export const createTeamsAuthHandlers = ({
           success: true,
           response,
           applied,
-          assignments: await listMemberAssignmentsOnSchedule(
-            schedule,
-            memberId,
-          ),
+          assignments: filterAssignmentResponseRows(await listMemberAssignmentsOnSchedule(schedule, memberId), responseTargets),
         });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not save your response.");

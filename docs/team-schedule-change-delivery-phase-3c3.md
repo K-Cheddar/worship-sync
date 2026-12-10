@@ -2,9 +2,9 @@
 
 ## Status
 
-**Implementation status: INCOMPLETE.** The functional workflow is implemented: authorized leaders can review an exact published-schedule change scope, explicitly confirm one channel, leave the page, and recover operation progress while the existing email or SMS infrastructure processes the work. Provider acceptance updates the applicable communicated state; review and queueing do not. The required full client-suite gate has one reproducible failure in an untouched public portal test, so Phase 3C.3 cannot be declared complete yet. This does not mark the broader Phase 3 or production rollout complete.
+**Implementation status: COMPLETE for Phase 3C.3 code and isolated verification.** Authorized leaders can review an exact published-schedule change scope, explicitly confirm one channel, leave the page, and recover operation progress while the existing email or SMS infrastructure processes the work. Provider acceptance updates the applicable communicated state; review and queueing do not. The final client suite, Firestore emulator suite, browser interaction check, and static gates pass. Production rollout still requires the normal reviewed Firestore index deployment and operational configuration checks.
 
-Work continued on `in-progress-3` from the product-owner supplied reference commit `fd4ea28c3ae0f43b389988420ade26c4dc63412f`.
+Work continued on `in-progress-3` from commit `8438cff917d9fe6adb7793ec355896fc01d00f32`.
 
 ## Before behavior
 
@@ -30,14 +30,42 @@ Existing initial schedule notifications, manual sends, publication behavior, res
 
 ## Verification
 
-- `npm.cmd run checks`: server suite passed (1,740 passed, 165 skipped, 0 failed). Client suite had 10,438 passed and 1 failed. The failure is `client/src/public/PublicApp.portal.test.tsx`, “opens the unified My Schedule from the accountless availability URL”; the accountless URL remains on loading and does not issue the expected `/schedule` fetch. The same test fails when run alone with `npm.cmd test --prefix client -- --runInBand --runTestsByPath src/public/PublicApp.portal.test.tsx -t "opens the unified My Schedule from the accountless availability URL"`. The failing test and its production component are untouched by this change.
-- `npm.cmd run test:server:emulator` with the loopback Firestore emulator: 1,496 passed, 418 skipped, 0 failed (1,914 total). The focused integration `published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent` passed within this suite; delivery used isolated fake providers.
+- `npm.cmd run test:server`: 1,744 passed, 165 skipped, 0 failed (1,909 total).
+- `npm.cmd run test:server:emulator` with the isolated loopback `demo-worshipsync` Firestore emulator: 1,500 passed, 418 skipped, 0 failed (1,918 total). This includes the durable multi-recipient email/SMS integration with isolated fake providers.
+- `npm.cmd test --prefix client`: 857 suites passed; 10,439 tests passed, 0 failed. The accountless URL test `opens the unified My Schedule from the accountless availability URL` passed in the final full suite.
 - `npm.cmd run test:e2e:schedule-change-review --prefix client`: passed at 360, 390, 768, 1024, 1280, and 1920px. Recipient selection, channel-specific previews, stale refresh, exclusions, pending/addressed states, keyboard focus, limited access, and no-dispatch preparation were verified.
-- `npm.cmd run lint:check --prefix client`: passed.
-- `npm.cmd run type-check --prefix client`: passed.
-- `npm.cmd run build --prefix client`: passed. Vite emitted existing dynamic/static import and large-chunk advisories.
-- `node --check` on changed JavaScript modules and the browser test: passed. `firestore.indexes.json` and the updated release-note JSON parsed successfully. `git diff --check`: passed (Git reported line-ending normalization warnings only).
-- `client/src/pages/Teams/schedule/ScheduleChangeSummaryPanel.test.tsx`: focused suite passed, 11 tests.
+- `npm.cmd run lint:check --prefix client` and `npm.cmd run type-check --prefix client`: passed.
+- `npm.cmd run build --prefix client`: passed. Vite reported the existing mixed dynamic/static import and large-chunk advisories.
+- `node --check` on all changed server JavaScript modules, JSON parsing of `firestore.indexes.json`, `package.json`, and `client/package.json`, and `git diff --check`: passed. Git reported only line-ending normalization warnings.
+
+## Closeout review and findings
+
+The five independent delivery findings were confirmed and corrected:
+
+1. **Multi-recipient revalidation — confirmed.** Execution revalidation reconstructed every recipient from the signed review, so an earlier acceptance could make a later recipient fail. Execution now reconstructs only that recipient's immutable approved scope; confirmation still validates the complete selected audience. The 13-recipient email integration sends 12 within the shared live-run budget, resumes the queued recipient on a later invocation, and never repeats accepted messages. Three SMS recipients are delivered independently. The integration also covers a recipient becoming ineligible, another operation addressing a proposal, schedule changes isolated to one recipient, partial success and recovery.
+2. **Overlapping authorization — confirmed.** The former active-operation query was outside the creation transaction and did not coordinate channels. Shared reservations in the existing `notificationDeliveries` collection now bind church, schedule, member, logical occurrence, cell, and assignment generation. Authorization claims exact scope before writing an operation; final email and SMS provider gates check and advance the same reservation. Different review tokens confirmed behind an explicit barrier result in one durable authorization and one conflict. A separate two-caller barrier verifies concurrent cross-channel claims; nonoverlapping claims proceed. Same-token confirmation and lost-response recovery return the existing operation. Accepted reservations permit a later freshly reviewed update; unresolved provider evidence remains locked.
+3. **Revalidation outcomes — confirmed.** Errors were formerly collapsed into ineligibility. Email and SMS now preserve `eligible`, `already_addressed`, confirmed ineligibility, permission denial, stale review, retryable failure, and uncertain delivery as separate outcomes. Temporary errors retain authorized work for bounded retry; confirmed denial/ineligibility suppresses only that recipient; stale content remains review-required; already-addressed work closes without another provider call. Uncertain provider evidence is never retried with a new idempotency key. The durable emulator integration injects a one-shot Firestore `UNAVAILABLE` schedule read, verifies the result stays retryable, and verifies the same authorized recipient succeeds on the next read. Existing cases cover contact changes, permission checks, suppression, provider acceptance and uncertainty recovery.
+4. **Repeated audience reconciliation — confirmed for change-email execution.** The processor previously rebuilt schedule history and audience state for each recipient. It now prepares shared schedule/evidence/audience context once per processor invocation, uses it for per-recipient approved-scope checks, and performs a fresh targeted check at the provider boundary. Reservation outcome settlement is grouped by state and chunked to 100 rows; current authorized scopes already contain assignment generations, so settlement avoids one schedule read per recipient. SMS performs recipient-specific current consent, contact and source checks during batch preparation and again before dispatch; it does not rebuild the full selected audience for each intent. Those target-specific checks remain necessary to fail closed.
+5. **Retry scheduling — confirmed.** Queued recipients now receive the ordinary 30-second processing cadence even when another recipient has a later retry deadline. When all remaining work is delayed, the action uses the earliest retry or lease expiry. The 12-recipient live-run budget remains enforced, terminal outcomes stay terminal, and the integration covers a 13-recipient operation across two invocations plus mixed queued, retryable, accepted and review-required states.
+
+The public portal finding is **partially confirmed, then not reproducible in final verification**. The test was observed once in a focused run and in the prior full client gate, where startup remained on loading before `/schedule`. The test and `PublicApp` are identical to the base commit. With no portal code or test change, repeated focused runs and the final 10,439-test client suite passed. A temporary logging-only probe changed timing and exposed the expected `/session`, availability-summary and `/schedule` requests; that instrumentation was removed. The exact trigger was not isolated, so this is recorded as a test-environment initialization timing flake rather than a production code correction.
+
+An independent manual review covered transactional creation/recovery, initial and change email/SMS provider gates, pending/uncertain reservation ownership, assignment generations, exact response-link scope, callback acceptance, recipient suppression, retry state, rendered provider messages, and storage bounds. The repository's requested code-review skill was unavailable in the checkout, so this review used the implementation record, source paths, and focused regression evidence directly. No external Greptile review was used.
+
+## Cost and storage bounds
+
+The measurements below separate integration observations from architectural estimates. They describe logical preparation and revalidation work, not raw Firestore RPC totals.
+
+| Selected recipients | Minimum email invocations at 12 recipients per live run | Estimated shared audience preparations | Estimated targeted final checks |
+| ---: | ---: | ---: | ---: |
+| 12 | 1 | 1 | Up to 12 |
+| 50 | 5 | 5 | Up to 50 |
+| 100 | 9 | 9 | Up to 100 |
+| 200 (supported cap) | 17 | 17 | Up to 200 |
+
+Each invocation performs one shared preparation plus at most 12 targeted final checks, instead of rebuilding the entire selected audience for every recipient. The emulator integration logged 12 processed recipients, 12 recipient revalidations, and 12 intent-outcome reads in a 12-recipient run; the 13-recipient recovery scenario delivered its remaining recipient on the next invocation. SMS checks remain linear in recipients because each recipient needs an independent current phone, consent, and scope check.
+
+The selected-recipient cap remains 200. A synthetic 200-recipient, one-assignment-per-recipient profile measured a 456,855-byte signed review token, 640,321-byte action document including scopes/outcomes/token, a 56,544-byte SMS batch, and a 457,890-byte representative SMS intent. These are synthetic profile measurements, not a worst-case scope benchmark. A 700 KiB UTF-8 JSON budget now guards the action, SMS batch, and intent documents, leaving 324 KiB below Firestore's 1 MiB document ceiling; an oversized review fails before authorization or dispatch. No recipient cap was increased.
 
 No production Firestore, real provider, production credential, backfill, deployed index, production deployment, or production-readiness verification was used or performed.
 
@@ -47,4 +75,4 @@ Updated the existing unreleased **Review published schedule changes** product no
 
 ## Completion decision
 
-The functional implementation milestones are complete, but overall Phase 3C.3 status remains **INCOMPLETE** until the required full client suite passes. The public portal failure is outside this change's scope and must be resolved or otherwise addressed before rerunning that gate. This decision applies to implementation and offline verification only; the required Firestore indexes still need the normal reviewed deployment before production rollout.
+Phase 3C.3 implementation and required isolated verification are **COMPLETE**. The overall Phase 3C delivery implementation is complete; production rollout remains pending the normal reviewed Firestore index deployment, configuration/provider readiness review, and standard release approval. No production Firestore, real provider, production credential, backfill, index deployment, or production deployment was used or performed during this closeout.
