@@ -36,14 +36,24 @@ const ControllerLoadingOverlay = ({
 }: ControllerLoadingOverlayProps) => {
   const controllerInfo = useContext(ControllerInfoContext);
   const [retryingRecovery, setRetryingRecovery] = useState(false);
+  const [retryFeedback, setRetryFeedback] = useState("");
   const recovery = controllerInfo?.contentDatabaseRecovery;
   const retryRecovery = async () => {
     if (!controllerInfo?.retryContentDatabaseRecovery || retryingRecovery) return;
+    setRetryFeedback("");
     setRetryingRecovery(true);
+    let reloadStarting = false;
     try {
-      await controllerInfo.retryContentDatabaseRecovery();
+      const reloading = await controllerInfo.retryContentDatabaseRecovery();
+      reloadStarting = reloading;
+      const retryAfter = recovery?.record?.retryAfter;
+      if (!reloading && retryAfter && retryAfter > Date.now()) {
+        setRetryFeedback(`Recovery is temporarily paused. Try again after ${new Date(retryAfter).toLocaleTimeString()}.`);
+      }
     } catch {
-      setRetryingRecovery(false);
+      setRetryFeedback("WorshipSync couldn't start the recovery retry. Please try again.");
+    } finally {
+      if (!reloadStarting) setRetryingRecovery(false);
     }
   };
   const fallbackStartupInfo = useMemo(() => {
@@ -104,6 +114,7 @@ const ControllerLoadingOverlay = ({
           className="fixed top-0 inset-x-0 z-[60] flex flex-wrap items-center justify-center gap-3 border-b border-yellow-400/40 bg-yellow-950 px-4 py-2 text-center text-sm text-white shadow-lg"
         >
           <span>{message}</span>
+          {retryFeedback && <span role="status">{retryFeedback}</span>}
           {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
             <Button
               onClick={() => void retryRecovery()}
@@ -126,6 +137,7 @@ const ControllerLoadingOverlay = ({
           <div role="alert" className="space-y-2">
             <p className="text-base font-semibold">Recovery paused</p>
             <p className="max-w-lg text-sm leading-5 text-gray-200">{message}</p>
+            {retryFeedback && <p role="status" className="max-w-lg text-sm leading-5 text-gray-200">{retryFeedback}</p>}
           </div>
           {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
             <Button

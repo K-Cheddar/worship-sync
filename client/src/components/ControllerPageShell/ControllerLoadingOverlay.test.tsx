@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import BootstrapLoadingScreen from "../BootstrapLoadingScreen";
 import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
@@ -108,6 +108,75 @@ describe("ControllerLoadingOverlay", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
     expect(retryContentDatabaseRecovery).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the retry action after confirmation is canceled", async () => {
+    let resolveRetry!: (accepted: boolean) => void;
+    const retryContentDatabaseRecovery = jest.fn(() => new Promise<boolean>((resolve) => {
+      resolveRetry = resolve;
+    }));
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: { status: "deferred", reason: "multiple-contexts" },
+        retryContentDatabaseRecovery,
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    expect(screen.getByRole("button", { name: "Preparing retry…" })).toBeDisabled();
+    await act(async () => resolveRetry(false));
+    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeEnabled();
+  });
+
+  it("keeps retry pending when the provider is reloading", async () => {
+    const retryContentDatabaseRecovery = jest.fn().mockResolvedValue(true);
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: { status: "deferred", reason: "multiple-contexts" },
+        retryContentDatabaseRecovery,
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    await waitFor(() => expect(retryContentDatabaseRecovery).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Preparing retry…" })).toBeDisabled();
+  });
+
+  it("explains when recovery backoff temporarily prevents a retry", async () => {
+    const retryAfter = Date.now() + 60_000;
+    const retryContentDatabaseRecovery = jest.fn().mockResolvedValue(false);
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          reason: "network-or-authentication",
+          record: { retryAfter },
+        },
+        retryContentDatabaseRecovery,
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Recovery is temporarily paused. Try again after");
+    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeEnabled();
   });
 
   it("does not offer retry when the completed replacement is missing", () => {

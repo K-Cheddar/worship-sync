@@ -659,7 +659,11 @@ export const requestContentDatabaseHealthInspection = async (
             record.selectedDatabaseName === activeDatabaseName) &&
           (record.status === "healthy" || record.status === "complete")
         ) {
-          cursor.update({ ...record, lastSuccessfulInspectionAt: 0 });
+          cursor.update({
+            ...record,
+            lastSuccessfulInspectionAt: 0,
+            lastInspectionAttemptAt: 0,
+          });
           updated = true;
         }
         cursor.continue();

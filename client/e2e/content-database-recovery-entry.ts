@@ -179,36 +179,6 @@ window.runRecoverySafetyRegressionProof = async () => {
   }
 };
 
-const ageRecoveryInspection = async (tenantId: string, databaseName: string) => {
-  const database = await openIdb("worshipsync-content-recovery-state");
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction("states", "readwrite");
-      const store = transaction.objectStore("states");
-      const request = store.openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        const record = cursor.value as { tenantId?: string; baseDatabaseName?: string; [key: string]: unknown };
-        if (record.tenantId === tenantId && record.baseDatabaseName === databaseName) {
-          cursor.update({
-            ...record,
-            lastSuccessfulInspectionAt: 0,
-            lastInspectionAttemptAt: 0,
-            retryAfter: 0,
-          });
-        }
-        cursor.continue();
-      };
-      request.onerror = () => reject(request.error ?? new Error("test-recovery-state-read-failed"));
-      transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error ?? new Error("test-recovery-state-write-aborted"));
-    });
-  } finally {
-    database.close();
-  }
-};
-
 const duplicateIndexedDbTreeForFixture = async (databaseName: string, documentId: string, copies = 350) => {
   // Test fixture only: reproduce repeated rev-tree entries inside real Chromium IndexedDB.
   const database = await openIdb(`_pouch_${databaseName}`);
@@ -308,6 +278,36 @@ const recoveryOptions = (tenantId: string, source: PouchDB.Database, remote: Pou
   isCurrent: () => true,
 });
 
+const ageRecoveryInspection = async (tenantId: string, databaseName: string) => {
+  const database = await openIdb("worshipsync-content-recovery-state");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("states", "readwrite");
+      const store = transaction.objectStore("states");
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const record = cursor.value as { tenantId?: string; baseDatabaseName?: string; [key: string]: unknown };
+        if (record.tenantId === tenantId && record.baseDatabaseName === databaseName) {
+          cursor.update({
+            ...record,
+            lastSuccessfulInspectionAt: 0,
+            lastInspectionAttemptAt: 0,
+            retryAfter: 0,
+          });
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error ?? new Error("test-recovery-state-read-failed"));
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error("test-recovery-state-write-aborted"));
+    });
+  } finally {
+    database.close();
+  }
+};
+
 window.probeRecoveryLock = async (mode) => {
   const lease = mode === "shared"
     ? await acquireContentSessionLock("browser-lock-fixture")
@@ -386,7 +386,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(firstHealthyRecovery.status === "complete", "later pathology was not recovered");
     const firstGeneration = new PouchDB(firstHealthyRecovery.record.selectedDatabaseName);
     createdDatabases.push(firstGeneration);
-    await ageRecoveryInspection(`${prefix}-healthy-tenant`, healthyBase);
+    assert(
+      await requestContentDatabaseHealthInspection(`${prefix}-healthy-tenant`, firstGeneration.name),
+      "credible diagnostic did not request an inspection of the active recovered generation",
+    );
     await duplicateIndexedDbTreeForFixture(firstGeneration.name, "ordinary", 1_200);
     const recoveredAgain = await prepareContentDatabaseRecovery({
       tenantId: `${prefix}-healthy-tenant`, baseDatabaseName: healthyBase,

@@ -233,7 +233,7 @@ type ControllerInfoContextType = {
   connectionStatus: ConnectionStatus;
   startupInfo: ControllerStartupInfo;
   contentDatabaseRecovery?: ContentDatabaseRecoveryUi;
-  retryContentDatabaseRecovery?: () => Promise<void>;
+  retryContentDatabaseRecovery?: () => Promise<boolean>;
   bibleStartupFailure: StartupFailure | null;
   subscribeToStartupActivity: StartupActivitySubscription;
   setIsMobile: (val: boolean) => void;
@@ -599,12 +599,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   const activeContentRecovery = contentRecoverySession.sessionKey === databaseSessionKey
     ? contentRecoverySession
     : { sessionKey: databaseSessionKey, status: "disabled" as const };
-  const selectedLocalContentDatabaseName =
-    activeContentRecovery.status === "complete"
-      ? activeContentRecovery.record?.selectedDatabaseName ?? `worship-sync-${activeDatabaseKey}`
-      : isGuestSession
-        ? GUEST_DATABASE_NAME
-        : `worship-sync-${activeDatabaseKey}`;
+  const selectedLocalContentDatabaseName = isGuestSession
+    ? GUEST_DATABASE_NAME
+    : activeContentRecovery.record?.selectedDatabaseName ?? `worship-sync-${activeDatabaseKey}`;
   const isContentDatabaseRecoveryEnabled =
     shouldInitializeContentDatabase &&
     isAuthenticatedSession &&
@@ -1564,25 +1561,26 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
   const retryCurrentContentDatabaseRecovery = useCallback(async () => {
-    if (activeContentRecovery.status !== "deferred") return;
+    if (activeContentRecovery.status !== "deferred") return false;
     if (
       activeContentRecovery.reason === "replacement-missing-after-cutover" ||
       (
         activeContentRecovery.reason === "recovery-unsupported" &&
         activeContentRecovery.record?.status === "complete"
       )
-    ) return;
+    ) return false;
     if (!window.confirm(
       "Save any edits and drafts, then close every other WorshipSync tab or window that shares this storage. Continue to reload and retry recovery?",
-    )) return;
+    )) return false;
     if (activeContentRecovery.record) {
       const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
-      if (!accepted) return;
+      if (!accepted) return false;
     }
     recordStartupDiagnostic("content", "recovery.retry.requested", {
       attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
     });
     window.location.reload();
+    return true;
   }, [
     activeContentRecovery.status,
     activeContentRecovery.reason,
@@ -1903,9 +1901,10 @@ const ControllerInfoProvider = ({ children }: any) => {
               churchId || activeDatabaseKey,
             );
             if (exclusiveLease && isCurrentSession()) {
+              const sourceDatabaseName = prepared.selectedDatabaseName;
               let sourceDb: PouchDB.Database | undefined;
               try {
-                sourceDb = new PouchDB(baseDbName);
+                sourceDb = new PouchDB(sourceDatabaseName);
                 await sourceDb.info();
               } catch (error) {
                 exclusiveLease.release();
@@ -1921,7 +1920,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               const activeDatabase = activeOwner
                 ? getContentDatabaseForOwner(activeOwner)
                 : undefined;
-              if (activeOwner && activeDatabase?.name === baseDbName) {
+              if (activeOwner && activeDatabase?.name === sourceDatabaseName) {
                 setGlobalContentDatabase(undefined);
                 try {
                   await flushContentDatabaseBeforeTeardown(activeOwner, activeDatabase);
