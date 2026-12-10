@@ -251,6 +251,11 @@ const ControllerLoadingOverlay = ({
           <div role="alert" className="space-y-2">
             <p className="text-base font-semibold">Saved content refresh paused</p>
             <p className="max-w-lg text-sm leading-5 text-gray-200">{message}</p>
+            {!recovery.savedContentAvailable && !missingSelectedReplacement && (
+              <p className="max-w-lg text-sm leading-5 text-gray-200">
+                {getContentDatabaseRecoveryAction(recovery.reason)}
+              </p>
+            )}
             {retryFeedback && <p role="status" className="max-w-lg text-sm leading-5 text-gray-200">{retryFeedback}</p>}
             <details className="mx-auto max-w-lg text-left text-xs text-gray-300">
               <summary className="cursor-pointer underline underline-offset-2">Show technical details</summary>

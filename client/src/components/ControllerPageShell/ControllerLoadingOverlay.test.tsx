@@ -184,7 +184,26 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByTestId("content-database-recovery-deferred")).toBeInTheDocument();
     expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
     expect(screen.getByText(/couldn't confirm saved content on this device yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/check your connection and sign in again if asked/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
+  it("keeps the required startup-mode action visible when saved content cannot be confirmed", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: false,
+          reason: "recovery-disabled-after-deferral",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={null} startupInfo={makeStartupInfo()} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred")).toHaveTextContent("Return to normal startup and try again.");
+    expect(screen.getByTestId("content-database-recovery-deferred")).toHaveTextContent("couldn't confirm saved content");
   });
 
   it("shows a connection-specific action when saved content is available", () => {
