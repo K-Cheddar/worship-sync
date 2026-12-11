@@ -1,3 +1,11 @@
+## [2.57.1](https://github.com/K-Cheddar/worship-sync/compare/v2.57.0...v2.57.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* restore overlay stream quick links ([eb4bace](https://github.com/K-Cheddar/worship-sync/commit/eb4bacef56761333f26d92d1c0a5b709114e406d))
+* toast once when sync recovery completes ([aa96a6d](https://github.com/K-Cheddar/worship-sync/commit/aa96a6d9940048cd4edc3b3d15432960af0dca8e))
+
 # [2.57.0](https://github.com/K-Cheddar/worship-sync/compare/v2.56.0...v2.57.0) (2026-12-11)
 
 
