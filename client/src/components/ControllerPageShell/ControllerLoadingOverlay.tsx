@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import {
   BOOTSTRAP_LOADING_MESSAGES,
   RotatingLoadingMessage,
@@ -88,8 +88,6 @@ const ControllerLoadingOverlay = ({
   const [retryingRecovery, setRetryingRecovery] = useState(false);
   const [retryFeedback, setRetryFeedback] = useState("");
   const [showRecoveryConfirmation, setShowRecoveryConfirmation] = useState(false);
-  const [showRecoverySuccess, setShowRecoverySuccess] = useState(false);
-  const lastRecoverySuccessShownRef = useRef<number | null>(null);
   const recovery = controllerInfo?.contentDatabaseRecovery;
   const recoveryCopy = recovery?.status === "deferred"
     ? getContentDatabaseRecoveryCopy(
@@ -101,24 +99,6 @@ const ControllerLoadingOverlay = ({
         },
       )
     : undefined;
-  const confirmedRecoveryAt = recovery?.status === "complete" &&
-    recovery.completedAt &&
-    recovery.syncResumed &&
-    dbProgress === 100 &&
-    connectionStatus?.status === "connected"
-      ? recovery.completedAt
-      : null;
-  useEffect(() => {
-    if (!confirmedRecoveryAt) {
-      setShowRecoverySuccess(false);
-      return;
-    }
-    if (lastRecoverySuccessShownRef.current === confirmedRecoveryAt) return;
-    lastRecoverySuccessShownRef.current = confirmedRecoveryAt;
-    setShowRecoverySuccess(true);
-    const timeout = window.setTimeout(() => setShowRecoverySuccess(false), 4500);
-    return () => window.clearTimeout(timeout);
-  }, [confirmedRecoveryAt]);
   const retryRecovery = async (safetyPrerequisiteAcknowledged = false) => {
     if (!controllerInfo?.retryContentDatabaseRecovery || retryingRecovery) return;
     setRetryFeedback("");
@@ -262,14 +242,6 @@ const ControllerLoadingOverlay = ({
             </Button>
           )}
         </WorshipSyncLoadingContent>
-      </div>
-    );
-  }
-
-  if (showRecoverySuccess && confirmedRecoveryAt) {
-    return (
-      <div role="status" aria-live="polite" className="relative z-[60] w-full shrink-0 border-b border-green-400/40 bg-green-950 px-4 py-2 text-center text-sm text-white shadow-lg">
-        Sync restored. Your changes can sync again.
       </div>
     );
   }
