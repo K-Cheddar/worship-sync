@@ -16,7 +16,7 @@ import {
   displayOutputsSlice,
   setDisplayOutputsFromRemote,
 } from "../../store/displayOutputsSlice";
-import { preferencesSlice } from "../../store/preferencesSlice";
+import { preferencesSlice, setQuickLinks } from "../../store/preferencesSlice";
 import {
   controllerProfilesSlice,
   setControllerProfilesFromRemote,
@@ -41,6 +41,9 @@ jest.mock("../../components/Presentation/PresentationPreview", () => ({
     headerStatus,
     info,
     outputId,
+    quickLinks,
+    hideContentQuickLinks,
+    hideQuickLinks,
     contextualQuickLinks,
     readOnly,
     minimalHeader,
@@ -54,6 +57,9 @@ jest.mock("../../components/Presentation/PresentationPreview", () => ({
     footerVisible?: boolean;
     headerStatus?: React.ReactNode;
     outputId?: string;
+    quickLinks?: Array<{ id: string; label: string; action?: "clear" }>;
+    hideContentQuickLinks?: boolean;
+    hideQuickLinks?: boolean;
     contextualQuickLinks?: Array<{
       id: string;
       label: string;
@@ -89,7 +95,7 @@ jest.mock("../../components/Presentation/PresentationPreview", () => ({
     >
       {name}
       {headerStatus}
-      {!minimalHeader && contextualQuickLinks && contextualQuickLinks.length > 0 && (
+      {!hideQuickLinks && contextualQuickLinks && contextualQuickLinks.length > 0 && (
         <ul data-testid={`quick-link-rail-${outputId}`}>
           {contextualQuickLinks.map((link) => (
             <li key={link.id}>
@@ -106,6 +112,13 @@ jest.mock("../../components/Presentation/PresentationPreview", () => ({
           ))}
         </ul>
       )}
+      {!hideQuickLinks && !hideContentQuickLinks && quickLinks && quickLinks.length > 0 && (
+        <ul data-testid={`quick-link-rail-content-${outputId}`}>
+          {quickLinks
+            .filter((link) => !link.action)
+            .map((link) => <li key={link.id}>{link.label}</li>)}
+        </ul>
+      )}
       {!readOnly && !minimalHeader && (
         <button type="button" onClick={toggleIsTransmitting}>
           {`Toggle ${name}`}
@@ -115,6 +128,29 @@ jest.mock("../../components/Presentation/PresentationPreview", () => ({
         {footer}
       </div>
     </div>
+  ),
+}));
+
+jest.mock("../../components/QuickLink/QuickLink", () => ({
+  __esModule: true,
+  default: ({
+    id,
+    label,
+    outputId,
+    compact,
+  }: {
+    id: string;
+    label: string;
+    outputId?: string;
+    compact?: boolean;
+  }) => (
+    <li
+      data-testid={`quick-link-${id}`}
+      data-output-id={outputId}
+      data-compact={String(!!compact)}
+    >
+      {label}
+    </li>
   ),
 }));
 
@@ -146,12 +182,26 @@ const createStore = () => {
       displayMirrorSettings: displayMirrorSettingsSlice.reducer,
       timers: timersSlice.reducer,
       undoable: (
-        state = {
+        state: {
+          present: {
+            preferences: ReturnType<typeof preferencesSlice.getInitialState>;
+          };
+        } = {
           present: {
             preferences: preferencesSlice.getInitialState(),
           },
         },
-      ) => state,
+        action,
+      ) => ({
+        ...state,
+        present: {
+          ...state.present,
+          preferences: preferencesSlice.reducer(
+            state.present.preferences,
+            action,
+          ),
+        },
+      }),
     },
   });
   store.dispatch(setDisplayOutputsFromRemote(REGISTRY));
@@ -257,6 +307,105 @@ describe("TransmitHandler with multiple outputs", () => {
       "data-live",
       "false",
     );
+  });
+
+  it("shows both bulk controls for multiple mixed render types", () => {
+    renderHandler(createStore());
+    expect(screen.getByTestId("bulk-control-toolbar")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear All" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /Live on All/ })).toBeInTheDocument();
+  });
+
+  it("places every configured Stream quick link below its own preview without duplicating it in the rail", () => {
+    const store = createStore();
+    store.dispatch(
+      setDisplayOutputsFromRemote({
+        ...REGISTRY,
+        stream_2: { id: "stream_2", type: "stream", name: "Overflow Stream", order: 5 },
+      }),
+    );
+    store.dispatch(
+      setControllerProfilesFromRemote([
+        {
+          id: "presentation",
+          type: "presentation",
+          name: "Presentation",
+          order: 0,
+          enabled: true,
+          outputIds: ["projector", "out_lobby", "monitor", "stream", "stream_2"],
+          outputsConfigured: true,
+          outlineScope: "presentation",
+        },
+      ]),
+    );
+    store.dispatch(
+      syncOutputSlots([
+        { id: "projector", type: "projector" },
+        { id: "out_lobby", type: "projector" },
+        { id: "monitor", type: "monitor" },
+        { id: "stream", type: "stream" },
+        { id: "stream_2", type: "stream" },
+      ]),
+    );
+    store.dispatch(setQuickLinks([
+      ...Array.from({ length: 11 }, (_, index) => ({
+        id: `first-${index + 1}`,
+        label: `First ${index + 1}`,
+        outputId: "stream",
+        displayType: "stream" as const,
+        canDelete: true,
+      })),
+      {
+        id: "clear-first",
+        label: "Clear Stream",
+        outputId: "stream",
+        displayType: "stream",
+        action: "clear",
+        canDelete: true,
+      },
+      {
+        id: "second-one",
+        label: "Second Stream Shortcut",
+        outputId: "stream_2",
+        displayType: "stream",
+        canDelete: true,
+      },
+    ]));
+    store.dispatch(setDisplayMirrorSettingsFromRemote({
+      stream_2: {
+        configured: true,
+        sourceIds: ["stream"],
+        preferredSourceId: "stream",
+      },
+    }));
+
+    render(
+      <Provider store={store}>
+        <TransmitHandler variant="overlayStreamFocus" />
+      </Provider>,
+    );
+
+    const firstPreview = screen.getByTestId("preview-Stream");
+    const firstLinks = screen.getByTestId("overlay-stream-quick-links-stream");
+    const secondPreview = screen.getByTestId("preview-Overflow Stream");
+    const secondLinks = screen.getByTestId("overlay-stream-quick-links-stream_2");
+    expect(firstPreview.compareDocumentPosition(firstLinks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(secondPreview.compareDocumentPosition(secondLinks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(firstLinks).toHaveClass("grid-cols-2", "sm:grid-cols-3", "lg:grid-cols-4");
+    expect(within(firstLinks).getAllByRole("listitem")).toHaveLength(11);
+    expect(within(secondLinks).getByTestId("quick-link-second-one")).toHaveAttribute(
+      "data-output-id",
+      "stream_2",
+    );
+    expect(screen.queryByText("Clear Stream")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("quick-link-rail-content-stream")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("quick-link-rail-content-stream_2")).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("quick-link-rail-stream_2")).getByRole("button", {
+        name: "Mirroring",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("quick-link-first-1")).toHaveAttribute("data-compact", "true");
   });
 
   it("falls back to the built-in surfaces when the registry is absent", () => {

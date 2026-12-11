@@ -49,6 +49,8 @@ type PresentationPreviewProps = {
   quickLinks: QuickLinkType[];
   /** Built-in actions for this display, measured and overflowed with saved links. */
   contextualQuickLinks?: ContextualQuickLinkItem[];
+  /** Keep saved content links out of the side rail when they are shown below the preview. */
+  hideContentQuickLinks?: boolean;
   /** When true, preview uses full row width; quick links are not rendered here. */
   hideQuickLinks?: boolean;
   /** When true, the title bar is removed entirely. */
@@ -112,6 +114,7 @@ const PresentationPreview = ({
   toggleIsTransmitting,
   quickLinks,
   contextualQuickLinks = [],
+  hideContentQuickLinks = false,
   hideQuickLinks = false,
   hideHeader = false,
   minimalHeader = false,
@@ -211,10 +214,12 @@ const PresentationPreview = ({
     (link) => link.action !== "clear",
   );
   const quickLinkRailItems = [
-    ...filteredQuickLinks.map((link) => ({ kind: "content" as const, link })),
+    ...(hideContentQuickLinks
+      ? []
+      : filteredQuickLinks.map((link) => ({ kind: "content" as const, link }))),
     ...contextualQuickLinks.map((link) => ({ kind: "contextual" as const, link })),
   ];
-  const contentQuickLinkCount = filteredQuickLinks.length;
+  const contentQuickLinkCount = hideContentQuickLinks ? 0 : filteredQuickLinks.length;
   const contextualQuickLinkCount = contextualQuickLinks.length;
   const quickLinkMeasureSignature = JSON.stringify(
     filteredQuickLinks.map(({ id, label }) => [id, label]),
@@ -249,11 +254,13 @@ const PresentationPreview = ({
         (parseFloat(railStyle.paddingTop) || 0) +
         (parseFloat(railStyle.paddingBottom) || 0);
       const availableHeight = Math.max(0, previewColumnHeight - verticalPadding);
-      const contentTileMeasurements = Array.from(
-        rail.querySelectorAll<HTMLLIElement>(
-          '[data-measure="quick-link-tile"]',
-        ),
-      );
+      const contentTileMeasurements = hideContentQuickLinks
+        ? []
+        : Array.from(
+            rail.querySelectorAll<HTMLLIElement>(
+              '[data-measure="quick-link-tile"]',
+            ),
+          );
       const contentTileHeights = contentTileMeasurements.map(
         (measurement) => measurement.getBoundingClientRect().height,
       );
@@ -328,6 +335,7 @@ const PresentationPreview = ({
     contentQuickLinkCount,
     contextualQuickLinkCount,
     quickLinkMeasureSignature,
+    hideContentQuickLinks,
     hideQuickLinks,
     previewColumnHeight,
     contextualQuickLinksUseTouchTargets,
