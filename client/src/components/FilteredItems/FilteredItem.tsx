@@ -340,7 +340,7 @@ const FilteredItem = ({
               variant="tertiary"
               color="#22d3ee"
               iconSize="sm"
-              className="size-8 min-h-8 min-w-8 justify-center p-0"
+              className="size-8 min-h-[32px] min-w-8 justify-center p-0"
               aria-label={viewDetailsAriaLabel}
             />
           ) : null}
@@ -352,7 +352,7 @@ const FilteredItem = ({
                 "text-sm leading-4",
                 compactAddAction && compactLayout
                   ? "size-[44px] min-h-[44px] min-w-[44px] justify-center p-0"
-                  : "min-h-8 px-2 py-0.5",
+                  : "min-h-[32px] px-2 py-0.5",
               )}
               padding={compactAddAction && compactLayout ? "p-0" : "py-0.5 px-2"}
               disabled={justAdded}
@@ -377,7 +377,7 @@ const FilteredItem = ({
                   iconSize="sm"
                   className={cn(
                     "shrink-0 justify-center p-0",
-                    compactLayout ? "size-[44px] min-h-[44px] min-w-[44px]" : "size-8 min-h-8 min-w-8",
+                    compactLayout ? "size-[44px] min-h-[44px] min-w-[44px]" : "size-8 min-h-[32px] min-w-8",
                   )}
                   aria-label={`Actions for ${item.name}`}
                 />

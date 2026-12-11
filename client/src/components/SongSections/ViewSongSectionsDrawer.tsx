@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { CalendarPlus, Pencil, X } from "lucide-react";
+import { CalendarPlus, Pencil } from "lucide-react";
 import Drawer from "../Drawer";
 import Button from "../Button/Button";
 import SongArrangementSectionsPanel from "./SongArrangementSectionsPanel";
@@ -366,7 +366,7 @@ const ViewSongSectionsDrawer = ({
     <div className="space-y-4">
       {canEdit ? (
         <div className="flex justify-end">
-          <Button type="button" variant="secondary" className="min-h-11" svg={Pencil} onClick={() => setIsEditing(true)}>
+          <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
             Manage resources
           </Button>
         </div>
@@ -485,7 +485,6 @@ const ViewSongSectionsDrawer = ({
                     <Button
                       type="button"
                       variant="primary"
-                      className="min-h-11"
                       svg={CalendarPlus}
                       onClick={() => onAddToServicePlan(song)}
                     >
@@ -496,7 +495,6 @@ const ViewSongSectionsDrawer = ({
                     <Button
                       type="button"
                       variant="secondary"
-                      className="min-h-11"
                       svg={Pencil}
                       onClick={() => setIsEditingLyrics(true)}
                     >
@@ -510,10 +508,10 @@ const ViewSongSectionsDrawer = ({
                 onValueChange={(value) => setDetailsTab(value as typeof detailsTab)}
                 className="min-h-0"
               >
-                <TabsList variant="line" aria-label="Song detail sections" className={`${lineTabsListShellClassName} sticky top-0 z-10 min-h-11 bg-gray-800`}>
-                  <TabsTrigger value="lyrics" className={`${lineTabsTriggerClassName} min-h-11`}>Lyrics</TabsTrigger>
-                  <TabsTrigger value="resources" className={`${lineTabsTriggerClassName} min-h-11`}>Resources</TabsTrigger>
-                  <TabsTrigger value="details" className={`${lineTabsTriggerClassName} min-h-11`}>Details</TabsTrigger>
+                <TabsList variant="line" aria-label="Song detail sections" className={`${lineTabsListShellClassName} sticky top-0 z-10 bg-gray-800`}>
+                  <TabsTrigger value="lyrics" className={lineTabsTriggerClassName}>Lyrics</TabsTrigger>
+                  <TabsTrigger value="resources" className={lineTabsTriggerClassName}>Resources</TabsTrigger>
+                  <TabsTrigger value="details" className={lineTabsTriggerClassName}>Details</TabsTrigger>
                 </TabsList>
                 <TabsContent value="lyrics" className="mt-4">
                   {lyricsPanel}
@@ -524,7 +522,7 @@ const ViewSongSectionsDrawer = ({
                 <TabsContent value="details" className="mt-4 space-y-4">
                   {canEdit ? (
                     <div className="flex justify-end">
-                      <Button type="button" variant="secondary" className="min-h-11" svg={Pencil} onClick={() => setIsEditing(true)}>
+                      <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
                         Edit details
                       </Button>
                     </div>
@@ -563,11 +561,6 @@ const ViewSongSectionsDrawer = ({
               {lyricsPanel}
             </>
           )}
-          <div className="flex shrink-0 justify-end border-t border-gray-700 pt-4">
-            <Button variant="secondary" onClick={onClose} svg={X}>
-              Close
-            </Button>
-          </div>
         </div>
       </Drawer>
       <LyricsEditor

@@ -181,7 +181,7 @@ const AvailabilityVolunteersList = ({
     const { member, recipient } = row;
     const name = memberName(member);
     return <DropdownMenu>
-      <DropdownMenuTrigger asChild><Button variant="tertiary" svg={MoreHorizontal} iconSize="sm" padding="p-0" aria-label={`Actions for ${name}`} disabled={busy} className={compact ? "min-h-[44px] min-w-[44px]" : "min-h-6 min-w-6"} /></DropdownMenuTrigger>
+      <DropdownMenuTrigger asChild><Button variant="tertiary" svg={MoreHorizontal} iconSize="sm" padding="p-0" aria-label={`Actions for ${name}`} disabled={busy} className={compact ? "min-h-[44px] min-w-[44px]" : "min-h-[32px] min-w-[32px]"} /></DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         {canEdit && recipient && !recipient.revokedAt ? <>
           {form.active && historyLoaded && row.hasPreviousRequest ? <DropdownMenuItem onSelect={() => onResendLink(member.memberId)}>Resend link</DropdownMenuItem> : null}

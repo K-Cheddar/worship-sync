@@ -234,7 +234,7 @@ const SongLibrary = () => {
             <Button
               type="button"
               variant="tertiary"
-              className="min-h-11 shrink-0"
+              className=" shrink-0"
               svg={ExternalLink}
               onClick={() => {
                 const { destination } = currentPlanAttachmentNotice;
@@ -259,11 +259,11 @@ const SongLibrary = () => {
             </p>
             <div className="flex flex-wrap gap-2">
               {canEditSongs ? (
-                <Button type="button" variant="primary" className="min-h-11" onClick={() => navigate("/song-library/create")}>
+                <Button type="button" variant="primary" onClick={() => navigate("/song-library/create")}>
                   {draftCleanupWarning ? "Review saved draft" : "Resume draft"}
                 </Button>
               ) : null}
-              <Button type="button" variant="tertiary" className="min-h-11" onClick={requestDiscardDraft}>
+              <Button type="button" variant="tertiary" onClick={requestDiscardDraft}>
                 Discard draft
               </Button>
             </div>

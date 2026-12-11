@@ -52,7 +52,7 @@ const BOARD_ATTENDEE_PRIMARY_ICON = "#22d3ee";
 /** Shared sizing for display name fields (initial step + change-name modal). */
 const boardDisplayNameInputClassName = cn(
   boardDarkFieldClassName,
-  "min-h-11 rounded-lg py-2 pl-3 text-lg leading-snug !pr-11",
+  "min-h-[32px] rounded-lg py-2 pl-3 text-lg leading-snug !pr-11",
   "max-md:min-h-[4.25rem] max-md:py-3.5 max-md:pl-4 max-md:text-xl max-md:!pr-20",
 );
 

@@ -97,7 +97,7 @@ const SongSection = ({
         </span>
       </button>
       <Button
-        className="min-h-8 min-w-8 shrink-0 self-center touch-auto max-lg:min-h-10 max-lg:min-w-10"
+        className="min-h-[32px] min-w-8 shrink-0 self-center touch-auto max-lg:min-h-10 max-lg:min-w-10"
         variant="tertiary"
         svg={Trash2}
         iconSize="sm"

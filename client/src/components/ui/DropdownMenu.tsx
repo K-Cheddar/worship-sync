@@ -33,11 +33,13 @@ const DropdownMenuPortal = ({
 };
 
 const DropdownMenuTrigger = ({
+  className,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Trigger>) => {
   return (
     <DropdownMenuPrimitive.Trigger
       data-slot="dropdown-menu-trigger"
+      className={cn("min-h-[32px] min-w-[32px] max-md:min-h-[44px] max-md:min-w-[44px]", className)}
       {...props}
     />
   );

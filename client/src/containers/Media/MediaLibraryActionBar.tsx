@@ -902,7 +902,7 @@ const MediaLibraryActionBar = ({
         <div
           ref={toolbarRowRef}
           data-media-library-toolbar-row
-          className="relative flex min-h-8 max-md:min-h-12 min-w-0 flex-nowrap items-center gap-1"
+          className="relative flex min-h-[32px] max-md:min-h-12 min-w-0 flex-nowrap items-center gap-1"
         >
           <div
             ref={measureRef}
@@ -1145,7 +1145,7 @@ const MediaLibraryActionBar = ({
           <div
             ref={actionsFlexRef}
             data-media-library-actions-flex
-            className="flex min-h-8 max-md:min-h-12 min-w-0 flex-1 flex-nowrap items-center gap-2"
+            className="flex min-h-[32px] max-md:min-h-12 min-w-0 flex-1 flex-nowrap items-center gap-2"
           >
             {inlineMediaSlots.map((slot, i) => {
               if (slot.kind === "action") {

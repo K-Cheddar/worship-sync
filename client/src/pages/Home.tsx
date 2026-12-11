@@ -657,7 +657,7 @@ const Welcome = () => {
             {nextAssignment.serving.filter((slot) => slot.isMe).length ? (
               <p className="mt-1 text-xs text-gray-400">{nextAssignment.serving.filter((slot) => slot.isMe).map((slot) => slot.positionName).join(" · ")}</p>
             ) : null}
-            <Link to="/my-schedule" className="mt-3 inline-flex min-h-11 items-center gap-2 text-sm font-semibold text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
+            <Link to="/my-schedule" className="mt-3 inline-flex min-h-[32px] max-md:min-h-[44px] items-center gap-2 text-sm font-semibold text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
               View my schedule <ArrowRight aria-hidden className="size-4" />
             </Link>
           </section>
@@ -667,7 +667,7 @@ const Welcome = () => {
           <section aria-labelledby="home-quick-actions-heading">
             <div className="mb-3 flex items-center justify-between gap-3">
               <h2 id="home-quick-actions-heading" className="text-base font-semibold text-white">Quick actions</h2>
-              <Link to="/more" className="min-h-11 inline-flex items-center gap-1 text-sm font-medium text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">More <ArrowRight aria-hidden className="size-4" /></Link>
+              <Link to="/more" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center gap-1 text-sm font-medium text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">More <ArrowRight aria-hidden className="size-4" /></Link>
             </div>
             <div className="grid grid-cols-2 gap-3">
               {mobileActions.map((link) => <MobileHomeAction key={link.to} link={link} />)}
@@ -686,9 +686,9 @@ const Welcome = () => {
         ) : null}
 
         <div className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-gray-800 pt-4 text-xs text-gray-400">
-          <Link to="/support" className="min-h-11 inline-flex items-center underline underline-offset-2">Support</Link>
-          <Link to="/privacy" className="min-h-11 inline-flex items-center underline underline-offset-2">Privacy</Link>
-          <Link to="/terms" className="min-h-11 inline-flex items-center underline underline-offset-2">Terms</Link>
+          <Link to="/support" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Support</Link>
+          <Link to="/privacy" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Privacy</Link>
+          <Link to="/terms" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Terms</Link>
         </div>
       </section>
       ) : null}

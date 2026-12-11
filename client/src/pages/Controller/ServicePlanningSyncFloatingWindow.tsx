@@ -1359,7 +1359,7 @@ const ServicePlanningSyncFloatingWindow = ({
                             onMouseMove={() => setActivePlanKey(plan.planKey)}
                             onClick={() => selectPickerPlan(plan.planKey)}
                             className={cn(
-                              "flex min-h-11 w-full flex-col items-stretch justify-center gap-0.5 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-700 disabled:opacity-60 sm:min-h-9 sm:flex-row sm:items-center sm:gap-2 sm:py-0",
+                              "flex min-h-11 w-full flex-col items-stretch justify-center gap-0.5 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-700 disabled:opacity-60 sm:min-h-[32px] sm:flex-row sm:items-center sm:gap-2 sm:py-0",
                               active && "bg-zinc-700 outline-none",
                             )}
                           >

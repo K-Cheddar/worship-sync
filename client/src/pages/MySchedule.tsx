@@ -364,7 +364,7 @@ const AssignmentResponseRow = ({
               variant="none"
               svg={Check}
               iconSize="sm"
-              className="min-h-[44px] max-md:min-h-[44px] justify-center rounded-md bg-emerald-700 px-2.5 text-xs font-semibold text-white hover:bg-emerald-600 sm:min-h-[36px]"
+              className="justify-center rounded-md bg-emerald-700 px-2.5 text-xs font-semibold text-white hover:bg-emerald-600"
               disabled={disabled}
               aria-label={`Accept ${role || "this assignment"}`}
               onClick={() => choose("accepted")}
@@ -376,7 +376,7 @@ const AssignmentResponseRow = ({
               variant="none"
               svg={X}
               iconSize="sm"
-              className="min-h-[44px] max-md:min-h-[44px] justify-center rounded-md bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600 sm:min-h-[36px]"
+              className="justify-center rounded-md bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600"
               disabled={disabled}
               aria-label={`Decline ${role || "this assignment"}`}
               onClick={() => choose("declined")}
@@ -388,7 +388,7 @@ const AssignmentResponseRow = ({
           <Button
             type="button"
             variant="textLink"
-            className="ml-auto inline-flex min-h-[44px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-gray-300 underline underline-offset-2 hover:text-white sm:min-h-[36px] sm:px-0 sm:py-0"
+            className="ml-auto inline-flex min-h-[32px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-gray-300 underline underline-offset-2 hover:text-white sm:px-0 sm:py-0"
             disabled={disabled}
             aria-label={`Change your response for ${role || "this assignment"}`}
             onClick={() => setChanging(true)}
@@ -406,7 +406,7 @@ const AssignmentResponseRow = ({
           <Button
             type="button"
             variant="textLink"
-            className="ml-auto inline-flex min-h-[44px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-amber-200 underline underline-offset-2 hover:text-white sm:min-h-[36px] sm:py-0"
+            className="ml-auto inline-flex min-h-[32px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-amber-200 underline underline-offset-2 hover:text-white sm:py-0"
             disabled={disabled}
             aria-label={`Retry refresh for your response to ${role || "this assignment"}`}
             onClick={async () => {

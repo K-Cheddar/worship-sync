@@ -386,13 +386,13 @@ const ServicePlanLibraryPicker = ({
             {exitMessage}
           </p>
           <div className="flex flex-col gap-2">
-            <Button type="button" variant="secondary" className="min-h-11" onClick={cancelExitConfirmation}>
+            <Button type="button" variant="secondary" onClick={cancelExitConfirmation}>
               Keep editing
             </Button>
-            <Button type="button" variant="primary" className="min-h-11" onClick={() => exitAndClosePicker(false)}>
+            <Button type="button" variant="primary" onClick={() => exitAndClosePicker(false)}>
               Save draft and close
             </Button>
-            <Button type="button" variant="destructive" className="min-h-11" onClick={() => exitAndClosePicker(true)}>
+            <Button type="button" variant="destructive" onClick={() => exitAndClosePicker(true)}>
               Discard draft and close
             </Button>
           </div>
@@ -431,7 +431,7 @@ const ServicePlanLibraryPicker = ({
                     : "An unfinished song draft remains saved on this device. Your current access does not allow editing it."}
                 </p>
                 {canCreateSongs ? (
-                  <Button type="button" variant="secondary" className="min-h-11" onClick={openCreateSong}>
+                  <Button type="button" variant="secondary" onClick={openCreateSong}>
                     Resume draft
                   </Button>
                 ) : null}

@@ -269,7 +269,7 @@ const EntityMultiSelect = ({
                 truncate
                 padding="px-2 py-1"
                 className={cn(
-                  "text-xs max-md:min-h-11",
+                  "text-xs",
                   selected &&
                   (isBoard
                     ? "border border-amber-400/50 bg-amber-400/10 text-amber-100"

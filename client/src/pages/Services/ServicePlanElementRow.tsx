@@ -349,7 +349,7 @@ const NoteAccordionTrigger = ({
     <button
       type="button"
       className={cn(
-        "flex min-h-8 cursor-pointer items-center gap-1.5 rounded px-0.5 py-1.5 text-left hover:bg-gray-800/60",
+        "flex min-h-[32px] cursor-pointer items-center gap-1.5 rounded px-0.5 py-1.5 text-left hover:bg-gray-800/60",
         titleControl ? "shrink-0" : "min-w-0 flex-1",
       )}
       aria-expanded={expanded}

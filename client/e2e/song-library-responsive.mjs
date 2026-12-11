@@ -151,8 +151,48 @@ try {
   await page.getByRole("button", { name: "View song details for Amazing Grace" }).click();
   await page.getByRole("heading", { name: "Song details" }).waitFor();
   await page.getByText("Amazing grace, how sweet the sound").waitFor();
-  await page.waitForTimeout(250);
+  await waitForOpenDialog(page);
+  const detailActions = [
+    page.getByRole("button", { name: "Add to service plan" }),
+    page.getByRole("button", { name: "Edit lyrics" }),
+  ];
+  const detailTabs = ["Lyrics", "Resources", "Details"].map((name) => page.getByRole("tab", { name }));
+  const measureHeight = (locator) => locator.evaluate((element) => element.getBoundingClientRect().height);
+  for (const action of detailActions) {
+    assert((await measureHeight(action)) >= 44, "song detail actions keep mobile touch targets at 44px");
+  }
+  for (const tab of detailTabs) {
+    assert((await measureHeight(tab)) >= 44, "song detail tabs keep mobile touch targets at 44px");
+  }
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-lyrics-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await waitForOpenDialog(page);
+  for (const action of detailActions) {
+    const actionHeight = await measureHeight(action);
+    const actionDetails = await action.evaluate((element) => ({
+      className: element.className,
+      height: getComputedStyle(element).height,
+      minHeight: getComputedStyle(element).minHeight,
+      padding: getComputedStyle(element).padding,
+      iconSize: element.querySelector("svg")?.getBoundingClientRect().height,
+      rect: element.getBoundingClientRect().toJSON(),
+    }));
+    assert(Math.abs(actionHeight - 32) <= 1, `ordinary song detail actions render at 32px on desktop (measured ${actionHeight}; ${JSON.stringify(actionDetails)})`);
+  }
+  for (const tab of detailTabs) {
+    assert(Math.abs((await measureHeight(tab)) - 32) <= 1, "shared line tabs render at 32px on desktop");
+  }
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-details-lyrics-1280.png"), fullPage: true });
+  await page.evaluate(() => { document.documentElement.style.fontSize = "20px"; });
+  const scaledTab = await detailTabs[0].evaluate((element) => ({
+    height: element.getBoundingClientRect().height,
+    lineHeight: parseFloat(getComputedStyle(element).lineHeight),
+    clientHeight: element.clientHeight,
+    scrollHeight: element.scrollHeight,
+  }));
+  assert(scaledTab.height >= 32 && scaledTab.scrollHeight <= scaledTab.clientHeight, `line tabs keep scaled text inside their control (${JSON.stringify(scaledTab)})`);
+  await page.evaluate(() => { document.documentElement.style.removeProperty("font-size"); });
+  await page.setViewportSize({ width: 390, height: 844 });
   const arrangementSelect = page.getByRole("combobox", { name: /Arrangement/i });
   if (await arrangementSelect.count()) {
     await arrangementSelect.click();
@@ -172,14 +212,33 @@ try {
   const drawerAttachButton = page.getByRole("button", { name: "Add to service plan" });
   await drawerAttachButton.click();
   const nestedAttachDialog = page.getByRole("dialog", { name: /Add Amazing Grace to a service plan/ });
-  await nestedAttachDialog.getByRole("combobox", { name: "Add to section:" }).waitFor();
+  const attachmentSection = nestedAttachDialog.getByRole("combobox", { name: "Add to section:" });
+  await attachmentSection.waitFor();
+  await waitForOpenDialog(page);
   assert.equal(await page.locator("[role=dialog]").count(), 2, "the attachment modal composes above the open details drawer");
   assert.equal(await primaryNavigation.isVisible(), false, "primary navigation stays suppressed while the nested modal is open");
   assert.equal(await page.getByTestId("primary-navigation").count(), 0, "the attachment surface removes primary navigation from the rendered stack");
+  assert((await measureHeight(attachmentSection)) >= 44, "the nested attachment select keeps its mobile target");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-390.png"), fullPage: true });
   await page.setViewportSize({ width: 768, height: 1024 });
+  await page.waitForTimeout(250);
+  const attachmentSelectAt768 = await measureHeight(attachmentSection);
+  const attachmentGeometry = await attachmentSection.evaluate((element) => ({
+    fontSize: getComputedStyle(document.documentElement).fontSize,
+    style: { height: getComputedStyle(element).height, minHeight: getComputedStyle(element).minHeight, transform: getComputedStyle(element).transform, zoom: getComputedStyle(element).zoom },
+    ancestors: Array.from({ length: 5 }, (_, index) => {
+      let parent = element.parentElement;
+      for (let step = 0; step < index; step += 1) parent = parent?.parentElement ?? null;
+      if (!parent) return null;
+      const computed = getComputedStyle(parent);
+      return { tag: parent.tagName, className: parent.className, transform: computed.transform, zoom: computed.zoom, fontSize: computed.fontSize };
+    }),
+  }));
+  assert(Math.abs(attachmentSelectAt768 - 32) <= 1, `the nested attachment select renders at 32px on desktop (measured ${attachmentSelectAt768}; ${JSON.stringify(attachmentGeometry)})`);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-768.png"), fullPage: true });
   await page.setViewportSize({ width: 1280, height: 900 });
+  await page.waitForTimeout(250);
+  assert(Math.abs((await measureHeight(attachmentSection)) - 32) <= 1, "the nested attachment select stays compact in a desktop drawer");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-1280.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.keyboard.press("Escape");
@@ -241,7 +300,7 @@ try {
   await amazingGrace.waitFor();
   await amazingGrace.click();
   await page.getByRole("heading", { name: /Song details/ }).waitFor();
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Close drawer" }).click();
   await search.fill("unmatched phrase");
   await page.getByText("No songs match your search.").waitFor();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-no-results-390.png"), fullPage: true });
@@ -403,7 +462,7 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: `View song details for ${longSong}` }).click();
   await page.getByRole("heading", { name: "Song details" }).waitFor();
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Close drawer" }).click();
 
   await page.getByRole("button", { name: "Custom", exact: true }).click();
   await page.getByText("Welcome slides", { exact: true }).waitFor();

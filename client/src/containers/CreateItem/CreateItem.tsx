@@ -1670,7 +1670,6 @@ const CreateItem = ({
           <Button
             type="button"
             variant="secondary"
-            className="min-h-11"
             onClick={() => {
               setPendingBackDelta(null);
               setPendingNativeBack(null);
@@ -1681,7 +1680,6 @@ const CreateItem = ({
           <Button
             type="button"
             variant="destructive"
-            className="min-h-11"
             onClick={discardDraftAndLeave}
             disabled={Boolean(savedDraftConflict)}
           >
@@ -1690,7 +1688,6 @@ const CreateItem = ({
           <Button
             type="button"
             variant="primary"
-            className="min-h-11"
             onClick={leaveWithDraft}
             disabled={Boolean(savedDraftConflict) || draftPersistenceError}
           >
@@ -1735,24 +1732,24 @@ const CreateItem = ({
             : "Keep working on this song now, save it to resume later, or discard the unfinished draft."}
         </p>
         <div className="flex flex-col gap-2">
-          <Button type="button" variant="secondary" className="min-h-11" onClick={() => setShowCancelDraftDialog(false)}>
+          <Button type="button" variant="secondary" onClick={() => setShowCancelDraftDialog(false)}>
             Keep editing
           </Button>
           {savedDraftConflict ? (
             <>
-              <Button type="button" variant="primary" className="min-h-11" onClick={resumeSavedDraftAndCancel}>
+              <Button type="button" variant="primary" onClick={resumeSavedDraftAndCancel}>
                 Resume saved draft and return
               </Button>
-              <Button type="button" variant="destructive" className="min-h-11" onClick={discardDraftAndCancel}>
+              <Button type="button" variant="destructive" onClick={discardDraftAndCancel}>
                 Discard current song and return
               </Button>
             </>
           ) : (
             <>
-              <Button type="button" variant="primary" className="min-h-11" onClick={saveDraftAndCancel}>
+              <Button type="button" variant="primary" onClick={saveDraftAndCancel}>
                 Save draft and return
               </Button>
-              <Button type="button" variant="destructive" className="min-h-11" onClick={discardDraftAndCancel}>
+              <Button type="button" variant="destructive" onClick={discardDraftAndCancel}>
                 Discard draft and return
               </Button>
             </>
@@ -1793,10 +1790,10 @@ const CreateItem = ({
               <p className="text-sm text-amber-200">Resolve the draft shown below before choosing between the saved copies.</p>
             ) : (
               <div className="flex flex-wrap gap-2">
-                <Button type="button" variant="secondary" className="min-h-11" onClick={() => resolveLegacyConflict("canonical")}>
+                <Button type="button" variant="secondary" onClick={() => resolveLegacyConflict("canonical")}>
                   Keep current saved draft
                 </Button>
-                <Button type="button" variant="destructive" className="min-h-11" onClick={() => resolveLegacyConflict("legacy")}>
+                <Button type="button" variant="destructive" onClick={() => resolveLegacyConflict("legacy")}>
                   Use earlier saved draft
                 </Button>
               </div>
@@ -1809,10 +1806,10 @@ const CreateItem = ({
               Another unfinished song draft is saved for this account, church, and creation context. Resume it or replace it with the song in this form.
             </p>
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="secondary" className="min-h-11" onClick={resumeSavedDraft}>
+              <Button type="button" variant="secondary" onClick={resumeSavedDraft}>
                 Resume saved draft
               </Button>
-              <Button type="button" variant="destructive" className="min-h-11" onClick={() => setShowReplaceSavedDraftConfirmation(true)}>
+              <Button type="button" variant="destructive" onClick={() => setShowReplaceSavedDraftConfirmation(true)}>
                 Replace saved draft
               </Button>
             </div>
@@ -1840,10 +1837,10 @@ const CreateItem = ({
           <section aria-label="Song creation methods" className="mx-4 mb-1 shrink-0 border-b border-gray-700 pb-3">
             <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">Start your song</p>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Button type="button" variant="secondary" className="min-h-11 justify-center" disabled={!canCreateSongContent} onClick={enterOrPasteLyrics}>
+              <Button type="button" variant="secondary" className=" justify-center" disabled={!canCreateSongContent} onClick={enterOrPasteLyrics}>
                 Enter or paste lyrics
               </Button>
-              <Button type="button" variant="secondary" className="min-h-11 justify-center" disabled={!canCreateSongContent || isImportingLyrics} onClick={findLyricsOnline}>
+              <Button type="button" variant="secondary" className=" justify-center" disabled={!canCreateSongContent || isImportingLyrics} onClick={findLyricsOnline}>
                 {isImportingLyrics ? "Searching online…" : "Find lyrics online"}
               </Button>
               <div className="min-w-0">{songTxtImportControl}</div>
@@ -2174,7 +2171,7 @@ const CreateItem = ({
                         {details ? <p className="text-xs text-gray-300">{details}</p> : null}
                       </div>
                       {isEmbedded && !onSelectExistingSong ? null : (
-                        <Button variant="tertiary" className="min-h-11 shrink-0" onClick={() => {
+                        <Button variant="tertiary" className=" shrink-0" onClick={() => {
                           if (isEmbedded) openExistingSongFromDuplicate(song);
                           else goToItem(song._id, song.listId || song._id);
                         }}>{actionLabel} {song.name}</Button>

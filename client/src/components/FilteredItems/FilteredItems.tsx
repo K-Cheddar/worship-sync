@@ -1193,7 +1193,7 @@ const FilteredItems = ({
           )}
         >
           <p>{row.message}</p>
-          <Button type="button" variant="tertiary" className="min-h-[44px]" onClick={() => void searchExternalLyrics()}>
+          <Button type="button" variant="tertiary" onClick={() => void searchExternalLyrics()}>
             Retry online search
           </Button>
         </div>
@@ -1225,11 +1225,11 @@ const FilteredItems = ({
           <p className="text-sm font-medium text-gray-200">{emptyTitle}</p>
           <p className="mt-1 text-sm text-gray-400">{emptyDescription}</p>
           {row.state === "unavailable" && onRetryLibrarySync ? (
-            <Button type="button" variant="tertiary" className="mt-3 min-h-[44px]" onClick={onRetryLibrarySync}>
+            <Button type="button" variant="tertiary" className="mt-3" onClick={onRetryLibrarySync}>
               Retry library sync
             </Button>
           ) : row.state === "no-results" ? (
-            <Button type="button" variant="tertiary" className="mt-3 min-h-[44px]" onClick={() => setSearchValue("")}>
+            <Button type="button" variant="tertiary" className="mt-3" onClick={() => setSearchValue("")}>
               Clear search
             </Button>
           ) : null}
@@ -1533,7 +1533,7 @@ const FilteredItems = ({
             <Button
               type="button"
               variant="tertiary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               aria-expanded={showWords}
               onClick={() => updateShowWords(!showWords)}
               svg={WholeWord}
@@ -1544,7 +1544,7 @@ const FilteredItems = ({
           {allowCreateAndExternal && onCreateNew ? (
             <Button
               variant="primary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               svg={FilePlus}
               aria-label={createActionLabel}
               onClick={onCreateNew}
@@ -1554,7 +1554,7 @@ const FilteredItems = ({
           ) : allowCreateAndExternal ? (
             <Button
               variant="primary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               svg={FilePlus}
               component="link"
               to={createLink}
@@ -1583,7 +1583,7 @@ const FilteredItems = ({
             <Button
               type="button"
               variant="tertiary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               aria-expanded={showWords}
               onClick={() => updateShowWords(!showWords)}
               svg={WholeWord}
@@ -1594,7 +1594,7 @@ const FilteredItems = ({
           {allowCreateAndExternal && onCreateNew ? (
             <Button
               variant="primary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               svg={FilePlus}
               aria-label={createActionLabel}
               onClick={onCreateNew}
@@ -1604,7 +1604,7 @@ const FilteredItems = ({
           ) : allowCreateAndExternal ? (
             <Button
               variant="primary"
-              className="min-h-8 shrink-0 max-md:min-h-[44px]"
+              className="min-h-[32px] shrink-0 max-md:min-h-[44px]"
               svg={FilePlus}
               component="link"
               to={createLink}
@@ -1629,7 +1629,7 @@ const FilteredItems = ({
           <Button
             type="button"
             variant={searchResultsAreCurrent && filteredList.length === 0 ? "primary" : "tertiary"}
-            className="min-h-8 max-md:min-h-[44px]"
+            className="min-h-[32px] max-md:min-h-[44px]"
             svg={Search}
             color="#22d3ee"
             aria-label="Search online by song title"
@@ -1648,7 +1648,7 @@ const FilteredItems = ({
                 variant="tertiary"
                 svg={ArrowUpDown}
                 iconSize="sm"
-                className="min-h-8 max-w-full max-md:min-h-[44px]"
+                className="min-h-[32px] max-w-full max-md:min-h-[44px]"
                 aria-label="Sort library results"
               >
                 {mobileSortLabel}
@@ -1700,7 +1700,7 @@ const FilteredItems = ({
             <Button
               type="button"
               variant="tertiary"
-              className="min-h-8 px-2 max-md:min-h-[44px]"
+              className="min-h-[32px] px-2 max-md:min-h-[44px]"
               onClick={() => updateAllSelection(false)}
             >
               Clear selection
@@ -1708,7 +1708,7 @@ const FilteredItems = ({
             <Button
               type="button"
               variant="destructive"
-              className="min-h-8 px-2 max-md:min-h-[44px]"
+              className="min-h-[32px] px-2 max-md:min-h-[44px]"
               disabled={!searchResultsAreCurrent}
               onClick={requestBulkDeletion}
             >
@@ -1758,7 +1758,7 @@ const FilteredItems = ({
               isSelected={effectiveFilter === filter}
               aria-pressed={effectiveFilter === filter}
               className={cn(
-                "min-h-8 max-md:min-h-[44px] border px-3 py-1 text-sm",
+                "min-h-[32px] max-md:min-h-[44px] border px-3 py-1 text-sm",
                 effectiveFilter === filter
                   ? "border-cyan-300/50 bg-cyan-500/20 text-cyan-100 shadow-inner"
                   : "border-transparent text-gray-300 hover:border-gray-500 hover:bg-gray-500/20",

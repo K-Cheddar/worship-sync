@@ -17,7 +17,7 @@ describe("Select mobile touch sizing", () => {
     );
 
     const trigger = screen.getByRole("combobox", { name: "Choose an option" });
-    expect(trigger).toHaveClass("h-auto", "min-h-8", "max-md:min-h-[44px]");
+    expect(trigger).toHaveClass("h-auto", "min-h-[32px]", "max-md:min-h-[44px]");
   });
 
   it("gives menu options a mobile minimum without changing desktop padding", () => {
@@ -32,7 +32,7 @@ describe("Select mobile touch sizing", () => {
 
     expect(screen.getByRole("option", { name: "One" })).toHaveClass(
       "py-1.5",
-      "min-h-8",
+      "min-h-[32px]",
       "max-md:min-h-[44px]",
     );
   });

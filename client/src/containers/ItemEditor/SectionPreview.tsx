@@ -89,7 +89,7 @@ const SectionPreview = ({
           <div className="flex shrink-0 items-center justify-between gap-3">
             <Button
               variant="secondary"
-              className="min-h-11 flex-1 justify-center"
+              className=" flex-1 justify-center"
               svg={ChevronLeft}
               disabled={safeSlideIndex <= 0}
               onClick={() => onSlideIndexChange?.(safeSlideIndex - 1)}
@@ -98,7 +98,7 @@ const SectionPreview = ({
             </Button>
             <Button
               variant="secondary"
-              className="min-h-11 flex-1 justify-center"
+              className=" flex-1 justify-center"
               svg={ChevronRight}
               disabled={safeSlideIndex >= previewSlides.length - 1}
               onClick={() => onSlideIndexChange?.(safeSlideIndex + 1)}

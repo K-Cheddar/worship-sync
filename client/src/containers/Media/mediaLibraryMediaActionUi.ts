@@ -20,7 +20,7 @@ export const MEDIA_LIBRARY_MEDIA_ACTION_RENAME_ICON_CLASS = cn(
 
 /** Layout + tap target; icon color applied per control (cyan default, exceptions below). */
 export const MEDIA_LIBRARY_ACTION_BAR_BTN_BASE_CLASS =
-  "min-h-8 h-8 max-md:h-auto max-md:min-h-12 max-md:py-2.5 gap-1 px-1.5 max-md:px-2 text-xs [&_svg:not([class*='size-'])]:!size-3.5";
+  "min-h-[32px] h-8 max-md:h-auto max-md:min-h-12 max-md:py-2.5 gap-1 px-1.5 max-md:px-2 text-xs [&_svg:not([class*='size-'])]:!size-3.5";
 
 export const MEDIA_LIBRARY_ACTION_BAR_BTN_CLASS = cn(
   MEDIA_LIBRARY_ACTION_BAR_BTN_BASE_CLASS,
@@ -29,7 +29,7 @@ export const MEDIA_LIBRARY_ACTION_BAR_BTN_CLASS = cn(
 
 /** Move-to-folder list rows: orange folder icons; no default cyan on SVG. */
 export const MEDIA_LIBRARY_ACTION_MENU_MOVE_ITEM_CLASS =
-  "min-h-8 max-md:min-h-12 max-md:py-2.5 text-xs max-md:text-sm text-white focus:text-white max-md:[&_svg]:!size-5";
+  "min-h-[32px] max-md:min-h-12 max-md:py-2.5 text-xs max-md:text-sm text-white focus:text-white max-md:[&_svg]:!size-5";
 
 export const MEDIA_LIBRARY_ACTION_MENU_ITEM_CLASS = cn(
   MEDIA_LIBRARY_ACTION_MENU_MOVE_ITEM_CLASS,

@@ -84,7 +84,7 @@ export default function SongTxtImport({
       />
       <Button
         variant={buttonVariant}
-        className="min-h-11 w-full justify-center"
+        className=" w-full justify-center"
         disabled={pending}
         onClick={() => input.current?.click()}
       >

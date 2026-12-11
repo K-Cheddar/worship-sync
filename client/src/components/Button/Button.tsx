@@ -38,6 +38,8 @@ export type ButtonProps = Omit<
   truncate?: boolean;
   padding?: string;
   iconSize?: "xs" | "sm" | "md" | "lg" | "xl" | number;
+  /** Default controls are compact; use prominent only for intentionally larger actions. */
+  controlSize?: "compact" | "default" | "prominent";
   type?: "button" | "submit" | "reset" | undefined;
   isLoading?: boolean;
   position?: "relative" | "absolute";
@@ -76,6 +78,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       isSelected = false,
       truncate = false,
       iconSize: _iconSize,
+      controlSize = "default",
       type = "button",
       isLoading = false,
       image,
@@ -97,12 +100,8 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
 
     // Prefer explicit iconSize. Default xl when isMobile is for controller touch
     // targets; that context flag is sticky, so settings pages should pass iconSize.
-    const iconSize = useMemo(() => {
-      if (isMobile) {
-        return _iconSize || "xl";
-      }
-      return _iconSize || "md";
-    }, [isMobile, _iconSize]);
+    const iconSize = useMemo(() => _iconSize || "md", [_iconSize]);
+    const mobileIconSize = !_iconSize && isMobile ? "xl" : undefined;
 
     const iconColor =
       variant === "cta" || variant === "destructive" || variant === "secondary"
@@ -110,7 +109,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
         : color;
 
     const iconWProps = (
-      <Icon svg={svg || FileQuestion} color={iconColor} size={iconSize} />
+      <Icon svg={svg || FileQuestion} color={iconColor} size={iconSize} mobileSize={mobileIconSize} />
     );
 
     const _padding = padding
@@ -130,7 +129,10 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       variant === "textLink" ? "font-normal" : "font-semibold",
       "max-w-full justify-start",
       gap,
-      variant !== "textLink" && "min-h-8 min-w-8 max-md:min-h-[44px] max-md:min-w-[44px]",
+      variant !== "textLink" && "min-w-[32px] max-md:min-h-[44px] max-md:min-w-[44px]",
+      variant !== "textLink" && controlSize === "compact" && "min-h-7",
+      variant !== "textLink" && controlSize === "default" && "min-h-[32px]",
+      variant !== "textLink" && controlSize === "prominent" && "min-h-[44px]",
       variant !== "textLink" && "disabled:opacity-65",
       disabled && "pointer-events-none cursor-not-allowed opacity-65",
       _padding,

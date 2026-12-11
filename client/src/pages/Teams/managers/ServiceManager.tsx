@@ -953,7 +953,7 @@ const ServiceManager = ({
                   return (
                     <div
                       key={position.positionId}
-                      className="grid min-h-11 grid-cols-[1fr_7rem] items-center gap-3 rounded-md px-1 py-1 transition-colors hover:bg-white/[0.04]"
+                      className="grid min-h-[32px] max-md:min-h-[44px] grid-cols-[1fr_7rem] items-center gap-3 rounded-md px-1 py-1 transition-colors hover:bg-white/[0.04]"
                     >
                       <Checkbox
                         checked={needed}

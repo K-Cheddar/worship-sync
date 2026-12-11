@@ -17,6 +17,8 @@ The repository contains a React, TypeScript, and Electron client, a Node/Express
 
 **Stream transparency is non-negotiable.** Stream composition must keep a transparent page background so OBS and other compositors can show content behind it. Projector and monitor may use intentional black stages where required.
 
+For responsive shared control sizes and local override policy, follow [UI control sizing](docs/ui-control-sizing.md).
+
 ## Execution model
 
 Use one risk-proportional workflow: investigate the requested outcome, plan the appropriate amount, implement, verify, then independently review the relevant change. Reuse investigation and verification evidence while it remains valid; repeat only when later edits invalidate it. Specialist skills add domain constraints and failure mechanisms, not a second copy of this workflow.

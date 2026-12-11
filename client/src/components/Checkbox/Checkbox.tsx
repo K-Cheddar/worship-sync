@@ -42,7 +42,7 @@ const Checkbox = ({
     return (
       <div
         className={cn(
-          "flex min-h-8 min-w-8 items-center justify-center max-md:min-h-[44px] max-md:min-w-[44px]",
+          "flex min-h-[32px] min-w-[32px] items-center justify-center max-md:min-h-[44px] max-md:min-w-[44px]",
           className,
         )}
       >
@@ -55,7 +55,7 @@ const Checkbox = ({
     <Label
       htmlFor={id}
       className={cn(
-        "flex min-h-8 min-w-0 items-center gap-2 font-normal text-gray-100 max-md:min-h-[44px] max-md:gap-3",
+        "flex min-h-[32px] min-w-0 items-center gap-2 font-normal text-gray-100 max-md:min-h-[44px] max-md:gap-3",
         disabled ? "cursor-not-allowed" : "cursor-pointer",
         className,
       )}

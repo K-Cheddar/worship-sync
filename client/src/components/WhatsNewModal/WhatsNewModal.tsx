@@ -128,7 +128,7 @@ const WhatsNewModal = ({ isOpen, onClose }: WhatsNewModalProps) => {
                   <Button
                     variant="none"
                     padding="py-2 px-0"
-                    className="min-h-11 w-full justify-between text-left text-sm text-gray-300 max-md:min-h-11"
+                    className="w-full justify-between text-left text-sm text-gray-300"
                     aria-expanded={expanded}
                     aria-controls={`${contentId}-${group.date}`}
                     onClick={() => setExpandedDates((dates) => dates.includes(group.date)

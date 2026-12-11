@@ -1716,7 +1716,7 @@ const LyricsEditorPanel = ({
       />
       <Button
         variant="primary"
-        className="min-h-11 w-full justify-center"
+        className=" w-full justify-center"
         disabled={!canEditSession || !newArrangementName.trim() || isSaving || partialWritePending}
         onClick={() => {
           handleAddNewArrangement(newArrangementName.trim(), newArrangementLyrics);
@@ -1865,7 +1865,7 @@ const LyricsEditorPanel = ({
                 <Button
                   type="button"
                   variant="secondary"
-                  className="min-h-11 shrink-0 justify-center px-2 text-xs"
+                  className=" shrink-0 justify-center px-2 text-xs"
                   onClick={() => setIsArrangementManagerOpen(true)}
                   aria-label="Manage arrangements"
                   title="Manage arrangements"
@@ -1874,7 +1874,7 @@ const LyricsEditorPanel = ({
                 </Button>
                 <Button
                   variant="cta"
-                  className="min-h-11 shrink-0 justify-center gap-1 px-2 text-xs"
+                  className=" shrink-0 justify-center gap-1 px-2 text-xs"
                   svg={isSaving ? undefined : Save}
                   isLoading={isSaving}
                   disabled={!canSaveToLibrary || isSaving || !hasPendingChanges}
@@ -1969,9 +1969,9 @@ const LyricsEditorPanel = ({
             >
               <div className="overflow-hidden rounded-xl border border-gray-700 bg-gray-950">
                 <TabsList variant="line" className={cn(lineTabsListShellClassName, "w-full")}>
-                  <TabsTrigger value="lyrics" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Lyrics</TabsTrigger>
-                  <TabsTrigger value="order" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Order</TabsTrigger>
-                  <TabsTrigger value="preview" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Preview</TabsTrigger>
+                  <TabsTrigger value="lyrics" className={cn(lineTabsTriggerClassName, "flex-1")}>Lyrics</TabsTrigger>
+                  <TabsTrigger value="order" className={cn(lineTabsTriggerClassName, "flex-1")}>Order</TabsTrigger>
+                  <TabsTrigger value="preview" className={cn(lineTabsTriggerClassName, "flex-1")}>Preview</TabsTrigger>
                 </TabsList>
               </div>
             </Tabs>
@@ -2149,7 +2149,7 @@ const LyricsEditorPanel = ({
                 type="button"
                 variant="primary"
                 svg={Plus}
-                className="min-h-11 shrink-0 justify-center"
+                className=" shrink-0 justify-center"
                 disabled={!canEditSession || isSaving || partialWritePending}
                 onClick={openAddArrangement}
               >
@@ -2208,11 +2208,11 @@ const LyricsEditorPanel = ({
           </p>
           {saveErrorMessage ? <p role="alert" className="mb-4 text-sm text-amber-200">{saveErrorMessage}</p> : null}
           <div className="flex flex-wrap justify-center gap-3">
-            <Button variant="secondary" disabled={isRecoveryActionPending} onClick={handleCancelAction} className="min-h-11 text-base">Keep editing</Button>
+            <Button variant="secondary" disabled={isRecoveryActionPending} onClick={handleCancelAction} className=" text-base">Keep editing</Button>
             {isLibraryEditor ? (
               <Button
                 variant="primary"
-                className="min-h-11 text-base"
+                className=" text-base"
                 disabled={isRecoveryActionPending}
                 onClick={() => void saveDraftAndClose()}
               >
@@ -2223,7 +2223,7 @@ const LyricsEditorPanel = ({
               variant="destructive"
               disabled={isRecoveryActionPending}
               onClick={() => void discardActiveDraftAndClose()}
-              className="min-h-11 text-base"
+              className=" text-base"
             >
               {isRecoveryActionPending ? "Discarding..." : "Discard edits"}
             </Button>
@@ -2316,15 +2316,15 @@ const LyricsEditorPanel = ({
               </section>
             </div>
             <div className="flex flex-wrap justify-end gap-2 border-t border-gray-700 pt-3">
-              <Button variant="secondary" className="min-h-11" onClick={() => setIsConflictReviewOpen(false)}>
+              <Button variant="secondary" onClick={() => setIsConflictReviewOpen(false)}>
                 Keep editing my draft
               </Button>
               {!conflictCurrentSong ? (
-                <Button variant="primary" className="min-h-11" onClick={() => void loadCurrentConflictSong()} disabled={isLoadingConflictSong}>
+                <Button variant="primary" onClick={() => void loadCurrentConflictSong()} disabled={isLoadingConflictSong}>
                   {isLoadingConflictSong ? "Loading..." : "Load current version"}
                 </Button>
               ) : (
-                <Button variant="primary" className="min-h-11" onClick={() => void loadCurrentConflictSongIntoEditor()}>
+                <Button variant="primary" onClick={() => void loadCurrentConflictSongIntoEditor()}>
                   Keep draft and load saved song
                 </Button>
               )}

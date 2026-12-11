@@ -6,10 +6,19 @@ describe("Button mobile touch sizing", () => {
     render(<Button>Save</Button>);
 
     expect(screen.getByRole("button", { name: "Save" })).toHaveClass(
-      "min-h-8",
-      "min-w-8",
+      "min-h-[32px]",
+      "min-w-[32px]",
       "max-md:min-h-[44px]",
       "max-md:min-w-[44px]",
+    );
+  });
+
+  it("provides a named prominent desktop size while keeping the mobile target", () => {
+    render(<Button controlSize="prominent">Continue</Button>);
+
+    expect(screen.getByRole("button", { name: "Continue" })).toHaveClass(
+      "min-h-[44px]",
+      "max-md:min-h-[44px]",
     );
   });
 

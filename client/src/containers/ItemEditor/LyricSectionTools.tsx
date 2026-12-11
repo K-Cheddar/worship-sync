@@ -203,7 +203,7 @@ const LyricSectionTools = ({
               />
               <Button
                 variant="primary"
-                className="mt-2 min-h-11 w-full shrink-0 justify-center"
+                className="mt-2  w-full shrink-0 justify-center"
                 onClick={handleAddMultipleSections}
                 disabled={disabled || !multipleLyricsText.trim()}
               >

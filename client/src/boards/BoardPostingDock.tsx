@@ -180,7 +180,7 @@ export const BoardPostingDock = ({
             aria-pressed={boardOpen}
             style={{ minHeight: isCompact ? 36 : 32, transition: "none" }}
             className={cn(
-              "relative min-h-8 max-md:min-h-[36px] px-2 py-1 text-xs transition-colors after:absolute after:-inset-y-1 after:content-['']",
+              "relative min-h-[32px] max-md:min-h-[36px] px-2 py-1 text-xs transition-colors after:absolute after:-inset-y-1 after:content-['']",
               isCompact && "flex-1 justify-center",
               boardOpen && "rounded-md ring-1 ring-cyan-400/50 bg-cyan-950/25 text-cyan-100 no-underline",
             )}
@@ -199,7 +199,7 @@ export const BoardPostingDock = ({
             aria-pressed={youtubeOpen}
             style={{ minHeight: isCompact ? 36 : 32, transition: "none" }}
             className={cn(
-              "relative min-h-8 max-md:min-h-[36px] px-2 py-1 text-xs transition-colors after:absolute after:-inset-y-1 after:content-['']",
+              "relative min-h-[32px] max-md:min-h-[36px] px-2 py-1 text-xs transition-colors after:absolute after:-inset-y-1 after:content-['']",
               isCompact && "flex-1 justify-center",
               youtubeOpen && "rounded-md ring-1 ring-cyan-400/50 bg-cyan-950/25 text-cyan-100 no-underline",
             )}

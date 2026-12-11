@@ -197,7 +197,7 @@ const BlockoutDatesField = ({
                     iconSize="xs"
                     disabled={disabled}
                     aria-label={`Edit time off: ${isValidBlockoutDateRange(itemToRange(item, showNotes)) ? formatBlockoutDateRangeLabel(itemToRange(item, showNotes)) : "choose dates"}`}
-                    className="min-h-[40px] px-2 text-xs max-md:min-h-[44px]"
+                    className="px-2 text-xs max-md:min-h-[44px]"
                     onClick={() => changeEditingId(item.id)}
                   >
                     Edit
@@ -209,7 +209,7 @@ const BlockoutDatesField = ({
                     iconSize="xs"
                     disabled={disabled}
                     aria-label={`Remove blockout ${isValidBlockoutDateRange(itemToRange(item, showNotes)) ? formatBlockoutDateRangeLabel(itemToRange(item, showNotes)) : "without dates"}`}
-                    className="min-h-[40px] px-2 text-xs text-gray-300 hover:text-white max-md:min-h-[44px]"
+                    className="px-2 text-xs text-gray-300 hover:text-white max-md:min-h-[44px]"
                     onClick={() => removeItem(item)}
                   >
                     Remove

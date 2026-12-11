@@ -358,7 +358,7 @@ const HistorySuggestField = ({
               */}
               <div
                 data-testid="history-suggestion-row"
-                className="flex min-h-8 items-center justify-between gap-2"
+                className="flex min-h-[32px] items-center justify-between gap-2"
               >
                 <span className="text-white">{s}</span>
                 {onRemoveHistoryValue &&

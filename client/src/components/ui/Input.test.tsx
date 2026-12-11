@@ -7,7 +7,7 @@ describe("Input mobile touch sizing", () => {
 
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveClass(
       "h-auto",
-      "min-h-8",
+      "min-h-[32px]",
       "max-md:min-h-[44px]",
     );
   });

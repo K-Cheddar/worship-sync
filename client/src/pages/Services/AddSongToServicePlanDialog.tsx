@@ -826,13 +826,12 @@ const AddSongToServicePlanDialog = ({
             </p>
           </div>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="tertiary" className="min-h-11" onClick={onClose}>
+            <Button type="button" variant="tertiary" onClick={onClose}>
               Done
             </Button>
             <Button
               type="button"
               variant="primary"
-              className="min-h-11"
               svg={ExternalLink}
               onClick={() => {
                 onClose();
@@ -868,7 +867,7 @@ const AddSongToServicePlanDialog = ({
           ) : currentPlanList.status === "error" ? (
             <div className="space-y-3">
               <p className="text-sm text-amber-100" role="alert">{currentPlanList.error}</p>
-              <Button type="button" variant="tertiary" className="min-h-11" svg={RotateCw} onClick={() => void loadPlanList()} disabled={listInFlightRef.current?.sessionId === sessionId}>
+              <Button type="button" variant="tertiary" svg={RotateCw} onClick={() => void loadPlanList()} disabled={listInFlightRef.current?.sessionId === sessionId}>
                 {listInFlightRef.current?.sessionId === sessionId ? "Loading service plans…" : "Retry loading plans"}
               </Button>
             </div>
@@ -884,7 +883,7 @@ const AddSongToServicePlanDialog = ({
                     <p className="text-amber-100" role="alert">{attachmentRecoveryError}</p>
                   ) : null}
                   {currentSelectedPlan?.status === "error" ? (
-                    <Button type="button" variant="tertiary" className="min-h-11" svg={RotateCw} onClick={retryPlanLoad}>
+                    <Button type="button" variant="tertiary" svg={RotateCw} onClick={retryPlanLoad}>
                       Retry checking the original plan
                     </Button>
                   ) : null}
@@ -939,7 +938,7 @@ const AddSongToServicePlanDialog = ({
                   <p className="text-sm text-amber-100" role="alert">
                     {currentSelectedPlan.error || "The selected destination changed. Choose a new section before attaching the song."}
                   </p>
-                  <Button type="button" variant="secondary" className="min-h-11" onClick={useNewEmptyPlanSection}>
+                  <Button type="button" variant="secondary" onClick={useNewEmptyPlanSection}>
                     Use a new Service section
                   </Button>
                 </div>
@@ -952,7 +951,7 @@ const AddSongToServicePlanDialog = ({
               {currentSelectedPlan?.status === "error" ? (
                 <div className="space-y-3">
                   <p className="text-sm text-amber-100" role="alert">{currentSelectedPlan.error}</p>
-                  <Button type="button" variant="tertiary" className="min-h-11" svg={RotateCw} onClick={retryPlanLoad}>
+                  <Button type="button" variant="tertiary" svg={RotateCw} onClick={retryPlanLoad}>
                     Reload plan
                   </Button>
                 </div>
@@ -972,7 +971,7 @@ const AddSongToServicePlanDialog = ({
                 {attachmentErrorOutcome === "uncertain" ? " Reloading checks the saved plan for this same song item." : ""}
               </p>
               {currentSelectedPlan?.plan && !currentSelectedPlan.destinationInvalidated ? (
-                <Button type="button" variant="tertiary" className="min-h-11" svg={RotateCw} disabled={isSaving} onClick={retryPlanLoad}>
+                <Button type="button" variant="tertiary" svg={RotateCw} disabled={isSaving} onClick={retryPlanLoad}>
                   Reload current plan
                 </Button>
               ) : null}
@@ -989,13 +988,12 @@ const AddSongToServicePlanDialog = ({
               )}
             </p>
             <div className="flex shrink-0 gap-2">
-              <Button type="button" variant="tertiary" className="min-h-11" disabled={isSaving} onClick={onClose}>
+              <Button type="button" variant="tertiary" disabled={isSaving} onClick={onClose}>
                 Cancel
               </Button>
               <Button
                 type="button"
                 variant="primary"
-                className="min-h-11"
                 svg={isSaving ? LoaderCircle : CalendarPlus}
                 disabled={!canSave || isSaving}
                 onClick={() => void saveAttachment()}
