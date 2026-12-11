@@ -11,9 +11,13 @@ import {
 export default function SongTxtImport({
   hasDraft,
   onApply,
+  disabled = false,
+  buttonVariant = "primary",
 }: {
   hasDraft: boolean;
   onApply: (draft: TxtDraft) => void;
+  disabled?: boolean;
+  buttonVariant?: "primary" | "secondary" | "tertiary";
 }) {
   const input = useRef<HTMLInputElement>(null);
   const active = useRef(false);
@@ -47,7 +51,7 @@ export default function SongTxtImport({
     setError("");
   };
   return (
-    <div className="space-y-2">
+    <fieldset disabled={disabled} className="space-y-2 disabled:opacity-60">
       <input
         ref={input}
         type="file"
@@ -79,12 +83,12 @@ export default function SongTxtImport({
         }}
       />
       <Button
-        variant="primary"
-        className="w-full justify-center"
+        variant={buttonVariant}
+        className="min-h-11 w-full justify-center"
         disabled={pending}
         onClick={() => input.current?.click()}
       >
-        {pending ? "Reading TXT..." : "Import TXT"}
+        {pending ? "Reading TXT..." : "Import TXT file"}
       </Button>
       {pending && (
         <Button variant="tertiary" onClick={cancel}>
@@ -206,6 +210,6 @@ export default function SongTxtImport({
           </div>
         </section>
       )}
-    </div>
+    </fieldset>
   );
 }

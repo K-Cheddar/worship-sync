@@ -12,6 +12,8 @@ import {
   getLastSignInMethod,
   getOrCreateDeviceId,
   getPendingDesktopAuthState,
+  getNativePendingDesktopAuthState,
+  getNativePendingDesktopEmailResendState,
   getPendingDesktopEmailResendState,
   getPendingLinkCredentialState,
   getPendingLinkState,
@@ -24,6 +26,8 @@ import {
   setHumanApiToken,
   setLastSignInMethod,
   setPendingDesktopAuthState,
+  setNativePendingDesktopAuthState,
+  setNativePendingDesktopEmailResendState,
   setPendingDesktopEmailResendState,
   setPendingEmailCodeSignInMethod,
   setPendingLinkCredentialState,
@@ -31,6 +35,21 @@ import {
   setWorkstationToken,
   setWorkstationSessionOperatorName,
 } from "./authStorage";
+const mockCapacitorNative = { value: false };
+const mockNativeSecureValues = new Map<string, string>();
+jest.mock("./environment", () => ({
+  isCapacitorNative: () => mockCapacitorNative.value,
+}));
+jest.mock("./secureNativeStorage", () => ({
+  initializeNativeSecureStorage: jest.fn(async () => undefined),
+  getNativeSecureString: jest.fn(async (key: string) => mockNativeSecureValues.get(key) ?? null),
+  setNativeSecureString: jest.fn(async (key: string, value: string) => {
+    mockNativeSecureValues.set(key, value);
+  }),
+  removeNativeSecureValue: jest.fn(async (key: string) => {
+    mockNativeSecureValues.delete(key);
+  }),
+}));
 
 const RUNTIME_SESSION_ID_KEY = "worshipsync_runtime_session_id";
 const WORKSTATION_OPERATOR_BINDING_KEY =
@@ -204,12 +223,76 @@ describe("authStorage desktop email resend handshake", () => {
   });
 });
 
+describe("authStorage native browser sign-in handoff", () => {
+  let sessionMock: ReturnType<typeof memoryStorage>;
+
+  beforeEach(() => {
+    mockCapacitorNative.value = true;
+    mockNativeSecureValues.clear();
+    sessionMock = memoryStorage();
+    Object.defineProperty(window, "sessionStorage", {
+      value: sessionMock,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    mockCapacitorNative.value = false;
+  });
+
+  it("stores the broker secret in native secure storage and protects a replacement request", async () => {
+    const pending = {
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+      provider: "google" as const,
+      browserUrl: "https://worshipsync.net/#/login?desktopAuthId=request-1",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      pollIntervalMs: 1500,
+    };
+    await setNativePendingDesktopAuthState(pending);
+    expect(await getNativePendingDesktopAuthState()).toEqual(pending);
+    expect(sessionMock.getItem("worshipsync_pending_desktop_auth")).toBeNull();
+
+    await setNativePendingDesktopAuthState({ ...pending, desktopAuthId: "request-2" });
+    await setNativePendingDesktopAuthState(null, "request-1");
+    expect((await getNativePendingDesktopAuthState())?.desktopAuthId).toBe("request-2");
+  });
+
+  it("stores and clears the code resend secret in secure storage", async () => {
+    await setNativePendingDesktopEmailResendState({
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+    });
+    expect(await getNativePendingDesktopEmailResendState()).toEqual({
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+    });
+    expect(sessionMock.getItem("worshipsync_desktop_email_resend")).toBeNull();
+    await setNativePendingDesktopEmailResendState(null);
+    expect(await getNativePendingDesktopEmailResendState()).toBeNull();
+  });
+
+  it("reports a failed secure read of the code resend secret", async () => {
+    const secureStorage = jest.requireMock("./secureNativeStorage") as {
+      getNativeSecureString: jest.Mock;
+    };
+    secureStorage.getNativeSecureString.mockRejectedValueOnce(new Error("Keychain unavailable"));
+
+    await expect(getNativePendingDesktopEmailResendState()).rejects.toThrow(
+      /secure device storage/i,
+    );
+  });
+});
+
 const HUMAN_API_TOKEN_KEY = "worshipsync_human_api_token";
 
 describe("authStorage human API token", () => {
   let localMock: ReturnType<typeof memoryStorage>;
 
   beforeEach(() => {
+    mockCapacitorNative.value = false;
+    mockNativeSecureValues.clear();
     localMock = memoryStorage();
     Object.defineProperty(window, "localStorage", {
       value: localMock,
@@ -225,6 +308,19 @@ describe("authStorage human API token", () => {
     clearHumanApiToken();
     expect(getHumanApiToken()).toBe("");
     expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();
+  });
+
+  it("keeps the Capacitor bearer token in secure storage only", async () => {
+    mockCapacitorNative.value = true;
+    await setHumanApiToken("wsh_native_token");
+    expect(getHumanApiToken()).toBe("wsh_native_token");
+    expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();
+    expect(mockNativeSecureValues.get(HUMAN_API_TOKEN_KEY)).toBe("wsh_native_token");
+
+    await clearHumanApiToken();
+    expect(getHumanApiToken()).toBeNull();
+    expect(mockNativeSecureValues.has(HUMAN_API_TOKEN_KEY)).toBe(false);
+    mockCapacitorNative.value = false;
   });
 });
 

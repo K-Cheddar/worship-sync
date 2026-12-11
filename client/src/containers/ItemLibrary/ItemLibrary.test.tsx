@@ -249,8 +249,10 @@ describe("ItemLibrary route initialization", () => {
     );
 
     await screen.findByTitle("Song");
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all results" })).toBeEnabled());
-    await user.click(screen.getByRole("checkbox", { name: "Select all results" }));
+    expect(screen.queryByRole("checkbox", { name: /^Select / })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Select all" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Select all" }));
     expect(screen.getByText("Delete selected (3)")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Delete selected/ }));
 
@@ -313,15 +315,16 @@ describe("ItemLibrary route initialization", () => {
     const utils = render(view(editableGlobalContext));
 
     await screen.findByTitle("Pending Custom");
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all results" })).toBeEnabled());
-    await user.click(screen.getByRole("checkbox", { name: "Select all results" }));
+    await user.click(screen.getByRole("button", { name: "Select" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Select all" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Select all" }));
     await user.click(screen.getByRole("button", { name: /Delete selected/ }));
     const dialog = await screen.findByRole("dialog", { name: "Delete selected items" });
     await user.click(within(dialog).getByRole("button", { name: "Delete selected" }));
     await waitFor(() => expect(database.remove).toHaveBeenCalledTimes(1));
 
     utils.rerender(view(viewOnlyGlobalContext));
-    expect(screen.queryByRole("checkbox", { name: "Select all results" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Select all" })).not.toBeInTheDocument();
     finishRemove();
 
     const activity = within(screen.getByRole("complementary", { name: "Activity" }));

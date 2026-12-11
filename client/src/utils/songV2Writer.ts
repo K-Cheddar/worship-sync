@@ -125,6 +125,48 @@ export class SongV2WriteError extends Error {
   get remainingDocumentIds(): string[] { return this.state.steps.map(step => step.document._id); }
 }
 
+/** Plain data used only to resume an acknowledged Song V2 write after interruption. */
+export type SongV2WriteResumeRecord = {
+  documentId: string;
+  cause: { status?: number; name?: string; message?: string } | string;
+  state: unknown;
+  progress: SongV2WriteProgress;
+  /** Existing-song editor binding; required before a persisted edit can resume. */
+  editIntentSignature?: string;
+  editBaselineSignature?: string;
+};
+
+export const serializeSongV2WriteError = (error: SongV2WriteError): SongV2WriteResumeRecord => {
+  const cause = error.cause;
+  const serializedCause = typeof cause === "object" && cause !== null
+    ? {
+      ...( "status" in cause && typeof cause.status === "number" ? { status: cause.status } : {}),
+      ...( "name" in cause && typeof cause.name === "string" ? { name: cause.name } : {}),
+      ...( "message" in cause && typeof cause.message === "string" ? { message: cause.message } : {}),
+    }
+    : String(cause ?? "Song V2 write interrupted");
+  return {
+    documentId: error.documentId,
+    cause: serializedCause,
+    state: JSON.parse(JSON.stringify(error.state)) as unknown,
+    progress: JSON.parse(JSON.stringify(error.progress)) as SongV2WriteProgress,
+  };
+};
+
+export const restoreSongV2WriteError = (record: SongV2WriteResumeRecord) => {
+  if (!record || typeof record.documentId !== "string" || !record.state ||
+    typeof record.state !== "object" || !record.progress ||
+    !Array.isArray(record.progress.written) || !Array.isArray(record.progress.created) ||
+    !Array.isArray(record.progress.deleted)) {
+    throw new Error("The saved Song V2 write recovery record is incomplete.");
+  }
+  const state = record.state as WriteState;
+  if (!Array.isArray(state.steps) || !state.documents || !state.progress) {
+    throw new Error("The saved Song V2 write recovery record cannot be resumed.");
+  }
+  return new SongV2WriteError(record.documentId, record.cause, state);
+};
+
 const audited = (next: Document, current?: Document): Document => {
   if (current && !current._rev) throw new SongV2DocumentError(`Missing revision for ${current._id}`);
   const now = new Date().toISOString();

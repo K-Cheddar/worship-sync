@@ -47,7 +47,7 @@ import {
   verifySmsConsentCode,
 } from "./server/smsConsent.js";
 import {
-  ensureWorshipSyncContentDatabase,
+  ensureWorshipSyncContentDatabaseForAuthMode,
   provisionInitialOutlineDocuments,
 } from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
@@ -120,7 +120,7 @@ import {
 let churchContentDatabaseProvisionersForServerTests = null;
 const ensureChurchContentDatabase = (...args) =>
   (churchContentDatabaseProvisionersForServerTests?.ensureDatabase ||
-    ensureWorshipSyncContentDatabase)(...args);
+    ensureWorshipSyncContentDatabaseForAuthMode)(...args);
 const provisionChurchInitialOutline = (...args) =>
   (churchContentDatabaseProvisionersForServerTests?.provisionInitialOutline ||
     provisionInitialOutlineDocuments)(...args);
@@ -165,6 +165,9 @@ const DESKTOP_AUTH_EXCHANGE_TTL_MS = Number(
 );
 const DESKTOP_AUTH_POLL_INTERVAL_MS = Number(
   process.env.AUTH_DESKTOP_AUTH_POLL_INTERVAL_MS || 1500,
+);
+const DESKTOP_AUTH_CLAIM_TTL_MS = Number(
+  process.env.AUTH_DESKTOP_AUTH_CLAIM_TTL_MS || 2 * 60 * 1000,
 );
 const DEVICE_PAIRING_POLL_INTERVAL_MS = DESKTOP_AUTH_POLL_INTERVAL_MS;
 const DEVICE_PAIRING_STATUS_PENDING = "pending";
@@ -234,6 +237,7 @@ export const COLLECTIONS = {
   churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardAliases: "boardAliasRegistry",
 };
 
 const normalizeEmail = (email = "") => email.trim().toLowerCase();
@@ -278,7 +282,9 @@ const TEAM_PERMISSION_VALUES = new Set(["none", "view", "edit"]);
 const SERVICES_PERMISSION_VALUES = new Set(["none", "view", "edit"]);
 const DESKTOP_AUTH_PROVIDER_VALUES = new Set(["google", "microsoft"]);
 const DESKTOP_AUTH_STATUS_PENDING = "pending";
+const DESKTOP_AUTH_STATUS_COMPLETING_BROWSER = "completing_browser";
 const DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE = "awaiting_exchange";
+const DESKTOP_AUTH_STATUS_EXCHANGING = "exchanging";
 const DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE = "requires_email_code";
 const DESKTOP_AUTH_STATUS_COMPLETED = "completed";
 const DESKTOP_AUTH_STATUS_EXPIRED = "expired";
@@ -408,6 +414,12 @@ const normalizeDesktopAuthProvider = (value) => {
     .trim()
     .toLowerCase();
   return DESKTOP_AUTH_PROVIDER_VALUES.has(normalized) ? normalized : "";
+};
+const normalizeDesktopAuthClientType = (value) => {
+  const normalized = String(value || "electron").trim().toLowerCase();
+  return normalized === "electron" || normalized === "capacitor"
+    ? normalized
+    : "";
 };
 
 const httpError = (statusCode, message, code) => {
@@ -1025,6 +1037,27 @@ const appendHumanApiToken = async (req, payload, { user, church, device }) => {
   return humanApiToken ? { ...payload, humanApiToken } : payload;
 };
 
+const revokeHumanApiCredentialIfMatches = async ({ userId, deviceId, token }) => {
+  const id = humanApiCredentialDocId(userId, deviceId);
+  const expectedHash = hashValue(token);
+  const db = requireFirestore();
+  if (db) {
+    const reference = db.collection(COLLECTIONS.humanApiCredentials).doc(id);
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(reference);
+      const current = snapshot.exists ? snapshot.data() : null;
+      if (current?.credentialHash === expectedHash && !current.revokedAt) {
+        transaction.update(reference, { revokedAt: nowIso() });
+      }
+    });
+    return;
+  }
+  const current = collectionMap[COLLECTIONS.humanApiCredentials].get(id);
+  if (current?.credentialHash === expectedHash && !current.revokedAt) {
+    await setDoc(COLLECTIONS.humanApiCredentials, id, { revokedAt: nowIso() }, { merge: true });
+  }
+};
+
 /** Resend tag names/values may only use ASCII letters, numbers, underscores, or dashes. */
 const sanitizeResendTagPart = (s) =>
   String(s)
@@ -1052,6 +1085,21 @@ const sendEmail = async (payload = {}) => {
   const controller = timeoutMs ? new AbortController() : null;
   let timeoutHandle;
   const send = async () => {
+    if (process.env.WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY === "true") {
+      if (requireProviderAcceptance) {
+        const error = new Error("External email delivery is disabled for this development server.");
+        error.name = "ExternalDeliveryDisabledError";
+        throw error;
+      }
+      logAuthEvent("log", "email.debug", {
+        to: emailPayload.to,
+        subject: emailPayload.subject,
+        tags: emailPayload.tags || {},
+        replyTo: emailPayload.replyTo,
+        deliveryDisabled: true,
+      });
+      return null;
+    }
     if (
       process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
       typeof sendEmailForServerTests === "function"
@@ -1294,34 +1342,32 @@ const finalizeDesktopAuthAfterEmailVerification = async ({ challenge }) => {
   if (!desktopAuthId) {
     return;
   }
-  const desk = await getDoc(COLLECTIONS.desktopAuthRequests, desktopAuthId);
-  if (!desk) {
-    return;
-  }
-  if (desk.status !== DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE) {
-    return;
-  }
-  if (String(desk.pendingAuthId || "") !== String(challenge.pendingAuthId)) {
-    return;
-  }
-  if (String(desk.userId || "") !== String(challenge.userId)) {
-    return;
-  }
-  await setDoc(
-    COLLECTIONS.desktopAuthRequests,
-    desktopAuthId,
-    {
+  await mutateDesktopAuthRequest(desktopAuthId, (desk) => {
+    if (
+      !desk ||
+      desk.status !== DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE ||
+      String(desk.pendingAuthId || "") !== String(challenge.pendingAuthId) ||
+      String(desk.userId || "") !== String(challenge.userId)
+    ) {
+      return { value: false };
+    }
+    const updates = {
       status: DESKTOP_AUTH_STATUS_COMPLETED,
+      statusSecretHash: desk.statusSecretHash || desk.secretHash || null,
       secretHash: null,
       exchangeCodeHash: null,
       exchangeCodeExpiresAt: null,
       exchangeCodePlaintext: null,
       pendingAuthId: null,
+      browserClaimId: null,
+      browserClaimExpiresAt: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
       completedAt: nowIso(),
       ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
-    },
-    { merge: true },
-  );
+    };
+    return { value: true, updates };
+  });
 };
 
 const sessionExpired = (authSession) =>
@@ -1439,6 +1485,36 @@ export const setDoc = async (
   const current = store.get(id) || {};
   const next = merge ? { ...current, ...data } : { ...data };
   store.set(id, indexContact ? { ...next, ...volunteerContactIndexFields(next, process.env.AUTH_VOLUNTEER_PORTAL_SECRET) } : next);
+};
+
+/** Apply broker state transitions with Firestore's cross-instance transaction semantics. */
+const mutateDesktopAuthRequest = async (desktopAuthId, mutate) => {
+  const db = requireFirestore();
+  if (db) {
+    const reference = db
+      .collection(COLLECTIONS.desktopAuthRequests)
+      .doc(desktopAuthId);
+    return db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(reference);
+      const current = snapshot.exists
+        ? { id: snapshot.id, ...snapshot.data() }
+        : null;
+      const change = mutate(current);
+      if (snapshot.exists && change?.updates) {
+        transaction.update(reference, change.updates);
+      }
+      return change?.value;
+    });
+  }
+
+  const store = collectionMap[COLLECTIONS.desktopAuthRequests];
+  const stored = store.get(desktopAuthId);
+  const current = stored ? { id: desktopAuthId, ...stored } : null;
+  const change = mutate(current);
+  if (stored && change?.updates) {
+    store.set(desktopAuthId, { ...stored, ...change.updates });
+  }
+  return change?.value;
 };
 
 /**
@@ -2488,52 +2564,68 @@ const isDesktopAuthRequestExpired = (request) => {
   return expiresAt > 0 && expiresAt <= Date.now();
 };
 
+const isDesktopAuthTerminalStatus = (status) =>
+  status === DESKTOP_AUTH_STATUS_COMPLETED ||
+  status === DESKTOP_AUTH_STATUS_FAILED ||
+  status === DESKTOP_AUTH_STATUS_EXPIRED;
+
 const expireDesktopAuthRequestIfNeeded = async (request) => {
-  if (!request || request.status === DESKTOP_AUTH_STATUS_COMPLETED) {
-    return request;
-  }
-  if (!isDesktopAuthRequestExpired(request)) {
-    return request;
-  }
-  if (request.status !== DESKTOP_AUTH_STATUS_EXPIRED) {
-    await setDoc(
-      COLLECTIONS.desktopAuthRequests,
-      request.id,
-      {
+  if (!request?.id) return request;
+  return (await mutateDesktopAuthRequest(request.id, (current) => {
+    if (!current || isDesktopAuthTerminalStatus(current.status)) {
+      return { value: current };
+    }
+
+    const now = Date.now();
+    const statusSecretHash = current.statusSecretHash || current.secretHash || null;
+    let updates = null;
+    if (isDesktopAuthRequestExpired(current)) {
+      updates = {
         status: DESKTOP_AUTH_STATUS_EXPIRED,
         expiredAt: nowIso(),
+        statusSecretHash,
+        secretHash: null,
         exchangeCodeHash: null,
         exchangeCodeExpiresAt: null,
         exchangeCodePlaintext: null,
+        browserClaimId: null,
+        browserClaimExpiresAt: null,
+        exchangeClaimId: null,
+        exchangeClaimExpiresAt: null,
         ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
-      },
-      { merge: true },
-    );
-  }
-  return {
-    ...request,
-    status: DESKTOP_AUTH_STATUS_EXPIRED,
-    expiredAt: request.expiredAt || nowIso(),
-    exchangeCodeHash: null,
-    exchangeCodeExpiresAt: null,
-    exchangeCodePlaintext: null,
-  };
-};
-
-/** Serialize exchange-code minting per request to avoid duplicate codes under concurrent polls. */
-const desktopAuthExchangeIssueChains = new Map();
-const runSerializedDesktopAuthExchangeIssue = async (desktopAuthId, fn) => {
-  const previous =
-    desktopAuthExchangeIssueChains.get(desktopAuthId) || Promise.resolve();
-  const next = previous.catch(() => undefined).then(() => fn());
-  desktopAuthExchangeIssueChains.set(desktopAuthId, next);
-  try {
-    return await next;
-  } finally {
-    if (desktopAuthExchangeIssueChains.get(desktopAuthId) === next) {
-      desktopAuthExchangeIssueChains.delete(desktopAuthId);
+      };
+    } else if (
+      current.status === DESKTOP_AUTH_STATUS_EXCHANGING &&
+      Number(current.exchangeClaimExpiresAt || 0) <= now
+    ) {
+      updates = {
+        status: DESKTOP_AUTH_STATUS_FAILED,
+        failedAt: nowIso(),
+        statusSecretHash,
+        secretHash: null,
+        exchangeCodeHash: null,
+        exchangeCodeExpiresAt: null,
+        exchangeCodePlaintext: null,
+        exchangeClaimId: null,
+        exchangeClaimExpiresAt: null,
+        ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+      };
+    } else if (
+      current.status === DESKTOP_AUTH_STATUS_COMPLETING_BROWSER &&
+      Number(current.browserClaimExpiresAt || 0) <= now
+    ) {
+      updates = {
+        status: DESKTOP_AUTH_STATUS_PENDING,
+        browserClaimId: null,
+        browserClaimExpiresAt: null,
+      };
     }
-  }
+
+    return {
+      value: updates ? { ...current, ...updates } : current,
+      ...(updates ? { updates } : {}),
+    };
+  })) || null;
 };
 
 /**
@@ -2541,52 +2633,109 @@ const runSerializedDesktopAuthExchangeIssue = async (desktopAuthId, fn) => {
  * in `awaiting_exchange`. Plaintext is stored only until exchange completes or TTL passes
  * so Electron can poll reliably without rotating the code each poll.
  */
-const issueDesktopAuthExchangeCode = async (desktopAuthId) =>
-  runSerializedDesktopAuthExchangeIssue(desktopAuthId, async () => {
-    const request = await expireDesktopAuthRequestIfNeeded(
-      await getDoc(COLLECTIONS.desktopAuthRequests, desktopAuthId),
-    );
-    if (!request || request.status !== DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
-      throw httpError(
-        409,
-        "This desktop sign-in request is not ready for confirmation.",
-      );
+const issueDesktopAuthExchangeCode = async ({
+  desktopAuthId,
+  desktopAuthSecret,
+}) => mutateDesktopAuthRequest(desktopAuthId, (request) => {
+  if (!request) {
+    return { value: { error: httpError(404, "This desktop sign-in request was not found. Start again in WorshipSync.") } };
+  }
+  const secretHash = hashValue(desktopAuthSecret);
+  if (
+    isDesktopAuthTerminalStatus(request.status) &&
+    request.statusSecretHash === secretHash
+  ) {
+    return { value: { status: request.status } };
+  }
+  if (request.secretHash !== secretHash) {
+    return { value: { error: httpError(403, "This desktop sign-in request is not valid.") } };
+  }
+
+  const now = Date.now();
+  const statusSecretHash = request.statusSecretHash || request.secretHash;
+  if (isDesktopAuthRequestExpired(request)) {
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_EXPIRED,
+      expiredAt: nowIso(),
+      statusSecretHash,
+      secretHash: null,
+      exchangeCodeHash: null,
+      exchangeCodeExpiresAt: null,
+      exchangeCodePlaintext: null,
+      browserClaimId: null,
+      browserClaimExpiresAt: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
+      ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+    };
+    return { value: { status: updates.status }, updates };
+  }
+
+  if (request.status === DESKTOP_AUTH_STATUS_EXCHANGING) {
+    if (Number(request.exchangeClaimExpiresAt || 0) > now) {
+      return { value: { status: DESKTOP_AUTH_STATUS_EXCHANGING } };
     }
-    const exchangeExpiresAtMs = request.exchangeCodeExpiresAt
-      ? new Date(request.exchangeCodeExpiresAt).getTime()
-      : 0;
-    if (
-      request.exchangeCodeHash &&
-      request.exchangeCodePlaintext &&
-      exchangeExpiresAtMs > Date.now()
-    ) {
-      return {
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_FAILED,
+      failedAt: nowIso(),
+      statusSecretHash,
+      secretHash: null,
+      exchangeCodeHash: null,
+      exchangeCodeExpiresAt: null,
+      exchangeCodePlaintext: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
+      ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+    };
+    return { value: { status: updates.status }, updates };
+  }
+
+  if (request.status !== DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
+    return { value: { status: request.status || DESKTOP_AUTH_STATUS_PENDING } };
+  }
+
+  const exchangeExpiresAtMs = request.exchangeCodeExpiresAt
+    ? new Date(request.exchangeCodeExpiresAt).getTime()
+    : 0;
+  if (
+    request.exchangeCodeHash &&
+    request.exchangeCodePlaintext &&
+    exchangeExpiresAtMs > now
+  ) {
+    return {
+      value: {
+        status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
         exchangeCode: request.exchangeCodePlaintext,
         exchangeCodeExpiresAt: request.exchangeCodeExpiresAt,
-      };
-    }
-    const exchangeCode = randomSecret(18);
-    const exchangeCodeExpiresAt = new Date(
-      Date.now() + DESKTOP_AUTH_EXCHANGE_TTL_MS,
-    ).toISOString();
-    await setDoc(
-      COLLECTIONS.desktopAuthRequests,
-      desktopAuthId,
-      {
-        exchangeCodeHash: hashValue(exchangeCode),
-        exchangeCodePlaintext: exchangeCode,
-        exchangeCodeExpiresAt,
-        completedBrowserAt: nowIso(),
-        ttlExpireAt: desktopAuthTtlExpireAtActive(request.expiresAt),
       },
-      { merge: true },
-    );
-    return { exchangeCode, exchangeCodeExpiresAt };
-  });
+    };
+  }
+
+  const exchangeCode = randomSecret(18);
+  const exchangeCodeExpiresAt = new Date(
+    now + DESKTOP_AUTH_EXCHANGE_TTL_MS,
+  ).toISOString();
+  const updates = {
+    exchangeCodeHash: hashValue(exchangeCode),
+    exchangeCodePlaintext: exchangeCode,
+    exchangeCodeExpiresAt,
+    completedBrowserAt: nowIso(),
+    ttlExpireAt: desktopAuthTtlExpireAtActive(request.expiresAt),
+  };
+  return {
+    value: {
+      status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
+      exchangeCode,
+      exchangeCodeExpiresAt,
+    },
+    updates,
+  };
+});
 
 const readDesktopAuthRequestForSecret = async ({
   desktopAuthId,
   desktopAuthSecret,
+  allowTerminalStatus = false,
 }) => {
   const request = await expireDesktopAuthRequestIfNeeded(
     await getDoc(COLLECTIONS.desktopAuthRequests, desktopAuthId),
@@ -2597,11 +2746,217 @@ const readDesktopAuthRequestForSecret = async ({
       "This desktop sign-in request was not found. Start again in WorshipSync.",
     );
   }
-  if (request.secretHash !== hashValue(desktopAuthSecret)) {
+  const providedHash = hashValue(desktopAuthSecret);
+  const validActiveSecret = request.secretHash === providedHash;
+  const validStatusSecret = allowTerminalStatus &&
+    isDesktopAuthTerminalStatus(request.status) &&
+    request.statusSecretHash === providedHash;
+  if (!validActiveSecret && !validStatusSecret) {
     throw httpError(403, "This desktop sign-in request is not valid.");
   }
   return request;
 };
+
+const claimDesktopAuthBrowserCompletion = async ({ desktopAuthId, userId }) =>
+  mutateDesktopAuthRequest(desktopAuthId, (request) => {
+    if (!request) {
+      return { value: { error: httpError(404, "This desktop sign-in request was not found. Start again in WorshipSync.") } };
+    }
+    if (isDesktopAuthRequestExpired(request)) {
+      return { value: { error: httpError(400, "This desktop sign-in request expired. Start again in WorshipSync.") } };
+    }
+    if (request.userId && request.userId !== userId) {
+      return { value: { error: httpError(409, "This desktop sign-in request is already in use. Start again in WorshipSync.") } };
+    }
+    if (
+      request.browserClaimUserId &&
+      request.browserClaimUserId !== userId
+    ) {
+      return { value: { error: httpError(409, "This desktop sign-in request is already in use. Start again in WorshipSync.") } };
+    }
+
+    if (
+      request.status === DESKTOP_AUTH_STATUS_COMPLETED ||
+      request.status === DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE ||
+      request.status === DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE ||
+      request.status === DESKTOP_AUTH_STATUS_EXCHANGING
+    ) {
+      return { value: { existing: request } };
+    }
+    if (request.status === DESKTOP_AUTH_STATUS_FAILED || request.status === DESKTOP_AUTH_STATUS_EXPIRED) {
+      return { value: { error: httpError(409, "This desktop sign-in request is no longer active. Start again in WorshipSync.") } };
+    }
+
+    const now = Date.now();
+    if (
+      request.status === DESKTOP_AUTH_STATUS_COMPLETING_BROWSER &&
+      Number(request.browserClaimExpiresAt || 0) > now
+    ) {
+      return { value: { error: httpError(409, "This desktop sign-in request is already being completed. Return to WorshipSync and try again shortly.") } };
+    }
+    if (
+      request.status !== DESKTOP_AUTH_STATUS_PENDING &&
+      request.status !== DESKTOP_AUTH_STATUS_COMPLETING_BROWSER
+    ) {
+      return { value: { error: httpError(409, "This desktop sign-in request is not ready to finish. Start again in WorshipSync.") } };
+    }
+
+    const claimId = createId("desktop_browser_claim");
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_COMPLETING_BROWSER,
+      browserClaimId: claimId,
+      browserClaimUserId: userId,
+      browserClaimExpiresAt: now + DESKTOP_AUTH_CLAIM_TTL_MS,
+    };
+    return {
+      value: { claimId, request: { ...request, ...updates } },
+      updates,
+    };
+  });
+
+const finishDesktopAuthBrowserCompletion = async ({
+  desktopAuthId,
+  claimId,
+  updates: resultUpdates,
+}) => mutateDesktopAuthRequest(desktopAuthId, (request) => {
+  if (
+    !request ||
+    request.status !== DESKTOP_AUTH_STATUS_COMPLETING_BROWSER ||
+    request.browserClaimId !== claimId
+  ) {
+    return { value: false };
+  }
+  const updates = {
+    ...resultUpdates,
+    browserClaimId: null,
+    browserClaimExpiresAt: null,
+    completedBrowserAt: nowIso(),
+  };
+  return { value: true, updates };
+});
+
+const failDesktopAuthBrowserCompletion = async ({ desktopAuthId, claimId }) =>
+  mutateDesktopAuthRequest(desktopAuthId, (request) => {
+    if (
+      !request ||
+      request.status !== DESKTOP_AUTH_STATUS_COMPLETING_BROWSER ||
+      request.browserClaimId !== claimId
+    ) {
+      return { value: false };
+    }
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_FAILED,
+      failedAt: nowIso(),
+      statusSecretHash: request.statusSecretHash || request.secretHash || null,
+      secretHash: null,
+      exchangeCodeHash: null,
+      exchangeCodeExpiresAt: null,
+      exchangeCodePlaintext: null,
+      browserClaimId: null,
+      browserClaimExpiresAt: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
+      ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+    };
+    return { value: true, updates };
+  });
+
+const claimDesktopAuthExchange = async ({
+  desktopAuthId,
+  desktopAuthSecret,
+  exchangeCode,
+}) => mutateDesktopAuthRequest(desktopAuthId, (request) => {
+  if (!request) {
+    return { value: { error: httpError(404, "This desktop sign-in request was not found. Start again in WorshipSync.") } };
+  }
+  if (request.secretHash !== hashValue(desktopAuthSecret)) {
+    return { value: { error: httpError(403, "This desktop sign-in request is not valid.") } };
+  }
+  if (isDesktopAuthRequestExpired(request)) {
+    return { value: { error: httpError(400, "This desktop sign-in request expired. Start again in WorshipSync.") } };
+  }
+  if (request.status !== DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
+    const message = request.status === DESKTOP_AUTH_STATUS_EXCHANGING
+      ? "This desktop sign-in exchange is already in progress. Return to WorshipSync and wait for it to finish."
+      : "This desktop sign-in request is not ready to finish. Return to your browser and try again.";
+    return { value: { error: httpError(409, message) } };
+  }
+
+  const exchangeExpiresAt = request.exchangeCodeExpiresAt
+    ? new Date(request.exchangeCodeExpiresAt).getTime()
+    : 0;
+  if (
+    !request.exchangeCodeHash ||
+    exchangeExpiresAt <= Date.now() ||
+    request.exchangeCodeHash !== hashValue(exchangeCode)
+  ) {
+    return { value: { error: httpError(409, "This desktop sign-in confirmation expired. Return to your browser and try again.") } };
+  }
+
+  const claimId = createId("desktop_exchange_claim");
+  const updates = {
+    status: DESKTOP_AUTH_STATUS_EXCHANGING,
+    exchangeClaimId: claimId,
+    exchangeClaimExpiresAt: Date.now() + DESKTOP_AUTH_CLAIM_TTL_MS,
+    exchangeCodeHash: null,
+    exchangeCodeExpiresAt: null,
+    exchangeCodePlaintext: null,
+    exchangeCodeConsumedAt: nowIso(),
+  };
+  return {
+    value: { claimId, request: { ...request, ...updates } },
+    updates,
+  };
+});
+
+const finishDesktopAuthExchange = async ({ desktopAuthId, claimId }) =>
+  mutateDesktopAuthRequest(desktopAuthId, (request) => {
+    if (
+      !request ||
+      request.status !== DESKTOP_AUTH_STATUS_EXCHANGING ||
+      request.exchangeClaimId !== claimId ||
+      Number(request.exchangeClaimExpiresAt || 0) <= Date.now()
+    ) {
+      return { value: false };
+    }
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_COMPLETED,
+      statusSecretHash: request.statusSecretHash || request.secretHash || null,
+      secretHash: null,
+      exchangeCodeHash: null,
+      exchangeCodeExpiresAt: null,
+      exchangeCodePlaintext: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
+      completedAt: nowIso(),
+      ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+    };
+    return { value: true, updates };
+  });
+
+const failDesktopAuthExchange = async ({ desktopAuthId, claimId }) =>
+  mutateDesktopAuthRequest(desktopAuthId, (request) => {
+    if (
+      !request ||
+      request.status !== DESKTOP_AUTH_STATUS_EXCHANGING ||
+      request.exchangeClaimId !== claimId
+    ) {
+      return { value: false };
+    }
+    const updates = {
+      status: DESKTOP_AUTH_STATUS_FAILED,
+      failedAt: nowIso(),
+      statusSecretHash: request.statusSecretHash || request.secretHash || null,
+      secretHash: null,
+      exchangeCodeHash: null,
+      exchangeCodeExpiresAt: null,
+      exchangeCodePlaintext: null,
+      exchangeClaimId: null,
+      exchangeClaimExpiresAt: null,
+      ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
+    };
+    return { value: true, updates };
+  });
 
 /** Firestore TTL: policy on `devicePairingRequests.ttlExpireAt` (Timestamp) — configure in Firebase console. */
 const devicePairingTtlExpireAt = (expiresAtIso) =>
@@ -8015,6 +8370,10 @@ export const authHandlers = {
       if (!provider) {
         throw httpError(400, "A valid desktop sign-in provider is required.");
       }
+      const clientType = normalizeDesktopAuthClientType(req.body?.clientType);
+      if (!clientType) {
+        throw httpError(400, "A valid sign-in app type is required.");
+      }
 
       const desktopAuthId = createId("desktop_auth");
       const desktopAuthSecret = randomSecret(24);
@@ -8023,8 +8382,10 @@ export const authHandlers = {
       ).toISOString();
       await setDoc(COLLECTIONS.desktopAuthRequests, desktopAuthId, {
         provider,
+        clientType,
         status: DESKTOP_AUTH_STATUS_PENDING,
         secretHash: hashValue(desktopAuthSecret),
+        statusSecretHash: null,
         fingerprintHash: readDeviceFingerprint(req.body),
         deviceId: String(req.body?.deviceId || "").trim(),
         deviceLabel: String(req.body?.deviceLabel || "").trim(),
@@ -8039,6 +8400,11 @@ export const authHandlers = {
         exchangeCodeHash: null,
         exchangeCodeExpiresAt: null,
         exchangeCodePlaintext: null,
+        browserClaimId: null,
+        browserClaimUserId: null,
+        browserClaimExpiresAt: null,
+        exchangeClaimId: null,
+        exchangeClaimExpiresAt: null,
         createdAt: nowIso(),
         expiresAt,
         ttlExpireAt: desktopAuthTtlExpireAtActive(expiresAt),
@@ -8049,6 +8415,7 @@ export const authHandlers = {
 
       return res.json({
         success: true,
+        clientType,
         desktopAuthId,
         desktopAuthSecret,
         browserUrl: buildDesktopAuthBrowserUrl({ desktopAuthId, provider }),
@@ -8068,6 +8435,7 @@ export const authHandlers = {
 
   async completeDesktopAuth(req, res) {
     const desktopAuthId = String(req.body?.desktopAuthId || "").trim();
+    let browserClaimId = "";
     try {
       enforceRateLimit({
         scope: "desktop-auth-complete",
@@ -8101,17 +8469,39 @@ export const authHandlers = {
         );
       }
       if (request.status === DESKTOP_AUTH_STATUS_COMPLETED) {
-        return res.json({ success: true, status: request.status });
+        return res.json({
+          success: true,
+          status: request.status,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
+        });
       }
 
       const verified = await verifyIdToken(idToken);
-      const user = await upsertProfileFromVerifiedToken(verified);
-      if (request.userId && request.userId !== user.uid) {
-        throw httpError(
-          409,
-          "This desktop sign-in request is already in use. Start again in WorshipSync.",
-        );
+      const claim = await claimDesktopAuthBrowserCompletion({
+        desktopAuthId,
+        userId: verified.uid,
+      });
+      if (claim?.error) throw claim.error;
+      if (claim?.existing) {
+        const current = claim.existing;
+        const result = {
+          success: true,
+          status: current.status,
+          clientType: current.clientType === "capacitor" ? "capacitor" : "electron",
+        };
+        if (current.status === DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE) {
+          const existingUser = current.userId ? await getUserByUid(current.userId) : null;
+          return res.json({
+            ...result,
+            pendingAuthId: current.pendingAuthId || null,
+            verificationEmail: existingUser ? resolveVerificationEmail(existingUser) : null,
+          });
+        }
+        return res.json(result);
       }
+      browserClaimId = claim.claimId;
+
+      const user = await upsertProfileFromVerifiedToken(verified);
       const { church, membership } = await getHumanContext({
         uid: verified.uid,
       });
@@ -8126,10 +8516,10 @@ export const authHandlers = {
       });
 
       if (signInDecision.type === "trusted_device") {
-        await setDoc(
-          COLLECTIONS.desktopAuthRequests,
+        const finished = await finishDesktopAuthBrowserCompletion({
           desktopAuthId,
-          {
+          claimId: browserClaimId,
+          updates: {
             status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
             userId: user.uid,
             churchId: church.churchId,
@@ -8139,22 +8529,30 @@ export const authHandlers = {
             exchangeCodeHash: null,
             exchangeCodeExpiresAt: null,
             exchangeCodePlaintext: null,
-            completedBrowserAt: nowIso(),
             ttlExpireAt: desktopAuthTtlExpireAtActive(request.expiresAt),
           },
-          { merge: true },
-        );
+        });
+        if (!finished) {
+          throw httpError(409, "This desktop sign-in request changed while it was being completed. Start again in WorshipSync.");
+        }
         return res.json({
           success: true,
           status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
         });
       }
 
       if (signInDecision.type === "requires_email_code") {
         await setDoc(
-          COLLECTIONS.desktopAuthRequests,
+          COLLECTIONS.emailCodeChallenges,
+          signInDecision.pendingAuthId,
+          { desktopAuthId },
+          { merge: true },
+        );
+        const finished = await finishDesktopAuthBrowserCompletion({
           desktopAuthId,
-          {
+          claimId: browserClaimId,
+          updates: {
             status: DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE,
             userId: user.uid,
             churchId: church.churchId,
@@ -8166,17 +8564,14 @@ export const authHandlers = {
             exchangeCodePlaintext: null,
             ttlExpireAt: desktopAuthTtlExpireAtActive(request.expiresAt),
           },
-          { merge: true },
-        );
-        await setDoc(
-          COLLECTIONS.emailCodeChallenges,
-          signInDecision.pendingAuthId,
-          { desktopAuthId },
-          { merge: true },
-        );
+        });
+        if (!finished) {
+          throw httpError(409, "This desktop sign-in request changed while it was being completed. Start again in WorshipSync.");
+        }
         return res.json({
           success: true,
           status: DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
           pendingAuthId: signInDecision.pendingAuthId,
           verificationEmail: signInDecision.verificationEmail,
         });
@@ -8185,30 +8580,8 @@ export const authHandlers = {
       throw httpError(500, "Could not complete desktop sign-in.");
     } catch (error) {
       try {
-        if (desktopAuthId) {
-          const request = await getDoc(
-            COLLECTIONS.desktopAuthRequests,
-            desktopAuthId,
-          );
-          if (
-            request &&
-            request.status !== DESKTOP_AUTH_STATUS_COMPLETED &&
-            request.status !== DESKTOP_AUTH_STATUS_EXPIRED
-          ) {
-            await setDoc(
-              COLLECTIONS.desktopAuthRequests,
-              desktopAuthId,
-              {
-                status: DESKTOP_AUTH_STATUS_FAILED,
-                failedAt: nowIso(),
-                exchangeCodeHash: null,
-                exchangeCodeExpiresAt: null,
-                exchangeCodePlaintext: null,
-                ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
-              },
-              { merge: true },
-            );
-          }
+        if (desktopAuthId && browserClaimId) {
+          await failDesktopAuthBrowserCompletion({ desktopAuthId, claimId: browserClaimId });
         }
       } catch (markFailedError) {
         logAuthEvent("warn", "desktop-auth.complete.mark-failed.error", {
@@ -8241,16 +8614,23 @@ export const authHandlers = {
       const request = await readDesktopAuthRequestForSecret({
         desktopAuthId,
         desktopAuthSecret,
+        allowTerminalStatus: true,
       });
 
       if (request.status === DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
-        const { exchangeCode, exchangeCodeExpiresAt } =
-          await issueDesktopAuthExchangeCode(desktopAuthId);
+        const issued = await issueDesktopAuthExchangeCode({
+          desktopAuthId,
+          desktopAuthSecret,
+        });
+        if (issued?.error) throw issued.error;
+        if (issued.status !== DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
+          return res.json({ success: true, status: issued.status || request.status });
+        }
         return res.json({
           success: true,
           status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
-          exchangeCode,
-          exchangeCodeExpiresAt,
+          exchangeCode: issued.exchangeCode,
+          exchangeCodeExpiresAt: issued.exchangeCodeExpiresAt,
         });
       }
 
@@ -8262,6 +8642,18 @@ export const authHandlers = {
           pendingAuthId: request.pendingAuthId || null,
           verificationEmail: user ? resolveVerificationEmail(user) : null,
         });
+      }
+
+      if (request.status === DESKTOP_AUTH_STATUS_COMPLETED) {
+        return res.json({
+          success: true,
+          status: DESKTOP_AUTH_STATUS_COMPLETED,
+          userId: request.userId || null,
+        });
+      }
+
+      if (request.status === DESKTOP_AUTH_STATUS_COMPLETING_BROWSER) {
+        return res.json({ success: true, status: DESKTOP_AUTH_STATUS_PENDING });
       }
 
       return res.json({
@@ -8280,6 +8672,13 @@ export const authHandlers = {
   },
 
   async exchangeDesktopAuth(req, res) {
+    const desktopAuthId = String(req.body?.desktopAuthId || "").trim();
+    let exchangeClaimId = "";
+    let exchangeUserId = "";
+    let exchangeDeviceId = "";
+    let issuedHumanApiToken = "";
+    const originalSessionAuth = req.session?.auth || null;
+    let exchangeFinalized = false;
     try {
       enforceRateLimit({
         scope: "desktop-auth-exchange",
@@ -8289,7 +8688,6 @@ export const authHandlers = {
         blockMs: 15 * 60 * 1000,
       });
 
-      const desktopAuthId = String(req.body?.desktopAuthId || "").trim();
       const desktopAuthSecret = String(
         req.body?.desktopAuthSecret || "",
       ).trim();
@@ -8301,29 +8699,19 @@ export const authHandlers = {
         );
       }
 
-      const request = await readDesktopAuthRequestForSecret({
+      await readDesktopAuthRequestForSecret({
         desktopAuthId,
         desktopAuthSecret,
       });
-      if (request.status !== DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE) {
-        throw httpError(
-          409,
-          "This desktop sign-in request is not ready to finish. Return to your browser and try again.",
-        );
-      }
-      const exchangeExpiresAt = request.exchangeCodeExpiresAt
-        ? new Date(request.exchangeCodeExpiresAt).getTime()
-        : 0;
-      if (
-        !request.exchangeCodeHash ||
-        exchangeExpiresAt <= Date.now() ||
-        request.exchangeCodeHash !== hashValue(exchangeCode)
-      ) {
-        throw httpError(
-          409,
-          "This desktop sign-in confirmation expired. Return to your browser and try again.",
-        );
-      }
+      const claim = await claimDesktopAuthExchange({
+        desktopAuthId,
+        desktopAuthSecret,
+        exchangeCode,
+      });
+      if (claim?.error) throw claim.error;
+      exchangeClaimId = claim.claimId;
+      const request = claim.request;
+      exchangeUserId = request.userId;
 
       const trustedDevice = request.trustedDeviceId
         ? await getDoc(COLLECTIONS.trustedHumanDevices, request.trustedDeviceId)
@@ -8334,6 +8722,7 @@ export const authHandlers = {
           "This trusted device is no longer available. Sign in again to continue.",
         );
       }
+      exchangeDeviceId = trustedDevice.id;
 
       const { user, church, membership } = await getHumanContext({
         uid: request.userId,
@@ -8349,35 +8738,52 @@ export const authHandlers = {
           ...trustedDevice,
         },
       });
-      await setDoc(
-        COLLECTIONS.desktopAuthRequests,
-        desktopAuthId,
+      const payload = await appendHumanApiToken(
+        req,
+        { success: true, bootstrap },
         {
-          status: DESKTOP_AUTH_STATUS_COMPLETED,
-          secretHash: null,
-          exchangeCodeHash: null,
-          exchangeCodeExpiresAt: null,
-          exchangeCodePlaintext: null,
-          completedAt: nowIso(),
-          ttlExpireAt: desktopAuthTtlExpireAtAfterTerminal(),
-        },
-        { merge: true },
-      );
-      return res.json(
-        await appendHumanApiToken(
-          req,
-          { success: true, bootstrap },
-          {
-            user,
-            church,
-            device: {
-              deviceId: trustedDevice.id,
-              ...trustedDevice,
-            },
+          user,
+          church,
+          device: {
+            deviceId: trustedDevice.id,
+            ...trustedDevice,
           },
-        ),
+        },
       );
+      issuedHumanApiToken = payload.humanApiToken || "";
+      if (!(await finishDesktopAuthExchange({ desktopAuthId, claimId: exchangeClaimId }))) {
+        throw httpError(409, "This desktop sign-in exchange could not be completed. Start a new sign-in in WorshipSync.");
+      }
+      exchangeFinalized = true;
+      return res.json(payload);
     } catch (error) {
+      if (exchangeClaimId && !exchangeFinalized) {
+        try {
+          await failDesktopAuthExchange({ desktopAuthId, claimId: exchangeClaimId });
+        } catch (markFailedError) {
+          logAuthEvent("warn", "desktop-auth.exchange.mark-failed.error", {
+            message: markFailedError.message,
+          });
+        }
+        if (originalSessionAuth && req.session) {
+          req.session.auth = originalSessionAuth;
+        } else if (req.session?.auth?.sessionKind === SESSION_KIND_HUMAN) {
+          delete req.session.auth;
+        }
+        if (issuedHumanApiToken) {
+          try {
+            await revokeHumanApiCredentialIfMatches({
+              userId: exchangeUserId,
+              deviceId: exchangeDeviceId,
+              token: issuedHumanApiToken,
+            });
+          } catch (revokeError) {
+            logAuthEvent("warn", "desktop-auth.exchange.revoke-credential.error", {
+              message: revokeError.message,
+            });
+          }
+        }
+      }
       logAuthEvent("warn", "desktop-auth.exchange.error", {
         message: error.message,
       });

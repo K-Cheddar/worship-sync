@@ -2,11 +2,14 @@ import { render, screen } from "@testing-library/react";
 import Button from "./Button";
 
 describe("Button mobile touch sizing", () => {
-  it("gives ordinary buttons a fixed-rem mobile minimum", () => {
+  it("gives ordinary buttons a 44px mobile touch target", () => {
     render(<Button>Save</Button>);
 
     expect(screen.getByRole("button", { name: "Save" })).toHaveClass(
-      "max-md:min-h-[2rem]",
+      "min-h-8",
+      "min-w-8",
+      "max-md:min-h-[44px]",
+      "max-md:min-w-[44px]",
     );
   });
 
@@ -22,7 +25,7 @@ describe("Button mobile touch sizing", () => {
       "max-md:min-h-0",
     );
     expect(screen.getByRole("button", { name: "Help" })).not.toHaveClass(
-      "max-md:min-h-[2rem]",
+      "max-md:min-h-[44px]",
     );
     expect(screen.getByRole("button", { name: "Compact" })).toHaveClass(
       "max-md:min-h-0",

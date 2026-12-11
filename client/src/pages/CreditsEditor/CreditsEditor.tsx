@@ -78,6 +78,7 @@ import { useAboutChangelogMenu } from "../../hooks/useAboutChangelogMenu";
 import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { interfaceZoomMenuItem } from "../../components/InterfaceZoomMenuControl/InterfaceZoomMenuControl";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 
 export type CreditsEditorProps = {
   /** Render inside overlay controller shell (no duplicate menu, outlines, or full-page loading). */
@@ -123,10 +124,9 @@ const CreditsEditor = ({
     connectionStatus,
     startupInfo,
     subscribeToStartupActivity,
-    isMobile = false,
-    setIsMobile,
     pullFromRemote,
   } = useContext(ControllerInfoContext) ?? {};
+  const [isEditorMobile, setIsEditorMobile] = useState(false);
 
   const { churchId, firebaseDb, access } = useContext(GlobalInfoContext) || {};
   const canEditCredits = !isViewOnlyAccess(access);
@@ -357,26 +357,25 @@ const CreditsEditor = ({
   const editorRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) {
-        setIsMobile?.(false);
+        setIsEditorMobile(false);
         return;
       }
       const resizeObserver = new ResizeObserver((entries) => {
         const width = entries[0].borderBoxSize[0].inlineSize;
-        // Match Tailwind `md` (768px) so `isMobile` aligns with max-md/md layout on this page.
+        // Keep this page's drawer sizing tied to the editor's 768px container width.
         if (width < 768) {
-          setIsMobile?.(true);
+          setIsEditorMobile(true);
         } else {
-          setIsMobile?.(false);
+          setIsEditorMobile(false);
         }
       });
 
       resizeObserver.observe(node);
       return () => {
         resizeObserver.disconnect();
-        setIsMobile?.(false);
       };
     },
-    [setIsMobile]
+    []
   );
 
   const handleBack = useCallback(() => {
@@ -394,7 +393,9 @@ const CreditsEditor = ({
   }, [navigate]);
 
   const creditsMenuItems = useMemo(
-    () => [
+    () => {
+      const capabilities = getPlatformCapabilities();
+      return [
       {
         element: (
           <div className="flex items-center gap-2 max-md:min-h-12">
@@ -455,7 +456,12 @@ const CreditsEditor = ({
           },
         ]
         : []),
-    ],
+      ].filter((item) => {
+        if (item.to === "/controller") return capabilities.presentationController;
+        if (item.to === "/overlay-controller") return capabilities.overlayController;
+        return true;
+      });
+    },
     [aboutChangelogMenuItems, handleBack, navigate, canEditCredits]
   );
 
@@ -550,6 +556,7 @@ const CreditsEditor = ({
       <div className="flex min-h-0 flex-1 gap-2 px-4 pb-4">
         <CreditsEditorContainer
           className={isPreviewOpen ? "max-md:hidden" : ""}
+          isMobile={isEditorMobile}
         />
 
         <section
@@ -570,15 +577,15 @@ const CreditsEditor = ({
       <CreditsSettingsDrawer
         isOpen={creditsSettingsDrawerOpen}
         onClose={handleCloseCreditsSettingsDrawer}
-        size={isMobile ? "xl" : "md"}
-        position={isMobile ? "bottom" : "right"}
+        size={isEditorMobile ? "xl" : "md"}
+        position={isEditorMobile ? "bottom" : "right"}
       />
       <CreditHistoryDrawer
         key={JSON.stringify([churchId, db?.name])}
         isOpen={isHistoryDrawerOpen}
         onClose={() => setIsHistoryDrawerOpen(false)}
-        size={isMobile ? "xl" : "lg"}
-        position={isMobile ? "bottom" : "right"}
+        size={isEditorMobile ? "xl" : "lg"}
+        position={isEditorMobile ? "bottom" : "right"}
       />
       {!embeddedInOverlayController && hasServicePlanningImportSlice && (
         <ServicePlanningSyncFloatingWindow hideOutlineActions />

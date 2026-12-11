@@ -7,6 +7,8 @@ import BoardSyncProvider, {
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
 import { GlobalInfoContext } from "../context/globalInfo";
 
+const mockCredentialListeners: Array<(update: any) => void> = [];
+
 jest.mock("../context/globalInfo", () => {
   const ReactModule = jest.requireActual("react");
   return { GlobalInfoContext: ReactModule.createContext(null) };
@@ -14,6 +16,23 @@ jest.mock("../context/globalInfo", () => {
 
 jest.mock("../utils/environment", () => ({
   getApiBasePath: () => "",
+  getApiUrl: (path: string) => `/${path.replace(/^\/+/, "")}`,
+  isCapacitorNative: () => (globalThis as any).__worshipSyncNative === true,
+  usesHumanBearerAuthentication: () => false,
+  isPackagedElectronRenderer: () => false,
+}));
+
+jest.mock("../utils/couchDbCredentials", () => ({
+  isScopedCouchDbAuthEnabled: () =>
+    (globalThis as any).__worshipSyncScopedCouchDbAuth === true,
+  createScopedCouchDbFetch: jest.fn(() => global.fetch),
+  subscribeToCouchDbCredentialUpdates: jest.fn((listener: (update: any) => void) => {
+    mockCredentialListeners.push(listener);
+    return () => {
+      const index = mockCredentialListeners.indexOf(listener);
+      if (index >= 0) mockCredentialListeners.splice(index, 1);
+    };
+  }),
 }));
 
 jest.mock("./api", () => ({
@@ -22,11 +41,37 @@ jest.mock("./api", () => ({
 
 jest.mock("pouchdb-browser", () => ({
   __esModule: true,
-  default: jest.fn(() => ({
-    close: jest.fn(),
-    sync: jest.fn(),
-    replicate: { to: jest.fn() },
-  })),
+  default: Object.assign(
+    jest.fn((name: string, options?: { adapter?: string }) => ({
+      name,
+      adapter: options?.adapter || "idb",
+      info: jest.fn(async () => ({ db_name: name, doc_count: 0, update_seq: 0 })),
+      close: jest.fn().mockResolvedValue(undefined),
+      sync: jest.fn(),
+      replicate: { to: jest.fn() },
+    })),
+    { plugin: jest.fn() },
+  ),
+}));
+
+jest.mock("pouchdb-adapter-cordova-sqlite", () => ({ __esModule: true, default: {} }));
+
+jest.mock("../utils/localPouchDatabase", () => ({
+  createLocalPouchDatabase: jest.fn(async (name: string) => {
+    const PouchDBMock = jest.requireMock("pouchdb-browser").default;
+    const native = (globalThis as any).__worshipSyncNative === true;
+    return PouchDBMock(name, { adapter: native ? "cordova-sqlite" : "idb" });
+  }),
+  isClosedNativeSqliteDatabaseError: (error: unknown) => {
+    if (!error || typeof error !== "object") return false;
+    const details = error as { name?: unknown; message?: unknown; reason?: unknown };
+    return [details.name, details.message, details.reason].some(
+      (value) => typeof value === "string" && value.toLowerCase().includes("database not open"),
+    );
+  },
+  releaseLocalPouchDatabase: jest.fn(async (_name: string, database: { close?: () => Promise<void> }) => {
+    await database.close?.();
+  }),
 }));
 
 type MockPouchEvent = {
@@ -55,7 +100,12 @@ const mockPouchDB = jest.requireMock("pouchdb-browser").default as jest.Mock;
 
 const Consumer = () => {
   const sync = useBoardSync();
-  return <div data-testid="status">{sync?.status}</div>;
+  return (
+    <>
+      <div data-testid="status">{sync?.status}</div>
+      <div data-testid="message">{sync?.connectionStatus.message}</div>
+    </>
+  );
 };
 
 const renderProvider = (contextValue: unknown) =>
@@ -100,8 +150,12 @@ describe("BoardSyncProvider auth gating", () => {
   let warnSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    (globalThis as any).__worshipSyncNative = false;
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = false;
+    mockCredentialListeners.length = 0;
     mockPouchDB.mockReset();
     mockPouchDB.mockImplementation(() => ({
+      info: jest.fn(async () => ({ update_seq: 0 })),
       close: jest.fn(),
       sync: jest.fn(),
       changes: jest.fn(() => createMockPouchEvent()),
@@ -113,8 +167,12 @@ describe("BoardSyncProvider auth gating", () => {
   });
 
   afterEach(() => {
+    delete (globalThis as any).__worshipSyncNative;
+    delete (globalThis as any).__worshipSyncScopedCouchDbAuth;
+    delete (window as any).sqlitePlugin;
     global.fetch = originalFetch;
     warnSpy.mockRestore();
+    jest.useRealTimers();
   });
 
   it("pauses (does not attempt replication) until the operator is signed in", async () => {
@@ -132,6 +190,92 @@ describe("BoardSyncProvider auth gating", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.getByTestId("status")).toHaveTextContent("connecting");
+  });
+
+  it("uses the tenant board database and shared scoped credential transport", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialReplication = createMockPouchEvent();
+    const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
+      close: jest.fn(),
+      changes: jest.fn(() => createMockPouchEvent()),
+      sync: jest.fn(() => createMockPouchEvent()),
+    };
+    const remoteDb = {
+      close: jest.fn(),
+      replicate: { to: jest.fn(() => initialReplication) },
+    };
+    mockPouchDB
+      .mockImplementationOnce(() => localDb)
+      .mockImplementationOnce(() => remoteDb);
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", churchId: "church-1", userId: "user-1", loginState: "success" });
+
+    await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
+    expect(mockPouchDB).toHaveBeenNthCalledWith(1, "worship-sync-boards-church-db", expect.anything());
+    expect(mockPouchDB).toHaveBeenNthCalledWith(2, expect.stringMatching(/worship-sync-\$boards-church-db$/), expect.objectContaining({ fetch: expect.any(Function) }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => initialReplication.emit("complete"));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("connected"));
+  });
+
+  it("pauses board replication when scoped board authorization is removed and resumes when restored", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialReplications: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock; changes: jest.Mock; sync: jest.Mock }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialReplication = createMockPouchEvent();
+        initialReplications.push(initialReplication);
+        const remote = {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialReplication) },
+        };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const liveSync = createMockPouchEvent();
+          liveSyncs.push(liveSync);
+          return liveSync;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", churchId: "church-1", userId: "user-1", loginState: "success" });
+    await waitFor(() => expect(remoteDbs).toHaveLength(1));
+    await act(async () => initialReplications[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    const update = (authorizedDatabases: string[]) => mockCredentialListeners[0]?.({
+      scope: { churchId: "church-1", accountId: "user-1", databaseKey: "church-db" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: true,
+    });
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
+    act(() => update(["worship-sync-church-db"]));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("paused"));
+    expect(localDbs[0].close).toHaveBeenCalled();
+
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
+    await waitFor(() => expect(remoteDbs).toHaveLength(2));
+    await act(async () => initialReplications[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    expect(mockPouchDB).toHaveBeenNthCalledWith(3, "worship-sync-boards-church-db", { adapter: "idb" });
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
   });
 
   it("stops (rather than retry-loops) when the session has expired", async () => {
@@ -159,6 +303,7 @@ describe("BoardSyncProvider auth gating", () => {
     const initialReplication = createMockPouchEvent();
     const liveSyncs: MockPouchEvent[] = [];
     const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
       close: jest.fn(),
       changes: jest.fn(() => createMockPouchEvent()),
       sync: jest.fn(() => {
@@ -195,5 +340,85 @@ describe("BoardSyncProvider auth gating", () => {
     await waitFor(() => expect(localDb.sync).toHaveBeenCalledTimes(2));
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("reopens the same native board database after a closed-handle live-sync error", async () => {
+    (globalThis as any).__worshipSyncNative = true;
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{
+      name: string;
+      adapter: string;
+      info: jest.Mock;
+      close: jest.Mock;
+      sync: jest.Mock;
+    }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        const remote = {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        adapter: "cordova-sqlite",
+        info: jest.fn(async () => ({ db_name: name, doc_count: 0, update_seq: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const liveSync = createMockPouchEvent();
+          liveSyncs.push(liveSync);
+          return liveSync;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", loginState: "success" });
+    await waitFor(() => expect(remoteDbs).toHaveLength(1));
+    await act(async () => initialPulls[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    jest.useFakeTimers();
+    await act(async () => {
+      liveSyncs[0].emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(liveSyncs[0].cancel).toHaveBeenCalledTimes(1);
+    expect(localDbs[0].close).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(10_000);
+    });
+    await waitFor(() => expect(remoteDbs).toHaveLength(2));
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    expect(localDbs.map((database) => database.name)).toEqual([
+      "worship-sync-boards-church-db",
+      "worship-sync-boards-church-db",
+    ]);
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(mockPouchDB).toHaveBeenCalledWith(
+      "worship-sync-boards-church-db",
+      expect.objectContaining({ adapter: "cordova-sqlite" }),
+    );
+    expect(mockPouchDB).toHaveBeenCalledTimes(4);
   });
 });

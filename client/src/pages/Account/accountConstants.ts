@@ -9,6 +9,11 @@ import {
   Settings2,
   type LucideIcon,
 } from "lucide-react";
+import {
+  getPlatformCapabilities,
+  isPlatformPathAvailable,
+  type PlatformCapabilities,
+} from "../../utils/platformCapabilities";
 
 export type AccountTabId =
   | "people"
@@ -135,6 +140,27 @@ export const ACCOUNT_NAV_GROUPS: AccountNavGroup[] = [
 
 export const ACCOUNT_SECTIONS = ACCOUNT_NAV_GROUPS.flatMap((group) => group.sections);
 
+export const getVisibleAccountNavGroups = (
+  capabilities: PlatformCapabilities = getPlatformCapabilities(),
+): AccountNavGroup[] =>
+  ACCOUNT_NAV_GROUPS.flatMap((group) => {
+    const sections = group.sections.filter((section) =>
+      isPlatformPathAvailable(section.path, capabilities),
+    );
+    if (sections.length === 0) return [];
+    return [
+      {
+        ...group,
+        sections,
+        defaultSectionId: sections.some(
+          (section) => section.id === group.defaultSectionId,
+        )
+          ? group.defaultSectionId
+          : sections[0].id,
+      },
+    ];
+  });
+
 const accountSectionById = new Map(
   ACCOUNT_SECTIONS.map((section) => [section.id, section]),
 );
@@ -142,19 +168,25 @@ const accountSectionById = new Map(
 export const getAccountSection = (tabId: AccountTabId) =>
   accountSectionById.get(tabId) ?? ACCOUNT_SECTIONS[0];
 
-export const getActiveAccountSection = (pathname: string) =>
-  ACCOUNT_SECTIONS.find(
+export const getActiveAccountSection = (
+  pathname: string,
+  groups: AccountNavGroup[] = ACCOUNT_NAV_GROUPS,
+) =>
+  groups.flatMap((group) => group.sections).find(
     (section) =>
       pathname === section.path || pathname.startsWith(`${section.path}/`),
-  ) ?? ACCOUNT_SECTIONS[0];
+  ) ?? groups[0]?.sections[0] ?? ACCOUNT_SECTIONS[0];
 
-export const getActiveAccountNavGroup = (pathname: string) =>
-  ACCOUNT_NAV_GROUPS.find((group) =>
+export const getActiveAccountNavGroup = (
+  pathname: string,
+  groups: AccountNavGroup[] = ACCOUNT_NAV_GROUPS,
+) =>
+  groups.find((group) =>
     group.sections.some(
       (section) =>
         pathname === section.path || pathname.startsWith(`${section.path}/`),
     ),
-  ) ?? ACCOUNT_NAV_GROUPS[0];
+  ) ?? groups[0] ?? ACCOUNT_NAV_GROUPS[0];
 
 export const parseLegacyAccountTab = (search: string): AccountTabId | null => {
   const tab = new URLSearchParams(search).get("tab");

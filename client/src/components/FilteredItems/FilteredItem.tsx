@@ -1,15 +1,29 @@
-import { useState } from "react";
-import { LayoutList, Plus, Check, Trash2, WholeWord } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  CalendarPlus,
+  EllipsisVertical,
+  LayoutList,
+  Pencil,
+  Plus,
+  Trash2,
+  WholeWord,
+} from "lucide-react";
 import Button from "../Button/Button";
-import { ServiceItem } from "../../types";
-import { alternatingAdminListRowBg } from "../../utils/listRowStripes";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "../ui/DropdownMenu";
+import type { ServiceItem } from "../../types";
 import { cn } from "../../utils/cnHelper";
 import {
   getItemTypeLabel,
   iconColorMap,
   svgMap,
 } from "../../utils/itemTypeMaps";
-import { filteredItemsListType } from "./FilteredItems";
+import type { filteredItemsListType } from "./FilteredItems";
 import HighlightWords from "./HighlightWords";
 import Checkbox from "../Checkbox/Checkbox";
 import type { ItemLibraryAuditDisplay } from "../../utils/itemLibraryPresentation";
@@ -19,9 +33,9 @@ export const FILTERED_ITEM_GRID_COLUMNS =
 export const FILTERED_DETAILS_GRID_COLUMNS =
   "grid gap-1 grid-cols-[20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[20px_minmax(0,1fr)_21rem]";
 export const FILTERED_LIBRARY_GRID_COLUMNS =
-  "grid gap-1 grid-cols-[20px_minmax(0,1fr)_5rem_6rem] md:gap-2 md:grid-cols-[20px_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1fr)_20rem]";
+  "grid items-center gap-2 grid-cols-[24px_minmax(15rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_14rem]";
 export const FILTERED_LIBRARY_SELECTION_GRID_COLUMNS =
-  "grid gap-1 grid-cols-[24px_20px_minmax(0,1fr)_5rem_6rem] md:gap-2 md:grid-cols-[24px_20px_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1fr)_20rem]";
+  "grid items-center gap-2 grid-cols-[32px_24px_minmax(15rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_14rem]";
 
 type FilteredItemProps = {
   index: number;
@@ -33,30 +47,28 @@ type FilteredItemProps = {
   showWords: boolean;
   searchValue: string;
   updateShowWords: (showWords: boolean, index: number) => void;
-  /** Shown under the title for songs when stored metadata includes an artist (e.g. lyrics import). */
   artistName?: string;
-  /**
-   * When false, hide library delete. Primary add/attach still shows when
-   * `showAddButton` is true (attach mode uses add without delete).
-   */
   canMutateLibrary?: boolean;
-  /** When false, hide the primary add/attach control (view-only library). Default true. */
   showAddButton?: boolean;
-  /** Label for the primary action before the brief "Added." confirmation. */
   addButtonLabel?: string;
-  /** When false, hide delete controls even if `canMutateLibrary` is true. Default follows canMutateLibrary. */
   showDelete?: boolean;
-  /** Open the existing details viewer for this item. */
   onViewDetails?: () => void;
+  onEdit?: () => void;
+  onAddToServicePlan?: () => void;
+  songKey?: string;
+  arrangementCount?: number;
   viewDetailsAriaLabel?: string;
-  /** Use the wider action track needed by song and custom-item details. */
   useDetailsGrid?: boolean;
   selectionMode?: boolean;
   selected?: boolean;
+  selectionDisabled?: boolean;
   onSelectionChange?: (selected: boolean) => void;
-  /** Enables the Type, Name, Updated, and Updated by library columns. */
   libraryColumns?: boolean;
   auditDisplay?: ItemLibraryAuditDisplay;
+  compactLayout?: boolean;
+  stackCompactActions?: boolean;
+  compactAddAction?: boolean;
+  standaloneLibrary?: boolean;
 };
 
 const FilteredItem = ({
@@ -74,51 +86,94 @@ const FilteredItem = ({
   addButtonLabel = "Add to outline",
   showDelete,
   onViewDetails,
+  onEdit,
+  onAddToServicePlan,
+  songKey,
+  arrangementCount,
   viewDetailsAriaLabel = "View song details",
   useDetailsGrid = false,
   selectionMode = false,
   selected = false,
+  selectionDisabled = false,
   onSelectionChange,
   libraryColumns = false,
   auditDisplay,
+  compactLayout = false,
+  stackCompactActions = false,
+  compactAddAction = false,
+  standaloneLibrary = false,
 }: FilteredItemProps) => {
   const [justAdded, setJustAdded] = useState(false);
+  const addFeedbackTimeoutRef = useRef<number | null>(null);
   const canAdd = showAddButton ?? canMutateLibrary;
   const canDelete = showDelete ?? canMutateLibrary;
 
-  const _updateShowWords = () => {
-    updateShowWords(!showWords, libraryIndex ?? index);
-  };
+  useEffect(() => () => {
+    if (addFeedbackTimeoutRef.current !== null) {
+      window.clearTimeout(addFeedbackTimeoutRef.current);
+    }
+  }, []);
 
-  const addItem = (item: ServiceItem) => {
-    const itemToAdd = {
-      name: item.name,
-      type: item.type,
-      _id: item._id,
-      listId: item.listId,
-      background: item.background,
-    };
-    addItemToList(itemToAdd);
+  const updateWords = () => updateShowWords(!showWords, libraryIndex ?? index);
+  const addItem = (sourceItem: ServiceItem) => {
+    addItemToList({
+      name: sourceItem.name,
+      type: sourceItem.type,
+      _id: sourceItem._id,
+      listId: sourceItem.listId,
+      background: sourceItem.background,
+    });
     setJustAdded(true);
-
-    setTimeout(() => setJustAdded(false), 2000);
+    if (addFeedbackTimeoutRef.current !== null) {
+      window.clearTimeout(addFeedbackTimeoutRef.current);
+    }
+    addFeedbackTimeoutRef.current = window.setTimeout(() => {
+      addFeedbackTimeoutRef.current = null;
+      setJustAdded(false);
+    }, 2000);
   };
 
   const matchedWords = item.matchedWords;
   const showWordsSection = showWords && matchedWords;
   const ItemTypeIcon = svgMap.get(item.type);
   const itemTypeLabel = getItemTypeLabel(item.type);
+  const hasOverflowActions = Boolean(
+    onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
+  );
   let rowColumns = FILTERED_ITEM_GRID_COLUMNS;
   if (useDetailsGrid) rowColumns = FILTERED_DETAILS_GRID_COLUMNS;
   if (libraryColumns) {
-    rowColumns = selectionMode
-      ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
-      : FILTERED_LIBRARY_GRID_COLUMNS;
+    if (compactLayout) {
+      rowColumns = stackCompactActions
+        ? selectionMode
+          ? "grid grid-cols-[44px_minmax(0,1fr)] gap-x-2 gap-y-1"
+          : "grid grid-cols-1 gap-y-1"
+        : "grid grid-cols-[20px_minmax(0,1fr)_auto] gap-1";
+    } else {
+      rowColumns = selectionMode
+        ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
+        : FILTERED_LIBRARY_GRID_COLUMNS;
+    }
   } else if (selectionMode && useDetailsGrid) {
-    rowColumns = "grid gap-1 grid-cols-[24px_20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[24px_20px_minmax(0,1fr)_21rem]";
+    rowColumns = "grid gap-1 grid-cols-[44px_20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[44px_20px_minmax(0,1fr)_21rem]";
   } else if (selectionMode) {
-    rowColumns = "grid gap-1 grid-cols-[24px_20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[24px_20px_minmax(0,1fr)_15rem]";
+    rowColumns = "grid gap-1 grid-cols-[44px_20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[44px_20px_minmax(0,1fr)_15rem]";
   }
+  if (!libraryColumns && compactLayout) {
+    rowColumns = selectionMode
+      ? "grid grid-cols-[44px_20px_minmax(0,1fr)_auto] gap-1"
+      : "grid grid-cols-[20px_minmax(0,1fr)_auto] gap-1";
+  }
+
+  const iconColumn = selectionMode ? "col-start-2" : "col-start-1";
+  const nameColumn = selectionMode ? "col-start-3" : "col-start-2";
+  const wideUpdatedColumn = selectionMode ? "col-start-4" : "col-start-3";
+  const wideUpdatedByColumn = selectionMode ? "col-start-5" : "col-start-4";
+  const wideActionsColumn = selectionMode ? "col-start-6" : "col-start-5";
+  const detailsFromTitle = Boolean(onViewDetails && (standaloneLibrary || compactLayout));
+  const addActionLabel = justAdded
+    ? `Added to outline: ${item.name}`
+    : `Add to outline: ${item.name}`;
 
   return (
     <div
@@ -126,12 +181,14 @@ const FilteredItem = ({
       data-item-id={item._id}
       className={cn(
         "flex min-h-0 flex-col overflow-hidden border-b border-gray-700 transition-colors hover:bg-cyan-500/10",
-        alternatingAdminListRowBg(index),
+        index % 2 === 0 ? "bg-white/[0.035]" : "bg-white/[0.065]",
       )}
     >
       <div
         className={cn(
-          "grid items-center gap-1 py-1 pl-4 pr-4 md:gap-2",
+          "grid items-center gap-1 py-2 pl-2 pr-1 sm:pl-4 sm:pr-4",
+          libraryColumns && !compactLayout && "gap-2 py-0.5",
+          libraryColumns && compactLayout && "py-1",
           rowColumns,
         )}
       >
@@ -140,79 +197,110 @@ const FilteredItem = ({
             checked={selected}
             onCheckedChange={(checked) => onSelectionChange?.(checked)}
             aria-label={`Select ${item.name}`}
-            className="col-start-1 row-start-1 flex items-center justify-center"
+            className={cn(
+              "col-start-1 row-start-1 flex items-center justify-center",
+              compactLayout ? "size-[44px]" : "size-8",
+            )}
+            disabled={selectionDisabled}
           />
         ) : null}
-        <span
-          className={cn(
-            libraryColumns
-              ? selectionMode
-                ? "col-start-2 row-start-1 flex min-w-0 items-center justify-center"
-                : "col-start-1 row-start-1 flex min-w-0 items-center justify-center"
-              : selectionMode
-              ? "col-start-2 row-start-1 flex min-w-0 items-center justify-center"
-              : "col-start-1 row-start-1 flex min-w-0 items-center justify-center",
-          )}
-          role="img"
-          aria-label={itemTypeLabel}
-          title={itemTypeLabel}
-        >
-          {ItemTypeIcon ? (
-            <ItemTypeIcon
-              size={18}
-              color={iconColorMap.get(item.type)}
-              aria-hidden="true"
-            />
-          ) : null}
-        </span>
+        {!compactLayout ? (
+          <span
+            className={cn(
+              iconColumn,
+              "row-start-1 flex min-w-0 items-center justify-center",
+            )}
+            role="img"
+            aria-label={itemTypeLabel}
+            title={itemTypeLabel}
+          >
+            {ItemTypeIcon ? (
+              <ItemTypeIcon
+                size={18}
+                color={iconColorMap.get(item.type)}
+                aria-hidden="true"
+              />
+            ) : null}
+          </span>
+        ) : null}
         <div
           className={cn(
-            "row-start-1 flex w-full min-w-0 items-start justify-between gap-2 md:justify-start md:pr-0",
-            selectionMode ? "col-start-3" : "col-start-2",
+            compactLayout
+              ? stackCompactActions
+                ? selectionMode ? "col-start-2 row-start-1" : "col-start-1 row-start-1"
+                : "col-start-2 row-start-1"
+              : nameColumn,
+            "row-start-1 flex min-w-0 items-center gap-2",
           )}
         >
           <div className="flex min-w-0 flex-1 flex-col gap-0" title={item.name}>
-            <HighlightWords
-              searchValue={searchValue}
-              string={item.name.trimStart()}
-              className={cn("text-base md:flex-nowrap md:truncate", libraryColumns && "truncate text-sm md:text-base")}
-              highlightWordColor={showWords ? "text-white" : "text-orange-400"}
-              nonHighlightWordColor={searchValue ? "text-gray-300" : "text-white"}
-              allowPartial
-            />
-            {item.type === "song" && artistName ? (
+            {detailsFromTitle ? (
+              <button
+                type="button"
+                className={cn(
+                  "min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
+                  compactLayout ? "min-h-[44px]" : "min-h-0",
+                )}
+                data-testid="item-library-title"
+                aria-label={viewDetailsAriaLabel}
+                onClick={onViewDetails}
+              >
+                <HighlightWords
+                  searchValue={searchValue}
+                  string={item.name.trimStart()}
+                  className={cn(
+                    "block text-base font-medium",
+                    compactLayout ? "whitespace-normal break-words" : "truncate",
+                  )}
+                  highlightWordColor={showWords ? "text-white" : "text-orange-400"}
+                  nonHighlightWordColor={searchValue ? "text-gray-300" : "text-white"}
+                  allowPartial
+                  inline
+                />
+                {item.type === "song" && artistName ? (
+                  <span className="block truncate text-sm text-gray-400" title={artistName}>
+                    {artistName}
+                  </span>
+                ) : null}
+                {compactLayout && (songKey || arrangementCount) ? (
+                  <span className="block text-xs leading-5 text-gray-500">
+                    {[
+                      songKey ? `Key ${songKey}` : "",
+                      arrangementCount ? `${arrangementCount} ${arrangementCount === 1 ? "arrangement" : "arrangements"}` : "",
+                    ].filter(Boolean).join(" · ")}
+                  </span>
+                ) : null}
+              </button>
+            ) : (
+              <HighlightWords
+                searchValue={searchValue}
+                string={item.name.trimStart()}
+                className={cn(
+                  "text-base",
+                  compactLayout ? "whitespace-normal break-words" : "truncate",
+                )}
+                highlightWordColor={showWords ? "text-white" : "text-orange-400"}
+                nonHighlightWordColor={searchValue ? "text-gray-300" : "text-white"}
+                allowPartial
+              />
+            )}
+            {item.type === "song" && artistName && !detailsFromTitle ? (
               <p className="truncate text-sm text-gray-400" title={artistName}>
                 {artistName}
               </p>
             ) : null}
           </div>
-          {canDelete && !libraryColumns ? (
-            <Button
-              svg={Trash2}
-              variant="tertiary"
-              color="red"
-              className="shrink-0 md:hidden"
-              aria-label={`Delete ${item.name}`}
-              onClick={() => setItemToBeDeleted(item)}
-            />
-          ) : null}
         </div>
-        {libraryColumns && auditDisplay ? (
+        {libraryColumns && auditDisplay && !compactLayout ? (
           <>
             <div
-              className={cn(
-                "row-start-1 min-w-0 text-[11px] leading-4 text-gray-400",
-                selectionMode ? "col-start-4 md:col-start-4" : "col-start-3 md:col-start-3",
-              )}
+              className={cn(wideUpdatedColumn, "row-start-1 min-w-0 text-xs leading-5 text-gray-400")}
               title={`Updated: ${auditDisplay.updatedAt}`}
             >
               <span className="block truncate">{auditDisplay.updatedAt}</span>
             </div>
             <div
-              className={cn(
-                "row-start-1 min-w-0 text-[11px] leading-4 text-gray-400",
-                selectionMode ? "col-start-5 md:col-start-5" : "col-start-4 md:col-start-4",
-              )}
+              className={cn(wideUpdatedByColumn, "row-start-1 min-w-0 text-xs leading-5 text-gray-400")}
               title={`Updated by: ${auditDisplay.updatedBy}`}
             >
               <span className="block truncate">{auditDisplay.updatedBy}</span>
@@ -221,63 +309,105 @@ const FilteredItem = ({
         ) : null}
         <div
           className={cn(
-            "flex flex-wrap items-center justify-end gap-2",
-            libraryColumns
-              ? "row-start-2 col-span-3 md:col-span-1 md:row-start-1"
-              : "row-start-1 col-span-1",
-            libraryColumns
-              ? selectionMode
-                ? "col-start-3 md:col-start-6"
-                : "col-start-2 md:col-start-5"
-              : selectionMode
-                ? "col-start-4 md:col-start-4"
-                : "col-start-3 md:col-start-3",
-            "md:flex-nowrap md:justify-self-end",
+            "flex min-w-0 items-center justify-end gap-1",
+            compactLayout && stackCompactActions
+              ? cn(selectionMode ? "col-span-2 col-start-1" : "col-start-1", "row-start-2")
+              : compactLayout && libraryColumns
+                ? "col-start-3 row-start-1"
+                : compactLayout
+                  ? cn(selectionMode ? "col-start-4" : "col-start-3", "row-start-1")
+                  : libraryColumns
+                    ? cn(wideActionsColumn, "row-start-1")
+                    : "row-start-1 col-start-3",
           )}
         >
-          {matchedWords && (
+          {matchedWords && !libraryColumns ? (
             <Button
-              onClick={() => _updateShowWords()}
+              type="button"
+              onClick={updateWords}
               svg={WholeWord}
               color="#fb923c"
               variant="tertiary"
+              iconSize="sm"
+              aria-label={`${showWords ? "Hide" : "Show"} matching lyrics for ${item.name}`}
             />
-          )}
-          {onViewDetails && (
+          ) : null}
+          {onViewDetails && !detailsFromTitle ? (
             <Button
               type="button"
               onClick={onViewDetails}
               svg={LayoutList}
               variant="tertiary"
               color="#22d3ee"
-              className="min-h-7"
+              iconSize="sm"
+              className="size-8 min-h-8 min-w-8 justify-center p-0"
               aria-label={viewDetailsAriaLabel}
-            >
-              <span className="sr-only sm:not-sr-only">View details</span>
-            </Button>
-          )}
+            />
+          ) : null}
           {canAdd ? (
             <Button
               variant="primary"
               color={justAdded ? "#84cc16" : "#22d3ee"}
-              className="min-h-6 text-sm leading-3"
-              padding="py-1 px-2"
+              className={cn(
+                "text-sm leading-4",
+                compactAddAction && compactLayout
+                  ? "size-[44px] min-h-[44px] min-w-[44px] justify-center p-0"
+                  : "min-h-8 px-2 py-0.5",
+              )}
+              padding={compactAddAction && compactLayout ? "p-0" : "py-0.5 px-2"}
               disabled={justAdded}
               svg={justAdded ? Check : Plus}
+              iconSize="sm"
+              aria-label={compactAddAction && compactLayout ? addActionLabel : undefined}
+              title={compactAddAction && compactLayout ? addActionLabel : undefined}
               onClick={() => addItem(item)}
             >
-              {justAdded ? "Added." : addButtonLabel}
+              {compactAddAction && compactLayout
+                ? null
+                : justAdded ? "Added." : addButtonLabel}
             </Button>
           ) : null}
-          {canDelete ? (
-            <Button
-              svg={Trash2}
-              variant="tertiary"
-              color="red"
-              className={libraryColumns ? "inline-flex" : "hidden md:inline-flex"}
-              aria-label={`Delete ${item.name}`}
-              onClick={() => setItemToBeDeleted(item)}
-            />
+          {hasOverflowActions ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="tertiary"
+                  svg={EllipsisVertical}
+                  iconSize="sm"
+                  className={cn(
+                    "shrink-0 justify-center p-0",
+                    compactLayout ? "size-[44px] min-h-[44px] min-w-[44px]" : "size-8 min-h-8 min-w-8",
+                  )}
+                  aria-label={`Actions for ${item.name}`}
+                />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {onEdit ? (
+                  <DropdownMenuItem onSelect={onEdit}>
+                    <Pencil />Edit song
+                  </DropdownMenuItem>
+                ) : null}
+                {onAddToServicePlan ? (
+                  <DropdownMenuItem onSelect={onAddToServicePlan}>
+                    <CalendarPlus />Add to service plan
+                  </DropdownMenuItem>
+                ) : null}
+                {matchedWords && libraryColumns ? (
+                  <DropdownMenuItem onSelect={updateWords}>
+                    <WholeWord />{showWords ? "Hide lyrics" : "Show lyrics"}
+                  </DropdownMenuItem>
+                ) : null}
+                {canDelete ? (
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onSelect={() => setItemToBeDeleted(item)}
+                  >
+                    <Trash2 />Delete
+                  </DropdownMenuItem>
+                ) : null}
+              </DropdownMenuContent>
+            </DropdownMenu>
           ) : null}
         </div>
       </div>

@@ -29,10 +29,10 @@ describe("Checkbox", () => {
     await user.click(checkbox);
     expect(onCheckedChange).toHaveBeenCalledWith(true);
   });
-  it("keeps the labeled mobile tap row at a fixed-rem minimum", () => {
+  it("keeps the labeled mobile tap row at a 44px minimum", () => {
     render(<StatefulCheckbox />);
 
-    expect(screen.getByText("Team")).toHaveClass("max-md:min-h-[2rem]");
+    expect(screen.getByText("Team")).toHaveClass("max-md:min-h-[44px]");
   });
 
   it("toggles once when the control is clicked", async () => {

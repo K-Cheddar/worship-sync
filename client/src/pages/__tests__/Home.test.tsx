@@ -1,7 +1,7 @@
 /* eslint-disable testing-library/no-node-access -- Compare the launcher SVG path data to verify shared icon identity. */
-import { act, fireEvent, render as rtlRender, screen, within } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { Provider } from "react-redux";
 import { configureStore } from "@reduxjs/toolkit";
 import { createElement, type ReactElement } from "react";
@@ -16,6 +16,8 @@ import {
 } from "../../test/mocks";
 import { usePwaInstallPrompt } from "../../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../../utils/platform";
+import { isCapacitorNative } from "../../utils/environment";
+import * as authApi from "../../api/auth";
 import {
   controllerProfilesSlice,
   reorderControllerProfiles,
@@ -28,6 +30,7 @@ import {
 } from "../../utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../../utils/displayOutputs";
 import { getHomeNavigationCacheKey, readHomeNavigationMetadata, writeHomeNavigationMetadata } from "../home/homeNavigationCache";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 jest.mock("../pageAppearances", () => {
   const actual = jest.requireActual<typeof import("../pageAppearances")>("../pageAppearances");
@@ -47,9 +50,15 @@ jest.mock("../../containers/Toolbar/ToolbarElements/UserSection", () => () => (
   <div>User</div>
 ));
 
+jest.mock("../../context/churchServiceTimeZone", () => ({
+  ...jest.requireActual<typeof import("../../context/churchServiceTimeZone")>("../../context/churchServiceTimeZone"),
+  useChurchServiceTimeZone: () => ({ timeZone: "UTC" }),
+}));
+
 jest.mock("../../utils/environment", () => ({
   ...jest.requireActual("../../utils/environment"),
   isElectron: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() => false),
   getApiBasePath: jest.fn(() => "/"),
 }));
 
@@ -67,6 +76,7 @@ jest.mock("../../utils/githubRelease", () => ({
   fetchLatestWindowsInstallerUrl: jest.fn(() => Promise.resolve(null)),
   fetchLatestMacInstallerUrl: jest.fn(() => Promise.resolve(null)),
   fetchLatestLinuxInstallerUrl: jest.fn(() => Promise.resolve(null)),
+  fetchLatestAndroidRelease: jest.fn(() => Promise.resolve({ status: "none" })),
 }));
 
 jest.mock("../../hooks/usePwaInstallPrompt", () => ({
@@ -75,7 +85,32 @@ jest.mock("../../hooks/usePwaInstallPrompt", () => ({
 
 const mockUsePwaInstallPrompt = jest.mocked(usePwaInstallPrompt);
 const mockGetAppOs = jest.mocked(getAppOs);
+const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 const originalUserAgent = window.navigator.userAgent;
+const originalInnerWidth = window.innerWidth;
+const originalMatchMedia = window.matchMedia;
+
+const setHomeViewport = (width: number) => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: jest.fn((query: string) => ({
+      matches: query === "(max-width: 1023px)" && width <= 1023,
+      media: query,
+      onchange: null,
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+      dispatchEvent: jest.fn(),
+    })),
+  });
+};
 
 type HomeStoreOptions = {
   profiles?: ReturnType<typeof getDefaultControllerProfiles>;
@@ -121,16 +156,24 @@ const render = (
   };
 };
 
+const HomeLocationProbe = () => {
+  const location = useLocation();
+  return <output data-testid="home-location-state">{JSON.stringify(location.state)}</output>;
+};
+
+const homeWithGlobalContext = (globalInfo: unknown) => (
+  <MemoryRouter initialEntries={["/home"]}>
+    <GlobalInfoContext.Provider value={globalInfo as any}>
+      <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+        <Home />
+        <HomeLocationProbe />
+      </ControllerInfoContext.Provider>
+    </GlobalInfoContext.Provider>
+  </MemoryRouter>
+);
+
 const renderHomeWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
-  render(
-    <MemoryRouter initialEntries={["/home"]}>
-      <GlobalInfoContext.Provider value={createMockGlobalContext(overrides) as any}>
-        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-          <Home />
-        </ControllerInfoContext.Provider>
-      </GlobalInfoContext.Provider>
-    </MemoryRouter>,
-  );
+  render(homeWithGlobalContext(createMockGlobalContext(overrides)));
 
 const openHomeHubMenu = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(screen.getByRole("button", { name: /open menu/i }));
@@ -165,6 +208,208 @@ describe("Home", () => {
       isStandalone: false,
     });
     mockGetAppOs.mockReturnValue("windows");
+    mockIsCapacitorNative.mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
+    );
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+    Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: originalMatchMedia });
+  });
+
+  it("does not request optional service cards on desktop layouts", async () => {
+    setHomeViewport(1440);
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      renderHomeWithGlobalOverrides();
+      await act(async () => { await Promise.resolve(); });
+      expect(plansRequest).not.toHaveBeenCalled();
+      expect(assignmentsRequest).not.toHaveBeenCalled();
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("shows the nearest plan and the user's own assignment, then removes the plan card after service access is reduced", async () => {
+    setHomeViewport(390);
+    const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const assignmentStartsAt = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
+    const planKey = `sabbath@${serviceStartsAt}`;
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({
+      success: true,
+      servicePlans: [{ planKey, serviceId: "sabbath", date: serviceStartsAt.slice(0, 10), startsAt: serviceStartsAt, name: "Next Sabbath" }],
+    });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      serviceTimeZone: "America/New_York",
+      occurrences: [
+        {
+          occurrenceId: "others-first",
+          name: "Someone Else's Service",
+          serviceIds: ["sabbath"],
+          date: assignmentStartsAt.slice(0, 10),
+          startsAt: new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString(),
+          serving: [{ isMe: false, positionName: "Singer" }],
+        },
+        {
+          occurrenceId: "my-next-service",
+          name: "My Assigned Service",
+          serviceIds: ["sabbath"],
+          date: assignmentStartsAt.slice(0, 10),
+          startsAt: assignmentStartsAt,
+          serving: [{ isMe: true, positionName: "Keys" }],
+        },
+      ] as never,
+    });
+    const currentContext = createMockGlobalContext({
+      permissions: { teams: "edit", services: "view", teamScopes: {} },
+      canViewServices: true,
+    });
+
+    try {
+      const view = render(homeWithGlobalContext(currentContext));
+      expect(await screen.findByRole("heading", { name: "Upcoming service" })).toBeInTheDocument();
+      expect(screen.getByText("Next Sabbath")).toBeInTheDocument();
+      expect(screen.getByText("My Assigned Service")).toBeInTheDocument();
+      expect(screen.queryByText("Someone Else's Service")).not.toBeInTheDocument();
+      expect(screen.getByText("Keys")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("link", { name: /Open this service plan/i }));
+      expect(await screen.findByTestId("home-location-state")).toHaveTextContent(
+        JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }),
+      );
+
+      view.rerender(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        permissions: { teams: "none", services: "none", teamScopes: {} },
+        canViewTeams: false,
+        canViewServices: false,
+      })));
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Upcoming service" })).not.toBeInTheDocument());
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("keeps supported controller navigation on native while hiding display outputs", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    writeHomeNavigationMetadata({
+      churchId: "church-1",
+      controllers: [
+        { id: "presentation", name: "Cached Presentation", icon: "presentation", iconColor: "orange", order: 0 },
+        { id: "ctrl_lobby", name: "Cached Lobby", icon: "monitor", iconColor: "cyan", order: 2 },
+      ],
+      displays: [
+        { id: "projector", name: "Cached Projector", type: "projector", order: 0 },
+      ],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/home"]}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <Home />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+      { profilesLoaded: false, displayOutputsLoaded: false },
+    );
+
+    expect(screen.getByRole("region", { name: "Controllers" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Controllers" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("Cached Presentation")).toBeInTheDocument();
+    expect(screen.getByText("Cached Lobby")).toBeInTheDocument();
+    expect(screen.queryByText("Display outputs")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
+
+    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
+    expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/services");
+    expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
+    expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
+    expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
+    expect(readHomeNavigationMetadata("church-1")?.controllers[0]?.name).toBe("Cached Presentation");
+  });
+
+  it.each([
+    "desktop-browser",
+    "mobile-browser",
+    "pwa",
+    "electron",
+    "capacitor",
+  ] as const)("keeps Song Library discoverable on %s", (surface) => {
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(surface),
+    );
+
+    renderHomeWithGlobalOverrides({ access: "music" });
+
+    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute(
+      "href",
+      "/song-library",
+    );
+  });
+
+  it("removes the native Install action and offers Preferences", async () => {
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: true,
+      installPwa: jest.fn(),
+      isStandalone: false,
+    });
+    const user = userEvent.setup();
+    renderHomeWithGlobalOverrides();
+
+    await openHomeHubMenu(user);
+
+    expect(screen.queryByRole("menuitem", { name: /^Install$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Preferences/ })).toBeInTheDocument();
+  });
+
+  it("keeps controller, service, and song routes behind their existing access rules", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    render(
+      <MemoryRouter initialEntries={["/home"]}>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({
+            role: "member",
+            access: "none",
+            permissions: { teams: "none", services: "none", teamScopes: {} },
+            canViewTeams: false,
+            canViewServices: false,
+            canEditTeams: false,
+            canEditServices: false,
+          }) as any}
+        >
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <Home />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Management" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Song Library/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /My schedule/ })).toHaveAttribute("href", "/my-schedule");
   });
 
   it("uses the same two, three, and four column grid across launcher sections", () => {
@@ -215,6 +460,8 @@ describe("Home", () => {
     renderHomeWithGlobalOverrides({
       role: "member",
       canViewTeams: false,
+      canViewServices: false,
+      permissions: { teams: "none", services: "none", teamScopes: {} },
     });
     expect(
       screen.queryByRole("link", { name: /^Teams and Services\b/ }),
@@ -295,7 +542,7 @@ describe("Home", () => {
     expect(toggle).toBeChecked();
     expect(screen.getByText("Manage resources, access, teams, and services.")).toBeInTheDocument();
     expect(screen.getByText("View your assignments and prepare for services.")).toBeInTheDocument();
-    expect(screen.getByText("Run presentations, stream graphics, and displays.")).toBeInTheDocument();
+    expect(screen.getByText("Run presentations, overlays, and remote display outputs.")).toBeInTheDocument();
     expect(screen.getByText("Access shared files and church resources.")).toBeInTheDocument();
     expect(screen.getByText(getDefaultControllerProfileDescription("presentation"))).toBeInTheDocument();
     expect(screen.getByText("Links for room screens and streaming software.")).toBeInTheDocument();
@@ -1401,6 +1648,9 @@ describe("Home", () => {
   it("shows iOS Safari install instructions when prompt event is unavailable on mobile", async () => {
     setUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile Safari/604.1");
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1431,6 +1681,9 @@ describe("Home", () => {
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/123.0.6312.52 Mobile/15E148 Safari/604.1",
     );
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1470,6 +1723,9 @@ describe("Home", () => {
       value: 5,
     });
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1498,6 +1754,9 @@ describe("Home", () => {
   it("uses beforeinstallprompt install flow on mobile when available", async () => {
     setUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36");
     mockGetAppOs.mockReturnValue("android");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     let canShowInstall = true;
     const installPwa = jest.fn().mockImplementation(async () => {
       canShowInstall = false;

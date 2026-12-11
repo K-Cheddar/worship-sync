@@ -1,4 +1,13 @@
-import { CSSProperties, MouseEventHandler, ReactNode, Ref, useContext } from "react";
+import {
+  CSSProperties,
+  MouseEventHandler,
+  ReactNode,
+  Ref,
+  useContext,
+  useCallback,
+  useMemo,
+  useState,
+} from "react";
 import Toolbar, {
   ToolbarVariant,
 } from "../../containers/Toolbar/Toolbar";
@@ -10,6 +19,7 @@ import {
 import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
 import { ThumbnailPreviewModeProvider } from "../../context/thumbnailPreviewMode";
 import { ControllerInfoContext } from "../../context/controllerInfo";
+import { FocusedLyricsEditorContext } from "./FocusedLyricsEditorContext";
 
 type ControllerPageShellProps = {
   children: ReactNode;
@@ -21,6 +31,7 @@ type ControllerPageShellProps = {
   subscribeToStartupActivity?: StartupActivitySubscription;
   scrollbarWidth?: string | number;
   toolbarVariant?: ToolbarVariant;
+  hideToolbar?: boolean;
   onRootClick?: MouseEventHandler<HTMLDivElement>;
   mainClassName?: string;
   layoutRef?: Ref<HTMLDivElement>;
@@ -36,6 +47,7 @@ const ControllerPageShell = ({
   subscribeToStartupActivity,
   scrollbarWidth,
   toolbarVariant = "default",
+  hideToolbar = false,
   onRootClick,
   mainClassName = "flex flex-1 relative min-h-0 bg-homepage-canvas",
   layoutRef,
@@ -46,6 +58,23 @@ const ControllerPageShell = ({
     (dbProgress !== 100 && !recovery?.savedContentAvailable) ||
     (recovery?.status === "deferred" && !recovery.savedContentAvailable) ||
     startupInfo?.stage === "optimizing-offline-content";
+  const [focusedLyricsEditors, setFocusedLyricsEditors] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const setEditorOpen = useCallback((editorId: string, open: boolean) => {
+    setFocusedLyricsEditors((current) => {
+      if (current.has(editorId) === open) return current;
+      const next = new Set(current);
+      if (open) next.add(editorId);
+      else next.delete(editorId);
+      return next;
+    });
+  }, []);
+  const focusedLyricsEditorContextValue = useMemo(
+    () => ({ setEditorOpen }),
+    [setEditorOpen],
+  );
+  const toolbarIsHidden = hideToolbar || focusedLyricsEditors.size > 0;
 
   return (
     <ThumbnailPreviewModeProvider>
@@ -66,19 +95,27 @@ const ControllerPageShell = ({
           user={user}
           churchName={churchName}
         />
-        <div
-          data-testid="controller-interaction-layer"
-          inert={isStartupLoading}
-          className="flex min-h-0 flex-1 flex-col overflow-hidden"
-        >
-          <Toolbar
-            variant={toolbarVariant}
-            className="flex shrink-0 overflow-y-hidden border-b-2 border-gray-500 bg-homepage-canvas text-sm"
-          />
-          <div id="controller-main" className={mainClassName} ref={layoutRef}>
-            {children}
+        <FocusedLyricsEditorContext.Provider value={focusedLyricsEditorContextValue}>
+          <div
+            data-testid="controller-interaction-layer"
+            inert={isStartupLoading}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <div
+              data-testid="controller-toolbar-region"
+              aria-hidden={toolbarIsHidden || undefined}
+              className={toolbarIsHidden ? "hidden" : undefined}
+            >
+              <Toolbar
+                variant={toolbarVariant}
+                className="flex shrink-0 overflow-y-hidden border-b-2 border-gray-500 bg-homepage-canvas text-sm"
+              />
+            </div>
+            <div id="controller-main" className={mainClassName} ref={layoutRef}>
+              {children}
+            </div>
           </div>
-        </div>
+        </FocusedLyricsEditorContext.Provider>
       </div>
     </ThumbnailPreviewModeProvider>
   );

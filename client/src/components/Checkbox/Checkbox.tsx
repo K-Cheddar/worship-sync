@@ -39,14 +39,23 @@ const Checkbox = ({
   );
 
   if (!label) {
-    return <div className={className}>{control}</div>;
+    return (
+      <div
+        className={cn(
+          "flex min-h-8 min-w-8 items-center justify-center max-md:min-h-[44px] max-md:min-w-[44px]",
+          className,
+        )}
+      >
+        {control}
+      </div>
+    );
   }
 
   return (
     <Label
       htmlFor={id}
       className={cn(
-        "flex min-w-0 items-center gap-2 font-normal text-gray-100 max-md:min-h-[2rem] max-md:gap-3",
+        "flex min-h-8 min-w-0 items-center gap-2 font-normal text-gray-100 max-md:min-h-[44px] max-md:gap-3",
         disabled ? "cursor-not-allowed" : "cursor-pointer",
         className,
       )}
@@ -54,7 +63,7 @@ const Checkbox = ({
       {control}
       <span
         className={cn(
-          "min-w-0 flex-1 max-md:flex max-md:min-h-[2rem] max-md:items-center",
+          "min-w-0 flex-1 max-md:flex max-md:min-h-[44px] max-md:items-center",
           hideLabel && "sr-only",
           disabled && "opacity-50",
           labelClassName,

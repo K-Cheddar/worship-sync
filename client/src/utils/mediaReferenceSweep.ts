@@ -23,6 +23,7 @@ import {
 } from "../types";
 import { isLegacyPreferencesDoc } from "./dbUtils";
 import type { allDocsType } from "../types";
+import { allDocsByRangeBatched } from "./nativeDatabaseQueries";
 import {
   mediaReferenceMatches,
   replaceMediaReferencesInItem,
@@ -311,7 +312,7 @@ export async function hasSupersededMediaReferences(
       .some(([childKey, child]) => containsOldReference(child, childKey));
   };
 
-  const allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+  const allDocs = (await allDocsByRangeBatched(db, { include_docs: true })) as allDocsType;
   return allDocs.rows.some(({ id, doc }) =>
     Boolean(doc) && !isMediaLibraryStorageDoc(doc as Record<string, unknown>, id) && containsOldReference(doc),
   );
@@ -490,7 +491,7 @@ export async function sweepMediaReferencesBeforeDelete(
 
   let allDocs: allDocsType;
   try {
-    allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+    allDocs = (await allDocsByRangeBatched(db, { include_docs: true })) as allDocsType;
   } catch (error) {
     return {
       ok: false,
@@ -757,7 +758,7 @@ export async function replaceMediaReferencesForReplacement(
 
   let allDocs: allDocsType;
   try {
-    allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+    allDocs = (await allDocsByRangeBatched(db, { include_docs: true })) as allDocsType;
   } catch {
     return {
       ok: false,

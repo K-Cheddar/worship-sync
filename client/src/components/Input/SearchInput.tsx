@@ -47,6 +47,11 @@ const SearchInput = ({
     }
   }, [externalInputRef]);
   const showClearButton = clearable && value.length > 0;
+  let trailingAdornmentPaddingClassName: string | undefined;
+  if (showClearButton) {
+    trailingAdornmentPaddingClassName = "pr-[50px] !pr-[50px]";
+    if (endAdornment) trailingAdornmentPaddingClassName = "pr-[80px] !pr-[80px]";
+  }
   const trailingAdornment = (showClearButton || showSearchIconWhenEmpty || endAdornment) ? (
     <div className="flex items-center gap-0.5">
       {endAdornment}
@@ -57,7 +62,7 @@ const SearchInput = ({
           svg={X}
           iconSize="sm"
           padding="p-1"
-          className="inline-flex h-7 w-7 min-h-0 max-lg:h-[2rem] max-lg:min-h-0 shrink-0 items-center justify-center"
+          className="inline-flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center max-md:size-[44px] max-md:min-h-[44px] max-md:min-w-[44px]"
           aria-label="Clear search"
           disabled={disabled || readOnly}
           onMouseDown={(event) => event.preventDefault()}
@@ -83,9 +88,7 @@ const SearchInput = ({
       readOnly={readOnly}
       onChange={(next) => onChange(String(next ?? ""))}
       endAdornment={trailingAdornment}
-      trailingAdornmentPaddingClassName={
-        endAdornment && showClearButton ? "pr-20 !pr-20" : undefined
-      }
+      trailingAdornmentPaddingClassName={trailingAdornmentPaddingClassName}
     />
   );
 };

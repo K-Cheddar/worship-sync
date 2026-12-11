@@ -28,6 +28,7 @@ import {
 } from "../types";
 import { DEFAULT_FONT_PX, DEFAULT_TITLE_FONT_PX } from "../constants";
 import { presentationFromOverlayInfo } from "./quickLinkOverlayPresentation";
+import { bulkDocsBatched } from "./nativeDatabaseQueries";
 
 const SOLID_BACKGROUND = "";
 const NOW = "2026-01-01T00:00:00.000Z";
@@ -784,5 +785,5 @@ export const createOfflineGuestSeedDocs = (now = new Date().toISOString()) => {
 };
 
 export const seedOfflineGuestDatabase = async (db: PouchDB.Database) => {
-  await db.bulkDocs(createOfflineGuestSeedDocs());
+  await bulkDocsBatched(db, createOfflineGuestSeedDocs());
 };

@@ -41,7 +41,7 @@ const StartupDiagnosticsPanel = () => {
         </p>
         {selectedMode === "replication-only" ? (
           <p className="mt-3 text-sm text-gray-300">
-            This mode pulls content with the normal 150 by 15 settings, without the item-cache subscriber, Bible database, or app managers. Authentication and database permissions stay active.
+            This mode pulls content with the platform's normal replication settings, without the item-cache subscriber, Bible database, or app managers. Authentication and database permissions stay active.
           </p>
         ) : null}
         <p className="mt-3 text-sm text-gray-300">

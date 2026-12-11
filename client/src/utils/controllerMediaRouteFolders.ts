@@ -9,6 +9,7 @@ import { migrateLegacyMediaRouteFolders } from "./mediaRouteKey";
 import { getMediaRouteFolderRepairs } from "./mediaFolderMutations";
 import { globalBroadcastRef } from "../context/controllerInfo";
 import { globalHostId } from "../context/globalInfo";
+import { allDocsByRangeBatched } from "./nativeDatabaseQueries";
 
 type PouchError = { status?: number | string; name?: string };
 const notFound = (error: unknown) => {
@@ -110,7 +111,7 @@ export async function repairPersistedMediaRouteFolders(
   fallbackFolderId: string,
   canCommit: () => boolean = () => true,
 ): Promise<DBControllerMediaRouteFoldersDoc[]> {
-  const result = await db.allDocs({ include_docs: true });
+  const result = await allDocsByRangeBatched(db, { include_docs: true });
   if (!canCommit()) return [];
   const changed: DBControllerMediaRouteFoldersDoc[] = [];
   for (const row of result.rows) {

@@ -82,4 +82,24 @@ describe("SearchInput", () => {
 
     expect(screen.getByLabelText("Search members:")).toHaveAttribute("type", "text");
   });
+
+  it("reserves room for the 44px clear target and an optional trailing action", () => {
+    const onChange = jest.fn();
+    const { rerender } = render(
+      <SearchInput label="Search members" value="Jordan" onChange={onChange} />,
+    );
+
+    expect(screen.getByLabelText("Search members:")).toHaveClass("pr-[50px]", "!pr-[50px]");
+
+    rerender(
+      <SearchInput
+        label="Search members"
+        value="Jordan"
+        onChange={onChange}
+        endAdornment={<button type="button" aria-label="Search members">Search</button>}
+      />,
+    );
+
+    expect(screen.getByLabelText("Search members:")).toHaveClass("pr-[80px]", "!pr-[80px]");
+  });
 });
