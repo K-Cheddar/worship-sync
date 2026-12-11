@@ -265,31 +265,15 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 
-  it("waits for connected live sync before showing a brief success confirmation", () => {
+  it("does not replay recovery success from persistent completed status", () => {
+    const completedRecovery = {
+      status: "complete" as const,
+      completedAt: Date.now(),
+      syncResumed: true,
+    };
     const { rerender } = render(
       <ControllerInfoContext.Provider value={{
-        contentDatabaseRecovery: {
-          status: "complete",
-          completedAt: Date.now(),
-          syncResumed: false,
-        },
-      } as never}>
-        <ControllerLoadingOverlay
-          dbProgress={100}
-          startupInfo={makeStartupInfo({ stage: "completed" })}
-          connectionStatus={{ status: "connecting", retryCount: 0 }}
-        />
-      </ControllerInfoContext.Provider>,
-    );
-
-    expect(screen.queryByText(/Sync restored/)).toBeNull();
-    rerender(
-      <ControllerInfoContext.Provider value={{
-        contentDatabaseRecovery: {
-          status: "complete",
-          completedAt: Date.now(),
-          syncResumed: true,
-        },
+        contentDatabaseRecovery: completedRecovery,
       } as never}>
         <ControllerLoadingOverlay
           dbProgress={100}
@@ -298,8 +282,19 @@ describe("ControllerLoadingOverlay", () => {
         />
       </ControllerInfoContext.Provider>,
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Sync restored. Your changes can sync again.");
-    act(() => jest.advanceTimersByTime(4500));
+
+    expect(screen.queryByText(/Sync restored/)).toBeNull();
+    rerender(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: completedRecovery,
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "retrying", retryCount: 1 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
     expect(screen.queryByText(/Sync restored/)).toBeNull();
   });
 
@@ -336,7 +331,7 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
   });
 
-  it("removes the deferred banner after success and does not leave a permanent notice", () => {
+  it("removes the deferred banner after success without rendering a success banner", () => {
     const { rerender } = render(
       <ControllerInfoContext.Provider value={{
         contentDatabaseRecovery: {
@@ -363,8 +358,6 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
     expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Sync restored");
-    act(() => jest.advanceTimersByTime(4500));
     expect(screen.queryByText(/Sync restored/)).toBeNull();
   });
 

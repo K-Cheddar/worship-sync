@@ -27,6 +27,7 @@ import {
   getWriteAuthorityRevision,
   globalFireDbInfo,
 } from "./globalInfo";
+import { ToastContext } from "./toastContext";
 import {
   getFirebaseWriteSessionRevision,
   subscribeToFirebaseWriteSession,
@@ -561,6 +562,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     login,
     firebaseDb,
   } = useContext(GlobalInfoContext) || {};
+  const showToast = useContext(ToastContext)?.showToast;
 
   const isAuthenticatedSession = loginState === "success";
   const isGuestSession = loginState === "guest";
@@ -598,6 +600,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const contentRecoveryLeaseRef = useRef<ContentRecoveryLockLease | null>(null);
   const contentRecoverySourceDbRef = useRef<PouchDB.Database | null>(null);
   const contentRecoveryAbortRef = useRef<AbortController | null>(null);
+  const pendingRecoverySuccessToastAtRef = useRef<number | null>(null);
   const contentRecoveryInspectionPendingRef = useRef(false);
   const contentRecoveryInspectionGenerationRef = useRef(0);
   const protectedContentDatabasesRef = useRef(new WeakSet<object>());
@@ -2379,6 +2382,27 @@ const ControllerInfoProvider = ({ children }: any) => {
       databaseSessionKey,
     ],
   );
+  useEffect(() => {
+    if (
+      pendingRecoverySuccessToastAtRef.current === null ||
+      !showToast ||
+      activeContentRecovery.status !== "complete" ||
+      contentDatabaseRecovery.syncResumed !== true ||
+      dbProgress !== 100 ||
+      connectionStatus.status !== "connected"
+    ) {
+      return;
+    }
+
+    pendingRecoverySuccessToastAtRef.current = null;
+    showToast("Sync restored.", "success");
+  }, [
+    activeContentRecovery.status,
+    contentDatabaseRecovery.syncResumed,
+    dbProgress,
+    connectionStatus.status,
+    showToast,
+  ]);
   const readyDiagnosticSessionRef = useRef<string | null>(null);
   useEffect(() => {
     if (
@@ -2828,11 +2852,13 @@ const ControllerInfoProvider = ({ children }: any) => {
             setIsDbSetup(true);
             setDbProgress(null);
             initialRemoteDatabaseRef.current = null;
+            const completedAt = Date.now();
+            pendingRecoverySuccessToastAtRef.current = completedAt;
             setContentRecoverySession({
               sessionKey: sessionAtStart,
               status: "complete",
               record: recoveryResult.record,
-              completedAt: Date.now(),
+              completedAt,
             });
             setInitialPullRestartVersion((current) => current + 1);
             setConnectionStatus({ status: "connecting", retryCount: 0 });

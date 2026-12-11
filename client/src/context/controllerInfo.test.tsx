@@ -1,7 +1,7 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Provider, useSelector } from "react-redux";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import store from "../store/store";
 import { flushItemCacheChanges } from "../store/itemCacheSync";
 import ControllerInfoProvider, {
@@ -13,6 +13,7 @@ import ControllerInfoProvider, {
   scheduleSongV2CleanupMaintenance,
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
+import { ToastContext } from "./toastContext";
 import { createMockGlobalContext } from "../test/mocks";
 import {
   isContentReplicationIdle,
@@ -233,6 +234,17 @@ const Probe = () => {
   );
 };
 
+const RecoveryNavigationProbe = () => {
+  const navigate = useNavigate();
+  return (
+    <>
+      <Probe />
+      <button type="button" onClick={() => navigate("/workstation/settings")}>Settings</button>
+      <button type="button" onClick={() => navigate("/workstation/operator")}>Operator</button>
+    </>
+  );
+};
+
 describe("ControllerInfoProvider", () => {
   it("uses the approved brief copy for the ordinary recovery prerequisite", () => {
     const message = getContentDatabaseRecoveryMessage({
@@ -277,7 +289,11 @@ describe("ControllerInfoProvider", () => {
     expect(retainedContentDatabaseCleanupConfirmationMessage).not.toMatch(/browser profile|Electron|other church devices/i);
   });
 
-  const renderAuthenticatedStartup = (path = "/workstation/operator") => render(
+  const renderAuthenticatedStartup = (
+    path = "/workstation/operator",
+    showToast?: jest.Mock,
+    navigationProbe = false,
+  ) => render(
     <Provider store={store}>
       <GlobalInfoContext.Provider value={createMockGlobalContext({
         loginState: "success",
@@ -285,7 +301,13 @@ describe("ControllerInfoProvider", () => {
         database: "startup-test-church",
       }) as any}>
         <MemoryRouter initialEntries={[path]}>
-          <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          <ToastContext.Provider value={showToast ? {
+            showToast,
+            updateToast: jest.fn(),
+            removeToast: jest.fn(),
+          } : null}>
+            <ControllerInfoProvider>{navigationProbe ? <RecoveryNavigationProbe /> : <Probe />}</ControllerInfoProvider>
+          </ToastContext.Provider>
         </MemoryRouter>
       </GlobalInfoContext.Provider>
     </Provider>,
@@ -687,6 +709,7 @@ describe("ControllerInfoProvider", () => {
   });
 
   it("selects a verified replacement through the provider and resumes normal synchronization", async () => {
+    const showToast = jest.fn();
     const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
     const baseDatabase = "worship-sync-startup-test-church";
     const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
@@ -731,7 +754,7 @@ describe("ControllerInfoProvider", () => {
       },
     };
     resolveCouchSession();
-    const view = renderAuthenticatedStartup();
+    const view = renderAuthenticatedStartup("/workstation/operator", showToast, true);
 
     await waitFor(() => expect(recovery.runContentDatabaseRecovery).toHaveBeenCalled());
     act(() => {
@@ -768,8 +791,19 @@ describe("ControllerInfoProvider", () => {
     });
     const liveSync = liveSyncHandles.find(({ databaseName }) => databaseName === selectedGeneration)!;
     expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("false");
+    expect(showToast).not.toHaveBeenCalled();
     act(() => liveSync.emit("active"));
     expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("true");
+    await waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
+    expect(showToast).toHaveBeenCalledWith("Sync restored.", "success");
+    act(() => {
+      liveSync.emit("paused");
+      liveSync.emit("active");
+    });
+    expect(showToast).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Operator" }));
+    expect(showToast).toHaveBeenCalledTimes(1);
     const replacementDb = mockPouchInstances.find(({ name }) => name === selectedGeneration)!;
     const remoteDb = mockPouchInstances.find(({ name }) => name.includes(`/${baseDatabase}`))!;
     expect(replicationCalls.some(({ name, options }) =>
@@ -800,7 +834,7 @@ describe("ControllerInfoProvider", () => {
       status: "complete",
       record: recoveryResult.record,
     });
-    const { unmount: unmountReloaded } = renderAuthenticatedStartup();
+    const { unmount: unmountReloaded } = renderAuthenticatedStartup("/workstation/operator", showToast);
     await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
     await waitFor(() => expect(liveSyncHandles.filter(({ databaseName }) => databaseName === selectedGeneration).length).toBeGreaterThan(1));
     expect(replicationCalls.some(({ name, targetName }) =>
@@ -809,6 +843,7 @@ describe("ControllerInfoProvider", () => {
     const reloadedDb = mockPouchInstances.filter(({ name }) => name === selectedGeneration).at(-1)!;
     expect(await reloadedDb.get("edit-after-cutover")).toMatchObject({ value: "local-edit" });
     expect(await reloadedDb.get("remote-edit-after-cutover")).toMatchObject({ value: "remote-edit" });
+    expect(showToast).toHaveBeenCalledTimes(1);
     unmountReloaded();
 
     await replacementDb.put({ _id: "saved-in-generation-a", type: "song", name: "Saved in generation A" });
@@ -857,7 +892,7 @@ describe("ControllerInfoProvider", () => {
     }));
     const secondLeaseRelease = jest.fn();
     recovery.tryAcquireContentRecoveryLock.mockResolvedValue({ mode: "exclusive", release: secondLeaseRelease });
-    const { unmount: unmountSecondRecovery } = renderAuthenticatedStartup();
+    const { unmount: unmountSecondRecovery } = renderAuthenticatedStartup("/workstation/operator", showToast);
     await waitFor(() => expect(recovery.runContentDatabaseRecovery).toHaveBeenCalledTimes(1));
     const secondRun = recovery.runContentDatabaseRecovery.mock.calls[0][0] as {
       baseDatabaseName: string;
@@ -883,6 +918,10 @@ describe("ControllerInfoProvider", () => {
     await waitFor(() => expect(liveSyncOwners).toContain(secondGeneration));
     const secondReplacementDb = mockPouchInstances.filter(({ name }) => name === secondGeneration).at(-1)!;
     const secondLiveSync = liveSyncHandles.filter(({ databaseName }) => databaseName === secondGeneration).at(-1)!;
+    expect(showToast).toHaveBeenCalledTimes(1);
+    act(() => secondLiveSync.emit("active"));
+    await waitFor(() => expect(showToast).toHaveBeenCalledTimes(2));
+    expect(showToast).toHaveBeenLastCalledWith("Sync restored.", "success");
     const currentRemoteDb = mockPouchInstances.find(({ name }) => name.includes(`/${baseDatabase}`))!;
     await secondReplacementDb.put({ _id: "generation-b-push", value: "push from B" });
     await secondLiveSync.pushLocalDocument("generation-b-push");
@@ -903,12 +942,13 @@ describe("ControllerInfoProvider", () => {
         selectedDatabaseName: secondGeneration,
       },
     });
-    const { unmount: unmountGenerationBReload } = renderAuthenticatedStartup();
+    const { unmount: unmountGenerationBReload } = renderAuthenticatedStartup("/workstation/operator", showToast);
     await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(secondGeneration));
     await waitFor(() => expect(liveSyncHandles.filter(({ databaseName }) => databaseName === secondGeneration).length).toBeGreaterThan(1));
     const reloadedGenerationB = mockPouchInstances.filter(({ name }) => name === secondGeneration).at(-1)!;
     expect(await reloadedGenerationB.get("generation-b-push")).toMatchObject({ value: "push from B" });
     expect(await reloadedGenerationB.get("generation-b-pull")).toMatchObject({ value: "pull to B" });
+    expect(showToast).toHaveBeenCalledTimes(2);
     unmountGenerationBReload();
   });
 
