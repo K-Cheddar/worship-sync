@@ -217,3 +217,9 @@ export const shouldInitializePresentationRuntime = (
     (prefix) => path === prefix || path.startsWith(`${prefix}/`),
   );
 };
+
+/** Keep only native timer maintenance alive after leaving a presentation route. */
+export const shouldKeepTimerMaintenanceForActiveTimer = (
+  hasRunningTimer: boolean,
+  capabilities: PlatformCapabilities = getPlatformCapabilities(),
+): boolean => capabilities.surface === "capacitor" && hasRunningTimer;

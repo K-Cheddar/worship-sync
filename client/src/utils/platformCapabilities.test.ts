@@ -5,6 +5,7 @@ import {
   getRequiredCapabilityForPath,
   isPlatformPathAvailable,
   resolvePlatformCapabilities,
+  shouldKeepTimerMaintenanceForActiveTimer,
   shouldInitializePresentationRuntime,
 } from "./platformCapabilities";
 import * as environment from "./environment";
@@ -91,6 +92,9 @@ describe("platform capabilities", () => {
     expect(shouldInitializePresentationRuntime("/teams-and-services/plans", nativeCapabilities)).toBe(true);
     expect(shouldInitializePresentationRuntime("/projector", nativeCapabilities)).toBe(false);
     expect(shouldInitializePresentationRuntime("/home", webCapabilities)).toBe(true);
+    expect(shouldKeepTimerMaintenanceForActiveTimer(true, nativeCapabilities)).toBe(true);
+    expect(shouldKeepTimerMaintenanceForActiveTimer(false, nativeCapabilities)).toBe(false);
+    expect(shouldKeepTimerMaintenanceForActiveTimer(true, webCapabilities)).toBe(false);
   });
 
   it("resolves from Capacitor native state rather than browser dimensions", () => {

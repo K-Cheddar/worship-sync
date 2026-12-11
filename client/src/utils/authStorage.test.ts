@@ -322,6 +322,25 @@ describe("authStorage human API token", () => {
     expect(mockNativeSecureValues.has(HUMAN_API_TOKEN_KEY)).toBe(false);
     mockCapacitorNative.value = false;
   });
+
+  it("drops the in-memory bearer before a failed native credential deletion", async () => {
+    mockCapacitorNative.value = true;
+    await setHumanApiToken("wsh_native_token");
+    const secureStorage = jest.requireMock("./secureNativeStorage") as {
+      removeNativeSecureValue: jest.Mock;
+    };
+    secureStorage.removeNativeSecureValue.mockRejectedValueOnce(
+      new Error("Keystore unavailable"),
+    );
+
+    await expect(clearHumanApiToken()).rejects.toThrow("Keystore unavailable");
+
+    expect(getHumanApiToken()).toBeNull();
+    expect(mockNativeSecureValues.get(HUMAN_API_TOKEN_KEY)).toBe(
+      "wsh_native_token",
+    );
+    mockCapacitorNative.value = false;
+  });
 });
 
 describe("authStorage last sign-in method", () => {

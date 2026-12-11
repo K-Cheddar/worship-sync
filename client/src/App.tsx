@@ -6,8 +6,9 @@ import { useGSAP } from "@gsap/react";
 import { ScrollToPlugin } from "gsap/ScrollToPlugin";
 import Home from "./pages/Home";
 import AppEntry from "./pages/AppEntry";
-import { Provider } from "react-redux";
+import { Provider, useSelector } from "react-redux";
 import store from "./store/store";
+import type { RootState } from "./store/store";
 import Login from "./pages/Login";
 import ControllerContextWrapper from "./ControllerContextWrapper";
 import GlobalInfoProvider from "./context/globalInfo";
@@ -55,6 +56,7 @@ import {
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
 import {
   getPlatformCapabilities,
+  shouldKeepTimerMaintenanceForActiveTimer,
   shouldInitializePresentationRuntime,
 } from "./utils/platformCapabilities";
 
@@ -719,6 +721,15 @@ const AppGlobalManagers: React.FC<{
     capabilities.overlayController ||
     capabilities.auxiliaryControllers;
   const syncDisplayOutputMetadata = capabilities.displayOutputMetadata;
+  const hasRunningTimer = useSelector((state: RootState) =>
+    state.timers.timers.some(
+      (timer) => timer.isActive && timer.status === "running",
+    ),
+  );
+  const keepTimerManagerForActiveTimer = shouldKeepTimerMaintenanceForActiveTimer(
+    hasRunningTimer,
+    capabilities,
+  );
 
   useEffect(() => {
     recordStartupDiagnostic("manager", "app-global-managers.mounted", {
@@ -727,13 +738,14 @@ const AppGlobalManagers: React.FC<{
       routePersistence: true,
       displayOutputsSync: syncDisplayOutputMetadata,
       controllerProfilesSync: syncControllerProfiles,
-      timerManager: startsPresentationRuntime,
+      timerManager: startsPresentationRuntime || keepTimerManagerForActiveTimer,
       rehearsalPlaybackProvider: true,
       rehearsalPlayerHost: capabilities.surface !== "capacitor",
     });
   }, [
     capabilities.surface,
     startsPresentationRuntime,
+    keepTimerManagerForActiveTimer,
     syncControllerProfiles,
     syncDisplayOutputMetadata,
   ]);
@@ -743,7 +755,9 @@ const AppGlobalManagers: React.FC<{
       <RoutePersistence />
       {syncDisplayOutputMetadata ? <DisplayOutputsSync /> : null}
       {syncControllerProfiles ? <ControllerProfilesSync /> : null}
-      {startsPresentationRuntime ? <TimerManager /> : null}
+      {startsPresentationRuntime || keepTimerManagerForActiveTimer ? (
+        <TimerManager />
+      ) : null}
       <AppRoutes />
       <ChatWindowHost />
     </>

@@ -574,6 +574,70 @@ describe("api/auth", () => {
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("does not retry an Account A mutation after recovery changes the session owner", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "account-a-token";
+    setAuthenticatedSessionExpected(true, "human:u-a:church-1:device-1");
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+    }) as jest.Mock;
+    const recoveryHandler = jest.fn(async () => {
+      humanApiTokenStore.value = "account-b-token";
+      setAuthenticatedSessionExpected(true, "human:u-b:church-1:device-1");
+      return true;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    try {
+      await expect(removeChurchMember("church-1", "user-7")).rejects.toThrow(
+        "Authentication required",
+      );
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[0][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer account-a-token" }));
+  });
+
+  it("allows a recovered request to retry while the account owner stays the same", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "expired-token";
+    setAuthenticatedSessionExpected(true, "human:u-a:church-1:device-1");
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ success: true }),
+      });
+    const recoveryHandler = jest.fn(async () => {
+      humanApiTokenStore.value = "renewed-token";
+      return true;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    try {
+      await removeChurchMember("church-1", "user-7");
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[1][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer renewed-token" }));
+  });
+
   it("recreates a lost server session from Firebase and retries without a global toast", async () => {
     setAuthenticatedSessionExpected(true);
     const persistedFirebaseUser = {

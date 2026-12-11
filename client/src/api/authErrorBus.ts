@@ -7,23 +7,31 @@
  */
 
 type AuthErrorHandler = () => void;
-type AuthRecoveryHandler = () => boolean | Promise<boolean>;
+type AuthRecoveryHandler = (expectedSessionOwner: string | null) => boolean | Promise<boolean>;
 
 const handlers = new Set<AuthErrorHandler>();
 const recoveryHandlers = new Set<AuthRecoveryHandler>();
 let authenticatedSessionExpected = false;
+let authenticatedSessionOwner: string | null = null;
 
 /**
  * Tracks whether the current UI bootstrap represents an authenticated app
  * session. Public and signed-out requests must never turn an arbitrary 401
  * into a global "sign in again" prompt.
  */
-export const setAuthenticatedSessionExpected = (expected: boolean) => {
+export const setAuthenticatedSessionExpected = (
+  expected: boolean,
+  owner: string | null = null,
+) => {
   authenticatedSessionExpected = expected;
+  authenticatedSessionOwner = expected ? owner : null;
 };
 
 export const isAuthenticatedSessionExpected = () =>
   authenticatedSessionExpected;
+
+/** Stable identity for binding an API recovery retry to its original account. */
+export const getAuthenticatedSessionOwner = () => authenticatedSessionOwner;
 
 /** Register a listener; returns an unsubscribe function. */
 export const registerAuthErrorHandler = (handler: AuthErrorHandler) => {
@@ -42,10 +50,23 @@ export const registerAuthRecoveryHandler = (handler: AuthRecoveryHandler) => {
 };
 
 /** Called by the API layer before surfacing a 401. */
-export const requestAuthRecovery = async () => {
+export const requestAuthRecovery = async (
+  expectedSessionOwner: string | null = authenticatedSessionOwner,
+) => {
+  if (
+    expectedSessionOwner !== null &&
+    expectedSessionOwner !== authenticatedSessionOwner
+  ) return false;
   for (const handler of recoveryHandlers) {
     try {
-      if (await handler()) return true;
+      if (
+        expectedSessionOwner !== null &&
+        expectedSessionOwner !== authenticatedSessionOwner
+      ) return false;
+      if (await handler(expectedSessionOwner)) {
+        return expectedSessionOwner === null ||
+          expectedSessionOwner === authenticatedSessionOwner;
+      }
     } catch {
       // Recovery is best-effort; a failed handler should not mask the API error.
     }

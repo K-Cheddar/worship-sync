@@ -116,7 +116,13 @@ const createPickerStore = ({
 };
 
 const songTitleMatcher = (name: string) => (_: string, element: Element | null) => {
-  if (!element || element.tagName.toLowerCase() !== "p") return false;
+  if (!element) return false;
+  const isTitle = element.tagName.toLowerCase() === "p" || (
+    element.tagName.toLowerCase() === "span" &&
+    element.classList.contains("block") &&
+    element.classList.contains("text-base")
+  );
+  if (!isTitle) return false;
   const compact = (value: string) => value.replace(/\s+/g, "");
   return compact(element.textContent || "") === compact(name);
 };
@@ -130,7 +136,12 @@ const attachSongNamed = async (
     .getAllByRole("listitem")
     .find((item) => within(item).queryByText(songTitleMatcher(songName)));
   expect(row).toBeTruthy();
-  await user.click(within(row as HTMLElement).getByRole("button", { name: /^Attach$/i }));
+  let attachButton!: HTMLElement;
+  await waitFor(() => {
+    attachButton = within(row as HTMLElement).getByRole("button", { name: /^Attach$/i });
+    expect(attachButton).toBeEnabled();
+  });
+  await user.click(attachButton);
 };
 
 const LocationProbe = () => <div data-testid="current-route">{useLocation().pathname}</div>;
@@ -218,7 +229,6 @@ describe("ServicePlanLibraryPicker", () => {
   it("attaches an existing library song as a reference via FilteredItems", async () => {
     const user = userEvent.setup();
     const { onSelectSong } = renderPicker();
-
     await waitFor(() => {
       expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
     });
@@ -245,6 +255,8 @@ describe("ServicePlanLibraryPicker", () => {
     });
     expect(screen.getByText("You can attach existing songs here. Your access does not allow song creation or editing.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Create a new song/i })).not.toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Search:" }), "Living");
+    await waitFor(() => expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeEnabled());
     expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
 
     await attachSongNamed(user, "Living Hope");
@@ -289,15 +301,13 @@ describe("ServicePlanLibraryPicker", () => {
     await waitFor(() => {
       expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
     });
-
     expect(screen.getAllByRole("button", { name: /View song details/i }).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Search online by song title/i })).not.toBeInTheDocument();
     expect(
       screen.queryByRole("link", { name: /Create a new song/i }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Create a new song/i })).toBeInTheDocument();
-    expect(screen.getByText(/Can't find what you're looking for/i)).toBeInTheDocument();
   });
 
   it("filters the library by search", async () => {

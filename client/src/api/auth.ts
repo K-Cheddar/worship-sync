@@ -11,6 +11,7 @@ import {
   getDisplayToken,
 } from "../utils/authStorage";
 import {
+  getAuthenticatedSessionOwner,
   isAuthenticatedSessionExpected,
   notifyAuthError,
   requestAuthRecovery,
@@ -228,11 +229,13 @@ export const authenticatedApiFetchWithRecovery = async (
   options: RequestInit = {},
   extraHeaders?: Record<string, string>,
 ): Promise<Response> => {
+  const sessionOwner = getAuthenticatedSessionOwner();
   const response = await authenticatedApiFetch(path, options, extraHeaders);
   if (response.status !== 401 || !usesHumanBearerAuthentication()) {
     return response;
   }
-  if (!(await requestAuthRecovery())) return response;
+  if (!(await requestAuthRecovery(sessionOwner))) return response;
+  if (getAuthenticatedSessionOwner() !== sessionOwner) return response;
   return authenticatedApiFetch(path, options, extraHeaders);
 };
 
@@ -275,6 +278,8 @@ export const apiFetch = async <T>(
   extraHeaders?: Record<string, string>,
   config: ApiFetchConfig = {},
 ) => {
+  const sessionOwner = getAuthenticatedSessionOwner();
+  const authenticatedSessionExpected = isAuthenticatedSessionExpected();
   const runFetch = () => performApiRequest<T>(path, options, extraHeaders);
 
   let { response, data } = await runFetch();
@@ -283,8 +288,6 @@ export const apiFetch = async <T>(
   let recoverySucceeded = false;
   let sessionVerification: SessionVerification | "not_attempted" =
     "not_attempted";
-  const authenticatedSessionExpected = isAuthenticatedSessionExpected();
-
   if (
     !response.ok &&
     response.status === 401 &&
@@ -292,9 +295,14 @@ export const apiFetch = async <T>(
     authenticatedSessionExpected
   ) {
     recoveryAttempted = true;
-    recoverySucceeded = await requestAuthRecovery();
-    if (recoverySucceeded) {
+    recoverySucceeded = await requestAuthRecovery(sessionOwner);
+    if (
+      recoverySucceeded &&
+      getAuthenticatedSessionOwner() === sessionOwner
+    ) {
       ({ response, data } = await runFetch());
+    } else {
+      recoverySucceeded = false;
     }
   }
 
@@ -322,8 +330,8 @@ export const apiFetch = async <T>(
     logAuthDiagnostic("warn", "auth_api_csrf_recovery_attempted", {
       ...csrfRecoveryContext,
     });
-    const recovered = await requestAuthRecovery();
-    if (recovered) {
+    const recovered = await requestAuthRecovery(sessionOwner);
+    if (recovered && getAuthenticatedSessionOwner() === sessionOwner) {
       try {
         ({ response, data } = await runFetch());
       } catch (error) {
@@ -359,7 +367,8 @@ export const apiFetch = async <T>(
     !response.ok &&
     response.status === 401 &&
     config.notifyAuthError !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionOwner() === sessionOwner
   ) {
     sessionVerification = await verifyCurrentAppSession();
   }
@@ -368,6 +377,7 @@ export const apiFetch = async <T>(
     if (response.status === 401 && config.notifyAuthError !== false) {
       const promptConfirmed =
         isAuthenticatedSessionExpected() &&
+        getAuthenticatedSessionOwner() === sessionOwner &&
         sessionVerification === "unauthenticated";
       logAuthDiagnostic(
         promptConfirmed ? "error" : "warn",

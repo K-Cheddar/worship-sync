@@ -144,7 +144,10 @@ describe("ServiceTimesList manual adjust", () => {
 
     await user.click(screen.getAllByRole("button", { name: "More service actions" })[0]);
 
-    expect(screen.getByRole("menuitem", { name: "Adjust" })).toHaveClass("min-h-[2.5rem]");
+    expect(screen.getByRole("menuitem", { name: "Adjust" })).toHaveClass(
+      "min-h-8",
+      "max-md:min-h-[44px]",
+    );
     expect(screen.getByRole("menuitem", { name: "Update" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
   });

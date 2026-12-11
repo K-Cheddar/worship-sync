@@ -172,6 +172,8 @@ jest.mock("../utils/environment", () => ({
   ...jest.requireActual("../utils/environment"),
   isElectron: jest.fn(() => false),
   isPackagedElectronRenderer: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() => false),
+  usesHumanBearerAuthentication: jest.fn(() => false),
   reloadElectronDisplayWindows: jest.fn(),
 }));
 
@@ -465,6 +467,8 @@ const AuthActionsProbe = () => {
         {location.pathname}{location.search}{location.hash}
       </div>
       <div data-testid="probe-auth-status">{context.authServerStatus}</div>
+      <div data-testid="probe-session-kind">{context.sessionKind || "none"}</div>
+      <div data-testid="probe-login-state">{context.loginState}</div>
       <div data-testid="probe-auth-error">{context.authError || "none"}</div>
       <div data-testid="pending-email-verification-id">
         {context.pendingEmailVerificationId || "none"}
@@ -515,6 +519,9 @@ const AuthActionsProbe = () => {
         }
       >
         Password sign in
+      </button>
+      <button type="button" onClick={() => void context.logout()}>
+        Sign out
       </button>
       <button
         type="button"
@@ -632,6 +639,7 @@ const VerificationOwnershipProbe = () => {
 describe("GlobalInfoProvider presentation listener contracts", () => {
   beforeEach(() => {
     jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
     );
@@ -1594,7 +1602,6 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     expect(mockDispatch).not.toHaveBeenCalled();
   });
 
-  it("publishes same-database app clients for recovery and Controller presence for cleanup gating", async () => {
   it("loads native presentation listeners on controller entry and releases them on Home", async () => {
     jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
@@ -2728,6 +2735,12 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
 
 describe("GlobalInfoProvider auth regression coverage", () => {
   beforeEach(() => {
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
+    );
+    localStorage.clear();
     sessionStorage.clear();
     clearChurchCreationAttemptId();
     setPendingDesktopEmailResendState(null);
@@ -3314,6 +3327,7 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       removeSpy.mockRestore();
       delete (window as Window & { Capacitor?: unknown }).Capacitor;
       jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
       mockGetPlatformCapabilities.mockReturnValue(
         platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
       );
@@ -3359,6 +3373,130 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       getSpy.mockRestore();
       delete (window as Window & { Capacitor?: unknown }).Capacitor;
       jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
+      );
+    }
+  });
+
+  it("finishes local sign-out and Firebase cleanup when native credential deletion fails", async () => {
+    const removeSpy = jest
+      .spyOn(secureNativeStorage, "removeNativeSecureValue")
+      .mockRejectedValue(new Error("Keystore unavailable"));
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
+    jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities("capacitor"),
+    );
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(
+      loggedInHumanBootstrap,
+    );
+    (authApi.logoutSession as jest.Mock).mockResolvedValue({ success: true });
+
+    try {
+      renderProvider(<AuthActionsProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("human"),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("none"),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("path")).toHaveTextContent("/login"),
+      );
+      expect(authApi.logoutSession).toHaveBeenCalled();
+      expect(signOutMock).toHaveBeenCalledWith(mockHumanAuth);
+      expect(signOutMock).toHaveBeenCalledWith(mockSharedDataAuth);
+      expect(mockDispatch).toHaveBeenCalledWith({ type: "RESET" });
+      expect(localStorage.getItem("loggedIn")).toBe("false");
+      expect(removeSpy).toHaveBeenCalled();
+    } finally {
+      removeSpy.mockRestore();
+      delete (window as Window & { Capacitor?: unknown }).Capacitor;
+      jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
+      );
+    }
+  });
+
+  it("waits for native bearer persistence before publishing authenticated state", async () => {
+    let resolveCredentialWrite!: () => void;
+    const credentialWrite = new Promise<void>((resolve) => {
+      resolveCredentialWrite = resolve;
+    });
+    const setSpy = jest
+      .spyOn(secureNativeStorage, "setNativeSecureString")
+      .mockReturnValue(credentialWrite);
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
+    jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities("capacitor"),
+    );
+    const signedInUser = {
+      uid: "u1",
+      getIdToken: jest.fn().mockResolvedValue("firebase-id-token"),
+      providerData: [],
+    };
+    mockHumanAuth.currentUser = null;
+    signInWithEmailAndPasswordMock.mockImplementation(async () => {
+      mockHumanAuth.currentUser = signedInUser;
+      return { user: signedInUser };
+    });
+    (authApi.createHumanSession as jest.Mock).mockResolvedValue({
+      success: true,
+      bootstrap: loggedInHumanBootstrap,
+      humanApiToken: "native-human-token",
+    });
+
+    try {
+      renderProvider(<AuthActionsProbe />, ["/login"]);
+      await waitFor(() =>
+        expect(screen.getByTestId("probe-auth-status")).toHaveTextContent("online"),
+      );
+      expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("none");
+      const sharedTokenCallsBeforeSignIn = (authApi.getSharedDataToken as jest.Mock).mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "Password sign in" }));
+      await waitFor(() =>
+        expect(authApi.createHumanSession).toHaveBeenCalled(),
+      );
+      await waitFor(() => expect(setSpy).toHaveBeenCalledWith(
+        "worshipsync_human_api_token",
+        "native-human-token",
+      ));
+      expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("none");
+      expect(screen.getByTestId("probe-login-state")).toHaveTextContent("loading");
+      expect(authApi.getSharedDataToken).toHaveBeenCalledTimes(
+        sharedTokenCallsBeforeSignIn,
+      );
+
+      await act(async () => {
+        resolveCredentialWrite();
+        await credentialWrite;
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("human"),
+      );
+      expect(authApi.getSharedDataToken).toHaveBeenCalled();
+    } finally {
+      resolveCredentialWrite();
+      setSpy.mockRestore();
+      delete (window as Window & { Capacitor?: unknown }).Capacitor;
+      jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      jest.mocked(environmentUtils.usesHumanBearerAuthentication).mockReturnValue(false);
       mockGetPlatformCapabilities.mockReturnValue(
         platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
       );

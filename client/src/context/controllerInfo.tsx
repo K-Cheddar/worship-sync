@@ -2135,19 +2135,19 @@ const cancelInitialContentReplication = useCallback(async () => {
             }
           }
 
-          const localDb = await createLocalPouchDatabase(dbName, { signal: databaseOpenController.signal });
+          const localDb = await createLocalPouchDatabase(baseDbName, { signal: databaseOpenController.signal });
           protectContentDatabase(localDb);
           recordLocalDatabaseOpen("content", localDb);
           if (!preserveGuestDatabase) {
             try {
               await seedOfflineGuestDatabase(localDb);
             } catch (error) {
-              await releaseLocalPouchDatabase(dbName, localDb);
+              await releaseLocalPouchDatabase(baseDbName, localDb);
               throw error;
             }
           }
           if (!isCurrentSession()) {
-            await releaseLocalPouchDatabase(dbName, localDb);
+            await releaseLocalPouchDatabase(baseDbName, localDb);
             return;
           }
           if (preserveGuestDatabase) guestDatabaseRecoverySessionRef.current = null;
@@ -3088,7 +3088,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             sourceDb: localDb,
             remoteDb,
             remoteSourceDatabaseName: remoteSourceDbName,
-            replicationOptions: REPLICATION_OPTIONS.content,
+            replicationOptions: getReplicationOptions(isCapacitorNative()).content,
             signal: abortController.signal,
             isExclusive: () => Boolean(
               contentRecoveryLeaseRef.current?.mode === "exclusive",

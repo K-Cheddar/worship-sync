@@ -214,13 +214,13 @@ jest.mock("pouchdb-browser", () => {
       }),
       replicate: {
         to: jest.fn((target: unknown, options?: Record<string, unknown>) => {
+          const handle = createSyncHandle(completeInitialPullAutomatically);
           replicationCalls.push({
             name,
             targetName: (target as { name?: string })?.name,
             options,
+            handle,
           });
-          const handle = createSyncHandle(completeInitialPullAutomatically);
-          replicationCalls.push({ name, targetName: target?.name, options, handle });
           if (
             !name.includes("bibles") &&
             !options?.live &&

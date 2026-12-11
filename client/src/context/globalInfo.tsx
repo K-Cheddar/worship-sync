@@ -68,6 +68,7 @@ import {
   resendEmailCode as resendEmailCodeRequest,
 } from "../api/auth";
 import {
+  getAuthenticatedSessionOwner,
   registerAuthRecoveryHandler,
   setAuthenticatedSessionExpected,
 } from "../api/authErrorBus";
@@ -265,6 +266,16 @@ const getCredentialJsonValue = (
     }
   }
   return "";
+};
+
+const getBootstrapSessionOwner = (bootstrap: AuthBootstrap | null | undefined) => {
+  if (!bootstrap?.authenticated) return null;
+  return JSON.stringify([
+    bootstrap.sessionKind,
+    bootstrap.user?.uid || "",
+    bootstrap.churchId || "",
+    bootstrap.device?.deviceId || "",
+  ]);
 };
 
 const serializePendingLinkCredential = (
@@ -980,7 +991,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       authenticated: Boolean(bootstrap?.authenticated),
       sessionKind: bootstrap?.sessionKind ?? "none",
     });
-    setAuthenticatedSessionExpected(Boolean(bootstrap?.authenticated));
+    setAuthenticatedSessionExpected(
+      Boolean(bootstrap?.authenticated),
+      getBootstrapSessionOwner(bootstrap),
+    );
     if (!bootstrap?.authenticated) {
       setLoginState("idle");
       setSessionKind(null);
@@ -1000,7 +1014,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setOperatorNameState("");
       setDevice(null);
       clearCsrfToken();
-      clearHumanApiToken();
+      void clearHumanApiToken().catch((error: unknown) => {
+        logAuthDiagnostic("error", "human_api_credential_clear_failed", {
+          ...getAuthErrorDetails(error),
+          sessionInvalidated: true,
+        });
+      });
       if (options?.clearWorkstationSessionOperator) {
         clearWorkstationSessionOperatorName();
       }
@@ -1111,7 +1130,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     }
   }, []);
 
-  const recoverAuthSessionForApi = useCallback(async () => {
+  const recoverAuthSessionForApi = useCallback(async (
+    expectedSessionOwner: string | null,
+  ) => {
+    if (
+      expectedSessionOwner !== null &&
+      getAuthenticatedSessionOwner() !== expectedSessionOwner
+    ) return false;
     if (recoverAuthSessionPromiseRef.current) {
       return recoverAuthSessionPromiseRef.current;
     }
@@ -1124,6 +1149,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             authRecovery: false,
           });
           if (!bootstrap.authenticated) return false;
+          if (
+            expectedSessionOwner !== null &&
+            getBootstrapSessionOwner(bootstrap) !== expectedSessionOwner
+          ) return false;
           applyBootstrap(bootstrap);
           setAuthServerStatus("online");
           setAuthServerRetryCount(0);
@@ -1149,6 +1178,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       try {
         const idToken = await persistedUser.getIdToken(true);
+        if (userId && persistedUser.uid !== userId) return false;
         const restoredSession = await createHumanSession(
           {
             idToken,
@@ -1170,10 +1200,28 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           return false;
         }
 
-        applyBootstrap(restoredSession.bootstrap);
-        if (usesHumanBearerAuthentication() && restoredSession.humanApiToken) {
-          await setHumanApiToken(restoredSession.humanApiToken);
+        if (
+          expectedSessionOwner !== null &&
+          getBootstrapSessionOwner(restoredSession.bootstrap) !== expectedSessionOwner
+        ) return false;
+
+        if (usesHumanBearerAuthentication()) {
+          if (!restoredSession.humanApiToken) {
+            applyBootstrap(null);
+            dispatch({ type: "RESET" });
+            await signOutFirebaseAuth(getHumanAuth());
+            return false;
+          }
+          try {
+            await setHumanApiToken(restoredSession.humanApiToken);
+          } catch (error) {
+            applyBootstrap(null);
+            dispatch({ type: "RESET" });
+            await signOutFirebaseAuth(getHumanAuth());
+            throw error;
+          }
         }
+        applyBootstrap(restoredSession.bootstrap);
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
         setAuthError("");
@@ -1194,7 +1242,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     } finally {
       recoverAuthSessionPromiseRef.current = null;
     }
-  }, [applyBootstrap, sessionKind, waitForHumanAuthUser]);
+  }, [applyBootstrap, dispatch, sessionKind, userId, waitForHumanAuthUser]);
 
   useEffect(() => {
     return registerAuthRecoveryHandler(recoverAuthSessionForApi);
@@ -1217,16 +1265,25 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setPendingEmailCodeSignInMethod(null);
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
-      applyBootstrap(bootstrap);
-      if (usesHumanBearerAuthentication()) {
-        if (humanApiToken) {
-          await setHumanApiToken(humanApiToken);
+      setLoginState("loading");
+      setAuthenticatedSessionExpected(false);
+      try {
+        if (usesHumanBearerAuthentication()) {
+          const token = humanApiToken || "";
+          if (!token) throw new Error("The sign-in credential is missing.");
+          await setHumanApiToken(token);
         } else {
           await clearHumanApiToken();
         }
-      } else {
-        await clearHumanApiToken();
+      } catch (error) {
+        await logoutSession(bootstrap.csrfToken ?? undefined).catch(() => undefined);
+        await clearHumanApiToken().catch(() => undefined);
+        await signOutFirebaseAuth(getHumanAuth());
+        dispatch({ type: "RESET" });
+        applyBootstrap(null);
+        throw error;
       }
+      applyBootstrap(bootstrap);
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
       const sanitizedPostAuthPath = sanitizeAuthRedirectTo(postAuthPath);
@@ -1805,13 +1862,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           setAuthServerStatus("online");
 
           if (restoredSession.bootstrap) {
-            applyBootstrap(restoredSession.bootstrap);
             if (
               usesHumanBearerAuthentication() &&
-              restoredSession.humanApiToken
+              restoredSession.bootstrap.authenticated
             ) {
+              if (!restoredSession.humanApiToken) {
+                throw new Error("The restored sign-in credential is missing.");
+              }
               await setHumanApiToken(restoredSession.humanApiToken);
             }
+            applyBootstrap(restoredSession.bootstrap);
             return Boolean(restoredSession.bootstrap.authenticated);
           }
 
@@ -3600,6 +3660,15 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }, [device, navigate, sessionKind]);
 
   const clearLocalSessionState = useCallback(async (nextPath: string) => {
+    setAuthenticatedSessionExpected(false);
+    dispatch({ type: "RESET" });
+    dispatch(ActionCreators.clearHistory());
+    applyBootstrap(null);
+    setFirebaseDb(undefined);
+    setIsSharedDataReady(false);
+    setAuthenticatedSharedDataScope(null);
+    setGlobalFirebaseDatabase(undefined);
+    setGlobalFirebaseConnection(false);
     clearOperatorNameStorage();
     clearWorkstationSessionOperatorName();
     clearCsrfToken();
@@ -3611,21 +3680,22 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     if (sessionKind === "display") {
       clearDisplayToken();
     }
-    await clearHumanApiToken();
+    try {
+      await clearHumanApiToken();
+    } catch (error) {
+      logAuthDiagnostic("error", "human_api_credential_clear_failed", {
+        ...getAuthErrorDetails(error),
+        sessionInvalidated: true,
+      });
+    }
     await signOutFirebaseAuth(getSharedDataAuth());
     setPendingEmailVerificationId(null);
     setPendingEmailVerificationEmail(null);
     setPendingEmailCodeSignInMethod(null);
     clearPendingLinkState();
     setAccess("full");
-    dispatch({ type: "RESET" });
-    dispatch(ActionCreators.clearHistory());
-    applyBootstrap(null);
     reloadElectronDisplayWindows();
     navigate(nextPath, { replace: true });
-    setFirebaseDb(undefined);
-    setGlobalFirebaseDatabase(undefined);
-    setGlobalFirebaseConnection(false);
   }, [applyBootstrap, clearPendingLinkState, dispatch, navigate, sessionKind]);
 
   const unlinkCurrentWorkstation = useCallback(async () => {
@@ -3641,10 +3711,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const logout = useCallback(async () => {
     try {
       await logoutSession();
-      await signOutFirebaseAuth(getHumanAuth());
     } catch (error) {
       console.error("Sign-out error:", error);
     } finally {
+      await signOutFirebaseAuth(getHumanAuth());
       await clearLocalSessionState("/login");
     }
   }, [clearLocalSessionState]);
