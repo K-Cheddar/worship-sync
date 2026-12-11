@@ -1,3 +1,22 @@
+# [2.57.0](https://github.com/K-Cheddar/worship-sync/compare/v2.56.0...v2.57.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **client:** persist default display preferences transactionally ([3082403](https://github.com/K-Cheddar/worship-sync/commit/3082403e35c73c46c3fe54bce21f94f615bc294d))
+* Improve mirroring and display board ([2af74dc](https://github.com/K-Cheddar/worship-sync/commit/2af74dc4a5cc008a535e7f5be927f5c602c54b83))
+* prevent controller resurrection and verify previews ([6560700](https://github.com/K-Cheddar/worship-sync/commit/6560700bdbe970d0bbe6f8614b1064a8fc13e5ba))
+* resolve PR 464 CI failures ([88d6211](https://github.com/K-Cheddar/worship-sync/commit/88d6211a396bda80846e932659b605743e13440c))
+* resolve staging release blockers ([94b0b1d](https://github.com/K-Cheddar/worship-sync/commit/94b0b1d623639948485dac5a5b86bc7d5185e960))
+
+
+### Features
+
+* **client:** refine display configuration and mirror previews ([e050707](https://github.com/K-Cheddar/worship-sync/commit/e050707e94e4dd891c3a83247de426f8680a1e9d))
+* **client:** refine mirror rendering and display setup ([d3208ff](https://github.com/K-Cheddar/worship-sync/commit/d3208ffb4d15a7adbbe052b80fa1362e29910473))
+* improve multi-display controls and mirroring ([7c879a5](https://github.com/K-Cheddar/worship-sync/commit/7c879a51b0c3fad5bd7d554df51b73e55fbdd48f))
+* support projector-monitor cross-profile mirroring ([7f9f1f6](https://github.com/K-Cheddar/worship-sync/commit/7f9f1f68366263ed83bbb2b6a0f9862c07016edb))
+
 # [2.56.0](https://github.com/K-Cheddar/worship-sync/compare/v2.55.0...v2.56.0) (2026-12-10)
 
 
