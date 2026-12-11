@@ -238,11 +238,13 @@ const renderEmbeddedSongCreate = ({
   onCancel = jest.fn(),
   globalContext = createMockGlobalContext(),
   onSelectExistingSong,
+  draftContext = "song-library",
 }: {
   store?: ReturnType<typeof createTestStore>;
   onCancel?: jest.Mock;
   globalContext?: ReturnType<typeof createMockGlobalContext>;
   onSelectExistingSong?: (song: ServiceItem) => void;
+  draftContext?: string;
 } = {}) => {
   const controllerContext = createMockControllerContext();
   const view = render(
@@ -254,7 +256,7 @@ const renderEmbeddedSongCreate = ({
               variant="embedded"
               embeddedType="song"
               title=""
-              draftContext="song-library"
+              draftContext={draftContext}
               onCancel={onCancel}
               onSelectExistingSong={onSelectExistingSong}
               existingSongActionLabel="Open existing"
@@ -268,6 +270,26 @@ const renderEmbeddedSongCreate = ({
 };
 
 describe("CreateItem", () => {
+  it("keeps standalone song entry available in one form with library-specific actions", () => {
+    renderEmbeddedSongCreate();
+
+    expect(screen.getByLabelText("Lyrics:")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Find lyrics online" })).toBeDisabled();
+    expect(screen.getByText(/Enter a song name to search online/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Import TXT" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create song" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Back to Song Library" })).toBeInTheDocument();
+    expect(screen.queryByText("Start your song")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enter or paste lyrics" })).not.toBeInTheDocument();
+  });
+
+  it("keeps service-plan creation labels tied to the plan workflow", () => {
+    renderEmbeddedSongCreate({ draftContext: "service-plan-song:/services/plan-123" });
+
+    expect(screen.getByRole("button", { name: "Create and attach" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Back to song search" })).toBeInTheDocument();
+  });
+
   it("asks before abandoning a nonempty embedded song draft and saves it on return", async () => {
     const user = userEvent.setup();
     const store = createTestStore({ createItem: {
@@ -285,7 +307,7 @@ describe("CreateItem", () => {
       context: "song-library",
     });
 
-    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    await user.click(screen.getByRole("button", { name: "Back to Song Library" }));
     expect(screen.getByRole("dialog", { name: "Leave song creation?" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save draft and return" }));
 
@@ -300,7 +322,7 @@ describe("CreateItem", () => {
     const user = userEvent.setup();
     const { onCancel } = renderEmbeddedSongCreate();
 
-    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    await user.click(screen.getByRole("button", { name: "Back to Song Library" }));
 
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog", { name: "Leave song creation?" })).not.toBeInTheDocument();
@@ -319,7 +341,7 @@ describe("CreateItem", () => {
     await user.type(screen.getByLabelText("Song name:"), "Guest song");
     await user.type(screen.getByLabelText(/^Lyrics/i), "Guest lyrics");
 
-    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    await user.click(screen.getByRole("button", { name: "Back to Song Library" }));
     await user.click(screen.getByRole("button", { name: "Save draft and return" }));
 
     const guestOwner = resolveCreateItemDraftOwner({
@@ -353,7 +375,7 @@ describe("CreateItem", () => {
     });
 
     expect(screen.getByText("Your access allows you to browse songs, but not create or edit them.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create and attach" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Create song" })).toBeDisabled();
     expect(mockedCreateNewSong).not.toHaveBeenCalled();
   });
 
@@ -396,7 +418,7 @@ describe("CreateItem", () => {
       context: "song-library",
     });
 
-    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    await user.click(screen.getByRole("button", { name: "Back to Song Library" }));
     expect(store.getState().createItem.name).toBe("Discard me");
     await user.click(screen.getByRole("button", { name: "Discard draft and return" }));
 
@@ -436,7 +458,7 @@ describe("CreateItem", () => {
     const onSelectExistingSong = jest.fn();
     const { globalContext } = renderEmbeddedSongCreate({ store, onSelectExistingSong });
 
-    await user.click(screen.getByRole("button", { name: "Create and attach" }));
+    await user.click(screen.getByRole("button", { name: "Create song" }));
     await user.click(screen.getByRole("button", { name: "Open existing Library title" }));
 
     const owner = buildCreateItemDraftOwner({
@@ -520,6 +542,41 @@ describe("CreateItem", () => {
     }));
 
     expect(store.getState().createItem.text).toBe("Operator's manual lyrics");
+  });
+
+  it("retires online search when results are closed", async () => {
+    let finish!: (value: Awaited<ReturnType<typeof resolveLrclibImport>>) => void;
+    mockedResolveLrclibImport.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const store = createTestStore();
+    renderCreateItem({ store });
+
+    const searchButton = screen.getByRole("button", { name: "Find lyrics online" });
+    expect(searchButton).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Song name:"), {
+      target: { value: "Song A" },
+    });
+    expect(searchButton).toBeEnabled();
+    fireEvent.click(searchButton);
+    expect(screen.getByRole("status", { name: "Loading lyrics results" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close import lyrics" }));
+
+    await act(async () => finish({
+      match: {
+        source: "genius",
+        geniusId: 23,
+        trackName: "Song A",
+        artistName: "Artist A",
+        albumName: "",
+        plainLyrics: "Late lyrics after closing search",
+        syncedLyrics: null,
+      },
+      candidates: [],
+    }));
+
+    expect(screen.queryByRole("status", { name: "Loading lyrics results" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use Lyrics" })).not.toBeInTheDocument();
+    expect(store.getState().createItem.text).toBe("");
+    expect(screen.getByLabelText("Lyrics:")).toHaveValue("");
   });
 
   it("ignores an older request after a newer import starts", async () => {
@@ -1297,10 +1354,6 @@ describe("CreateItem", () => {
 
   it("asks before external lyrics replace lyrics already entered in the draft", async () => {
     const user = userEvent.setup();
-    const requestAnimationFrame = jest.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      callback(0);
-      return 1;
-    });
     mockedResolveLrclibImport.mockResolvedValue({
       match: {
         source: "lrclib",
@@ -1321,8 +1374,6 @@ describe("CreateItem", () => {
     } });
     renderEmbeddedSongCreate({ store });
 
-    await user.click(screen.getByRole("button", { name: "Enter or paste lyrics" }));
-    requestAnimationFrame.mockRestore();
     expect(screen.getByLabelText("Lyrics:")).toHaveValue("Lyrics already entered");
     expect(store.getState().createItem.songArtist).toBe("My artist note");
 
@@ -1798,7 +1849,7 @@ describe("CreateItem", () => {
     const { store } = renderCreateItem();
     const file = new File(["lyrics"], "import.txt", { type: "text/plain" });
     Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode("Title: TXT Song\nArtist: Example\nVerse 1\nOriginal words!\nCCLI Song # 123\n© Example").buffer });
-    await user.click(screen.getByRole("button", { name: "Import TXT file" }));
+    await user.click(screen.getByRole("button", { name: "Import TXT" }));
     await user.upload(screen.getByLabelText("TXT song file"), file);
     expect(await screen.findByRole("region", { name: "Review TXT import" })).toBeInTheDocument();
     expect(store.getState().createItem.text).toBe("");
@@ -1809,9 +1860,9 @@ describe("CreateItem", () => {
     await user.clear(screen.getByLabelText("Imported song name:"));
     await user.type(screen.getByLabelText("Imported song name:"), "Reviewed Song");
     await user.click(screen.getByRole("button", { name: "Apply TXT to draft" }));
-    await user.clear(screen.getByLabelText("Artist:"));
-    await user.type(screen.getByLabelText("Artist:"), "Reviewed Artist");
-    await user.type(screen.getByLabelText("Album:"), "Reviewed Album");
+    await user.clear(screen.getByLabelText("Artist (optional):"));
+    await user.type(screen.getByLabelText("Artist (optional):"), "Reviewed Artist");
+    await user.type(screen.getByLabelText("Album (optional):"), "Reviewed Album");
     expect(store.getState().createItem).toMatchObject({ name: "Reviewed Song", songArtist: "Reviewed Artist", songAlbum: "Reviewed Album", text: "Verse 1\nOriginal words!", songMetadata: { ccliSongNumber: "123", copyright: "© Example" } });
     expect(mockedCreateNewSong).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Create Song" }));

@@ -148,8 +148,19 @@ jest.mock("./ToolbarElements/Undo", () => ({
 
 jest.mock("./ToolbarElements/UserSection", () => ({
   __esModule: true,
-  default: ({ variant }: { variant?: string }) => (
-    <div data-testid={variant === "compact" ? "compact-user" : "full-user"}>User</div>
+  default: ({ variant, fillHeight }: { variant?: string; fillHeight?: boolean }) => (
+    <div
+      data-testid={
+        variant === "compact"
+          ? "compact-user"
+          : variant === "responsiveCompact"
+            ? "responsive-user"
+            : "full-user"
+      }
+      data-fill-height={String(fillHeight ?? false)}
+    >
+      User
+    </div>
   ),
 }));
 
@@ -564,8 +575,8 @@ describe("Toolbar", () => {
     expect(within(primaryRow).getByRole("link", { name: "Configurations" })).toBeInTheDocument();
     const leftColumn = screen.getByTestId("toolbar-left-column");
     expect(within(leftColumn).getByText("Slide Tools Panel")).toBeInTheDocument();
-    expect(screen.getByTestId("toolbar-user-section")).toContainElement(screen.getByTestId("full-user"));
-    expect(screen.getByTestId("full-user")).toBeInTheDocument();
+    expect(screen.getByTestId("toolbar-user-section")).toContainElement(screen.getByTestId("responsive-user"));
+    expect(screen.getByTestId("responsive-user")).toHaveAttribute("data-fill-height", "true");
   });
 
   it("shows Configurations by default in Edit mode when there is no active item", () => {
@@ -823,7 +834,7 @@ describe("Toolbar", () => {
 
     expect(screen.getByText("Undo")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "All Tools" })).toBeInTheDocument();
-    expect(screen.getByTestId("full-user")).toBeInTheDocument();
+    expect(screen.getByTestId("responsive-user")).toBeInTheDocument();
   });
 
   it("shows the permission-aware Configurations section on an empty auxiliary workspace", () => {
@@ -997,7 +1008,25 @@ describe("Toolbar", () => {
     expect(within(secondaryRow).queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
     expect(screen.getByTestId("videos-button")).toBeInTheDocument();
     expect(screen.getByText("Undo")).toBeInTheDocument();
-    expect(screen.getByTestId("full-user")).toBeInTheDocument();
+    expect(screen.getByTestId("responsive-user")).toBeInTheDocument();
+  });
+
+  it.each(["view", "music"] as const)(
+    "does not reserve an empty overlay Edit row for %s access",
+    (access) => {
+      renderToolbarOverlay({ access, overlayPanel: "overlays" });
+
+      expect(screen.getByTestId("toolbar-primary-row")).toBeInTheDocument();
+      expect(screen.queryByTestId("toolbar-secondary-row")).not.toBeInTheDocument();
+    },
+  );
+
+  it("does not reserve the overlay credits row when music access has no credits controls", () => {
+    renderToolbarOverlay({ access: "music", overlayPanel: "credits" });
+
+    expect(screen.queryByTestId("toolbar-secondary-row")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Generate Credits" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
   });
 
   it("places credits controls in the second Edit-mode toolbar row", () => {

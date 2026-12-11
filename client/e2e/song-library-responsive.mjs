@@ -230,6 +230,19 @@ try {
   assert.equal(await page.getByRole("group", { name: "Selection actions" }).count(), 0, "selection actions collapse after clearing");
 
   const search = page.getByRole("textbox", { name: "Search" });
+  await search.fill("Amazing Grace");
+  await page.getByRole("button", { name: "Search online by song title" }).click();
+  const mobileOnlineHeading = page.getByText("Online song matches", { exact: true });
+  await mobileOnlineHeading.waitFor();
+  const mobileOnlineBounds = await mobileOnlineHeading.boundingBox();
+  const mobileResultsBounds = await page.getByTestId("filtered-items-results").boundingBox();
+  assert(mobileOnlineBounds && mobileResultsBounds && mobileOnlineBounds.y >= mobileResultsBounds.y && mobileOnlineBounds.y < 844, "standalone online results are visible above local matches on mobile");
+  const mobileResultRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
+  const mobileLibraryIndex = mobileResultRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  assert(mobileResultRows[0].toLowerCase().includes("online song matches") && mobileResultRows[1].includes("Test Song") && mobileLibraryIndex > 1, `standalone mobile results separate online matches above the church library: ${JSON.stringify(mobileResultRows)}`);
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-online-390.png"), fullPage: true });
+  await search.fill("");
+
   await search.fill("santo digno");
   const spanishSong = "Santo, Santo, Santo — El Señor es bueno";
   await page.getByRole("button", { name: `View song details for ${spanishSong}` }).waitFor();
@@ -308,6 +321,19 @@ try {
     await page.screenshot({ path: resolve(screenshotDir, `song-library-${width}.png`), fullPage: true });
   }
 
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await search.fill("Amazing Grace");
+  await page.getByRole("button", { name: "Search online by song title" }).click();
+  const desktopOnlineHeading = page.getByText("Online song matches", { exact: true });
+  await desktopOnlineHeading.waitFor();
+  const desktopOnlineBounds = await desktopOnlineHeading.boundingBox();
+  assert(desktopOnlineBounds && desktopOnlineBounds.y < 900, "standalone online results are visible above local matches on desktop");
+  const desktopResultRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
+  const desktopLibraryIndex = desktopResultRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  assert(desktopResultRows[0].toLowerCase().includes("online song matches") && desktopResultRows[1].includes("Test Song") && desktopLibraryIndex > 1, "standalone desktop results separate online matches above the church library");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-online-1440.png"), fullPage: true });
+  await search.fill("");
+
   await page.setViewportSize({ width: 844, height: 390 });
   await page.waitForTimeout(150);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "landscape library does not overflow");
@@ -365,12 +391,44 @@ try {
     assert.equal(metrics.documentWidth <= width, true, `controller shell has no horizontal overflow at ${width}px`);
     assert(await page.getByRole("checkbox", { name: "Select all matching items" }).count() === 1, `edit mode exposes select all at ${width}px`);
     assert(await page.getByRole("button", { name: /Add to outline: A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen/ }).count() === 1, `compact Add to outline action is present at ${width}px`);
+    if (width === 390) {
+      await page.getByRole("group", { name: "Item type filters" }).getByRole("button", { name: "Songs", exact: true }).click();
+      const controllerSearch = page.getByRole("textbox").first();
+      await controllerSearch.fill("Amazing Grace");
+      await page.getByRole("button", { name: "Search online by song title" }).click();
+      const controllerOnlineHeading = page.getByText("Online song matches", { exact: true });
+      await controllerOnlineHeading.waitFor();
+      const onlineBounds = await controllerOnlineHeading.boundingBox();
+      const resultsBounds = await library.boundingBox();
+      assert(onlineBounds && resultsBounds && onlineBounds.y >= resultsBounds.y && onlineBounds.y < 844, "controller online results are visible above local matches on mobile");
+      const rows = await library.getByRole("listitem").allInnerTexts();
+      const localIndex = rows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+      assert(rows[0].toLowerCase().includes("online song matches") && rows[1].includes("Test Song") && localIndex > 1, "controller mobile results separate online matches above the church library");
+      await page.screenshot({ path: resolve(screenshotDir, "controller-library-online-390.png"), fullPage: true });
+      await controllerSearch.fill("");
+    }
     await page.screenshot({ path: resolve(screenshotDir, `controller-library-edit-${width}.png`), fullPage: true });
   }
   assert(
     measuredControllerLibraryWidths.some((width) => width >= 240 && width <= 320),
     `controller checks include a real 240–320px library container (${measuredControllerLibraryWidths.join(", ")}px)`,
   );
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(controllerLibraryUrl);
+  await page.getByTestId("controller-library-panel").waitFor();
+  await page.getByRole("group", { name: "Item type filters" }).getByRole("button", { name: "Songs", exact: true }).click();
+  const desktopControllerSearch = page.getByRole("textbox").first();
+  await desktopControllerSearch.fill("Amazing Grace");
+  await page.getByRole("button", { name: "Search online by song title" }).click();
+  const desktopControllerOnlineHeading = page.getByText("Online song matches", { exact: true });
+  await desktopControllerOnlineHeading.waitFor();
+  const desktopControllerOnlineBounds = await desktopControllerOnlineHeading.boundingBox();
+  assert(desktopControllerOnlineBounds && desktopControllerOnlineBounds.y < 900, "controller online results are visible above local matches on desktop");
+  const desktopControllerRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
+  const desktopControllerLibraryIndex = desktopControllerRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  assert(desktopControllerRows[0].toLowerCase().includes("online song matches") && desktopControllerRows[1].includes("Test Song") && desktopControllerLibraryIndex > 1, "controller desktop results separate online matches above the church library");
+  await page.screenshot({ path: resolve(screenshotDir, "controller-library-online-1440.png"), fullPage: true });
 
   await page.setViewportSize({ width: 375, height: 844 });
   await page.goto(controllerLibraryUrl);
@@ -454,6 +512,13 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.setViewportSize({ width: 390, height: 500 });
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-short-390x500.png"), fullPage: true });
+  await page.getByLabel("Lyrics:").focus();
+  const shortCreateAction = await page.getByRole("button", { name: "Create song" }).boundingBox();
+  assert(shortCreateAction && shortCreateAction.y + shortCreateAction.height <= 500, "the primary action stays visible in a keyboard-sized mobile viewport");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-keyboard-390x500.png"), fullPage: false });
+  await page.setViewportSize({ width: 320, height: 640 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "the creation form fits a narrow 320px controller container");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-320x640.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByLabel("TXT song file").setInputFiles({
@@ -462,12 +527,29 @@ try {
     buffer: Buffer.from("Title: Fixture TXT Song\nArtist: Fixture Artist\nVerse 1\nWords for review\nCCLI Song # 12345", "utf8"),
   });
   await page.getByRole("region", { name: "Review TXT import" }).waitFor();
-  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-txt-review-390.png"), fullPage: true });
+  await waitForOpenDialog(page);
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-txt-review-390.png"), fullPage: false });
+  await page.getByRole("button", { name: "Cancel TXT import" }).click();
 
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-1440.png"), fullPage: true });
+  const desktopCreateForm = await page.getByRole("textbox").first().boundingBox();
+  assert(desktopCreateForm && desktopCreateForm.x > 0 && desktopCreateForm.x + desktopCreateForm.width < 1440, "desktop creation form is centered within the available width");
   await page.getByRole("textbox").first().fill("Test Song");
   await page.getByRole("button", { name: "Find lyrics online" }).click();
   await page.getByRole("heading", { name: "Choose song" }).waitFor();
+  const desktopForm = await page.getByLabel("Song name:").boundingBox();
+  const desktopResults = await page.getByRole("heading", { name: "Choose song" }).boundingBox();
+  assert(desktopForm && desktopResults && desktopForm.x < desktopResults.x, "desktop search keeps the form beside its results");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-online-results-1440.png"), fullPage: true });
+
+  await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("textbox").first().fill("Test Song");
+  await page.getByRole("button", { name: "Find lyrics online" }).click();
+  await page.getByRole("heading", { name: "Choose song" }).waitFor();
+  assert.equal(await page.getByLabel("Song name:").isVisible().catch(() => false), false, "mobile search focuses on results without squeezing the form beside them");
   await page.getByRole("button", { name: "Use Lyrics" }).first().waitFor();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-online-results-390.png"), fullPage: true });
   await page.getByRole("button", { name: "View lyrics" }).first().click();
@@ -477,7 +559,7 @@ try {
 
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
   await page.getByRole("textbox").first().fill("Amazing Grace");
-  await page.getByRole("button", { name: "Create and attach" }).click();
+  await page.getByRole("button", { name: "Create song" }).click();
   await page.getByRole("region", { name: "Possible duplicate songs" }).waitFor();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-duplicate-review-390.png"), fullPage: true });
 
@@ -710,6 +792,35 @@ try {
   await controllerPage.setViewportSize({ width: 390, height: 844 });
   await controllerPage.getByRole("tab", { name: "Lyrics" }).waitFor();
   assert.equal(await controllerPage.getByRole("button", { name: "Reorder Chorus, occurrence 1" }).count(), 0, "mobile begins focused on lyrics rather than order rows");
+  const mobileLyricsLayout = await controllerPage.locator("#lyrics-boxes-list > li").evaluateAll((sections) => {
+    const bounds = (element) => {
+      const rect = element.getBoundingClientRect();
+      return { top: rect.top, bottom: rect.bottom, height: rect.height };
+    };
+    return sections.map((section) => {
+      const picker = section.querySelector('button[aria-haspopup="listbox"]');
+      const deleteButton = section.querySelector('button[aria-label^="Delete "]');
+      const textarea = section.querySelector('[data-slot="textarea"]');
+      const header = section.querySelector(":scope > div");
+      return {
+        section: bounds(section),
+        header: bounds(header),
+        picker: bounds(picker),
+        deleteButton: bounds(deleteButton),
+        textarea: bounds(textarea),
+      };
+    });
+  });
+  assert(mobileLyricsLayout.length >= 2, "the mobile lyrics fixture renders multiple sections");
+  assert(mobileLyricsLayout.slice(1).every((section, index) =>
+    section.section.top - mobileLyricsLayout[index].section.bottom <= 12
+  ), "mobile lyrics sections stack at their normal grid gap without empty rows");
+  assert(mobileLyricsLayout.every((section) => section.textarea.height < 90), "mobile lyric text areas fit their current text instead of keeping a large minimum height");
+  assert(mobileLyricsLayout.every((section) =>
+    section.picker.height >= 44 && section.deleteButton.height >= 44 &&
+    Math.abs((section.picker.top + section.picker.height / 2) - (section.deleteButton.top + section.deleteButton.height / 2)) <= 1
+  ), "mobile section picker and delete controls share centered 44px touch targets");
+  console.log(`Mobile lyrics geometry: cards ${mobileLyricsLayout.map(({ section }) => Math.round(section.height)).join("/")}px, text ${mobileLyricsLayout.map(({ textarea }) => Math.round(textarea.height)).join("/")}px, gaps ${mobileLyricsLayout.slice(1).map((section, index) => Math.round(section.section.top - mobileLyricsLayout[index].section.bottom)).join("/")}px, picker/delete ${Math.round(mobileLyricsLayout[0].picker.height)}/${Math.round(mobileLyricsLayout[0].deleteButton.height)}px.`);
   await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-lyrics-390x844.png") });
   await controllerPage.getByRole("combobox", { name: "Arrangement to edit" }).click();
   await controllerPage.getByRole("option", { name: /Acoustic/ }).click();
@@ -737,7 +848,11 @@ try {
     assert.equal(await controllerPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `controller editor has no horizontal overflow at ${width}x${height}`);
     assert.equal(await controllerToolbar.getAttribute("class"), "hidden", `controller toolbar stays hidden at ${width}x${height}`);
     if (width < 1024) {
-      await controllerPage.getByRole("tab", { name: "Lyrics" }).waitFor();
+      const lyricsTab = controllerPage.getByRole("tab", { name: "Lyrics" });
+      await lyricsTab.click();
+      assert.equal(await lyricsTab.getAttribute("data-state"), "active", `lyrics remains the active editor tab at ${width}x${height}`);
+      await controllerPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).waitFor();
+      await controllerPage.waitForTimeout(200);
     }
     if (screenshot) {
       await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, screenshot) });
@@ -762,7 +877,27 @@ try {
   const restoredToolbarText = await controllerToolbar.innerText();
   assert(restoredToolbarText.includes("Configurations"), "the restored production toolbar controls render after the editor closes");
   assert(!restoredToolbarText.includes("This section could not load"), "the restored toolbar does not show its error fallback");
+  await controllerPage.setViewportSize({ width: 1440, height: 900 });
+  await controllerPage.waitForTimeout(200);
+  const desktopToolbarBounds = await controllerToolbar.boundingBox();
+  const desktopAccountButtonBounds = await controllerPage.locator('[data-testid="toolbar-user-section"] button').first().boundingBox();
+  console.log(`Restored toolbar geometry: desktop ${desktopToolbarBounds?.height.toFixed(1)}px (account ${desktopAccountButtonBounds?.height.toFixed(1)}px).`);
   await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-toolbar-restored-1440x900.png") });
+  await controllerPage.setViewportSize({ width: 390, height: 500 });
+  await controllerPage.waitForTimeout(200);
+  const phoneAccountButton = controllerPage.locator('[data-testid="toolbar-user-section"] button').first();
+  const phoneAccountButtonBounds = await phoneAccountButton.boundingBox();
+  assert(phoneAccountButtonBounds && phoneAccountButtonBounds.height >= 43 && phoneAccountButtonBounds.height <= 56, "the phone toolbar account button stays touch-sized without stretching across both rows");
+  const phoneToolbarBounds = await controllerToolbar.boundingBox();
+  console.log(`Restored toolbar geometry: phone ${phoneToolbarBounds?.height.toFixed(1)}px (account ${phoneAccountButtonBounds?.height.toFixed(1)}px).`);
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-toolbar-restored-390x500.png") });
+  await controllerPage.setViewportSize({ width: 768, height: 1024 });
+  await controllerPage.waitForTimeout(200);
+  assert.equal(await controllerToolbar.isVisible(), true, "the toolbar remains restored at tablet width");
+  const tabletToolbarBounds = await controllerToolbar.boundingBox();
+  const tabletAccountButtonBounds = await controllerPage.locator('[data-testid="toolbar-user-section"] button').first().boundingBox();
+  console.log(`Restored toolbar geometry: tablet ${tabletToolbarBounds?.height.toFixed(1)}px (account ${tabletAccountButtonBounds?.height.toFixed(1)}px).`);
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-toolbar-restored-768x1024.png") });
   await controllerPage.close();
 
   console.log(`Editor fixture timings: open ${editorOpenMs}ms, typing state ${typingResponseMs}ms, arrangement switch ${arrangementSwitchMs}ms, preview ready ${previewReadyMs}ms (headless Chromium fixture; not a device benchmark).`);
@@ -776,6 +911,19 @@ try {
   await page.getByRole("button", { name: "View song details for Synthetic Song 2000" }).waitFor();
   const largeLibrarySearchMs = Math.round(performance.now() - searchStart);
   console.log(`Synthetic 2,008-song library ready in ${largeLibraryReadyMs}ms; last-song search took ${largeLibrarySearchMs}ms (browser fixture, not a device benchmark).`);
+  const largeSearch = page.getByRole("textbox", { name: "Search songs:" });
+  await largeSearch.fill("Synthetic Song");
+  await page.getByRole("button", { name: /View song details for Synthetic Song 1$/ }).waitFor();
+  const largeResults = page.getByTestId("filtered-items-results");
+  await largeResults.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  assert(await largeResults.evaluate((element) => element.scrollTop > 0), "large local results can be scrolled before online search");
+  await page.getByRole("button", { name: "Search online by song title" }).click();
+  await page.getByText("Online song matches", { exact: true }).waitFor();
+  assert(await largeResults.evaluate((element) => element.scrollTop === 0), "online search returns a long library to the visible first section");
+  const largeResultRows = await largeResults.getByRole("listitem").allInnerTexts();
+  const largeLibraryIndex = largeResultRows.findIndex((row) => row.startsWith("Synthetic Song"));
+  assert(largeResultRows[0].toLowerCase().includes("online song matches") && largeResultRows[1].includes("Test Song") && largeLibraryIndex > 1, "online results remain visible above 2,000 matching local songs");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-online-large-local-results.png"), fullPage: false });
   assert.deepEqual(pageErrors, [], "responsive library fixture has no browser errors");
   console.log(`PASS responsive Song Library at 320, 360, 390, 430, 768, 1024, and 1440px; search, details, read-only access, and controller behavior verified. Screenshots: ${screenshotDir}`);
 } finally {

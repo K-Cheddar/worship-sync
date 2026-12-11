@@ -485,6 +485,17 @@ const FilteredItems = ({
   }, [externalSearchOwnerKey]);
 
   useEffect(() => {
+    if (!externalSearchQuery || externalSearchQuery === normalizedExternalSearchValue) return;
+
+    externalSearchRequestIdRef.current += 1;
+    setExternalSearchQuery("");
+    setExternalSearchResults([]);
+    setExternalSearchError("");
+    setExternalSearchResultsOwnerKey("");
+    setIsExternalSearchLoading(false);
+  }, [externalSearchQuery, normalizedExternalSearchValue]);
+
+  useEffect(() => {
     if (!songToOpen) return;
     setViewSongInitialMode("view");
     setViewSectionsSongId(songToOpen.songId);
@@ -492,23 +503,6 @@ const FilteredItems = ({
 
   const displayRows = useMemo<FilteredItemsVirtualRow[]>(() => {
     const rows: FilteredItemsVirtualRow[] = [];
-
-    orderedFilteredList.forEach((item) => {
-      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
-    });
-
-    if (rows.length === 0 && !isLoading && searchResultsAreCurrent) {
-      rows.push({
-        kind: "library-empty",
-        state: libraryError
-          ? "unavailable"
-          : searchValue.trim()
-            ? "no-results"
-            : listForFilter.length === 0
-              ? "empty"
-              : "no-results",
-      });
-    }
 
     if (showExternalSearch && externalSearchQuery &&
       externalSearchQuery === normalizedExternalSearchValue &&
@@ -529,6 +523,23 @@ const FilteredItems = ({
 
         rows.push({ kind: "external-section-footer" });
       }
+    }
+
+    orderedFilteredList.forEach((item) => {
+      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
+    });
+
+    if (orderedFilteredList.length === 0 && !isLoading && searchResultsAreCurrent) {
+      rows.push({
+        kind: "library-empty",
+        state: libraryError
+          ? "unavailable"
+          : searchValue.trim()
+            ? "no-results"
+            : listForFilter.length === 0
+              ? "empty"
+              : "no-results",
+      });
     }
 
     return rows;
@@ -1361,6 +1372,7 @@ const FilteredItems = ({
     setExternalSearchError("");
     setExternalSearchQuery(normalizedExternalSearchValue);
     setExternalSearchResultsOwnerKey(ownerKey);
+    listScrollRef.current?.scrollTo?.({ top: 0 });
 
     if (cachedResults) {
       setExternalSearchResults(cachedResults);
