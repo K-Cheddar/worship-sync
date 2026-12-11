@@ -22,6 +22,8 @@ const onValueMock = jest.fn(
     return jest.fn();
   },
 );
+const outputListenerCount = () =>
+  onValueMock.mock.calls.filter(([target]) => target.path === OUTPUTS_PATH).length;
 
 jest.mock("firebase/database", () => ({
   ref: (_db: unknown, path: string) => ({ path }),
@@ -96,7 +98,7 @@ describe("useSyncDisplayOutputs", () => {
       onValueCallbacks.get(OUTPUTS_PATH)?.({ val: () => null });
     });
     expect(store.getState().displayOutputs.isLoaded).toBe(true);
-    expect(onValueMock).toHaveBeenCalledTimes(1);
+    expect(outputListenerCount()).toBe(1);
 
     // Controller leave / full logout: the store is wiped (or mostly wiped), but
     // this hook stays mounted at the app root and its listener would otherwise
@@ -105,7 +107,7 @@ describe("useSyncDisplayOutputs", () => {
       store.dispatch({ type: "RESET" });
     });
     expect(store.getState().displayOutputs.isLoaded).toBe(false);
-    expect(onValueMock).toHaveBeenCalledTimes(2);
+    expect(outputListenerCount()).toBe(2);
 
     act(() => {
       onValueCallbacks.get(OUTPUTS_PATH)?.({ val: () => null });

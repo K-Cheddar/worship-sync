@@ -14,6 +14,8 @@ export type AnimateCollapseProps = {
    * Open still animates from zero height on mount.
    */
   unmountOnExit?: boolean;
+  /** Keep children mounted but apply `hidden` after the close animation. */
+  hideContentAfterClose?: boolean;
 };
 
 const collapseFrameClassName = (
@@ -37,11 +39,27 @@ const AnimateCollapse = ({
   className,
   onCloseComplete,
   unmountOnExit = false,
+  hideContentAfterClose = false,
 }: AnimateCollapseProps) => {
   const [rendered, setRendered] = useState(open);
   const [gridOpen, setGridOpen] = useState(open);
+  const [contentHidden, setContentHidden] = useState(!open);
   const renderedRef = useRef(rendered);
   renderedRef.current = rendered;
+
+  useEffect(() => {
+    if (!hideContentAfterClose) return undefined;
+    if (open) {
+      setContentHidden(false);
+      return undefined;
+    }
+    if (contentHidden) return undefined;
+
+    const timeout = window.setTimeout(() => {
+      setContentHidden(true);
+    }, ANIMATE_COLLAPSE_DURATION_MS);
+    return () => window.clearTimeout(timeout);
+  }, [contentHidden, hideContentAfterClose, open]);
 
   useEffect(() => {
     if (!unmountOnExit) return undefined;
@@ -79,6 +97,7 @@ const AnimateCollapse = ({
         }}
       >
         <div
+          hidden={hideContentAfterClose && contentHidden && !open}
           className="min-h-0 overflow-hidden"
           inert={open ? undefined : true}
           aria-hidden={open ? undefined : true}

@@ -13,6 +13,14 @@ let fetchMock: jest.Mock;
 let accepted: boolean;
 let recovered: boolean;
 let assignmentResponse: "pending" | "accepted" | "declined";
+
+// This suite exercises the real lazy public route. Load its chunk before the
+// tests so a cold dynamic import cannot consume the Testing Library query
+// window on slower full-suite runs; route behavior and assertions stay intact.
+beforeAll(async () => {
+  await import("../pages/VolunteerPortal");
+});
+
 beforeEach(() => {
   clearVolunteerIngress(); accepted = false; recovered = false; assignmentResponse = "pending";
   window.history.replaceState({}, "", "/s");

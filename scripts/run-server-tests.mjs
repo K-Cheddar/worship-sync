@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHermeticServerTestEnvironment } from "./server-test-environment.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const serverRoot = path.join(repositoryRoot, "server");
@@ -41,27 +42,36 @@ if (testFiles?.length) {
     path.relative(repositoryRoot, testFile).split(path.sep).join("/"),
   );
 
-  const child = spawn(
-    process.execPath,
-    ["--import", "tsx", "--test", "--test-concurrency=1", ...relativeTestFiles],
-    { cwd: repositoryRoot, shell: false, stdio: "inherit" },
-  );
-
-  child.once("error", (error) => {
-    console.error(`Unable to start the server test runner: ${error.message}`);
-    process.exitCode = 1;
-  });
-
-  child.once("exit", (code, signal) => {
-    if (signal) {
+  let testEnvironment;
+  try {
+    testEnvironment = await createHermeticServerTestEnvironment();
+    console.log("Server test mode: hermetic environment; developer provider credentials are removed and only a loopback Firestore emulator is retained.");
+    const child = spawn(process.execPath,
+      ["--import", "tsx", "--test", "--test-concurrency=1", ...relativeTestFiles],
+      { cwd: repositoryRoot, env: testEnvironment.env, shell: false, stdio: "inherit" });
+    let finalized = false;
+    const cleanup = async () => {
+      if (finalized) return;
+      finalized = true;
       try {
-        process.kill(process.pid, signal);
-      } catch {
+        await testEnvironment.cleanup();
+      } catch (error) {
+        console.error(`Unable to clean up the server test environment: ${error.message}`);
         process.exitCode = 1;
       }
-      return;
-    }
-
-    process.exitCode = code ?? 1;
-  });
+    };
+    child.once("error", async (error) => {
+      console.error(`Unable to start the server test runner: ${error.message}`);
+      process.exitCode = 1;
+      await cleanup();
+    });
+    child.once("close", async (code, signal) => {
+      await cleanup();
+      if (process.exitCode !== 1) process.exitCode = signal ? 1 : code ?? 1;
+    });
+  } catch (error) {
+    console.error(`Unable to initialize the server test environment: ${error.message}`);
+    process.exitCode = 1;
+    await testEnvironment?.cleanup();
+  }
 }

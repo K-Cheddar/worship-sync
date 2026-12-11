@@ -8,6 +8,7 @@ import Toggle from "../../components/Toggle/Toggle";
 import { useDispatch, useSelector } from "../../hooks";
 import {
   setDisplayBoardAliasId,
+  selectDisplayRenderIdentity,
   selectOutputSlots,
 } from "../../store/presentationSlice";
 import { resolveBoardTakeoverOutputId } from "../../utils/displayOutputs";
@@ -67,6 +68,16 @@ const BoardMonitorPreview = ({
   const targetOutputId = resolveBoardTakeoverOutputId(
     boardCapableOutputs,
     liveBoardOutputId,
+  );
+  const targetOutput = boardCapableOutputs.find((output) => output.id === targetOutputId);
+  const targetOutputType = targetOutput?.type === "projector" ? "projector" : "monitor";
+  const renderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(
+      state,
+      targetOutputId || "monitor",
+      "effective",
+      targetOutputType,
+    ),
   );
   const targetOutputName =
     boardCapableOutputs.find((output) => output.id === targetOutputId)?.name ??
@@ -135,6 +146,8 @@ const BoardMonitorPreview = ({
         >
           <ScaledBoardPreview
             aliasId={previewAliasId}
+            outputId={targetOutputId || "monitor"}
+            renderIdentity={renderIdentity}
             missingAliasTitle="No discussion board selected."
             missingAliasDescription="Pick a board in moderation to preview it here."
           />

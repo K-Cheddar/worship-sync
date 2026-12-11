@@ -95,6 +95,7 @@ const createHomeStore = (options: HomeStoreOptions = {}) =>
         list: options.profiles ?? getDefaultControllerProfiles(),
         isLoaded: options.profilesLoaded ?? true,
         syncedChurchId: options.profilesLoaded === false ? null : "church-1",
+        remoteRevision: 0,
       },
       displayOutputs: {
         list: options.displayOutputs ?? getDefaultDisplayOutputs(),

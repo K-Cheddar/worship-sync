@@ -21,6 +21,16 @@ const normalizePrivateKey = (raw) => {
 
 /** Lazily share the app's Firebase Admin initialization with server-side tools. */
 export const getFirebaseAdminRuntime = ({ onInvalidCredentials } = {}) => {
+  const hasServiceAccount = Boolean(
+    process.env.FIREBASE_PROJECT_ID &&
+    process.env.FIREBASE_CLIENT_EMAIL &&
+    normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+  );
+  if (process.env.NODE_ENV === "test" && hasServiceAccount) {
+    throw new Error(
+      "Firebase Admin service-account initialization is disabled during server tests.",
+    );
+  }
   if (runtimeLoaded) return runtime;
   runtimeLoaded = true;
 

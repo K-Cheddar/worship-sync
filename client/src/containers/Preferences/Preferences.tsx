@@ -1,4 +1,5 @@
 import { useSelector } from "../../hooks";
+import { useStore } from "react-redux";
 import Button from "../../components/Button/Button";
 import { X, Plus, Minus, SunMedium } from "lucide-react";
 import { useDispatch } from "react-redux";
@@ -21,21 +22,172 @@ import {
 import cn from "classnames";
 import Icon from "../../components/Icon/Icon";
 import Input from "../../components/Input/Input";
+import Toggle from "../../components/Toggle/Toggle";
 import RadioButton, { RadioGroup } from "../../components/RadioButton/RadioButton";
 import { RootState } from "../../store/store";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
 import DisplayWindow from "../../components/DisplayWindow/DisplayWindow";
 import { Slider } from "../../components/ui/Slider";
-import { useContext } from "react";
+import { useCallback, useContext, useMemo, useRef, useState } from "react";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { AccessType, GlobalInfoContext } from "../../context/globalInfo";
 import { useToast } from "../../context/toastContext";
+import { useActiveControllerProfile } from "../../context/activeController";
+import {
+  selectControllerProfilesChurchId,
+  selectControllerProfiles,
+  selectControllerProfilesRemoteRevision,
+  setControllerProfileDefaultSend,
+} from "../../store/controllerProfilesSlice";
+import {
+  selectDisplayOutputs,
+  selectDisplayOutputsChurchId,
+} from "../../store/displayOutputsSlice";
+import { getControllerDefaultSendIds, getControllerOutputs } from "../../utils/controllerProfiles";
+import { writeControllerDefaultSend } from "../../utils/controllerProfilesWriter";
 
 const Preferences = () => {
   const dispatch = useDispatch();
   const { showToast } = useToast();
   const { isMobile } = useContext(ControllerInfoContext) || {};
-  const { access: currentAccess } = useContext(GlobalInfoContext) || {};
+  const {
+    access: currentAccess,
+    firebaseDb,
+    churchId,
+    userId,
+    sharedDataReady,
+  } = useContext(GlobalInfoContext) || {};
+  const store = useStore<RootState>();
+  const activeController = useActiveControllerProfile();
+  const displayOutputs = useSelector(selectDisplayOutputs);
+  const controllerProfilesLoaded = useSelector(
+    (state) => state.controllerProfiles?.isLoaded ?? false,
+  );
+  const controllerProfilesChurchId = useSelector(selectControllerProfilesChurchId);
+  const displayOutputsLoaded = useSelector(
+    (state) => state.displayOutputs?.isLoaded ?? false,
+  );
+  const displayOutputsChurchId = useSelector(selectDisplayOutputsChurchId);
+  const controllerProfilesReady =
+    sharedDataReady &&
+    controllerProfilesLoaded &&
+    controllerProfilesChurchId === churchId;
+  const displayOutputsReady =
+    sharedDataReady && displayOutputsLoaded && displayOutputsChurchId === churchId;
+  const [pendingDefaultSendKeys, setPendingDefaultSendKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const ownerRef = useRef({
+    churchId,
+    firebaseDb,
+    userId,
+    sharedDataReady,
+    access: currentAccess,
+    controllerId: activeController.id,
+    generation: 0,
+  });
+  const previousOwner = ownerRef.current;
+  if (
+    previousOwner.churchId !== churchId ||
+    previousOwner.firebaseDb !== firebaseDb ||
+    previousOwner.userId !== userId ||
+    previousOwner.sharedDataReady !== sharedDataReady ||
+    previousOwner.access !== currentAccess ||
+    previousOwner.controllerId !== activeController.id
+  ) {
+    ownerRef.current = {
+      churchId,
+      firebaseDb,
+      userId,
+      sharedDataReady,
+      access: currentAccess,
+      controllerId: activeController.id,
+      generation: previousOwner.generation + 1,
+    };
+  }
+
+  const eligibleDefaultOutputs = useMemo(
+    () => getControllerOutputs(activeController, displayOutputs),
+    [activeController, displayOutputs],
+  );
+  const savedDefaultSendIds = useMemo(
+    () => new Set(getControllerDefaultSendIds(activeController, displayOutputs)),
+    [activeController, displayOutputs],
+  );
+  const updateDefaultSend = useCallback(async (outputId: string, enabled: boolean) => {
+    if (
+      currentAccess !== "full" ||
+      !controllerProfilesReady ||
+      !displayOutputsReady ||
+      !firebaseDb ||
+      !churchId
+    ) return;
+    const state = store.getState();
+    const profile = selectControllerProfiles(state).find(
+      (candidate) => candidate.id === activeController.id,
+    );
+    const outputs = selectDisplayOutputs(state);
+    if (
+      !profile ||
+      !getControllerOutputs(profile, outputs).some((output) => output.id === outputId)
+    ) return;
+    const pendingKey = `${userId ?? ""}\u001f${churchId}\u001f${profile.id}\u001f${outputId}`;
+    if (pendingDefaultSendKeys.has(pendingKey)) return;
+    const startedFor = ownerRef.current;
+    const remoteRevision = selectControllerProfilesRemoteRevision(state);
+    const isCurrentOperationOwner = () =>
+      ownerRef.current.generation === startedFor.generation &&
+      ownerRef.current.access === "full" &&
+      ownerRef.current.sharedDataReady === true;
+    setPendingDefaultSendKeys((current) => new Set(current).add(pendingKey));
+    try {
+      const savedProfile = await writeControllerDefaultSend(
+        firebaseDb,
+        churchId,
+        profile,
+        outputId,
+        enabled,
+        outputs,
+        isCurrentOperationOwner,
+      );
+      const stillOwnsResult = isCurrentOperationOwner();
+      if (!savedProfile) {
+        if (stillOwnsResult) {
+          showToast(
+            "Couldn't save default displays. Check your connection and try again.",
+            "error",
+          );
+        }
+        return;
+      }
+      if (!stillOwnsResult) return;
+      const latestState = store.getState();
+      // A Firebase snapshot arriving during the transaction is newer authority
+      // than its acknowledgement, which may otherwise roll Redux backward.
+      if (
+        selectControllerProfilesRemoteRevision(latestState) !== remoteRevision
+      ) return;
+      const savedIsEligible = getControllerOutputs(
+        savedProfile,
+        selectDisplayOutputs(latestState),
+      ).some((output) => output.id === outputId);
+      const savedEnabled =
+        savedIsEligible && savedProfile.defaultSendOutputIds.includes(outputId);
+      dispatch(
+        setControllerProfileDefaultSend({
+          id: profile.id,
+          outputId,
+          enabled: savedEnabled,
+        }),
+      );
+    } finally {
+      setPendingDefaultSendKeys((current) => {
+        const next = new Set(current);
+        next.delete(pendingKey);
+        return next;
+      });
+    }
+  }, [activeController.id, churchId, controllerProfilesReady, currentAccess, dispatch, displayOutputsReady, firebaseDb, pendingDefaultSendKeys, showToast, store, userId]);
 
   const {
     preferences: {
@@ -310,6 +462,51 @@ const Preferences = () => {
             </li>
           ))}
       </ul>
+      {currentAccess === "full" && (
+        <section className="mx-auto mt-8 flex w-full max-w-3xl flex-col gap-3 border-t-2 border-gray-400 pt-5">
+          <h2 className="text-center text-lg font-semibold">
+            Default displays for new items
+          </h2>
+          <p className="text-center text-sm text-gray-400">
+            New items on {activeController.name} start with these displays selected. Leave all off to use every display assigned to this controller.
+          </p>
+          {!controllerProfilesReady || !displayOutputsReady ? (
+            <p role="status" className="text-center text-sm text-gray-400">
+              Loading controller display settings...
+            </p>
+          ) : eligibleDefaultOutputs.length === 0 ? (
+            <p className="text-center text-sm text-gray-400">
+              No enabled push displays are assigned to this controller yet.
+            </p>
+          ) : (
+            <div aria-busy={pendingDefaultSendKeys.size > 0}>
+              {pendingDefaultSendKeys.size > 0 && (
+                <p role="status" className="mb-2 text-center text-sm text-gray-400">
+                  Saving default display preferences...
+                </p>
+              )}
+              <fieldset
+                className="flex flex-wrap justify-center gap-x-5 gap-y-2 border-0 p-0"
+                aria-label={`${activeController.name} default displays for new items`}
+                disabled={!firebaseDb || !churchId}
+              >
+                {eligibleDefaultOutputs.map((output) => {
+                  const pendingKey = `${userId ?? ""}\u001f${churchId}\u001f${activeController.id}\u001f${output.id}`;
+                  return (
+                    <Toggle
+                      key={output.id}
+                      label={output.name}
+                      value={savedDefaultSendIds.has(output.id)}
+                      disabled={pendingDefaultSendKeys.has(pendingKey)}
+                      onChange={(enabled) => updateDefaultSend(output.id, enabled)}
+                    />
+                  );
+                })}
+              </fieldset>
+            </div>
+          )}
+        </section>
+      )}
       {currentAccess === "full" && (
         <>
           <h2 className="text-lg font-semibold text-center mb-4 mt-8 border-b-2 border-gray-400 pb-2">

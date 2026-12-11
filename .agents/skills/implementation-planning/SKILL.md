@@ -1,104 +1,73 @@
 ---
 name: implementation-planning
-description: Plan substantive WorshipSync implementation work before editing. Use when adding, changing, debugging, or refactoring behavior that could affect users, data, contracts, synchronization, Electron, live displays, or more than a localized mechanical edit.
+description: Plan WorshipSync changes in proportion to their user impact, uncertainty, and operational risk. Use before substantive behavior, data, contract, synchronization, security, display, or performance work.
 ---
 
 # Implementation Planning
 
-Plan proportionally before editing. Keep small changes concise, but do not skip investigation because a change looks local.
+Plan enough to select and verify a correct solution. This skill adds decision and approach guidance to the workflow in AGENTS.md; it does not require a long plan for every change.
 
-## Workflow
+## Choose a planning depth
 
-1. Restate the desired user or system outcome.
-2. Inspect the relevant implementation before designing a solution.
-3. Search for analogous features, helpers, hooks, components, utilities, state patterns, data models, and tests.
-4. Define concrete acceptance criteria and the materially changed behavior.
-5. Map blast radius: callers and consumers, state ownership, persistence, sync, APIs, Electron/IPC, rendering surfaces, error paths, performance, and security as applicable. Identify the real entry points and runtimes that compose the changed code; include relevant providers/contexts, authentication and permissions, data sources, and browser/Electron/server differences, and compare them with the test harness.
-6. For interactive behavior, follow click, open, select, or navigation paths that mount deferred content; do not stop at what renders initially.
-7. Complete the **Product Decision Check** before editing behavior-affecting code (details below).
-8. Classify remaining unknowns:
-   - **A. Repository-answerable technical facts:** investigate what the code does, its callers, constraints, tests, and relevant patterns. This evidence can explain current behavior and inform options; it cannot authorize or settle consequential product intent.
-   - **B. Low-impact implementation detail:** resolve using existing patterns and state the assumption when useful.
-   - **C. Consequential ambiguity:** ask when a material product or architecture choice remains unresolved. Repository evidence can resolve technical facts and inform tradeoffs, but for product intent it cannot authorize or decide which behavior is intended. Ask when the choice could materially affect behavior/UX, architecture/data ownership, persisted or synced shapes, contracts, compatibility, permissions/security, destructive behavior, or scope.
-9. Choose the smallest suitable approach in this order: existing pattern; extension of an existing abstraction; small local solution; new abstraction only when justified.
-10. Define required verification that establishes correctness, separately from optional additional-confidence checks. Where test/production composition differences create meaningful risk, require a representative integration-level check using the real entry point or faithful composition; for regressions, preserve the original failure condition in the test when practical. Keep verification proportional to risk.
+Use the execution modes in AGENTS.md:
+
+- **Targeted:** For a localized change with one clear owner, inspect the relevant implementation, immediate consumer, analogous example, and focused test. State the intended result and the smallest likely fix in working notes. Do not produce an extensive written plan.
+- **Standard:** For a workflow that crosses components, lifecycle, or adjacent behavior, trace the main entry point, state owner, consumers, and meaningful failure path. Set acceptance criteria and identify the checks that cover those boundaries.
+- **Deep:** For uncertain architecture or performance, authorization or tenant boundaries, persistence migration or multi-writer mutations, critical sync/display, or durable external effects, map ownership and compatibility boundaries, alternatives, consequential risks, and concrete interruption or adversarial sequences. Identify what early evidence will validate the core assumption.
+
+Escalate when investigation reveals a new owner, contract, security boundary, persistence path, or broader blast radius. Do not write a formal plan unless it helps coordinate substantial work or is itself requested.
+
+## Investigation and evidence
+
+First establish the desired user or system outcome and the current implementation behavior. Search the relevant callers, consumers, tests, analogous implementations, and production entry point. Identify the authoritative owner for each material value and compare the real runtime composition with test providers, mocks, fixtures, and deferred UI when that difference can affect correctness.
+
+For high-risk or uncertain work, name the suspected cause, the proposed core approach, and a small observation that could disprove either. Use a focused test, trace, benchmark, representative dataset, or safe runtime probe as appropriate before building substantial supporting mechanisms. Do not create a separate proof-of-concept project for a well-understood fix.
+
+For performance changes, record a representative baseline and preserve environments that already work. Measure the outcome the operator experiences, not only render counts or internal timings. For startup or sync, separately identify replication progress, completed processing, and the time until the application is genuinely usable.
+
+If early evidence shows the core approach does not solve the problem, reassess the hypothesis and consider removing or replacing the approach before adding more fallbacks, retries, or defensive state.
+
+Reuse relevant investigation and verification evidence in later steps. Revisit only evidence invalidated by new implementation changes or findings.
 
 ## Product Decision Check
 
-Before changing observable behavior, data handling, or an operator workflow:
+Apply this check when changing observable behavior, data handling, or an operator workflow. Keep it brief for a routine correction.
 
-1. Find and read the relevant contract in [`docs/features/`](../../../docs/features/README.md). If none exists, investigate the workflow and adjacent features to understand what happens today and frame the decision. Code, tests, and other repository evidence are not independent authorization for a consequential product choice.
-2. Record the feature's purpose, affected operator workflow, and behaviors explicitly confirmed by the request or an applicable product-owner decision.
-3. Compare the proposed change with those guarantees. Call out restrictions, automatic behavior, data replacement/preservation/deletion, changed matching/source-of-truth rules, new fallback behavior, and materially different UI or workflow choices.
-4. Name the authorization source for each consequential behavior. Authorization comes from the current request, a confirmed applicable contract, or an explicit previous product-owner decision. Record a consequential previous decision in the affected contract, but a clear prior decision does not lose its authority just because it has not yet been written down. Existing implementation, passing tests, and agent-authored documentation do not establish approval. An intentional change to a confirmed contract needs explicit approval and a contract update.
-5. If a consequential choice is still open, do not edit the dependent behavior. Ask a concise question with the real options and tradeoffs, recommend only when evidence supports it, and continue independent work that is clearly authorized.
+1. Find the relevant [Feature Contract](../../../docs/features/README.md), if one exists. If it does not, inspect current behavior and adjacent workflows to understand what the request changes.
+2. Separate confirmed intent from observations in code/tests and from assumptions. Code, tests, and agent-authored notes describe behavior but do not authorize consequential product decisions.
+3. Identify material changes to actions, automation, data replacement/preservation/deletion, matching, sources of truth, public contracts, permissions, compatibility, or scope.
+4. Name the authorization source for each consequential behavior: the current request, a confirmed applicable contract, or an explicit prior product-owner decision. Preserve a confirmed contract unless the user explicitly authorizes changing it.
+5. Ask only when consequential intent remains unresolved. State the real options and tradeoffs, pause only the dependent change, and continue independent authorized work.
 
-Routine engineering choices and straightforward fixes that restore confirmed behavior remain agent decisions. This checkpoint is not approval for every implementation detail.
+Routine implementation decisions and fixes that restore confirmed behavior are agent decisions; this check is not approval for each engineering choice.
 
-Searching for analogous implementations is part of implementation, not optional cleanup.
+## Select and reassess the solution
 
-## Required Output
+Prefer an existing pattern, a justified extension of an existing abstraction, or a small local correction. Add a new abstraction only when it reduces demonstrated duplication, complexity, or risk.
 
-Use these headings. Keep each section proportional to the change.
+For focused fixes, roughly 50-100 added lines is the existing warning threshold, not a limit. Reassess substantial work too when complexity grows unexpectedly, new state owners or mechanisms appear, new defects recur, or hardening still fails the original outcome. Consider code that can be removed, stale or competing state, premature generalization, and scope growth. Simplify or replace an unsuccessful implementation when evidence supports it.
 
-### Goal
+Keep consequential decisions and material behavior changes in the relevant Feature Contract. Do not add planning paperwork, scoring, hard time limits, or line limits.
 
-State the desired user and system outcome.
+## Plan verification, not a command inventory
 
-### Existing architecture
+Name the evidence needed for the changed behavior and its relevant failure path. Pick focused tests and applicable lint, type, integration, build, or runtime checks under the single policy in AGENTS.md. Reuse already-passing evidence unless a later edit invalidated it. Separate required evidence from optional additional confidence; a missing required check remains a blocker.
 
-Summarize the relevant implementation, including the analogous patterns found.
+Include production-context integration coverage when a material difference in providers, authentication, permissions, data sources, module/runtime behavior, or deferred UI could let focused tests pass while the shipped path fails. For regressions, preserve the original failure condition in the reproduction when practical. Keep broader browser and repository-wide suites conditional on risk or CI availability.
 
-### Before behavior
+## Planning notes
 
-State what the system does today, including non-UI behavior when material.
+For targeted work, retain concise notes as needed; no fixed headings are required.
 
-### After behavior
+For standard or deep work, make the following clear somewhere in the plan or working notes:
 
-State what the system should do after the change, including non-UI behavior when material.
+- Outcome and acceptance criteria.
+- Confirmed intent and any consequential authorization source.
+- Current and intended behavior, plus important adjacent behavior to preserve.
+- Relevant owners, consumers, production composition, and failure path.
+- Main risks or open questions.
+- Required implementation evidence and any optional confidence checks.
 
-### Product Decision Check
+Use the specialist skills only when the changed mechanism reaches their domain, including $react-quality, $react-state-performance, $display-window, $overlay-synchronization, $floating-window-ui, $persisted-mutation-safety, $schedule-mutation-safety, $reliable-state-mutations, $pouchdb-migrations, and $brand-voice.
 
-Name the applicable Feature Contract or say that none exists; summarize confirmed intent and the affected operator workflow; identify any product behavior changed or introduced and its explicit authorization source. State unresolved consequential choices as specific options with tradeoffs. Mark existing implementation and test expectations as observations, not approval. If a choice blocks the requested behavior change, stop that dependent edit and ask before implementing it.
-
-### Behavior intentionally unchanged
-
-Name adjacent behavior that must remain stable. For a behavior-preserving refactor, say so and describe only the behind-the-scenes difference.
-
-### Acceptance criteria
-
-List observable or contract-level completion criteria.
-
-### Proposed implementation
-
-Describe the selected approach and why it is the smallest appropriate fit.
-
-### Affected surfaces
-
-List impacted consumers and system boundaries, including the production entry point/runtime and relevant providers, authentication, permissions, and data sources; state which do not apply. Note material differences between production composition and test wrappers.
-
-### Risks / edge cases
-
-Cover relevant lifecycle, failure, concurrency, and live-operation cases.
-
-### Questions requiring user input
-
-List only consequential unresolved ambiguities. Write `None` only when no consequential product choice remains unresolved. Repository evidence can resolve technical facts, but cannot authorize consequential product intent.
-
-### Verification
-
-List the exact required checks, tests, and manual scenarios that establish correctness and distinguish changed behavior from adjacent behavior that must remain stable. Include the interaction path that mounts deferred UI and representative production-context coverage when risk warrants it. For regressions, say whether the test reproduces the pre-fix failure condition. List optional or unavailable additional-confidence checks separately. Required verification that remains undone makes the work incomplete.
-
-## User-facing and operator UX
-
-For user-facing work, inspect the closest comparable WorshipSync experience before inventing UI. Plan reuse of its canonical renderer and data source/model; reuse alone is not parity if data richness or state handling differs. State the intended relationship to the reference, relevant persistent controls, and loading, empty, error, interrupted, responsive, permission, and privacy behavior.
-
-Before calling the work complete, inspect the resulting experience from the user's perspective. Check its hierarchy, data completeness, nearby navigation, responsive behavior, and whether it avoids unnecessary cards, whitespace, duplicated chrome, or parallel patterns.
-
-For dense live controller or moderator surfaces:
-
-- Keep the default view focused on scanning content, frequent actions, and safety-critical state such as active session or connection status.
-- Group uncommon or higher-impact controls in one clearly labeled overflow with short scope-setting helper text; keep destructive actions reachable but not prominent.
-- Give the primary feed or preview enough space; avoid stacking rarely used toolbars above it.
-- Use a sheet for tall or scrollable overflow content and a popover for compact single-column actions.
-- Make popovers and sheets keyboard-accessible, dismissible with Escape, and return focus to their trigger. Give icon-only or ambiguous controls stable accessible labels.
+For user-facing work, inspect a close WorshipSync analogue before designing UI. Plan its data model and rendering relationship, frequent actions, safety-critical state, and applicable loading, empty, error, interrupted, responsive, permission, privacy, and accessibility behavior. Review the resulting experience from the operator's perspective before completion.

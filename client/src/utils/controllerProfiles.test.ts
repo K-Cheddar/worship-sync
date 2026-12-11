@@ -665,6 +665,24 @@ describe("toggleControllerOutput", () => {
       toggleControllerOutput(withRetired, OUTPUTS, "out_lobby", false),
     ).toEqual(["out_old"]);
   });
+
+  it("keeps other assignments when editing a disabled controller", () => {
+    const disabled = profile({
+      outputIds: ["projector", "out_lobby"],
+      outputsConfigured: true,
+      enabled: false,
+    });
+    expect(
+      toggleControllerOutput(disabled, OUTPUTS, "out_lobby", false),
+    ).toEqual(["projector"]);
+  });
+
+  it("preserves a built-in controller's default displays while it is disabled", () => {
+    const disabledPresentation = { ...presentation, enabled: false };
+    expect(
+      toggleControllerOutput(disabledPresentation, OUTPUTS, "out_lobby", true),
+    ).toEqual(["projector", "monitor", "stream", "out_lobby"]);
+  });
 });
 
 describe("getControllerDefaultSendIds", () => {

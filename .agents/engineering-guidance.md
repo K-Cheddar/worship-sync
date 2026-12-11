@@ -1,41 +1,30 @@
 # Engineering Guidance and Lessons Policy
 
-Use durable guidance to prevent costly recurring mistakes. This is not a journal of every bug, review comment, or local preference.
+Use durable guidance to prevent recurring costly mistakes. This is not a log of every defect, review comment, or local preference.
 
-These are starting points, not automatic promotion rules. Require evidence of recurrence or sufficiently high impact before growing permanent guidance, except when one incident reveals a critical invariant.
-
-| Finding class | Default response |
+| Finding | Default response |
 | --- | --- |
-| One-off defect | Fix locally; do not create permanent guidance by default. |
-| Recurring judgment problem | Consider skill or pattern guidance. |
-| Mechanically detectable problem | Prefer lint, type, test, or CI enforcement. |
-| Missing reusable concept | Consider a shared abstraction. |
-| Domain invariant | Encode it in the relevant domain skill and, where possible, tests. |
-| Global engineering expectation | Consider an AGENTS.md rule. |
+| One-off defect | Fix locally. Do not add permanent guidance unless the invariant is critical. |
+| Recurring judgment problem | Consider a focused skill or reusable pattern. |
+| Mechanically detectable problem | Prefer type, test, lint, static analysis, or CI enforcement. |
+| Missing reusable concept | Consider an abstraction only when it reduces demonstrated complexity or risk. |
+| Domain invariant | Keep the authoritative rule in the relevant domain skill and encode it in tests where useful. |
+| Global execution or quality rule | Keep the concise policy in AGENTS.md. |
 
-Before adding prose guidance, prefer stronger enforcement in this order:
+Choose enforcement that fits the lesson. Avoid duplicating one rule across AGENTS.md and several skills; link to its owner instead. Keep historical regression scenarios in relevant references and route them by failure mechanism.
 
-1. Type system
-2. Test
-3. Lint or static check
-4. Shared abstraction
-5. AGENTS.md global rule
-6. Domain skill or pattern documentation
+## Skill and overlay ownership
 
-Choose enforcement for the nature of the lesson; do not accumulate one-off review comments as permanent rules. Keep global guidance concise and put deeper, domain-specific invariants in the relevant skill.
+Repository-authored skills under .agents/skills/ are canonical and versioned. AGENTS.md routes work to applicable skills. Front matter describes a skill's scope; agent metadata is optional UI information, not proof of universal automatic discovery.
 
-Production/test composition mismatches (providers, auth, permissions, data sources, runtime, or deferred UI mounts) are context-dependent and rarely safe to catch with a broad static rule. When the mismatch creates meaningful risk, prefer a focused test through the real entry point or its faithful composition plus an explicit implementation and review check; keep browser and full-suite work proportional.
+Do not maintain duplicate skill bodies under .claude/skills or assume undocumented cross-agent discovery. When another agent surface needs a command, make it a short pointer to the canonical skill. Overlay synchronization rules live in .agents/skills/overlay-synchronization/SKILL.md; the Claude /overlay command points there. When a tool does not discover a skill automatically, follow the repository route and read the canonical path directly.
 
-## Guidance ownership
+## Verification guidance ownership
 
-Every repository-local skill or guidance file referenced by tracked agent instructions must also be versioned in the repository.
+AGENTS.md owns general verification scope, evidence reuse, CI applicability, and completion claims. Specialist skills name only domain-specific regression evidence and add tests/checks when their failure mechanism requires them. Do not copy general commands into several skills or rerun a command because multiple skills mention it.
 
-Repository-authored skills under `.agents/skills/` are canonical and versioned. This repository does not use `.claude/skills/` adapters for repository-authored skills: a portable adapter that does not duplicate content has not been verified. Consumers must load the canonical files through their own supported skill-discovery mechanism; do not assume cross-agent discovery without verifying it.
+AGENTS.md is the single source for current CI triggers, package-script overlap, general verification scope, and completion claims. Verify the workflow and scripts before changing those facts there. Domain skills may identify an additional check only when a domain failure mechanism requires it.
 
-## CI follow-up
+## Client guidance
 
-`.github/workflows/checks.yml` currently has separate required client lint/type-check, Heroku build, and Electron build jobs. The TypeScript check is explicit; do not treat a build as a substitute for it. Reassess this guidance if the workflow changes rather than adding duplicate gates.
-
-## Future work
-
-`react-quality` is the canonical, evidence-based skill for substantive React and TypeScript work. Expand it only from recurring WorshipSync findings and verified repository examples; do not add broad React guidance speculatively.
+$react-quality is the canonical client implementation and review skill. Keep it evidence-based. React hooks, Testing Library, and Jest conventions that ESLint already enforces do not need duplicate checks or prose.

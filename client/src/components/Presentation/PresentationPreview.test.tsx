@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import PresentationPreview from "./PresentationPreview";
 import ErrorBoundary from "../ErrorBoundary/ErrorBoundary";
+import { MessagesSquare } from "lucide-react";
 
 const mockDisplayWindow = jest.fn((_: any) => (
   <div data-testid="display-window" />
@@ -38,6 +39,8 @@ describe("PresentationPreview", () => {
   let headerWidth = 320;
   let previewColumnHeight = 240;
   let measuredQuickLinkHeight = 64;
+  let measuredEmptyLabelQuickLinkHeight = 52;
+  let measuredContextualQuickLinkHeight = 32;
   let measuredOverflowButtonHeight = 48;
   let triggerResizeObservers = () => {};
   let quickLinkTileMeasurements = 0;
@@ -47,6 +50,8 @@ describe("PresentationPreview", () => {
     headerWidth = 320;
     previewColumnHeight = 240;
     measuredQuickLinkHeight = 64;
+    measuredEmptyLabelQuickLinkHeight = 52;
+    measuredContextualQuickLinkHeight = 32;
     measuredOverflowButtonHeight = 48;
     quickLinkTileMeasurements = 0;
     const observers: Array<{ trigger: () => void }> = [];
@@ -129,7 +134,20 @@ describe("PresentationPreview", () => {
           return makeRect(88) as DOMRect;
         }
         if (measure === "quick-link-tile") {
-          return { ...makeRect(0), height: measuredQuickLinkHeight } as DOMRect;
+          const isEmptyLabel =
+            this.getAttribute("data-quick-link-measure-label-empty") === "true";
+          return {
+            ...makeRect(0),
+            height: isEmptyLabel
+              ? measuredEmptyLabelQuickLinkHeight
+              : measuredQuickLinkHeight,
+          } as DOMRect;
+        }
+        if (measure === "contextual-quick-link-tile") {
+          return {
+            ...makeRect(0),
+            height: measuredContextualQuickLinkHeight,
+          } as DOMRect;
         }
         if (measure === "quick-link-overflow-button") {
           return {
@@ -835,6 +853,197 @@ describe("PresentationPreview", () => {
     expect(screen.getAllByRole("button", { name: "Link 2" })).toHaveLength(1);
   });
 
+  it("orders contextual actions after saved links and sends them through overflow", async () => {
+    const user = userEvent.setup();
+    const onClick = jest.fn();
+    render(
+      <PresentationPreview
+        name="Projector"
+        outputId="projector"
+        info={basePresentation}
+        prevInfo={basePresentation}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={[
+          { id: "q1", label: "Link 1", action: "slide" },
+          { id: "q2", label: "Link 2", action: "slide" },
+          { id: "q3", label: "Link 3", action: "slide" },
+        ] as never[]}
+        contextualQuickLinks={[
+          {
+            id: "discussion-board-projector",
+            label: "Board",
+            ariaLabel: "Discussion Board",
+            tooltip: "Discussion Board",
+            statusDescription: "Discussion Board is not currently displayed.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick,
+          },
+        ]}
+        timers={[]}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Link 1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Link 2" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Discussion Board" })).not.toBeInTheDocument();
+    const overflowButton = screen.getByRole("button", {
+      name: "Show 2 more Quick Links",
+    });
+    expect(overflowButton).toBeInTheDocument();
+
+    await user.click(overflowButton);
+    const boardShortcut = screen.getByRole("button", {
+      name: "Discussion Board",
+    });
+    expect(boardShortcut).toHaveAttribute("title", "Discussion Board");
+    expect(boardShortcut).toHaveAttribute("aria-pressed", "false");
+    await user.click(boardShortcut);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Discussion Board" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 2 more Quick Links" })).toBeInTheDocument();
+  });
+
+  it("uses compact contextual heights when deciding what fits in the rail", () => {
+    render(
+      <PresentationPreview
+        name="Projector"
+        outputId="projector"
+        info={basePresentation}
+        prevInfo={basePresentation}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={[
+          { id: "q1", label: "Link 1", action: "slide" },
+          { id: "q2", label: "Link 2", action: "slide" },
+        ] as never[]}
+        contextualQuickLinks={[
+          {
+            id: "mirroring-projector",
+            label: "Mirroring",
+            ariaLabel: "Mirroring",
+            tooltip: "Mirroring Stage",
+            statusDescription: "Currently mirroring Stage.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick: jest.fn(),
+          },
+          {
+            id: "discussion-board-projector",
+            label: "Board",
+            ariaLabel: "Discussion Board",
+            tooltip: "Discussion Board",
+            statusDescription: "Discussion Board is not currently displayed.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick: jest.fn(),
+          },
+        ]}
+        timers={[]}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Link 1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Link 2" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Mirroring" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Discussion Board" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Show .* more Quick Links/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("measures saved Quick Links using their real labels at compact rail heights", () => {
+    previewColumnHeight = 190;
+    const userContent = [
+      { id: "q1", label: "", action: "slide" },
+      { id: "q2", label: "", action: "slide" },
+    ];
+    render(
+      <PresentationPreview
+        name="Monitor"
+        outputId="monitor"
+        info={basePresentation}
+        prevInfo={basePresentation}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={userContent as never[]}
+        contextualQuickLinks={[
+          {
+            id: "mirroring-monitor",
+            label: "Mirroring",
+            ariaLabel: "Mirroring",
+            tooltip: "Mirror Projector",
+            statusDescription: "Not currently mirroring.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick: jest.fn(),
+          },
+          {
+            id: "discussion-board-monitor",
+            label: "Board",
+            ariaLabel: "Discussion Board",
+            tooltip: "Discussion Board",
+            statusDescription: "Discussion Board is not currently displayed.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick: jest.fn(),
+          },
+        ]}
+        timers={[]}
+      />,
+    );
+
+    const rail = screen.getByTestId("quick-link-rail-monitor");
+    expect(within(rail).getAllByRole("button")).toHaveLength(4);
+    expect(
+      screen.getByRole("button", { name: "Mirroring" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Discussion Board" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Show .* more Quick Links/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps active mirror styling independent of the expanded-control state", () => {
+    render(
+      <PresentationPreview
+        name="Lobby"
+        outputId="out_lobby"
+        info={basePresentation}
+        prevInfo={basePresentation}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={[]}
+        contextualQuickLinks={[
+          {
+            id: "mirroring-out_lobby",
+            label: "Mirroring",
+            ariaLabel: "Mirroring",
+            tooltip: "Mirroring Stage",
+            statusDescription: "Currently mirroring Stage.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            isActive: true,
+            onClick: jest.fn(),
+          },
+        ]}
+        timers={[]}
+      />,
+    );
+
+    const mirrorShortcut = screen.getByRole("button", { name: "Mirroring" });
+    expect(mirrorShortcut).toHaveAttribute("aria-pressed", "false");
+    expect(mirrorShortcut).toHaveAttribute("title", "Mirroring Stage");
+    expect(screen.getByText("Currently mirroring Stage.")).toHaveClass("sr-only");
+  });
+
   it("uses stable geometry and stays settled across repeated resize boundaries", async () => {
     const links = [1, 2, 3, 4, 5, 6].map((number) => ({
       id: `q${number}`,
@@ -895,7 +1104,9 @@ describe("PresentationPreview", () => {
       />,
     );
 
-    const compactLabel = screen.getByText(label);
+    const compactLabel = within(
+      screen.getByRole("button", { name: label }),
+    ).getByText(label);
     expect(compactLabel).toHaveClass("line-clamp-2", "leading-tight", "px-0.5");
     expect(compactLabel).not.toHaveClass("h-10");
     expect(compactLabel).toHaveStyle({
