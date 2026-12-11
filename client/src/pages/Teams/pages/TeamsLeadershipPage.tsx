@@ -274,6 +274,7 @@ const TeamsLeadershipPageForChurch = () => {
   const [assignSearch, setAssignSearch] = useState("");
   const [assignMembershipId, setAssignMembershipId] = useState("");
   const [assignScopeKeys, setAssignScopeKeys] = useState<string[]>([]);
+  const [completedAssignScopeKeys, setCompletedAssignScopeKeys] = useState<Set<string>>(() => new Set());
   const [assignError, setAssignError] = useState("");
   const [assignProgress, setAssignProgress] = useState("");
   const [assigning, setAssigning] = useState(false);
@@ -402,6 +403,7 @@ const TeamsLeadershipPageForChurch = () => {
     setAssignSearch("");
     setAssignMembershipId("");
     setAssignScopeKeys(selectedScope?.active ? [selectedScope.key] : []);
+    setCompletedAssignScopeKeys(new Set());
     setAssignError("");
     setAssignProgress("");
     setAssignOpen(true);
@@ -425,7 +427,9 @@ const TeamsLeadershipPageForChurch = () => {
   const selectedMemberExistingScopeKeys = new Set(
     (membershipAssignments.get(assignMembershipId) || []).map((assignment) => scopeKey(assignment.scope)),
   );
-  const newAssignScopes = assignableScopes.filter((scope) => !selectedMemberExistingScopeKeys.has(scope.key));
+  const newAssignScopes = assignableScopes.filter((scope) =>
+    !selectedMemberExistingScopeKeys.has(scope.key) && !completedAssignScopeKeys.has(scope.key),
+  );
 
   const saveAssignments = async () => {
     if (!directory || !assignMembershipId || !newAssignScopes.length || assigning) return;
@@ -440,10 +444,15 @@ const TeamsLeadershipPageForChurch = () => {
     setAssigning(true);
     setAssignError("");
     let expectedPermissionRevision = eligibleMembership.permissionsRevision;
+    const savedScopes: typeof scopes = [];
+    let failedScope: (typeof scopes)[number] | null = null;
+    let unattemptedScopes: typeof scopes = [];
     try {
       for (let index = 0; index < scopes.length; index += 1) {
         if (!isCurrentChurch(ownerChurchId)) return;
         const scopeOption = scopes[index];
+        failedScope = scopeOption;
+        unattemptedScopes = scopes.slice(index + 1);
         const operationKey = `${ownerChurchId}:${membershipId}:${scopeOption.key}`;
         let operation = pendingAssignmentOperations.current.get(operationKey);
         if (!operation) {
@@ -462,7 +471,10 @@ const TeamsLeadershipPageForChurch = () => {
         });
         if (!isCurrentChurch(ownerChurchId)) return;
         expectedPermissionRevision = result.permissionsRevision;
+        savedScopes.push(scopeOption);
+        failedScope = null;
         pendingAssignmentOperations.current.delete(operationKey);
+        setCompletedAssignScopeKeys((current) => new Set([...current, scopeOption.key]));
         if (result.status === "already-applied") {
           const current = await getTeamLeadershipAssignments(ownerChurchId, membershipId);
           if (!isCurrentChurch(ownerChurchId)) return;
@@ -475,12 +487,32 @@ const TeamsLeadershipPageForChurch = () => {
       if (scopes[0]) setSelectedScopeKey(scopes[0].key);
       setAssignMembershipId("");
       showToast(scopes.length === 1 ? "Leadership assignment saved." : "Leadership assignments saved.", "success");
+      setCompletedAssignScopeKeys(new Set());
       reloadDirectory();
       setDetailReloadVersion((version) => version + 1);
     } catch (error) {
       if (!isCurrentChurch(ownerChurchId)) return;
-      setAssignError(getApiErrorMessage(error, "Could not save leadership assignments."));
-      showApiErrorToast(showToast, error, "Could not save leadership assignments.");
+      const scopeName = (scope: (typeof scopes)[number]) => scope.name;
+      const failureMessage = getApiErrorMessage(error, "Could not save leadership assignments.");
+      const savedScopeKeys = new Set([
+        ...completedAssignScopeKeys,
+        ...savedScopes.map((scope) => scope.key),
+      ]);
+      const savedScopeNames = [...savedScopeKeys].map((key) =>
+        activeScopeOptions.find((scope) => scope.key === key)?.name || key,
+      );
+      const savedMessage = savedScopeNames.length
+        ? `Saved: ${savedScopeNames.join(", ")}. `
+        : "Saved: none. ";
+      const failedMessage = failedScope
+        ? `Failed or needs confirmation: ${scopeName(failedScope)} (${failureMessage}). `
+        : `Failed: ${failureMessage}. `;
+      const unattemptedMessage = unattemptedScopes.length
+        ? `Not attempted: ${unattemptedScopes.map(scopeName).join(", ")}. `
+        : "Not attempted: none. ";
+      const feedback = `${savedMessage}${failedMessage}${unattemptedMessage}Retry to continue; saved assignments will not be submitted again.`;
+      setAssignError(feedback);
+      showToast("Some leadership assignments need attention. Review the details and retry.", "error");
       reloadDirectory();
       setDetailReloadVersion((version) => version + 1);
     } finally {
@@ -788,7 +820,10 @@ const TeamsLeadershipPageForChurch = () => {
                 {visibleCandidates.map((member) => {
                   const selected = assignMembershipId === member.membershipId;
                   return (
-                    <button key={member.membershipId} type="button" aria-pressed={selected} onClick={() => setAssignMembershipId(member.membershipId)} disabled={assigning} className={cn("flex min-h-10 w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300", selected ? "bg-cyan-950 text-white" : "text-gray-200 hover:bg-gray-800")}>
+                    <button key={member.membershipId} type="button" aria-pressed={selected} onClick={() => {
+                      if (assignMembershipId !== member.membershipId) setCompletedAssignScopeKeys(new Set());
+                      setAssignMembershipId(member.membershipId);
+                    }} disabled={assigning} className={cn("flex min-h-10 w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300", selected ? "bg-cyan-950 text-white" : "text-gray-200 hover:bg-gray-800")}>
                       <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-gray-700 text-[10px] font-semibold text-gray-100" aria-hidden="true">{memberName(member).split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}</span>
                       <span className="min-w-0 flex-1 truncate">{memberName(member)}</span>
                       {selected ? <Check className="size-4 shrink-0 text-cyan-300" aria-hidden="true" /> : null}
@@ -824,7 +859,7 @@ const TeamsLeadershipPageForChurch = () => {
             <p className="mt-1 text-cyan-100/75">Team leaders can publish schedules for their Team. Category and Position leaders stay within their scope. Services planning and notifications remain separate.</p>
           </div>
           {assigning ? <p role="status" aria-live="polite" className="text-sm text-cyan-100">{assignProgress || "Saving leadership assignments…"}</p> : null}
-          {assignError ? <p className="rounded border border-red-700/60 bg-red-950/30 p-2 text-sm text-red-100" role="alert">{assignError}</p> : null}
+          {assignError ? <p className="rounded border border-amber-700/60 bg-amber-950/30 p-2 text-sm text-amber-100" role="alert">{assignError}</p> : null}
           <div className="flex flex-col-reverse gap-2 border-t border-gray-700 pt-3 sm:flex-row sm:justify-end">
             <Button variant="secondary" onClick={() => setAssignOpen(false)} disabled={assigning}>Cancel</Button>
             <Button onClick={() => void saveAssignments()} isLoading={assigning} disabled={assigning || !assignMembershipId || !newAssignScopes.length || Boolean(pageData.truncated)}>

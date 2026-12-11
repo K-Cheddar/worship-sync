@@ -244,6 +244,62 @@ describe("TeamsLeadershipPage", () => {
     expect(mockListDirectory).toHaveBeenCalledTimes(2);
   });
 
+  it("reports partial saves and retries only the failed and unattempted scopes", async () => {
+    setupApi([emptyDirectory]);
+    mockMutateAssignment
+      .mockResolvedValueOnce({
+        success: true,
+        status: "committed",
+        assignmentId: "saved-team",
+        action: "assign",
+        presetId: "team-leader",
+        scope: { type: "team", id: "team-1" },
+        grantCount: 17,
+        permissionsRevision: 3,
+        assignmentFingerprint: "b".repeat(64),
+        eventId: "outbox-team",
+        auditEventId: "audit-team",
+      })
+      .mockRejectedValueOnce(Object.assign(new Error("Request timed out."), { status: 503 }))
+      .mockResolvedValueOnce({
+        success: true,
+        status: "already-applied",
+        assignmentId: "saved-category",
+        action: "assign",
+        presetId: "category-leader",
+        scope: { type: "category", id: "category-1" },
+        grantCount: 14,
+        permissionsRevision: 3,
+        assignmentFingerprint: "c".repeat(64),
+        eventId: "outbox-category",
+        auditEventId: "audit-category",
+      });
+    const user = userEvent.setup();
+    render(<TeamsLeadershipPage />);
+
+    await user.click(await screen.findByRole("button", { name: "Assign leader" }));
+    await user.click(screen.getByRole("button", { name: /Maya Chen/ }));
+    const scopeCheckboxes = await screen.findAllByRole("checkbox");
+    await user.click(scopeCheckboxes[1]);
+    await user.click(scopeCheckboxes[2]);
+    await user.click(screen.getByRole("button", { name: "Assign 3 scopes" }));
+
+    const feedback = await screen.findByRole("alert");
+    expect(feedback).toHaveTextContent("Saved: Northside.");
+    expect(feedback).toHaveTextContent("Failed or needs confirmation: Camera");
+    expect(feedback).toHaveTextContent("Not attempted: Camera 1.");
+    expect(mockMutateAssignment).toHaveBeenCalledTimes(2);
+
+    const failedOperationId = mockMutateAssignment.mock.calls[1][2].operationId;
+    await user.click(screen.getByRole("button", { name: "Assign 2 scopes" }));
+    await waitFor(() => expect(mockMutateAssignment).toHaveBeenCalledTimes(4));
+
+    expect(mockMutateAssignment.mock.calls[2][2].scope).toEqual({ type: "category", id: "category-1" });
+    expect(mockMutateAssignment.mock.calls[2][2].operationId).toBe(failedOperationId);
+    expect(mockMutateAssignment.mock.calls[3][2].scope).toEqual({ type: "position", id: "position-1" });
+    expect(mockMutateAssignment.mock.calls[3][2].operationId).not.toBe(failedOperationId);
+  });
+
   it("stops a multi-scope save when the church changes during a request", async () => {
     const firstMutation = deferred<{
       success: boolean;

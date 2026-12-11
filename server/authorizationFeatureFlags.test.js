@@ -67,7 +67,26 @@ test("legacy adapter preserves independent Controller, Teams, Services and Board
   const admin = adaptLegacyPrincipal({ sessionKind: "human", churchId: "c1", role: "admin" });
   assert.deepEqual(admin.grants.map(({ capability, scope }) => [capability, scope]), [
     ["church.admin", { type: "church", id: "c1" }],
+    ["boards.view", { type: "church", id: "c1" }],
+    ["boards.moderate", { type: "church", id: "c1" }],
+    ["boards.administer", { type: "church", id: "c1" }],
   ]);
+  assert.equal(admin.grants.some((grant) => grant.capability === "boards.delete"), false);
+  const effectiveAdmin = {
+    ...admin,
+    authenticated: true,
+    credentialActive: true,
+    membership: { active: true, churchId: "c1" },
+  };
+  const adminBoardContext = {
+    churchId: "c1",
+    resource: { churchId: "c1", scope: { type: "church", id: "c1" } },
+    ownership: { churches: { c1: { churchId: "c1", status: "active" } }, teams: {}, categories: {}, positions: {}, serviceTypes: {} },
+    now: Date.parse("2026-12-10T12:00:00.000Z"),
+  };
+  for (const capability of ["boards.moderate", "boards.administer", "boards.delete"]) {
+    assert.equal(evaluateCapability({ ...adminBoardContext, principal: effectiveAdmin, capability }).status, "allow");
+  }
 });
 
 test("legacy Board-only policy never becomes Controller or church admin authority", () => {
@@ -81,7 +100,7 @@ test("legacy Board-only policy never becomes Controller or church admin authorit
   assert.deepEqual(legacy.grants.map((grant) => grant.capability), ["boards.view", "boards.moderate"]);
 });
 
-test("Controller Full migration does not infer independent Board moderation", () => {
+test("Controller Full preserves approved Board moderation without granting deletion", () => {
   const controller = adaptLegacyPrincipal({
     sessionKind: "human",
     churchId: "c1",
@@ -90,7 +109,45 @@ test("Controller Full migration does not infer independent Board moderation", ()
     permissions: { teams: "none", services: "none" },
   });
   assert.equal(controller.grants.some((grant) => grant.capability === "controller.music.edit"), true);
-  assert.equal(controller.grants.some((grant) => grant.capability === "boards.moderate"), false);
+  assert.equal(controller.grants.some((grant) => grant.capability === "boards.view"), true);
+  assert.equal(controller.grants.some((grant) => grant.capability === "boards.moderate"), true);
+  assert.equal(controller.grants.some((grant) => grant.capability === "boards.administer"), true);
+  assert.equal(controller.grants.some((grant) => grant.capability === "boards.delete"), false);
+  const boardContext = {
+    churchId: "c1",
+    resource: { churchId: "c1", scope: { type: "church", id: "c1" } },
+    ownership: { churches: { c1: { churchId: "c1", status: "active" } }, teams: {}, categories: {}, positions: {}, serviceTypes: {} },
+    now: Date.parse("2026-12-10T12:00:00.000Z"),
+  };
+  const controllerPrincipal = {
+    ...controller,
+    authenticated: true,
+    credentialActive: true,
+    membership: { active: true, churchId: "c1" },
+  };
+  for (const capability of ["boards.moderate", "boards.administer"]) {
+    assert.equal(evaluateCapability({ ...boardContext, principal: controllerPrincipal, capability }).status, "allow");
+  }
+  assert.equal(evaluateCapability({ ...boardContext, principal: controllerPrincipal, capability: "boards.delete" }).status, "deny");
+
+  const pairedWorkstation = adaptLegacyPrincipal({
+    sessionKind: "workstation",
+    churchId: "c1",
+    controllerAccess: "full",
+    device: { eligible: true },
+  });
+  assert.equal(pairedWorkstation.grants.some((grant) => grant.capability === "boards.moderate"), true);
+  assert.equal(pairedWorkstation.grants.some((grant) => grant.capability === "boards.delete"), false);
+  const workstationPrincipal = {
+    ...pairedWorkstation,
+    authenticated: true,
+    credentialActive: true,
+    device: { eligible: true, churchId: "c1" },
+  };
+  for (const capability of ["boards.moderate", "boards.administer"]) {
+    assert.equal(evaluateCapability({ ...boardContext, principal: workstationPrincipal, capability }).status, "allow");
+  }
+  assert.equal(evaluateCapability({ ...boardContext, principal: workstationPrincipal, capability: "boards.delete" }).status, "deny");
 });
 
 test("shadow diagnostics are redacted, deduplicated, and mismatch-only", () => {

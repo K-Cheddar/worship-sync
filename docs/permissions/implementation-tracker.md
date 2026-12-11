@@ -294,6 +294,20 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Blockers:** Full Checks for the final pushed commit remain pending. Schedule reads and remaining schedule mutation paths also require separate review before granular enforcement; production migration and enforcement stay disabled.
 - **Relevant commits:** Pending current branch commit.
 
+## TEAM-003 — Granular scheduling integration
+
+- **Description:** Integrate persisted Team, Category, and Position leadership into the existing scheduling reads and assignment workflows while preserving independent publication, notification, and structural authority.
+- **Priority:** High; authorization and live schedule integrity.
+- **Implementation status:** **Incomplete.** The normal schedule page still derives access from legacy team-level permissions. `GET teams/bootstrap` and schedule detail do not project grant-authoritative scoped schedule access. The existing `/assignments/scoped` AUTH-003 route remains a feature-flagged prototype not called by the normal client. Legacy schedule routes remain protected by the deny-only grant-authoritative membership projection, and Team/Category/Position leaders without legacy edit authority are denied by those routes.
+- **Verification status:** TEAM-003 behavior has not been implemented or verified. The two previously failing AUTH-004 Board assertions were reconciled to the approved policy; `node --test server/authorizationFeatureFlags.test.js server/authorizationGrantMigration.test.js` passed **16/16**, including effective admin/Controller Full/eligible paired-workstation Board behavior and denial of `boards.delete` for Controller Full and workstations. The centralized Leadership page partial-success/lost-response retry test passed in `client/src/pages/Teams/pages/TeamsLeadershipPage.test.tsx` (**9/9**). Client type-check and changed-file ESLint passed. No TEAM-003 emulator, browser, performance, full Checks, or pushed-commit evidence is claimed.
+- **Deployment status:** Not deployed. No production access, migration, enforcement, or deployment was performed.
+- **Dependencies:** AUTH-001 through AUTH-004, TEAM-001 and TEAM-002; use the existing AUTH-003 executor and TEAM-002 scoped roster service.
+- **Acceptance:** Persisted grants authorize the normal schedule grid at transaction time; reads expose privacy-safe published context and scoped draft information; every normal and indirect schedule writer is scoped or denied; legacy-authoritative workflows, publication, notifications, concurrency, undo/redo, and volunteer self-service remain intact.
+- **Source evidence:** [schedule route coverage matrix](schedule-route-coverage.md), [AUTH-003 prototype](schedule-mutation-prototype.md), [authorization contract](authorization-contract.md), and `client/src/pages/Teams/schedule/ScheduleTab.tsx`.
+- **Known work:** Implement effective schedule access in bootstrap/detail, scoped roster integration, normal grid controls and mutation requests, and explicit handling of all paths in the matrix. Then run actual Firestore emulator transactions, representative client/browser coverage with persisted grants, performance measurements, internal review, and full final pushed-commit Checks.
+- **Production gates:** Production migration and granular enforcement are explicitly out of scope. SEC-001 and SEC-008 remain independently tracked.
+- **Recommended next increment:** Complete TEAM-003 before starting another permission increment.
+
 ## SVC-001 — Service-type permissions
 
 - **Description:** Scope service planning, participants, equipment, and live service operation independently by service type.
