@@ -11,6 +11,7 @@ import {
   finishScheduleAssignmentEmail,
   isScheduleAssignmentCoverageAccepted,
   isScheduleAssignmentCoverageAcceptedForChannel,
+  isAuthorizedInitialPublicationChannelHandoff,
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentEmailIdentity,
   scheduleAssignmentReservationRows,
@@ -269,6 +270,110 @@ test("email provider gate owns the shared assignment reservation through accepta
   assert.equal(subsequentReservation.state, "preparing");
   assert.equal(subsequentReservation.acceptedAt, acceptedReservation.acceptedAt,
     "a subsequent reviewed operation retains the earlier acceptance timestamp");
+});
+
+test("dual-channel publication allows only a verified accepted opposite-channel handoff", async () => {
+  const db = createMemoryFirestore();
+  const rows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    slots: [{ occurrenceId: "service", logicalOccurrenceId: "service-lineage", cellKey: "camera::0",
+      assignmentGeneration: "generation-1" }], hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  const [row] = rows;
+  const ownerOperationId = "automatic-publication";
+  const emailFromSms = { ownerOperationId, intentId: ownerOperationId, channel: "sms",
+    purpose: "schedule_initial_notification", state: "accepted", assignmentGeneration: "generation-1",
+    acceptedAt: timestamp() };
+  const smsFromEmail = { ...emailFromSms, channel: "email",
+    purpose: "schedule_assignment_email_notification" };
+  const emailHandoff = { ownerOperationId, intentId: ownerOperationId, channel: "email",
+    purpose: "schedule_assignment_email_notification", explicitlyAuthorizedBothChannels: true };
+  const smsHandoff = { ownerOperationId, intentId: ownerOperationId, channel: "sms",
+    purpose: "schedule_initial_notification", explicitlyAuthorizedBothChannels: true };
+
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff(emailFromSms, row, emailHandoff), true);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff(smsFromEmail, row, smsHandoff), true);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff({ ...emailFromSms, state: "unknown" }, row, emailHandoff), false);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff({ ...emailFromSms, assignmentGeneration: "old-generation" }, row, emailHandoff), false);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff({ ...emailFromSms, ownerOperationId: "other-operation" }, row, emailHandoff), false);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff(emailFromSms, row,
+    { ...emailHandoff, explicitlyAuthorizedBothChannels: false }), false);
+  assert.equal(isAuthorizedInitialPublicationChannelHandoff(emailFromSms, row,
+    { ...emailHandoff, explicitlyAuthorizedBothChannels: true, channel: "sms" }), false,
+  "SMS-only authorization cannot cover email delivery");
+
+  await row.ref.set(emailFromSms);
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId, intentId: ownerOperationId,
+    channel: "email", purpose: "schedule_assignment_email_notification", timestamp, state: "preparing" }), false,
+  "email-only authorization cannot take over an accepted SMS reservation");
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId, intentId: ownerOperationId,
+    channel: "email", purpose: "schedule_assignment_email_notification", timestamp, state: "preparing",
+    explicitlyAuthorizedBothChannels: true }), true,
+  "a verified both-channel publication may prepare the remaining email delivery");
+  assert.equal((await row.ref.get()).data().channel, "email");
+  assert.equal((await row.ref.get()).data().state, "preparing");
+  assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId, intentId: ownerOperationId,
+    channel: "sms", purpose: "schedule_initial_notification", timestamp, state: "sending",
+    explicitlyAuthorizedBothChannels: true }), false,
+  "the second channel cannot take over while the first channel owns a live preparation");
+});
+
+test("concurrent automatic initial channels serialize through the shared reservation", async () => {
+  const db = createMemoryFirestore();
+  const rows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    slots: [{ occurrenceId: "service", logicalOccurrenceId: "service-lineage", cellKey: "camera::0",
+      assignmentGeneration: "generation-1" }], hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  const ownerOperationId = "automatic-publication";
+  let arrived = 0;
+  let release;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const claim = async (channel, purpose) => {
+    arrived += 1;
+    if (arrived === 2) release();
+    await barrier;
+    return claimScheduleAssignmentReservations({ db, rows, ownerOperationId, intentId: ownerOperationId,
+      channel, purpose, state: "preparing", timestamp, explicitlyAuthorizedBothChannels: true });
+  };
+  const [email, sms] = await Promise.all([
+    claim("email", "schedule_assignment_email_notification"),
+    claim("sms", "schedule_initial_notification"),
+  ]);
+  assert.equal([email, sms].filter(Boolean).length, 1,
+    "the channel that wins the transaction owns the live reservation; the other retries after it settles");
+  const reservation = (await rows[0].ref.get()).data();
+  assert.equal(reservation.state, "preparing");
+  assert.equal(reservation.channel, email ? "email" : "sms");
+});
+
+test("email provider gate admits an explicitly authorized initial SMS acceptance only for the same assignment generation", async () => {
+  const makeGate = async ({ acceptedGeneration = "generation-1", explicitlyAuthorizedBothChannels }) => {
+    const db = createMemoryFirestore();
+    const intentRef = db.collection("notificationIntents").doc("email-intent");
+    const coverageRows = makeCoverage(db).map((coverage) => ({ ...coverage,
+      logicalOccurrenceId: "service-lineage", assignmentGeneration: "generation-1" }));
+    const reservationRows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule",
+      memberId: "member", slots: [{ occurrenceId: "service", logicalOccurrenceId: "service-lineage",
+        cellKey: "position::0", assignmentGeneration: "generation-1" }], hashValue,
+      collections: { notificationDeliveries: "notificationDeliveries" }, db });
+    await intentRef.set(makeIntent({ status: "sending", claimToken: "email-claim",
+      sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" }));
+    await coverageRows[0].ref.set({ status: "sending", claimToken: "email-claim",
+      sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" });
+    await reservationRows[0].ref.set({ ownerOperationId: "publication-action", intentId: "publication-action",
+      channel: "sms", purpose: "schedule_initial_notification", state: "accepted",
+      assignmentGeneration: acceptedGeneration, acceptedAt: timestamp() });
+    return confirmScheduleAssignmentEmailDispatch({ db, ref: intentRef, coverageRows, claimToken: "email-claim",
+      reservationRows, reservationOwnerOperationId: "publication-action", reservationIntentId: "publication-action",
+      reservationChannel: "email", reservationPurpose: "schedule_assignment_email_notification",
+      explicitlyAuthorizedBothChannels, now });
+  };
+
+  assert.equal(await makeGate({ explicitlyAuthorizedBothChannels: false }), false,
+    "email-only or unverified settings cannot pass an accepted SMS reservation");
+  assert.equal(await makeGate({ acceptedGeneration: "previous-generation", explicitlyAuthorizedBothChannels: true }), false,
+    "a receipt for a prior assignment generation cannot authorize delivery for the current one");
+  assert.equal(await makeGate({ explicitlyAuthorizedBothChannels: true }), true,
+    "the provider gate allows the second initial channel after exact-generation SMS acceptance");
 });
 
 test("repeated recovery cannot regress accepted, uncertain, retryable, or active reservations", async () => {

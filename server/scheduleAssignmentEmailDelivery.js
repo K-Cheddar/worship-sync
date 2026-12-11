@@ -75,6 +75,19 @@ const reservationTransitions = {
 
 const reservationTransitionAllowed = (from, to) => from === to || reservationTransitions[String(from || "")]?.has(to) === true;
 
+/** Permit only the other explicitly authorized initial-publication channel for this exact assignment. */
+export const isAuthorizedInitialPublicationChannelHandoff = (current, row, {
+  ownerOperationId, intentId, channel, purpose, explicitlyAuthorizedBothChannels = false,
+} = {}) => {
+  if (!explicitlyAuthorizedBothChannels || current?.state !== "accepted" ||
+      current.ownerOperationId !== ownerOperationId || current.intentId !== intentId ||
+      !row?.assignmentGeneration || current.assignmentGeneration !== row.assignmentGeneration) return false;
+  const email = purpose === "schedule_assignment_email_notification" && channel === "email";
+  const sms = purpose === "schedule_initial_notification" && channel === "sms";
+  return (email && current.channel === "sms" && current.purpose === "schedule_initial_notification") ||
+    (sms && current.channel === "email" && current.purpose === "schedule_assignment_email_notification");
+};
+
 const reservationOwnerIsActive = (snapshot) => Boolean(snapshot?.exists &&
   !["completed", "sent", "failed", "cancelled", "canceled", "review_required", "suppressed"]
     .includes(String(snapshot.data()?.state || "")));
@@ -83,7 +96,7 @@ const reservationOwnerIsActive = (snapshot) => Boolean(snapshot?.exists &&
 export const claimScheduleAssignmentReservations = async ({ db, rows = [], ownerOperationId, intentId,
   channel, purpose, timestamp, state = "authorized", leaseMs = 5 * 60_000, now = () => new Date(),
   actionRefForId = null, actionClaimToken = null, requireActionClaim = false,
-  releasePreparingOnConflict = false, batchSize = 100 } = {}) => {
+  releasePreparingOnConflict = false, explicitlyAuthorizedBothChannels = false, batchSize = 100 } = {}) => {
   const sortedRows = [...rows].sort((left, right) => left.id.localeCompare(right.id));
   const claimed = [];
   const batchLimit = Math.max(1, Math.min(100, Math.floor(Number(batchSize) || 100)));
@@ -134,7 +147,11 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
         const snapshot = snapshots[index];
         const current = snapshot.exists ? snapshot.data() : null;
         const sameOwner = current?.ownerOperationId === ownerOperationId && current?.intentId === intentId;
+        const sameDelivery = sameOwner && current?.channel === channel && current?.purpose === purpose;
         const terminal = ["accepted", "failed", "suppressed", "released"].includes(String(current?.state || ""));
+        const authorizedChannelHandoff = !sameDelivery && isAuthorizedInitialPublicationChannelHandoff(current, row, {
+          ownerOperationId, intentId, channel, purpose, explicitlyAuthorizedBothChannels,
+        });
         let expiredOwnerComplete = false;
         if (current?.state === "preparing" && Date.parse(current.expiresAt || "") <= now().getTime() &&
             current.ownerOperationId !== ownerOperationId) {
@@ -145,21 +162,22 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
         // accepted reservation, and only at the preparation boundary. The
         // accepted receipt itself stays in the coverage ledger and acceptedAt
         // remains on the shared reservation as historical evidence.
-        const canTakeOverAccepted = current?.state === "accepted" && state === "preparing" && purpose === "schedule_change";
+        const canTakeOverAccepted = current?.state === "accepted" && state === "preparing" &&
+          (purpose === "schedule_change" || authorizedChannelHandoff);
         const canTakeOverOtherTerminal = ["failed", "suppressed", "released"].includes(String(current?.state || "")) && state === "preparing";
-        if (current && !sameOwner && !canTakeOverAccepted && !canTakeOverOtherTerminal && !expiredOwnerComplete) return false;
-        if (current && !sameOwner && (canTakeOverAccepted || canTakeOverOtherTerminal || expiredOwnerComplete) &&
+        if (current && !sameDelivery && !canTakeOverAccepted && !canTakeOverOtherTerminal && !expiredOwnerComplete) return false;
+        if (current && !sameDelivery && (canTakeOverAccepted || canTakeOverOtherTerminal || expiredOwnerComplete) &&
             current?.state === "preparing" && owners.get(current.ownerOperationId)?.exists &&
             reservationOwnerIsActive(owners.get(current.ownerOperationId))) return false;
         if (sameOwner && current?.state === "released" && state === "preparing" && owners.get(ownerOperationId)?.exists) return false;
-        const preserveExistingState = sameOwner && !(current?.state === "released" && state === "preparing") &&
+        const preserveExistingState = sameDelivery && !(current?.state === "released" && state === "preparing") &&
           ["preparing", "authorized"].includes(state) &&
           ["accepted", "unknown", "review_required", "sending", "retryable_failure", "failed", "suppressed", "released", "authorized"]
             .includes(current?.state);
         const effectiveState = preserveExistingState ? current.state : state;
-        if (current && sameOwner && effectiveState !== current.state && !reservationTransitionAllowed(current.state, effectiveState)) return false;
-        if (current && sameOwner && effectiveState === current.state && current.state !== "preparing") continue;
-        if (current && !sameOwner && !reservationTransitionAllowed(current.state, effectiveState) && !terminal && !expiredOwnerComplete) return false;
+        if (current && sameDelivery && effectiveState !== current.state && !reservationTransitionAllowed(current.state, effectiveState)) return false;
+        if (current && sameDelivery && effectiveState === current.state && current.state !== "preparing") continue;
+        if (current && !sameDelivery && !reservationTransitionAllowed(current.state, effectiveState) && !terminal && !expiredOwnerComplete) return false;
         writes.push({ row, data: {
           churchId: row.churchId, scheduleId: row.scheduleId, recipientId: row.memberId,
           occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
@@ -651,7 +669,7 @@ export const acceptLateReplacementInvitationEmailReceipt = ({ db, ref, coverageR
 export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverageRows, actionRef = null, actionClaimToken = null,
   claimToken, allowManualFence = false, validateDispatch = null, dispatchAuthorizationPatch = {}, now = () => new Date(),
   reservationRows = [], reservationOwnerOperationId = "", reservationIntentId = "", reservationChannel = "email",
-  reservationPurpose = "schedule_assignment_email_notification" }) => db.runTransaction(async (transaction) => {
+  reservationPurpose = "schedule_assignment_email_notification", explicitlyAuthorizedBothChannels = false }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
     ...coverageRows.map((row) => transaction.get(row.ref)),
@@ -686,12 +704,17 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
     const claimRows = reservationRows.map((row, index) => ({ row, snapshot: reservationSnapshots[index] }))
       .filter(({ row }) => allowedCoverage.has(reservationAssignmentKey(row)));
     if (claimRows.length !== coverageRows.length) return false;
-    if (claimRows.some(({ snapshot }) => {
+    if (claimRows.some(({ row, snapshot }) => {
       if (!snapshot?.exists) return false;
       const current = snapshot.data();
       const sameOwner = current.ownerOperationId === reservationOwnerOperationId && current.intentId === reservationIntentId;
       const availableTerminal = !sameOwner && ["failed", "suppressed", "released"].includes(String(current.state || ""));
-      return !sameOwner && !availableTerminal || !reservationTransitionAllowed(current.state, "sending");
+      const authorizedChannelHandoff = isAuthorizedInitialPublicationChannelHandoff(current, row, {
+        ownerOperationId: reservationOwnerOperationId, intentId: reservationIntentId,
+        channel: reservationChannel, purpose: reservationPurpose, explicitlyAuthorizedBothChannels,
+      });
+      return !sameOwner && !availableTerminal ||
+        (!reservationTransitionAllowed(current.state, "sending") && !authorizedChannelHandoff);
     })) return false;
     for (const { row, snapshot } of claimRows) {
       const current = snapshot?.exists ? snapshot.data() : null;

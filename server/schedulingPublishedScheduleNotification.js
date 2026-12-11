@@ -23,7 +23,7 @@ import {
   scheduleSlotMemberId,
 } from "./scheduleInitialSms.js";
 import { publishedScheduleNotificationChannelIncludes, resolvePublishedScheduleNotificationChannel,
-  schedulingSettingsIdFor } from "./schedulingCycles.js";
+  resolvePublishedScheduleNotificationAuthorization, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 import { createScheduleCommunicationContentSnapshot } from "./scheduleCommunicatedState.js";
 
@@ -251,6 +251,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       return { eligible: false, obsolete: true, reason: "The published schedule is no longer active for this team." };
     }
     const effectiveChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
+    const notificationAuthorization = resolvePublishedScheduleNotificationAuthorization({ defaults, override,
+      at: action.publicationTransitionAt });
     const actionIncludesEmail = action.notificationChannels?.email !== false;
     if (!actionIncludesEmail || !publishedScheduleNotificationChannelIncludes(effectiveChannel, "email") ||
         Number(defaults?.publishedScheduleNotificationChannelRevision || 0) !==
@@ -275,7 +277,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     if (publishedScheduleAssignmentSnapshotHash(schedule, hashValue) !== action.assignmentSnapshotHash) {
       return { eligible: false, obsolete: true, reason: "Schedule assignments changed after publication. Use the manual schedule update workflow." };
     }
-    return { eligible: true, church, defaults, team, override, schedule, savedAction };
+    return { eligible: true, church, defaults, team, override, schedule, savedAction, effectiveChannel,
+      notificationAuthorization };
   };
 
   const readRecipients = async ({ churchId, team, schedule, church, now = () => new Date(), targetMemberId = "" }) => {
@@ -592,11 +595,15 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       slots: toSendSlots, schedule: current.schedule });
     const reservationArgs = { reservationRows, reservationOwnerOperationId: action.actionId,
       reservationIntentId: action.actionId };
+    const explicitlyAuthorizedBothChannels = action.notificationChannels?.email === true &&
+      action.notificationChannels?.sms === true && current.effectiveChannel === "both" &&
+      current.notificationAuthorization?.email === true && current.notificationAuthorization?.sms === true;
     const reservationClaimed = await claimScheduleAssignmentReservations({ db, rows: reservationRows,
       ownerOperationId: action.actionId, intentId: action.actionId, channel: "email",
       purpose: "schedule_assignment_email_notification", state: "preparing",
       timestamp: () => stamp(now), now, actionRefForId: (id) => db.collection(COLLECTIONS.teamSchedulingActions).doc(id),
-      actionClaimToken: action.claimToken, requireActionClaim: true, releasePreparingOnConflict: true });
+      actionClaimToken: action.claimToken, requireActionClaim: true, releasePreparingOnConflict: true,
+      explicitlyAuthorizedBothChannels });
     if (!reservationClaimed) return { blocked: true, reservationConflict: true };
     const claimed = await claimScheduleAssignmentEmail({ db, ref, actionRef, actionClaimToken: action.claimToken,
       coverageRows, recipientId: freshRecipient.memberId, claimToken, timestamp: () => stamp(now), now,
@@ -699,7 +706,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     }
     if (!await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows: claimed.toSendRows,
       actionRef, actionClaimToken: action.claimToken, claimToken, ...reservationArgs,
-      reservationChannel: "email", reservationPurpose: "schedule_assignment_email_notification", now })) return { blocked: true };
+      reservationChannel: "email", reservationPurpose: "schedule_assignment_email_notification",
+      explicitlyAuthorizedBothChannels, now })) return { blocked: true };
     try {
       const providerResponse = await sendEmail({ to: latest.email, subject: message.subject, textBody: message.text,
         htmlBody: message.html, tags: { type: "schedule_assigned", source: "published_schedule_automation" },

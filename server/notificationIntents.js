@@ -30,7 +30,7 @@ import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedSc
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 import { acceptedScheduleAssignmentCoveragePatch, isScheduleAssignmentCoverageAccepted, scheduleAssignmentCoverageRows,
-  scheduleAssignmentReservationRows } from "./scheduleAssignmentEmailDelivery.js";
+  scheduleAssignmentReservationRows, isAuthorizedInitialPublicationChannelHandoff } from "./scheduleAssignmentEmailDelivery.js";
 import { scheduleChangeDurableDocumentFitsLimit } from "./scheduleChangeCommunicationReview.js";
 import { createScheduleCommunicationContentSnapshot, scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
@@ -3063,6 +3063,8 @@ export const createNotificationIntentHandlers = ({
         ...(intent.intentType === "replacement_request" ? replacementDispatchPatch : {}) };
     };
     let acceptedCoverage = [];
+    let verifiedAutomaticPublication = null;
+    let verifiedAutomaticAssignmentAuthorization = null;
     if (db) return db.runTransaction(async (transaction) => {
       const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
       const attemptRef = db.collection(COLLECTIONS.smsDeliveryAttempts).doc(attemptId);
@@ -3111,6 +3113,7 @@ export const createNotificationIntentHandlers = ({
           error.automaticSmsDisposition = disposition;
           throw error;
         }
+        verifiedAutomaticPublication = automatic;
       } else if (automaticContext?.kind === "automatic_scheduling") {
         const automatic = await readAutomaticAssignmentSmsAuthorization({
           churchId, teamId: intent?.automaticAuthorization?.teamId,
@@ -3134,6 +3137,7 @@ export const createNotificationIntentHandlers = ({
           error.automaticSmsRetryAt = automatic.retryAt || "";
           throw error;
         }
+        verifiedAutomaticAssignmentAuthorization = automatic;
       }
       if (intent?.intentType === "replacement_request") {
         communicationContentSnapshot = await replacementCommunicationContentFor(intent, async (collection, id) => {
@@ -3215,12 +3219,54 @@ export const createNotificationIntentHandlers = ({
           const ownerSnapshots = await Promise.all(expiredPreparingOwners.map((ownerId) =>
             transaction.get(db.collection(COLLECTIONS.teamSchedulingActions).doc(ownerId))));
           const owners = new Map(expiredPreparingOwners.map((ownerId, index) => [ownerId, ownerSnapshots[index]]));
-          const terminalReservationStates = new Set(["accepted", "failed", "suppressed", "released"]);
+          const publicationAuthorization = verifiedAutomaticPublication &&
+            resolvePublishedScheduleNotificationAuthorization({
+              defaults: verifiedAutomaticPublication.defaults,
+              override: verifiedAutomaticPublication.override,
+              at: verifiedAutomaticPublication.action?.publicationTransitionAt,
+            });
+          const explicitlyAuthorizedBothChannels = automaticContext?.kind === "automatic_schedule" &&
+            intent.automaticAuthorization?.effectiveChannel === "both" &&
+            verifiedAutomaticPublication?.action?.notificationChannels?.email === true &&
+            verifiedAutomaticPublication?.action?.notificationChannels?.sms === true &&
+            publicationAuthorization?.email === true && publicationAuthorization?.sms === true;
           const conflict = reservationSnapshots.some((snapshot) => {
             if (!snapshot.exists) return false;
             const row = snapshot.data();
-            if (row.ownerOperationId === reservationOwnerOperationId && row.intentId === reservationOwnerOperationId) return false;
-            if (terminalReservationStates.has(String(row.state || ""))) return false;
+            const sameOwner = row.ownerOperationId === reservationOwnerOperationId &&
+              row.intentId === reservationOwnerOperationId;
+            const authorizedChannelHandoff = isAuthorizedInitialPublicationChannelHandoff(row,
+              reservationRows.find((reservation) => reservation.logicalOccurrenceId === row.logicalOccurrenceId &&
+                reservation.cellKey === row.cellKey && reservation.assignmentGeneration === row.assignmentGeneration), {
+                ownerOperationId: reservationOwnerOperationId, intentId: reservationOwnerOperationId,
+                channel: "sms", purpose: intent.intentType,
+                explicitlyAuthorizedBothChannels,
+              });
+            const automaticPurposeHandoff = ["assignment_confirmation_follow_up", "upcoming_service_reminder"]
+              .includes(intent.intentType) && automaticContext?.kind === "automatic_scheduling" &&
+              verifiedAutomaticAssignmentAuthorization?.eligible === true && row.channel === "sms" &&
+              ["schedule_initial_notification", "assignment_confirmation_follow_up", "upcoming_service_reminder"]
+                .includes(row.purpose);
+            const reviewedChangeHandoff = intent.intentType === "schedule_change" &&
+              intent.scheduleChangeAuthorization?.operationId === reservationOwnerOperationId &&
+              Boolean(intent.scheduleChangeAuthorization?.actorUid && intent.scheduleChangeAuthorization?.reviewToken) &&
+              ["schedule_initial_notification", "schedule_assignment_email_notification", "schedule_change"]
+                .includes(row.purpose);
+            const authorizedPurposeHandoff = row.state === "accepted" &&
+              (automaticPurposeHandoff || reviewedChangeHandoff) && reservationRows.some((reservation) =>
+                reservation.logicalOccurrenceId === row.logicalOccurrenceId && reservation.cellKey === row.cellKey &&
+                reservation.assignmentGeneration === row.assignmentGeneration &&
+                (intent.assignmentCoverage || acceptedCoverage).some((slot) =>
+                  (slot.logicalOccurrenceId || slot.occurrenceId) === reservation.logicalOccurrenceId &&
+                  slot.cellKey === reservation.cellKey &&
+                  String(slot.assignmentGeneration || reservation.assignmentGeneration || "") ===
+                    String(row.assignmentGeneration || "")));
+            if (row.state === "accepted") return !(authorizedChannelHandoff || authorizedPurposeHandoff);
+            if (sameOwner) {
+              if (row.channel !== "sms" || row.purpose !== intent.intentType) return true;
+              return !["preparing", "authorized", "failed", "suppressed", "released", "retryable_failure"].includes(String(row.state || ""));
+            }
+            if (["failed", "suppressed", "released"].includes(String(row.state || ""))) return false;
             if (row.state === "preparing" && Date.parse(row.expiresAt || "") <= Date.now()) {
               const owner = owners.get(row.ownerOperationId);
               const active = owner?.exists && !["completed", "sent", "failed", "cancelled", "canceled",
