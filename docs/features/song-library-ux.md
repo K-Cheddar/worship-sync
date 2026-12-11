@@ -51,7 +51,7 @@ The December 6, 2026 Phase 3 request confirms the following refinements while re
 - Direct attachment fetches the selected plan's latest contents and saves against its current revision. A revision conflict is rebased once onto the latest plan while preserving unrelated changes. Each operation keeps stable section/item/reference/save-operation IDs across confirmed pre-commit failures and uncertain responses. A small browser recovery record is scoped to the original church, account/session, plan, destination, and song; reopening checks the saved plan for the same reference before retrying. A new destination requires an explicit selection, and a separately initiated attachment remains an intentional repeat. Server authorization stays authoritative, and obsolete account/church/song/session/route results cannot initiate later writes or present stale confirmation.
 - The current service-plan song reference stores the library song ID, title, and optional key. It has no arrangement field, so direct attachment preserves the existing reference semantics and does not imply that a particular arrangement was stored.
 - Confirmed attachment feedback names the destination and may offer **Open service plan**. It reports success only after the plan mutation is acknowledged or the latest saved plan confirms that the same occurrence was committed.
-- The standalone create screen presents **Enter or paste lyrics**, **Find lyrics online**, and **Import TXT file** as immediate entry actions that converge on the reviewed form. Switching methods keeps the draft; online and TXT results retain their preview/review and explicit replacement confirmation.
+- The standalone create screen originally presented **Enter or paste lyrics**, **Find lyrics online**, and **Import TXT file** as immediate entry actions. The December 10, 2026 correction below supersedes that method-selector presentation while retaining reviewed imports and explicit replacement confirmation.
 - The attachment dialog may open above the song details drawer. Escape closes the top dialog first and returns focus to the details action; a second Escape closes the drawer. Primary navigation stays hidden until both surfaces close.
 - Shared mobile navigation remains visible during ordinary browsing, is hidden while song details or an attachment dialog is focused, and returns after those surfaces close. Desktop shell and controller-specific **Add to outline** behavior remain unchanged.
 
@@ -117,6 +117,23 @@ The December 8, 2026 correction request restores the production desktop interact
 
 Approval source: current user request, December 8, 2026. No persistence, recovery, authorization, synchronization, or schema behavior is changed.
 
+## December 10 song creation UX correction
+
+The December 10, 2026 request restores a cohesive production-style song form across standalone Song Library, controller, and service-plan creation while retaining the existing recovery, permission, import, metadata, duplicate, persistence, and attachment guarantees:
+
+- Song name, optional artist and album, lyrics, processing options, advanced settings where available, and the primary create action remain in one form. Manual lyrics entry is immediately available. TXT import and online search sit together near Lyrics; there is no separate creation-method selector.
+- Online lyrics search uses the entered song name and optional artist and album. Search stays unavailable until a valid name is entered. Results retain provider identification, preview, attribution, reviewed metadata, stale-request protection, and explicit confirmation before replacing meaningful draft content. Closing or cancelling search retires its request so late results cannot reopen the surface or apply lyrics.
+- Desktop search results use the space beside the form. Mobile search presents results as a focused surface and returns to the reviewed form after application or close.
+- TXT selection remains direct. Its full review surface includes editable title and artist, parsed CCLI and copyright metadata, lyrics, formatting preview, and warnings. Cancelling leaves the current form unchanged; applying over meaningful draft content requires explicit confirmation.
+- Standalone Song Library uses **Create song** and **Back to Song Library**. Service-plan creation uses **Create and attach** and keeps plan-appropriate back wording. Controller creation keeps its existing action and outline behavior. Duplicate guidance follows the active creation context.
+- When online results are closed, the form centers within an adaptive maximum width. The form remains readable in constrained controller containers and at mobile widths, with comfortable touch controls and an accessible primary action.
+
+No song schema, persistence, synchronization, permission, service-plan attachment, or controller outline behavior changes are authorized by this UX correction.
+
+## December 10 product decision
+
+- **Song creation entry surface:** Keep manual lyrics entry directly available in the creation form. Place TXT import and online search together near Lyrics and remove the standalone three-method section. Use one reviewed form across creation contexts; focus mobile on search results while retaining the side-by-side desktop experience. Closing online search retires the associated request. **Approval source:** current user request, December 10, 2026. This decision supersedes only the standalone creation-method presentation approved in Phase 3; the reviewed-import, replacement-confirmation, draft-recovery, metadata, permission, and persistence decisions remain in force.
+
 ## Product decisions
 
 - **Unfinished creation:** A meaningful draft is saved/recoverable across supported interruptions and requires an explicit discard choice. Empty forms do not prompt. Scope recovery by church, account/session, database, and context. This protects operator work without allowing a global or cross-church draft. Approval: Phase 1 request, December 4, 2026.
@@ -139,7 +156,7 @@ Approval source: current user request, December 8, 2026. No persistence, recover
 | Back, cancel, and explicit discard | Meaningful work is preserved unless the user confirms discard; empty draft exits directly | `CreateItem.test.tsx`; native behavior still needs device verification |
 | Duplicate title or CCLI | Existing song can be opened/attached and the draft can be resumed; separate creation is explicit | `CreateItem.test.tsx`; Service Plan picker tests |
 | New standalone song | Library search clears and details open for the saved ID | `SongLibrary.test.tsx`; `CreateItem.test.tsx` |
-| Local search and online search race | Local rows stay first; a stale response cannot appear or be acted upon | `FilteredItems.test.tsx`; responsive browser suite |
+| Local search and online search race | Online rows appear above local rows when requested; a stale response cannot appear or be acted upon | `FilteredItems.test.tsx`; responsive browser suite |
 | Read-only library | Songs and details remain available without edit, delete, or create actions | Home, FilteredItems, and responsive browser tests |
 | Read-only service-plan picker | Existing songs can be attached; song creation and import remain unavailable | `ServicePlanLibraryPicker.test.tsx`; `CreateItem.test.tsx` |
 | Logical and physical database names differ | One canonical key is used before and after DB initialization; a safe legacy key is migrated, while conflicting copies stay intact | `createItemDraftPersistence.test.ts`; `CreateItem.test.tsx`; `ServicePlanLibraryPicker.test.tsx` |
@@ -160,7 +177,8 @@ Approval source: current user request, December 8, 2026. No persistence, recover
 | Uncertain attachment is reloaded or reopened | The original reference is checked against the current saved plan; the selected section is kept when still valid | `AddSongToServicePlanDialog.test.tsx` |
 | Route, account, church, song, or permission changes during a read | Retired reads cannot start a save or show stale confirmation | `AddSongToServicePlanDialog.test.tsx`; `servicePlanSongQuickAttach.test.ts` |
 | Add-to-plan opens above song details | Escape closes the top modal first, returns focus, and leaves the drawer open; a second Escape closes the drawer and restores navigation | `test:e2e:song-library-responsive` |
-| Switch creation methods with a meaningful draft | Manual text remains intact; online/TXT replacement remains explicitly confirmed and reviewed | `CreateItem.test.tsx`; responsive browser screenshots |
+| Cancel online lyrics search while a request is pending | The request is retired; late results cannot reopen search or replace lyrics | `CreateItem.test.tsx`; `test:e2e:song-library-responsive` |
+| Standalone song creation form | Manual lyrics remain immediately available; search and TXT import stay beside Lyrics; labels describe the Song Library workflow | `CreateItem.test.tsx`; `test:e2e:song-library-responsive` |
 | Original plan is no longer listed during recovery | Reconcile the original plan key, explain that it is unavailable, and wait for an explicit current-plan choice | `AddSongToServicePlanDialog.test.tsx` |
 | Existing-song lyrics editor on a phone | Lyrics, Order, and Preview share one edit state; title, arrangement, and save remain discoverable | `LyricsEditor.test.tsx`; `test:e2e:song-library-responsive` |
 | Repeated order sections | Reorder or remove one Chorus occurrence without deleting the underlying Chorus lyrics | `LyricsEditor.test.tsx`; `test:e2e:song-library-responsive` |

@@ -105,13 +105,6 @@ import generateRandomId from "../../utils/generateRandomId";
 import { cn } from "@/utils/cnHelper";
 import CollapsibleSectionTrigger from "../../components/CollapsibleSectionTrigger/CollapsibleSectionTrigger";
 import {
-  Tabs,
-  TabsList,
-  TabsTrigger,
-  lineTabsListShellClassName,
-  lineTabsTriggerClassName,
-} from "@/components/ui/tabs";
-import {
   getCreateItemTypeOptions,
   getDefaultCreateItemType,
   isContentBlankCreateItemDraft,
@@ -126,8 +119,6 @@ const buildCreateItemOverrideState = (
   type,
   hasUserSelectedType: true,
 });
-
-type MobileSongTab = "create" | "import";
 
 type LyricsImportOwner = {
   requestId: number;
@@ -238,10 +229,6 @@ const CreateItem = ({
   const [isCreatingItem, setIsCreatingItem] = useState(false);
   const isCreatingItemRef = useRef(false);
   const [isImportingLyrics, setIsImportingLyrics] = useState(false);
-  const [mobileSongTab, setMobileSongTab] =
-    useState<MobileSongTab>("create");
-  const lyricsEntryRef = useRef<HTMLTextAreaElement>(null);
-  const [creationMethodNotice, setCreationMethodNotice] = useState("");
   // Seeded from the controller in front of the operator, so a new item lands on
   // that controller's screens rather than the presentation controller's.
   const displayOutputsForCreate = useSelector(selectDisplayOutputs);
@@ -739,19 +726,17 @@ const CreateItem = ({
     (lyricsImportCandidates.length > 0 || isImportingLyrics);
 
   const dismissLyricsImportPanel = () => {
+    // Retire the request so a late provider response cannot reopen results or
+    // apply lyrics after the operator returns to the form.
+    lyricsImportRequestRef.current += 1;
+    lyricsCandidatesOwnerRef.current = null;
+    setIsImportingLyrics(false);
     updateCreateItemDraft({
       lyricsImportCandidates: [],
       lyricsImportError: "",
     });
     setViewLyricsCandidate(null);
-    setMobileSongTab("create");
   };
-
-  useEffect(() => {
-    if (lyricsImportCandidates.length > 0) {
-      setMobileSongTab("import");
-    }
-  }, [lyricsImportCandidates.length]);
 
   useEffect(() => {
     if (selectedType !== "song") {
@@ -759,7 +744,6 @@ const CreateItem = ({
         lyricsImportCandidates: [],
         lyricsImportError: "",
       });
-      setMobileSongTab("create");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when selectedType leaves "song"
   }, [selectedType]);
@@ -884,7 +868,6 @@ const CreateItem = ({
     setIsImportingLyrics(false);
     setViewLyricsCandidate(null);
     setRemoveParentheticals(true);
-    setMobileSongTab("create");
   };
 
   const importLyricsFromLrclib = async () => {
@@ -909,8 +892,6 @@ const CreateItem = ({
     lyricsCandidatesOwnerRef.current = null;
     setIsImportingLyrics(true);
     updateCreateItemDraft({ lyricsImportError: "" });
-    setMobileSongTab("import");
-
     try {
       const result = await resolveLrclibImport({
         trackName: itemName.trim(),
@@ -1267,6 +1248,8 @@ const CreateItem = ({
   let createButtonLabel = `Create ${selectedTypeLabel}`;
   if (justCreated) {
     createButtonLabel = "Created.";
+  } else if (isStandaloneSongLibraryCreate) {
+    createButtonLabel = "Create song";
   } else if (isEmbedded) {
     createButtonLabel = "Create and attach";
   }
@@ -1284,7 +1267,7 @@ const CreateItem = ({
           name: imported.title,
           text: imported.lyrics,
           songArtist: imported.metadata.artistName,
-          songAlbum: "",
+          songAlbum: imported.metadata.albumName ?? "",
           songMetadata: imported.metadata,
           lyricsImportCandidates: [],
           lyricsImportError: "",
@@ -1293,29 +1276,6 @@ const CreateItem = ({
       }}
     />
   );
-
-  const enterOrPasteLyrics = () => {
-    setCreationMethodNotice("");
-    setMobileSongTab("create");
-    window.requestAnimationFrame(() => {
-      const lyricsEntry = lyricsEntryRef.current;
-      lyricsEntry?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-      lyricsEntry?.focus({ preventScroll: true });
-    });
-  };
-
-  const findLyricsOnline = () => {
-    setMobileSongTab("create");
-    if (!itemName.trim()) {
-      setCreationMethodNotice("Enter a song name first, then search online for lyrics.");
-      const titleInput = document.getElementById("create-song-name");
-      titleInput?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-      titleInput?.focus({ preventScroll: true });
-      return;
-    }
-    setCreationMethodNotice("");
-    void importLyricsFromLrclib();
-  };
 
   const lyricsImportPanel = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden">
@@ -1824,7 +1784,9 @@ const CreateItem = ({
               disabled={justCreated || isCreatingItem}
               onClick={requestCancelCreateItem}
             >
-              Back to {embeddedType === "free" ? "custom document" : "song"} search
+              {isStandaloneSongLibraryCreate
+                ? "Back to Song Library"
+                : `Back to ${embeddedType === "free" ? "custom document" : "song"} search`}
             </Button>
           </div>
         ) : null}
@@ -1837,10 +1799,10 @@ const CreateItem = ({
           <section aria-label="Song creation methods" className="mx-4 mb-1 shrink-0 border-b border-gray-700 pb-3">
             <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">Start your song</p>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <Button type="button" variant="secondary" className=" justify-center" disabled={!canCreateSongContent} onClick={enterOrPasteLyrics}>
+              <Button type="button" variant="secondary" className="justify-center" disabled={!canCreateSongContent} onClick={enterOrPasteLyrics}>
                 Enter or paste lyrics
               </Button>
-              <Button type="button" variant="secondary" className=" justify-center" disabled={!canCreateSongContent || isImportingLyrics} onClick={findLyricsOnline}>
+              <Button type="button" variant="secondary" className="justify-center" disabled={!canCreateSongContent || isImportingLyrics} onClick={findLyricsOnline}>
                 {isImportingLyrics ? "Searching online…" : "Find lyrics online"}
               </Button>
               <div className="min-w-0">{songTxtImportControl}</div>
@@ -1851,42 +1813,17 @@ const CreateItem = ({
         ) : null}
         <div
           className={cn(
-            "flex min-h-0 w-full min-w-0 flex-1 flex-col gap-3 overflow-x-hidden px-4 pb-2 pt-2",
-            showLyricsImportPanel &&
-            "lg:flex-row lg:items-stretch lg:justify-start lg:gap-4 lg:overflow-y-hidden",
+            "mx-auto flex min-h-0 w-full min-w-0 flex-1 flex-col gap-3 overflow-x-hidden px-4 pb-2 pt-2",
+            showLyricsImportPanel ? "max-w-6xl lg:flex-row lg:items-stretch lg:gap-4 lg:overflow-y-hidden" : "max-w-3xl",
           )}
         >
-          {showLyricsImportPanel && (
-            <Tabs
-              value={mobileSongTab}
-              onValueChange={(v) => setMobileSongTab(v as MobileSongTab)}
-              className="w-full shrink-0 gap-0 lg:hidden"
-            >
-              <TabsList variant="line" className={lineTabsListShellClassName}>
-                <TabsTrigger
-                  value="create"
-                  className={lineTabsTriggerClassName}
-                >
-                  Create
-                </TabsTrigger>
-                <TabsTrigger
-                  value="import"
-                  className={lineTabsTriggerClassName}
-                >
-                  Import lyrics
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
-          )}
           <div
             className={cn(
               "flex min-h-0 w-full flex-col overflow-x-hidden overflow-y-auto rounded-md border border-white/10 bg-neutral-900/35 p-4 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.06)] backdrop-blur-xl [scrollbar-gutter:stable] lg:min-w-0 lg:max-w-2xl",
-              showLyricsImportPanel ? "lg:flex-1 lg:basis-0" : "lg:w-1/2",
+              showLyricsImportPanel && "lg:flex-1 lg:basis-0",
               (selectedType === "song" || selectedType === "free") &&
               "flex min-h-0 flex-1 flex-col",
-              showLyricsImportPanel &&
-              mobileSongTab === "import" &&
-              "max-lg:hidden",
+              showLyricsImportPanel && mobileSongTab === "import" && "max-lg:hidden",
             )}
           >
             <div className="flex shrink-0 flex-col gap-2">
@@ -1920,7 +1857,9 @@ const CreateItem = ({
                   &ldquo;{existingItem.name}&rdquo; already exists.
                   {embeddedType === "free"
                     ? " Go back to attach the existing one."
-                    : " You can still create another, or go back and attach the existing one."}
+                    : isStandaloneSongLibraryCreate
+                      ? " You can still create a separate song."
+                      : " You can still create another, or go back and attach the existing one."}
                 </p>
               )}
               {!isEmbedded && (
@@ -1958,67 +1897,61 @@ const CreateItem = ({
             </div>
 
             {selectedType === "song" && (
-              <div className="mt-2 flex shrink-0 flex-col">
-                <div className="rounded-md p-3">
-                  <div className="grid gap-2 md:grid-cols-2">
-                    <Input
-                      value={songArtist}
-                      onChange={(val) =>
-                        updateCreateItemDraft({ songArtist: val as string })
-                      }
-                      label="Artist"
-                      className="text-base"
-                      disabled={!canCreateSongContent}
-                      data-ignore-undo="true"
-                    />
-                    <Input
-                      value={songAlbum}
-                      onChange={(val) =>
-                        updateCreateItemDraft({ songAlbum: val as string })
-                      }
-                      label="Album"
-                      className="text-base"
-                      disabled={!canCreateSongContent}
-                      data-ignore-undo="true"
-                    />
+              <div className="mt-2 grid shrink-0 gap-2 sm:grid-cols-2">
+                <Input
+                  value={songArtist}
+                  onChange={(val) =>
+                    updateCreateItemDraft({ songArtist: val as string })
+                  }
+                  label="Artist (optional)"
+                  disabled={!canCreateSongContent}
+                  data-ignore-undo="true"
+                />
+                <Input
+                  value={songAlbum}
+                  onChange={(val) =>
+                    updateCreateItemDraft({ songAlbum: val as string })
+                  }
+                  label="Album (optional)"
+                  disabled={!canCreateSongContent}
+                  data-ignore-undo="true"
+                />
+              </div>
+            )}
+
+            {selectedType === "song" && (
+              <div className="mt-3 shrink-0 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="px-1 text-sm font-semibold">Lyrics</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      svg={Import}
+                      onClick={() => void importLyricsFromLrclib()}
+                      disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
+                    >
+                      {isImportingLyrics ? "Searching…" : "Find lyrics online"}
+                    </Button>
+                    {songTxtImportControl}
                   </div>
                 </div>
-                <div className="space-y-2 rounded-md p-3">
-                  {!isStandaloneSongLibraryCreate ? songTxtImportControl : null}
-                  {!isStandaloneSongLibraryCreate ? (
-                    <>
-                      <Button
-                        variant="primary"
-                        className="w-full justify-center"
-                        svg={Import}
-                        color="#22d3ee"
-                        onClick={importLyricsFromLrclib}
-                        disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
-                      >
-                        {isImportingLyrics ? "Searching online..." : "Find lyrics online"}
-                      </Button>
-                      <p className="text-xs text-gray-400">
-                        Search by song name, artist, and album. Review results before adding lyrics, or paste lyrics below.
-                      </p>
-                    </>
-                  ) : null}
-                  {songMetadata && (
-                    <p className="text-sm text-cyan-300">
-                      Imported: {songMetadata.artistName} -{" "}
-                      {songMetadata.trackName}
-                    </p>
-                  )}
-                  {lyricsImportError && (
-                    <p className="text-sm text-red-300">{lyricsImportError}</p>
-                  )}
-                </div>
+                <p className="px-1 text-xs text-gray-400">
+                  Search uses the song name and any artist or album you add.
+                  {!itemName.trim() ? " Enter a song name to search online." : ""}
+                </p>
+                {lyricsImportError ? (
+                  <p className="px-1 text-sm text-red-300" role="alert">
+                    {lyricsImportError}
+                  </p>
+                ) : null}
               </div>
             )}
 
             {!hideFreeFormPasteText && (selectedType === "song" || selectedType === "free") && (
               <TextArea
                 {...(selectedType === "song" ? { id: "create-song-lyrics" } : {})}
-                ref={selectedType === "song" ? lyricsEntryRef : undefined}
+                hideLabel={selectedType === "song"}
                 textareaClassName={
                   isCompactCustomText
                     ? "min-h-24 max-h-[40vh] overflow-y-auto rounded-md"
@@ -2026,7 +1959,7 @@ const CreateItem = ({
                 }
                 className={cn(
                   "min-h-auto w-full flex-1",
-                  selectedType === "song" ? "mt-3" : "mt-2",
+                  selectedType === "song" ? "mt-1" : "mt-2",
                 )}
                 label={selectedType === "song" ? "Lyrics" : customTextLabel}
                 description={
@@ -2151,7 +2084,7 @@ const CreateItem = ({
                 )}
               </div>
             )}
-            <div className="mt-3 flex shrink-0 flex-col gap-2">
+            <div className="max-md:sticky max-md:bottom-0 max-md:z-10 max-md:-mx-4 max-md:bg-neutral-900/95 max-md:px-4 max-md:py-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:backdrop-blur mt-3 flex shrink-0 flex-col gap-2">
               {duplicateReview && duplicateSongs.length > 0 && <section aria-label="Possible duplicate songs" className="space-y-2 rounded-md border border-amber-300/30 p-3">
                 <p className="text-sm text-amber-200">These songs may already be in your library. You can return to editing or create a separate song.</p>
                 {duplicateSongs.map(song => {
@@ -2203,23 +2136,23 @@ const CreateItem = ({
                 </p>
               ) : null}
               <Button
-                disabled={
-                  !itemName ||
-                  (selectedType !== "song" && !!existingItem) ||
-                  justCreated ||
-                  isCreatingItem ||
-                  Boolean(savedDraftConflict) ||
-                  Boolean(legacyDraftConflict) ||
-                  (selectedType === "song" && !canCreateSongContent) ||
-                  (isEmbedded && !canCreateEmbeddedItem)
-                }
-                variant="cta"
-                className="w-full justify-center text-base"
-                onClick={() => void createItem()}
-                svg={justCreated ? Check : Plus}
-                color={justCreated ? "#84cc16" : undefined}
-              >
-                {isCreatingItem ? "Creating..." : createButtonLabel}
+                  disabled={
+                    !itemName ||
+                    (selectedType !== "song" && !!existingItem) ||
+                    justCreated ||
+                    isCreatingItem ||
+                    Boolean(savedDraftConflict) ||
+                    Boolean(legacyDraftConflict) ||
+                    (selectedType === "song" && !canCreateSongContent) ||
+                    (isEmbedded && !canCreateEmbeddedItem)
+                  }
+                  variant="cta"
+                  className="w-full justify-center text-base"
+                  onClick={() => void createItem()}
+                  svg={justCreated ? Check : Plus}
+                  color={justCreated ? "#84cc16" : undefined}
+                >
+                  {isCreatingItem ? "Creating..." : createButtonLabel}
               </Button>
             </div>
           </div>
@@ -2227,7 +2160,6 @@ const CreateItem = ({
             <div
               className={cn(
                 "flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-md border border-white/10 bg-neutral-900/35 p-4 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.06)] backdrop-blur-xl lg:max-h-full lg:max-w-2xl lg:flex-1 lg:basis-0",
-                mobileSongTab === "create" && "max-lg:hidden",
               )}
             >
               {lyricsImportPanel}

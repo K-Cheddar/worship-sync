@@ -95,7 +95,7 @@ const LyrcisBox = memo(
       >
         <div
           className={cn(
-            "flex font-semibold text-sm rounded-t-md px-1 py-0.5",
+            "flex items-center font-semibold text-sm rounded-t-md px-1 py-0.5",
             itemSectionBgColorMap.get(lyric.type)
           )}
         >
@@ -104,7 +104,7 @@ const LyrcisBox = memo(
               <button
                 type="button"
                 className={cn(
-                  "flex w-full min-w-0 items-center justify-between gap-2 rounded-md border border-neutral-700 px-1.5 py-1 text-sm whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none cursor-pointer",
+                  "flex min-h-8 w-full min-w-0 items-center justify-between gap-2 rounded-md border border-neutral-700 px-1.5 py-1 text-sm whitespace-nowrap shadow-xs transition-[color,box-shadow] outline-none cursor-pointer max-md:min-h-[44px]",
                   "focus-visible:ring-[3px] focus-visible:ring-cyan-500/35",
                   "bg-black/40"
                 )}
@@ -126,7 +126,7 @@ const LyrcisBox = memo(
                   {displaySectionLabel}
                 </span>
                 <ChevronDown
-                  className="max-lg:size-6 size-4 shrink-0 pointer-events-none text-white"
+                  className="size-4 shrink-0 pointer-events-none text-white"
                   aria-hidden
                 />
               </button>
@@ -150,6 +150,7 @@ const LyrcisBox = memo(
             className="ml-auto"
             variant="tertiary"
             svg={Trash2}
+            iconSize="sm"
             aria-label={`Delete ${lyric.name || lyric.type} lyrics section`}
             title="Delete lyrics section"
             onClick={() => {
@@ -166,8 +167,10 @@ const LyrcisBox = memo(
             label={`Lyrics for ${lyric.name || lyric.type}`}
             hideLabel
             className="lg:h-[30vh]"
+            rows={isMobile ? 1 : undefined}
             textareaClassName={cn(
-              "min-h-36 leading-relaxed",
+              isMobile ? "min-h-0" : "min-h-36",
+              "leading-relaxed",
               isMobile ? "text-base" : "text-sm",
             )}
             data-ignore-undo="true"

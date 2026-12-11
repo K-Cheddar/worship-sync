@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
 import TextArea from "../../components/TextArea/TextArea";
+import Modal from "../../components/Modal/Modal";
+import { Import } from "lucide-react";
 import { createSections, updateFormattedSections } from "../../utils/itemUtil";
 import {
   readSongTxtFile,
@@ -20,6 +22,9 @@ export default function SongTxtImport({
   buttonVariant?: "primary" | "secondary" | "tertiary";
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const active = useRef(false);
   const request = useRef(0);
   const [pending, setPending] = useState(false);
@@ -51,7 +56,8 @@ export default function SongTxtImport({
     setError("");
   };
   return (
-    <fieldset disabled={disabled} className="space-y-2 disabled:opacity-60">
+    <>
+    <fieldset disabled={disabled} className="w-auto space-y-2 disabled:opacity-60">
       <input
         ref={input}
         type="file"
@@ -69,7 +75,8 @@ export default function SongTxtImport({
           setConfirmReplace(false);
           try {
             const result = await readSongTxtFile(file);
-            if (active.current && id === request.current) setDraft(result);
+            if (active.current && id === request.current && !disabledRef.current)
+              setDraft(result);
           } catch (reason) {
             if (active.current && id === request.current)
               setError(
@@ -83,12 +90,14 @@ export default function SongTxtImport({
         }}
       />
       <Button
+        ref={trigger}
         variant={buttonVariant}
-        className=" w-full justify-center"
+        className="w-full justify-center"
+        svg={Import}
         disabled={pending}
         onClick={() => input.current?.click()}
       >
-        {pending ? "Reading TXT..." : "Import TXT file"}
+        {pending ? "Reading TXT..." : "Import TXT"}
       </Button>
       {pending && (
         <Button variant="tertiary" onClick={cancel}>
@@ -100,12 +109,26 @@ export default function SongTxtImport({
           {error}
         </p>
       )}
+    </fieldset>
+    <Modal
+      isOpen={Boolean(draft)}
+      onClose={cancel}
+      onCloseAutoFocus={(event) => {
+        if (!trigger.current?.isConnected) return;
+        event.preventDefault();
+        trigger.current.focus({ preventScroll: true });
+      }}
+      title="Review TXT import"
+      description="Review the imported song details and lyrics before applying them to the current draft."
+      size="xl"
+      contentClassName="space-y-2"
+      ariaLabel="Review TXT import"
+    >
       {draft && (
         <section
           aria-label="Review TXT import"
-          className="space-y-2 rounded-md border border-white/10 p-3"
+          className="mx-auto w-full max-w-4xl space-y-2"
         >
-          <p className="text-sm font-semibold">Review TXT import</p>
           {draft.warnings.map((warning) => (
             <p key={warning} className="text-sm text-amber-200">
               {warning}
@@ -114,6 +137,7 @@ export default function SongTxtImport({
           <Input
             label="Imported song name"
             value={draft.title}
+            disabled={disabled}
             onChange={(value) => setDraft({ ...draft, title: String(value) })}
           />
           {(
@@ -126,6 +150,7 @@ export default function SongTxtImport({
               key={field}
               label={label}
               value={draft.metadata[field] ?? ""}
+              disabled={disabled}
               onChange={(value) =>
                 setDraft({
                   ...draft,
@@ -145,6 +170,7 @@ export default function SongTxtImport({
               key={field}
               label={label}
               value={draft.metadata[field] ?? ""}
+              disabled={disabled}
               onChange={(value) =>
                 setDraft({
                   ...draft,
@@ -156,6 +182,7 @@ export default function SongTxtImport({
           <TextArea
             label="Imported lyrics"
             value={draft.lyrics}
+            disabled={disabled}
             onChange={(value) => setDraft({ ...draft, lyrics: String(value) })}
           />
           <details
@@ -187,7 +214,7 @@ export default function SongTxtImport({
           <div className="flex flex-wrap gap-2">
             <Button
               variant="primary"
-              disabled={!draft.title.trim() || !draft.lyrics.trim()}
+              disabled={disabled || !draft.title.trim() || !draft.lyrics.trim()}
               onClick={() => {
                 if (hasDraft && !confirmReplace) {
                   setConfirmReplace(true);
@@ -210,6 +237,7 @@ export default function SongTxtImport({
           </div>
         </section>
       )}
-    </fieldset>
+    </Modal>
+    </>
   );
 }

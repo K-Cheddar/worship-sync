@@ -326,7 +326,7 @@ describe("ServicePlanLibraryPicker", () => {
     expect(screen.getByText(songTitleMatcher("Great Are You Lord"))).toBeInTheDocument();
   });
 
-  it("replaces the search UI with the Controller create song form", async () => {
+  it("replaces the search UI with the service-plan create song form", async () => {
     const user = userEvent.setup();
     renderPicker();
 
@@ -338,7 +338,7 @@ describe("ServicePlanLibraryPicker", () => {
 
     expect(screen.getByRole("heading", { name: /Create song/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/Song name/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Import TXT file/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Import TXT/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/^Lyrics/i)).toBeInTheDocument();
     expect(screen.queryByText(songTitleMatcher("Living Hope"))).not.toBeInTheDocument();
     expect(
@@ -494,7 +494,7 @@ describe("ServicePlanLibraryPicker", () => {
     await user.click(screen.getByRole("button", { name: /Create a new song/i }));
     const file = new File(["Lyrics"], "new.txt", { type: "text/plain" });
     Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode("Title: Brand New Song\nVerse 1\nWords to sing\nCCLI Song # 789\n© Example").buffer });
-    await user.click(screen.getByRole("button", { name: "Import TXT file" }));
+    await user.click(screen.getByRole("button", { name: "Import TXT" }));
     await user.upload(screen.getByLabelText("TXT song file"), file);
     await user.click(await screen.findByRole("button", { name: "Apply TXT to draft" }));
     expect(mockCreateNewSong).not.toHaveBeenCalled();

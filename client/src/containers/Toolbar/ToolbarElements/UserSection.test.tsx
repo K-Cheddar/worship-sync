@@ -154,6 +154,27 @@ describe("UserSection", () => {
     activity.release();
   });
 
+  it("fills toolbar height with the responsive account summary and preserves its phone target", () => {
+    const globalInfo = createMockGlobalInfo({
+      user: "Alex Operator",
+      churchName: "Fixture Church",
+      sessionKind: "human",
+    });
+    const controllerInfo = createMockControllerContext();
+    render(
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" fillHeight />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const accountButton = screen.getByRole("button", { name: /Account: Alex Operator/i });
+    expect(accountButton).toHaveClass("h-full", "min-h-[44px]!", "max-lg:min-h-[44px]!");
+    expect(accountButton).toHaveTextContent("Synced");
+    expect(accountButton).toHaveTextContent("Alex");
+  });
+
   it("does not report Synced after a connection failure and shows retry recovery as Syncing", () => {
     const globalInfo = createMockGlobalInfo();
     const failedContext = createMockControllerContext({

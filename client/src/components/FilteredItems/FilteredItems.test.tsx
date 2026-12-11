@@ -227,10 +227,58 @@ describe("FilteredItems", () => {
     expect(mockedSearchLrclibTracks).not.toHaveBeenCalled();
   });
 
-  it("prioritizes church songs above online title matches", async () => {
-    mockedSearchLrclibTracks.mockResolvedValue([{
+  it("shows online search first above a 1,426-song local result set", async () => {
+    let finish!: (results: Awaited<ReturnType<typeof searchLrclibTracks>>) => void;
+    mockedSearchLrclibTracks.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const songs = Array.from({ length: 1426 }, (_, index) => ({
+      _id: `church-song-${index + 1}`,
+      name: `Amazing Grace ${index + 1}`,
+      type: "song",
+      listId: `church-song-${index + 1}`,
+    })) as any[];
+    const candidate = {
       source: "lrclib",
       lrclibId: 71,
+      trackName: "Amazing Grace",
+      artistName: "Online Artist",
+      plainLyrics: "Online lyrics",
+      syncedLyrics: null,
+    } as const;
+    renderStandaloneSongList({ songs, documents: songs, query: "Amazing Grace" });
+
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Search online by song title" }));
+
+    const resultRows = within(screen.getByTestId("filtered-items-results")).getAllByRole("listitem");
+    expect(resultRows[0]).toHaveTextContent("Searching online by song title");
+    expect(resultRows[1]).toHaveTextContent("Amazing Grace 1");
+
+    await act(async () => finish([candidate]));
+    expect(await screen.findByText("Online song matches")).toBeInTheDocument();
+    const completedRows = within(screen.getByTestId("filtered-items-results")).getAllByRole("listitem");
+    expect(completedRows[0]).toHaveTextContent("Online song matches");
+    expect(completedRows[1]).toHaveTextContent("Online Artist");
+    expect(completedRows[2]).toHaveTextContent("Amazing Grace 1");
+  });
+
+  it("shows empty online feedback above local results", async () => {
+    const user = userEvent.setup();
+    mockedSearchLrclibTracks.mockResolvedValueOnce([]);
+    const song = { _id: "church-song", name: "Amazing Grace", type: "song", listId: "church-song" } as any;
+    renderStandaloneSongList({ songs: [song], documents: [song], query: "Amazing Grace" });
+
+    await user.click(await screen.findByRole("button", { name: "Search online by song title" }));
+    expect(await screen.findByText("No online song matches found.")).toBeInTheDocument();
+    const rows = within(screen.getByTestId("filtered-items-results")).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Online song matches");
+    expect(rows[1]).toHaveTextContent("No online song matches found.");
+    expect(rows[2]).toHaveTextContent("Amazing Grace");
+  });
+
+  it("reuses cached online matches above the local results", async () => {
+    const user = userEvent.setup();
+    mockedSearchLrclibTracks.mockResolvedValueOnce([{
+      source: "lrclib",
+      lrclibId: 72,
       trackName: "Amazing Grace",
       artistName: "Online Artist",
       plainLyrics: "Online lyrics",
@@ -239,12 +287,14 @@ describe("FilteredItems", () => {
     const song = { _id: "church-song", name: "Amazing Grace", type: "song", listId: "church-song" } as any;
     renderStandaloneSongList({ songs: [song], documents: [song], query: "Amazing Grace" });
 
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Search online by song title" }));
-    await screen.findByText("Online song matches");
-
-    const resultRows = within(screen.getByTestId("filtered-items-results")).getAllByRole("listitem");
-    expect(resultRows[0]).toHaveTextContent("Amazing Grace");
-    expect(resultRows[1]).toHaveTextContent("Online song matches");
+    await user.click(await screen.findByRole("button", { name: "Search online by song title" }));
+    expect(await screen.findByText("Online Artist")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Search online by song title" }));
+    expect(await screen.findByText("Online Artist")).toBeInTheDocument();
+    const rows = within(screen.getByTestId("filtered-items-results")).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Online song matches");
+    expect(rows[1]).toHaveTextContent("Amazing Grace");
+    expect(mockedSearchLrclibTracks).toHaveBeenCalledTimes(1);
   });
 
   it("keeps online results readable without offering import to read-only users", async () => {
@@ -326,7 +376,9 @@ describe("FilteredItems", () => {
     render(<SearchHarness />);
 
     await user.click(await screen.findByRole("button", { name: "Search online by song title" }));
-    await user.clear(screen.getByRole("textbox", { name: "Search songs:" }));
+    const searchInput = screen.getByRole("textbox", { name: "Search songs:" });
+    await user.clear(searchInput);
+    await user.type(searchInput, "Amazing Grace");
     await act(async () => finish([{
       source: "lrclib",
       lrclibId: 75,
@@ -338,7 +390,7 @@ describe("FilteredItems", () => {
 
     expect(screen.queryByText("Stale Online Song")).not.toBeInTheDocument();
     expect(screen.queryByText("Online song matches")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Search songs:" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Search songs:" })).toHaveValue("Amazing Grace");
   });
 
   it("ignores an online response after a workstation host changes", async () => {
