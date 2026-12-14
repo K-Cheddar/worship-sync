@@ -1,6 +1,7 @@
 import { allDocsSlice } from "../../store/allDocsSlice";
 import { configureStore } from "@reduxjs/toolkit";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { MemoryRouter } from "react-router-dom";
 import Bible from "./Bible";
@@ -160,6 +161,36 @@ describe("Bible", () => {
     mockedLoadBibleChapterVerses.mockReset();
     mockedSelectBibleVersesFromRange.mockClear();
     mockedSelectBibleVersesFromRange.mockImplementation((verses) => verses);
+  });
+
+  it("shows a recoverable message when initial Bible sync fails", async () => {
+    const retryBibleSetup = jest.fn();
+    const store = createBibleStore();
+
+    render(
+      <Provider store={store}>
+        <ControllerInfoContext.Provider
+          value={createMockControllerContext({
+            bibleDbProgress: 0,
+            bibleStartupFailure: {
+              kind: "replication",
+              message: "Bible sync couldn't finish. Check your connection and try again.",
+            },
+            retryBibleSetup,
+          }) as any}
+        >
+          <MemoryRouter initialEntries={["/controller/bible"]}>
+            <Bible />
+          </MemoryRouter>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Bible sync couldn't finish. Check your connection and try again.",
+    );
+    await userEvent.setup().click(screen.getByRole("button", { name: "Try again" }));
+    expect(retryBibleSetup).toHaveBeenCalledTimes(1);
   });
 
   it("clears the create-item draft after a successful Bible add", async () => {

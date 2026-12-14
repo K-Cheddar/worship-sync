@@ -344,6 +344,11 @@ const notifyWindowStateChanged = () => {
     mainWindow.webContents.send("window-state-changed");
   }
 };
+const notifyDisplaysChanged = () => {
+  BrowserWindow.getAllWindows().forEach((window) => {
+    if (!window.isDestroyed()) window.webContents.send("displays-changed");
+  });
+};
 
 const assertControllerIpcSender = (sender: WebContents): void => {
   if (!isTrustedControllerIpcSender(sender, mainWindow)) {
@@ -958,6 +963,9 @@ const createWindow = () => {
 
 // This method will be called when Electron has finished initialization
 app.whenReady().then(() => {
+  screen.on("display-added", notifyDisplaysChanged);
+  screen.on("display-removed", notifyDisplaysChanged);
+  screen.on("display-metrics-changed", notifyDisplaysChanged);
   registerWorshipSyncProtocolClient();
   const initialProtocolUrl = findDesktopAuthProtocolArg(process.argv);
   if (initialProtocolUrl) {

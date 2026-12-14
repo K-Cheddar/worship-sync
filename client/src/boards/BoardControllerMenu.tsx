@@ -32,7 +32,9 @@ export const BoardControllerMenu = ({
   const {
     isElectron,
     displays,
+    displayDiscoveryStatus,
     windowStates,
+    refreshDisplays,
     openWindow,
     closeWindow,
     focusWindow,
@@ -99,22 +101,35 @@ export const BoardControllerMenu = ({
     }
   };
 
-  const buildDisplaySubItems = (windowType: WindowType) => [
-    {
+  const buildDisplaySubItems = (windowType: WindowType) => {
+    const lastUsedDisplay = {
       text: "Last Used Display",
       onClick: () => openWindowOnLastUsedDisplay(windowType),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplayForWindow?.(windowType, generation);
       }),
-    },
-    ...displays.map((display, index) => ({
-      text: getDisplayLabel(display, index),
-      onClick: () => openWindowOnDisplay(windowType, display.id),
-      ...getIdentifyHoverHandlers((generation) => {
-        void identifyDisplay?.(display.id, generation);
-      }),
-    })),
-  ];
+    };
+    if (displayDiscoveryStatus === "loading") {
+      return [lastUsedDisplay, { text: "Finding displays…", disabled: true }];
+    }
+    if (displayDiscoveryStatus === "error") {
+      return [
+        lastUsedDisplay,
+        { text: "Could not find displays", disabled: true },
+        { text: "Try again", onClick: () => void refreshDisplays() },
+      ];
+    }
+    return [
+      lastUsedDisplay,
+      ...displays.map((display, index) => ({
+        text: getDisplayLabel(display, index),
+        onClick: () => openWindowOnDisplay(windowType, display.id),
+        ...getIdentifyHoverHandlers((generation) => {
+          void identifyDisplay?.(display.id, generation);
+        }),
+      })),
+    ];
+  };
 
   const displayOutputsAvailable = getPlatformCapabilities().displayOutputs;
   const boardMenuItem: MenuItemType | null = !displayOutputsAvailable
@@ -134,7 +149,7 @@ export const BoardControllerMenu = ({
                 await closeWindow("board");
               },
             }
-          : isElectron && displays.length > 0
+          : isElectron
             ? { subItems: buildDisplaySubItems("board") }
             : {
                 onClick: async () => {
@@ -174,6 +189,7 @@ export const BoardControllerMenu = ({
         menuItems={menuItems}
         align="start"
         onOpenChange={(open) => {
+          if (open && isElectron) void refreshDisplays();
           if (!open) cancelIdentifyHover();
         }}
         TriggeringButton={

@@ -62,7 +62,9 @@ const ToolbarMenu = ({
   const {
     isElectron,
     displays,
+    displayDiscoveryStatus,
     windowStates,
+    refreshDisplays,
     openWindow,
     closeWindow,
     focusWindow,
@@ -231,7 +233,7 @@ const ToolbarMenu = ({
             await closeWindow(output.id);
           },
         }
-        : isElectron && displays.length > 0
+        : isElectron
           ? { subItems: buildDisplaySubItems(output.id, output.type) }
           : {
             onClick: async () => {
@@ -241,22 +243,35 @@ const ToolbarMenu = ({
     };
   };
 
-  const buildDisplaySubItems = (windowType: WindowType, surface?: string) => [
-    {
+  const buildDisplaySubItems = (windowType: WindowType, surface?: string) => {
+    const lastUsedDisplay = {
       text: "Last Used Display",
       onClick: () => openWindowOnLastUsedDisplay(windowType, surface),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplayForWindow?.(windowType, generation);
       }),
-    },
-    ...displays.map((display, index) => ({
+    };
+    if (displayDiscoveryStatus === "loading") {
+      return [lastUsedDisplay, { text: "Finding displays…", disabled: true }];
+    }
+    if (displayDiscoveryStatus === "error") {
+      return [
+        lastUsedDisplay,
+        { text: "Could not find displays", disabled: true },
+        { text: "Try again", onClick: () => void refreshDisplays() },
+      ];
+    }
+    return [
+      lastUsedDisplay,
+      ...displays.map((display, index) => ({
       text: getDisplayLabel(display, index),
       onClick: () => openWindowOnDisplay(windowType, display.id, surface),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplay?.(display.id, generation);
       }),
-    })),
-  ];
+      })),
+    ];
+  };
 
   const menuItems: MenuItemType[] = [
     {
@@ -330,7 +345,7 @@ const ToolbarMenu = ({
               ? {
                 disabled: true,
               }
-              : isElectron && displays.length > 0
+              : isElectron
                 ? {
                   subItems: buildDisplaySubItems("board"),
                 }
@@ -352,6 +367,7 @@ const ToolbarMenu = ({
         menuItems={menuItems}
         align="start"
         onOpenChange={(open) => {
+          if (open && isElectron) void refreshDisplays();
           if (!open) cancelIdentifyHover();
         }}
         TriggeringButton={

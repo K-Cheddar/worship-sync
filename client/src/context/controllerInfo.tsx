@@ -264,6 +264,7 @@ type ControllerInfoContextType = {
   isContentDatabaseRecoveryEnabled?: boolean;
   retryContentDatabaseRecovery?: (safetyPrerequisiteAcknowledged?: boolean) => Promise<boolean>;
   bibleStartupFailure: StartupFailure | null;
+  retryBibleSetup: () => void;
   subscribeToStartupActivity: StartupActivitySubscription;
   setIsPhone: (val: boolean) => void;
   logout: () => Promise<void>;
@@ -556,6 +557,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const [bibleDb, setBibleDb] = useState<PouchDB.Database | undefined>(
     undefined,
   );
+  const bibleDbSessionRef = useRef<string | null>(null);
   const [dbProgress, setDbProgress] = useState<number | null>(null);
   const [contentLiveSyncActiveScope, setContentLiveSyncActiveScope] = useState<string | null>(null);
   const [bibleDbProgress, setBibleDbProgress] = useState<number | null>(null);
@@ -781,6 +783,24 @@ const ControllerInfoProvider = ({ children }: any) => {
     },
     [],
   );
+  const retryBibleSetup = useCallback(() => {
+    const sessionKey = databaseSessionRef.current;
+    bibleSetupGenerationRef.current += 1;
+    bibleSetupSessionRef.current = null;
+    bibleReplicateRef.current?.cancel();
+    bibleSyncRef.current?.cancel();
+    bibleReplicateRef.current = null;
+    bibleSyncRef.current = null;
+    bibleLocalInitRetryCountRef.current = 0;
+    if (bibleLocalInitRetryTimeoutRef.current) {
+      clearTimeout(bibleLocalInitRetryTimeoutRef.current);
+      bibleLocalInitRetryTimeoutRef.current = null;
+    }
+    setBibleFailureSession({ sessionKey, failure: null });
+    setBibleDbProgress(null);
+    setIsBibleDbSetup(false);
+    setBibleSetupRetryNonce((current) => current + 1);
+  }, []);
   const setReplicationPhase = useCallback(
     (sessionKey: string, phase: StartupReplicationPhase) => {
       if (databaseSessionRef.current !== sessionKey) return;
@@ -884,11 +904,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   useEffect(() => {
     dbProgressSessionRef.current = databaseSessionKey;
     bibleProgressSessionRef.current = databaseSessionKey;
-    lastPublishedStartupActivityAtRef.current =
-      initialStartupMetadata.startedAt;
+    bibleDbSessionRef.current = null;
     setDbProgress(null);
     setBibleDbProgress(null);
-    setStartupMetadata(initialStartupMetadata);
     setBibleFailureSession({ sessionKey: databaseSessionKey, failure: null });
     setReplicationPhaseState({
       sessionKey: databaseSessionKey,
@@ -898,7 +916,12 @@ const ControllerInfoProvider = ({ children }: any) => {
     setBiblePullRestartVersion(0);
     setItemCacheHydratedFor(null);
     setContentPullCompletedFor(null);
-  }, [databaseSessionKey, initialStartupMetadata]);
+  }, [databaseSessionKey]);
+
+  useEffect(() => {
+    lastPublishedStartupActivityAtRef.current = initialStartupMetadata.startedAt;
+    setStartupMetadata(initialStartupMetadata);
+  }, [initialStartupMetadata]);
 
   useEffect(() => {
     const replicationOptions = getReplicationOptions(isCapacitorNative());
@@ -1897,6 +1920,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           if (error.status === 401 || error.status === 403) {
             if (scopedCouchDbAuthEnabled) {
               setBibleDb(localDb);
+              bibleDbSessionRef.current = databaseSessionKey;
               setBibleDbProgress(100);
               setIsBibleDbSetup(true);
               // Scoped fetch already performs bounded 401 recovery. A denied
@@ -1929,7 +1953,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           );
         });
     },
-    [getCouchSession, scopedCouchDbAuthEnabled]
+    [databaseSessionKey, getCouchSession, scopedCouchDbAuthEnabled]
   );
 
   useEffect(() => {
@@ -3794,9 +3818,32 @@ const cancelInitialContentReplication = useCallback(async () => {
     const isCurrentBibleSetup = () =>
       generationAtStart === bibleSetupGenerationRef.current &&
       databaseSessionRef.current === databaseSessionKey;
+    const reportBibleSetupFailure = (
+      kind: StartupFailure["kind"],
+      message: string,
+      error?: unknown,
+    ) => {
+      if (!isCurrentBibleSetup()) return;
+      setBibleDbProgress(0);
+      setBibleFailureSession({
+        sessionKey: databaseSessionKey,
+        failure: {
+          kind,
+          message,
+          diagnostic: error ? sanitizeStartupDiagnostic(error) : undefined,
+        },
+      });
+    };
     const scheduleLocalOpenRetry = () => {
       if (!isCurrentBibleSetup()) return;
       const retryNumber = ++bibleLocalInitRetryCountRef.current;
+      if (retryNumber >= 4) {
+        reportBibleSetupFailure(
+          "local-storage",
+          "Couldn't prepare the Bible database. Try again.",
+        );
+        return;
+      }
       const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(retryNumber - 1, 5));
       if (bibleLocalInitRetryTimeoutRef.current) {
         clearTimeout(bibleLocalInitRetryTimeoutRef.current);
@@ -3826,7 +3873,11 @@ const cancelInitialContentReplication = useCallback(async () => {
         } catch (error) {
           if (isCurrentBibleSetup() && (error as Error)?.name !== "AbortError") {
             console.error("Could not open the local guest Bible database:", error);
-            setBibleDbProgress(0);
+            reportBibleSetupFailure(
+              "local-storage",
+              "Couldn't prepare the Bible database. Try again.",
+              error,
+            );
             scheduleLocalOpenRetry();
           }
           return;
@@ -3840,7 +3891,9 @@ const cancelInitialContentReplication = useCallback(async () => {
         localSetupFinished = true;
         setBibleDbProgress(100);
         setBibleDb(localDb);
+        bibleDbSessionRef.current = databaseSessionKey;
         setIsBibleDbSetup(true);
+        setBibleFailureSession({ sessionKey: databaseSessionKey, failure: null });
         globalBibleDb = localDb;
         recordStartupDiagnostic("bible", "database-setup.ready", {
           durationMs: Math.round(performance.now() - setupStartedAt),
@@ -3857,7 +3910,11 @@ const cancelInitialContentReplication = useCallback(async () => {
       } catch (error) {
         if (isCurrentBibleSetup() && (error as Error)?.name !== "AbortError") {
           console.error("Could not open the local Bible database:", error);
-          setBibleDbProgress(0);
+          reportBibleSetupFailure(
+            "local-storage",
+            "Couldn't prepare the Bible database. Try again.",
+            error,
+          );
           scheduleLocalOpenRetry();
         }
         return;
@@ -3877,10 +3934,13 @@ const cancelInitialContentReplication = useCallback(async () => {
       ownershipTransferred = true;
       localSetupFinished = true;
       setBibleDb(localDb);
-      setIsBibleDbSetup(true);
+      bibleDbSessionRef.current = databaseSessionKey;
       globalBibleDb = localDb;
       if (scopedCouchDbAuthEnabled && bibleAuthorizationRetryBlockedRef.current) {
-        setBibleDbProgress(100);
+        reportBibleSetupFailure(
+          "authentication",
+          "Couldn't sync the Bible. Check your connection and try again.",
+        );
         return;
       }
       const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${dbName}`;
@@ -3900,7 +3960,11 @@ const cancelInitialContentReplication = useCallback(async () => {
         recordStartupDiagnostic("bible", "remote-client.created");
       } catch (error) {
         console.error("Could not create remote Bible PouchDB:", error);
-        setBibleDbProgress(100);
+        reportBibleSetupFailure(
+          "remote-database",
+          "Couldn't connect to the Bible database. Try again.",
+          error,
+        );
         return;
       }
       if (!isCurrentBibleSetup()) {
@@ -3954,8 +4018,12 @@ const cancelInitialContentReplication = useCallback(async () => {
             if (scopedCouchDbAuthEnabled) {
               if (error.status === 403) bibleAuthorizationRetryBlockedRef.current = true;
               setBibleDb(localDb);
-              setBibleDbProgress(100);
-              setIsBibleDbSetup(true);
+              bibleDbSessionRef.current = databaseSessionKey;
+              reportBibleSetupFailure(
+                "authentication",
+                "Couldn't sync the Bible. Check your connection and try again.",
+                error,
+              );
               // The scoped fetch has already attempted one credential refresh.
               // Keep Bible failures isolated from the church content session.
               if (error.status === 403) bibleReplicateRef.current?.cancel();
@@ -3970,6 +4038,11 @@ const cancelInitialContentReplication = useCallback(async () => {
                 status: "failed",
                 retryCount: bibleReplicateRetryRef.current,
               });
+              reportBibleSetupFailure(
+                "authentication",
+                "Couldn't verify access to the Bible database. Try again.",
+                error,
+              );
               return;
             }
 
@@ -3984,26 +4057,41 @@ const cancelInitialContentReplication = useCallback(async () => {
                 status: "failed",
                 retryCount: bibleReplicateRetryRef.current,
               });
+              reportBibleSetupFailure(
+                "authentication",
+                "Couldn't verify access to the Bible database. Try again.",
+              );
               return;
             }
             bibleSetupSessionRef.current = null;
             setBiblePullRestartVersion((current) => current + 1);
             // Do not reset bibleReplicateRetryRef here; allow cap to stop the loop
           } else {
-            // Leave PouchDB's retry active, but allow cached Scripture to open.
-            setBibleDb(localDb);
-            setBibleDbProgress(100);
-            setIsBibleDbSetup(true);
+            reportBibleSetupFailure(
+              "replication",
+              "Bible sync couldn't finish. Check your connection and try again.",
+              error,
+            );
+            bibleReplicateRef.current?.cancel();
           }
         })
         .on("complete", (result: { status?: string; ok?: boolean; errors?: unknown[] }) => {
           biblePullDiagnosticRun?.finish(
             result?.status === "cancelled" ? "cancelled" : "complete",
           );
-          if (!isCurrentBibleSetup() || result?.status === "cancelled" || result?.ok === false || result?.errors?.length) return;
+          if (!isCurrentBibleSetup() || result?.status === "cancelled") return;
+          if (result?.ok === false || result?.errors?.length) {
+            reportBibleSetupFailure(
+              "replication",
+              "Bible sync couldn't finish. Check your connection and try again.",
+            );
+            return;
+          }
           setBibleDbProgress(100);
           setBibleDb(localDb);
+          bibleDbSessionRef.current = databaseSessionKey;
           setIsBibleDbSetup(true);
+          setBibleFailureSession({ sessionKey: databaseSessionKey, failure: null });
           bibleReplicateRetryRef.current = 0;
           globalBibleDb = localDb;
           if (isAuthenticatedSession) {
@@ -4126,6 +4214,7 @@ const cancelInitialContentReplication = useCallback(async () => {
     setGlobalContentDatabase(undefined);
     globalBibleDb = undefined;
     setDb(undefined);
+    bibleDbSessionRef.current = null;
     setDbProgress(null);
     setBibleDb(undefined);
     setBibleDbProgress(null);
@@ -4272,9 +4361,10 @@ const cancelInitialContentReplication = useCallback(async () => {
       cloud,
       updater: updater.current,
       isGuestSession,
-      bibleDb,
+      bibleDb: bibleDbSessionRef.current === databaseSessionKey ? bibleDb : undefined,
       bibleDbProgress: currentBibleDbProgress,
       bibleStartupFailure: activeBibleStartupFailure,
+      retryBibleSetup,
       logout: _logout,
       isMobile,
       isPhone,
@@ -4298,6 +4388,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       bibleDb,
       currentBibleDbProgress,
       activeBibleStartupFailure,
+      retryBibleSetup,
       currentDbProgress,
       isGuestSession,
       isMobile,

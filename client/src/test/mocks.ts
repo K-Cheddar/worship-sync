@@ -79,6 +79,7 @@ export function createMockControllerContext(
     isPhone: false,
     bibleDbProgress: 100,
     bibleStartupFailure: null,
+    retryBibleSetup: jest.fn(),
     setIsPhone: jest.fn(),
     logout: jest.fn(),
     login: jest.fn(),

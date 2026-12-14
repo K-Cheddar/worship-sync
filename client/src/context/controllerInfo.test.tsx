@@ -1,7 +1,8 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Provider, useSelector } from "react-redux";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import store from "../store/store";
 import { flushItemCacheChanges } from "../store/itemCacheSync";
 import ControllerInfoProvider, {
@@ -31,6 +32,7 @@ import {
   retainedContentDatabaseCleanupConfirmationMessage,
 } from "../utils/contentDatabaseRecoveryUi";
 import { getActiveContentDatabaseOwner } from "../store/deferredItemMutations";
+import AppEntry from "../pages/AppEntry";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -278,7 +280,9 @@ const Probe = () => {
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
       <div data-testid="startup-failure">{context?.startupInfo?.failure?.kind}</div>
       <div data-testid="failure-message">{context?.startupInfo?.failure?.message}</div>
+      <div data-testid="bible-failure">{context?.bibleStartupFailure?.kind}</div>
       <button type="button" onClick={() => context?.pullFromRemote()}>Pull</button>
+      <button type="button" onClick={() => context?.retryBibleSetup()}>Retry Bible</button>
       <button type="button" onClick={() => void context?.retryContentDatabaseRecovery?.()}>Retry recovery</button>
     </div>
   );
@@ -286,11 +290,15 @@ const Probe = () => {
 
 const RecoveryNavigationProbe = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  if (location.pathname === "/") return <AppEntry />;
   return (
     <>
       <Probe />
+      <div data-testid="route-path">{location.pathname}</div>
       <button type="button" onClick={() => navigate("/workstation/settings")}>Settings</button>
       <button type="button" onClick={() => navigate("/workstation/operator")}>Operator</button>
+      <button type="button" onClick={() => navigate("/")}>Home entry</button>
     </>
   );
 };
@@ -712,7 +720,7 @@ describe("ControllerInfoProvider", () => {
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
   });
 
-  it("keeps cached Bible access and church status after scoped Bible authorization fails", async () => {
+  it("keeps church status healthy and blocks Bible access after scoped authorization fails", async () => {
     completeInitialPullAutomatically = false;
     jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
     jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
@@ -739,7 +747,8 @@ describe("ControllerInfoProvider", () => {
     });
     expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
-    expect(screen.getByTestId("bible-progress")).toHaveTextContent("100");
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("0");
+    expect(screen.getByTestId("bible-failure")).toHaveTextContent("authentication");
   });
 
   it("restarts Bible pull-only replication when scoped Bible authorization returns", async () => {
@@ -794,7 +803,10 @@ describe("ControllerInfoProvider", () => {
     await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(2));
     expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("0");
     expect(replicationCalls.filter(({ name }) => name.includes("worship-sync-bibles"))).toHaveLength(2);
+    act(() => bibleInitialPullHandles[1].emit("complete", { ok: true }));
+    await waitFor(() => expect(screen.getByTestId("bible-progress")).toHaveTextContent("100"));
   });
   it("skips both database initializations without starting session retries", async () => {
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("skip-databases");
@@ -1312,6 +1324,91 @@ describe("ControllerInfoProvider", () => {
       batches_limit: 25,
     }));
     expect(mockPouchInstances.some((instance) => instance.name === "worship-sync-startup-test-church")).toBe(false);
+  });
+
+  it("keeps a completed Bible setup ready through Home entry and controller reentry", async () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("bible-only");
+    resolveCouchSession();
+    const user = userEvent.setup();
+    const bibleInitialPulls = () => replicationCalls.filter(
+      ({ name, options }) => name.includes("bibles") && !options?.live,
+    );
+    renderAuthenticatedStartup("/workstation/operator", undefined, true);
+
+    await waitFor(() => expect(bibleInitialPulls()).toHaveLength(1));
+    act(() => {
+      bibleInitialPullHandles.at(-1)!.emit("change", { docs: [], pending: 0 });
+      bibleInitialPullHandles.at(-1)!.emit("complete", { status: "complete", ok: true });
+    });
+    await waitFor(() => expect(screen.getByTestId("bible-progress")).toHaveTextContent("100"));
+    expect(bibleInitialPulls()).toHaveLength(1);
+
+    await user.click(screen.getByRole("button", { name: "Home entry" }));
+    await waitFor(() => expect(screen.getByTestId("route-path")).toHaveTextContent("/home"));
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("100");
+    await user.click(screen.getByRole("button", { name: "Operator" }));
+
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("100");
+    expect(bibleInitialPulls()).toHaveLength(1);
+  });
+
+  it("keeps Bible access blocked after failed initial sync and retries on request", async () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("bible-only");
+    resolveCouchSession();
+    completeInitialPullAutomatically = false;
+    const user = userEvent.setup();
+    const bibleInitialPulls = () => replicationCalls.filter(
+      ({ name, options }) => name.includes("bibles") && !options?.live,
+    );
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(bibleInitialPulls()).toHaveLength(1));
+    act(() => bibleInitialPullHandles.at(-1)!.emit("complete", {
+      ok: false,
+      errors: [{ status: 500, name: "server_error" }],
+    }));
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("0");
+    expect(screen.getByTestId("bible-failure")).toHaveTextContent("replication");
+
+    await user.click(screen.getByRole("button", { name: "Retry Bible" }));
+    await waitFor(() => expect(bibleInitialPulls()).toHaveLength(2));
+    act(() => bibleInitialPullHandles.at(-1)!.emit("complete", { ok: true }));
+    await waitFor(() => expect(screen.getByTestId("bible-progress")).toHaveTextContent("100"));
+    expect(screen.getByTestId("bible-failure")).toBeEmptyDOMElement();
+  });
+
+  it("ignores a stale Bible replication completion after the church session changes", async () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("bible-only");
+    resolveCouchSession();
+    completeInitialPullAutomatically = false;
+    const renderProvider = (context: ReturnType<typeof createMockGlobalContext>) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={context as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(renderProvider(createMockGlobalContext({
+      database: "church-a",
+      churchId: "church-a",
+      userId: "user-a",
+    })));
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
+    const oldChurchPull = bibleInitialPullHandles[0];
+
+    view.rerender(renderProvider(createMockGlobalContext({
+      database: "church-b",
+      churchId: "church-b",
+      userId: "user-a",
+    })));
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(2));
+    act(() => oldChurchPull.emit("complete", { ok: true }));
+    expect(screen.getByTestId("bible-progress")).toBeEmptyDOMElement();
+
+    act(() => bibleInitialPullHandles[1].emit("complete", { ok: true }));
+    await waitFor(() => expect(screen.getByTestId("bible-progress")).toHaveTextContent("100"));
   });
 
   it("passes the production settings to both initial pulls with no stored mode", async () => {

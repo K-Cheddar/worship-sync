@@ -41,6 +41,7 @@ export type LibraryUsageContext =
 export type MenuSubItemType = {
   text: string;
   onClick?: () => void;
+  disabled?: boolean;
   /** Pointer/keyboard focus handlers, e.g. to flash a display "identify" glow on hover. */
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;

@@ -100,6 +100,7 @@ const Menu = ({
                     {subItems.map((sub, subIndex) => (
                       <DropdownMenuItem
                         key={subIndex}
+                        disabled={sub.disabled}
                         onSelect={() => {
                           sub.onClick?.();
                         }}
