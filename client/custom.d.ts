@@ -176,6 +176,7 @@ interface ElectronAPI {
     displayId: number,
   ) => Promise<boolean>;
   getDisplays: () => Promise<Display[]>;
+  onDisplaysChanged?: (callback: () => void) => () => void;
   /**
    * Flash a click-through "identify" glow on the given display (e.g. on menu hover).
    * `generation` is the menu-session token used to reject stale shows after close.

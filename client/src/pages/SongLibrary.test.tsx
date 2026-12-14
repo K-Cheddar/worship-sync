@@ -23,6 +23,11 @@ jest.mock("../components/HomeToolbarMenu/HomeToolbarMenu", () => ({
   default: () => <div>Home menu</div>,
 }));
 
+jest.mock("../containers/Toolbar/ToolbarElements/UserSection", () => ({
+  __esModule: true,
+  default: () => <div>Account</div>,
+}));
+
 jest.mock("../containers/Songs/Songs", () => ({
   __esModule: true,
   default: function MockSongs(props: {
@@ -91,6 +96,11 @@ jest.mock("../containers/CreateItem/CreateItem", () => ({
   ),
 }));
 
+const SongLibraryLocationProbe = () => {
+  const location = useLocation();
+  return <output data-testid="song-library-location-state">{JSON.stringify(location.state)}</output>;
+};
+
 describe("SongLibrary", () => {
   beforeEach(() => localStorage.clear());
 
@@ -128,6 +138,34 @@ describe("SongLibrary", () => {
     expect(await screen.findByRole("navigation", { name: "Primary navigation" })).toBeInTheDocument();
     expect(songLibraryShell).toHaveClass("max-lg:pb-[var(--app-primary-navigation-height)]");
     expect(store.getState().itemLibraryUi.librarySearchValue).toBe("");
+  });
+
+  it("opens an existing-song recovery target from the Home route state and clears that state", async () => {
+    const store = configureStore({
+      reducer: {
+        itemLibraryUi: itemLibraryUiSlice.reducer,
+        createItem: createItemSlice.reducer,
+      } as any,
+    } as any);
+
+    render(
+      <Provider store={store}>
+        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+            <MemoryRouter initialEntries={[{
+              pathname: "/song-library",
+              state: { openSongId: "recoverable-existing-song" },
+            }]}>
+              <SongLibrary />
+              <SongLibraryLocationProbe />
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    expect(await screen.findByTestId("opened-song")).toHaveTextContent("recoverable-existing-song:1");
+    await waitFor(() => expect(screen.getByTestId("song-library-location-state")).toHaveTextContent("null"));
   });
 
   it("restores navigation after opening a duplicate and supports a repeated request for the same song", async () => {

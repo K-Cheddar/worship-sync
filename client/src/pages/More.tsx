@@ -2,16 +2,11 @@ import { useContext } from "react";
 import { Link } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import {
-  BookOpenText,
   Building2,
   CalendarDays,
   CircleHelp,
-  ExternalLink,
-  MonitorPlay,
   Presentation,
   Radio,
-  Settings2,
-  UsersRound,
 } from "lucide-react";
 import AppPageShell from "../components/AppPageShell/AppPageShell";
 import Icon from "../components/Icon/Icon";
@@ -28,16 +23,15 @@ import {
   selectDisplayOutputsChurchId,
   selectDisplayOutputsLoaded,
 } from "../store/displayOutputsSlice";
-import { getControllerProfilesInNavigationOrder } from "../utils/controllerProfiles";
 import { getEnabledDisplayOutputs, type DisplayOutput } from "../utils/displayOutputs";
 import { isNavigationPathEligible } from "../utils/navigationEligibility";
 import { getPlatformCapabilities, type PlatformCapabilities } from "../utils/platformCapabilities";
-import { getControllerNavigationItem } from "../utils/controllerNavigation";
 import { hasControllerAccess } from "../utils/accessTiers";
 import { cn } from "../utils/cnHelper";
 import { HomeNavigationIcon } from "./home/HomeNavigation";
 import { DisplayOutputDirectory } from "./home/DisplayOutputDirectory";
 import type { ControllerProfile } from "../utils/controllerProfiles";
+import { getHomeShortcutCatalog, getHomeShortcutTitle } from "./home/homeShortcutCatalog";
 
 type MoreLink = {
   label: string;
@@ -70,99 +64,29 @@ export const getMoreSections = (
   configuration: MoreNavigationConfiguration = {},
 ): MoreSection[] => {
   if (!context) return [];
-  const canNavigate = (path: string) =>
-    isNavigationPathEligible(path, context, capabilities);
   const signedInHuman = context.loginState === "success" && context.sessionKind === "human";
   const controllerAccess = context.controllerAccess ?? context.access;
-  const controllerLinks = getControllerProfilesInNavigationOrder(
-    configuration.controllerProfiles ?? [],
-  )
-    .filter((profile) => profile.enabled)
-    .filter((profile) => controllerAccess !== "music" || profile.id === "presentation")
-    .map((profile) => {
-      const item = getControllerNavigationItem(profile);
-      return {
-        label: item.title,
-        description: item.description,
-        to: item.to,
-        icon: item.icon,
-        iconColorClass: item.iconColorClass,
-        iconRef: item.iconRef,
-      } satisfies MoreLink;
-    })
-    .filter((link) => canNavigate(link.to));
-
-  const presentationLinks: MoreLink[] = [...controllerLinks];
-  if (canNavigate("/credits-editor")) {
-    presentationLinks.push({
-      label: "Credits Editor",
-      description: "Prepare and run service credits.",
-      to: "/credits-editor",
-      icon: MonitorPlay,
+  const catalog = getHomeShortcutCatalog(context, capabilities, {
+    controllerProfiles: configuration.controllerProfiles,
+    controllerProfilesReady: configuration.controllerProfilesReady,
+  });
+  const moreEntries = catalog.filter((entry) => entry.includeInMore && entry.moreSection);
+  const linksBySection = new Map<string, MoreLink[]>();
+  moreEntries.forEach((entry) => {
+    const section = entry.moreSection!;
+    const links = linksBySection.get(section) ?? [];
+    links.push({
+      label: getHomeShortcutTitle(entry, "more"),
+      description: entry.description,
+      to: entry.to,
+      icon: entry.icon,
+      iconColorClass: entry.iconColorClass,
+      iconRef: entry.iconRef,
     });
-  }
-  if (canNavigate("/boards/controller")) {
-    presentationLinks.push({
-      label: "Board moderation",
-      description: "Review and present audience posts.",
-      to: "/boards/controller",
-      icon: UsersRound,
-    });
-  }
-
-  const serviceLinks: MoreLink[] = [];
-  if (canNavigate("/current-service/view")) {
-    serviceLinks.push({
-      label: "Current Service Viewer",
-      description: "Follow the live order of service.",
-      to: "/current-service/view",
-      icon: BookOpenText,
-    });
-  }
-  if (canNavigate("/current-service")) {
-    serviceLinks.push({
-      label: "Current Service Workspace",
-      description: "Prepare and manage the active service plan.",
-      to: "/current-service",
-      icon: MonitorPlay,
-    });
-  }
-
-  const teamLinks: MoreLink[] = [];
-  if (canNavigate("/teams-and-services/groups")) {
-    teamLinks.push({
-      label: "My Teams",
-      description: "See your teams and responsibilities.",
-      to: "/teams-and-services/groups",
-      icon: UsersRound,
-    });
-  }
-  if (canNavigate("/teams-and-services")) {
-    teamLinks.push({
-      label: "Teams and Services",
-      description: "Open the sections available to your account.",
-      to: "/teams-and-services",
-      icon: UsersRound,
-    });
-  }
-  if (canNavigate("/resources")) {
-    teamLinks.push({
-      label: "Resources",
-      description: "Browse shared church files.",
-      to: "/resources",
-      icon: BookOpenText,
-    });
-  }
-  if (canNavigate("/account")) {
-    teamLinks.push({
-      label: "Church administration",
-      description: "Manage people, devices, and church settings.",
-      to: "/account",
-      icon: Settings2,
-    });
-  }
-
+    linksBySection.set(section, links);
+  });
   const sections: MoreSection[] = [];
+  const presentationLinks = linksBySection.get("Presentation and live tools") ?? [];
   if (presentationLinks.length || (
     !configuration.controllerProfilesReady &&
     hasControllerAccess(controllerAccess) &&
@@ -175,6 +99,8 @@ export const getMoreSections = (
       controllerProfilesPending: !configuration.controllerProfilesReady,
     });
   }
+  const serviceLinks = linksBySection.get("Current service") ?? [];
+  const teamLinks = linksBySection.get("Teams and church") ?? [];
   if (serviceLinks.length) sections.push({ label: "Current service", icon: CalendarDays, links: serviceLinks });
   if (teamLinks.length) sections.push({ label: "Teams and church", icon: Building2, links: teamLinks });
   if (
@@ -194,11 +120,7 @@ export const getMoreSections = (
     });
   }
 
-  const helpLinks: MoreLink[] = [
-    { label: "Support", description: "Get help using WorshipSync.", to: "/support", icon: CircleHelp },
-    { label: "Privacy policy", description: "Read how WorshipSync handles information.", to: "/privacy", icon: ExternalLink },
-    { label: "Terms of service", description: "Review the WorshipSync service terms.", to: "/terms", icon: ExternalLink },
-  ].filter((link) => canNavigate(link.to));
+  const helpLinks = linksBySection.get("Help and information") ?? [];
   if (helpLinks.length) sections.push({ label: "Help and information", icon: CircleHelp, links: helpLinks });
 
   return sections;

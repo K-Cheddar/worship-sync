@@ -229,6 +229,7 @@ const CreateItem = ({
   const [isCreatingItem, setIsCreatingItem] = useState(false);
   const isCreatingItemRef = useRef(false);
   const [isImportingLyrics, setIsImportingLyrics] = useState(false);
+  const [mobileSongTab, setMobileSongTab] = useState<"form" | "import">("form");
   // Seeded from the controller in front of the operator, so a new item lands on
   // that controller's screens rather than the presentation controller's.
   const displayOutputsForCreate = useSelector(selectDisplayOutputs);
@@ -735,6 +736,7 @@ const CreateItem = ({
       lyricsImportCandidates: [],
       lyricsImportError: "",
     });
+    setMobileSongTab("form");
     setViewLyricsCandidate(null);
   };
 
@@ -866,6 +868,7 @@ const CreateItem = ({
     lyricsImportRequestRef.current += 1;
     lyricsCandidatesOwnerRef.current = null;
     setIsImportingLyrics(false);
+    setMobileSongTab("form");
     setViewLyricsCandidate(null);
     setRemoveParentheticals(true);
   };
@@ -877,6 +880,8 @@ const CreateItem = ({
       });
       return;
     }
+
+    setMobileSongTab("import");
 
     const requestId = lyricsImportRequestRef.current + 1;
     lyricsImportRequestRef.current = requestId;
@@ -977,6 +982,15 @@ const CreateItem = ({
         setIsImportingLyrics(false);
       }
     }
+  };
+
+  const enterOrPasteLyrics = () => {
+    setMobileSongTab("form");
+    document.getElementById("create-song-lyrics")?.focus();
+  };
+
+  const findLyricsOnline = () => {
+    void importLyricsFromLrclib();
   };
 
   const existingItem: ServiceItem | undefined = useMemo(() => {
@@ -1808,7 +1822,6 @@ const CreateItem = ({
               <div className="min-w-0">{songTxtImportControl}</div>
             </div>
             <p className="mt-2 text-xs text-gray-400">Online and TXT lyrics return to this form for review before you create the song.</p>
-            {creationMethodNotice ? <p className="mt-2 text-sm text-amber-200" role="status">{creationMethodNotice}</p> : null}
           </section>
         ) : null}
         <div

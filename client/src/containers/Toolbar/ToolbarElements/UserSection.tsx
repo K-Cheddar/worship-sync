@@ -63,7 +63,7 @@ const UserSection = ({
   variant = "default",
   fillHeight = false,
 }: {
-  variant?: "default" | "compact" | "responsiveCompact";
+  variant?: "default" | "compact" | "responsiveCompact" | "toolbarCompact";
   fillHeight?: boolean;
 }) => {
   const {
@@ -246,7 +246,9 @@ const UserSection = ({
   })();
 
   const accountTriggerClassName =
-    variant === "compact"
+    variant === "toolbarCompact"
+      ? `${fillHeight ? "h-full" : "h-auto"} min-h-[44px]! max-lg:min-h-[44px]! max-lg:min-w-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!`
+      : variant === "compact"
       ? fillHeight
         ? "h-full min-h-0! max-md:min-h-[44px]! max-md:min-w-[44px]! rounded-md p-0! font-normal"
         : "h-auto min-h-0! rounded-md p-0! font-normal"
@@ -267,7 +269,7 @@ const UserSection = ({
           className={accountTriggerClassName}
           aria-label={accountAriaLabel}
         >
-          {variant === "compact" ? (
+          {variant === "compact" || variant === "toolbarCompact" ? (
             <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
               {syncPending ? (
                 <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />

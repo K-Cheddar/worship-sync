@@ -1,7 +1,7 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ExternalLink, Music2 } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
-import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
+import AppToolbar from "../components/AppToolbar/AppToolbar";
 import PrimaryNavigation from "../components/PrimaryNavigation/PrimaryNavigation";
 import Button from "../components/Button/Button";
 import ConfirmDialog from "../components/Modal/ConfirmDialog";
@@ -27,6 +27,7 @@ import {
   type CreateItemDraftOwner,
 } from "../utils/createItemDraftPersistence";
 import { canEditSongContent } from "../utils/accessTiers";
+import { resolveChurchToolbarLogoUrls } from "../utils/churchBranding";
 import { cn } from "../utils/cnHelper";
 import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../components/PrimaryNavigation/primaryNavigationShell";
 
@@ -122,11 +123,18 @@ const SongLibrary = () => {
     return () => window.clearTimeout(refreshDraftAvailability);
   }, [draftOwner, isCreating, location.key]);
 
-  const openSong = (songId: string) => {
+  const openSong = useCallback((songId: string) => {
     openRequestIdRef.current += 1;
     setSongToOpen({ songId, requestId: openRequestIdRef.current });
     navigate("/song-library", { replace: true });
-  };
+  }, [navigate]);
+
+  useEffect(() => {
+    if (isCreating) return;
+    const requestedSongId = (location.state as { openSongId?: unknown } | null)?.openSongId;
+    if (typeof requestedSongId !== "string" || !requestedSongId.trim()) return;
+    openSong(requestedSongId);
+  }, [isCreating, location.key, location.state, openSong]);
 
   const requestPlanAttachment = (song: DBItem) => {
     if (!canEditServices || song.type !== "song") return;
@@ -210,13 +218,13 @@ const SongLibrary = () => {
 
   return (
     <main className={cn("flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white", showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS)}>
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-gray-700 px-2 sm:px-4">
-        <HomeToolbarMenu />
-        <h1 className="min-w-0 flex-1 truncate text-center text-base font-semibold sm:text-lg">
-          Song Library
-        </h1>
-        <span aria-hidden className="w-[4.5rem] shrink-0" />
-      </header>
+      <AppToolbar
+        title="Song Library"
+        icon={Music2}
+        toolbarLogos={resolveChurchToolbarLogoUrls(globalInfo?.churchBranding)}
+        churchName={globalInfo?.churchName}
+        centerTitleOnMobile
+      />
       <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-2 pb-3 pt-2 sm:px-4">
         {draftActionError ? (
           <p className="mb-2 text-sm text-red-200" role="alert">{draftActionError}</p>

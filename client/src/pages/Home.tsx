@@ -1,16 +1,13 @@
 import { useContext, useEffect, useMemo, useState } from "react";
 import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
-import { Link, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import {
-  ArrowRight,
   Building2,
-  CalendarDays,
   CalendarClock,
   ChevronDown,
   Info,
   LayoutDashboard,
-  Music2,
   ScreenShare,
 } from "lucide-react";
 import Button from "../components/Button/Button";
@@ -20,17 +17,9 @@ import AnimateCollapse from "../components/AnimateCollapse/AnimateCollapse";
 import Toggle from "../components/Toggle/Toggle";
 import WorshipSyncWordmark from "../assets/WorshipSyncWordmark.png";
 import Modal from "../components/Modal/Modal";
-import UserSection from "../containers/Toolbar/ToolbarElements/UserSection";
-import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
+import AppToolbar from "../components/AppToolbar/AppToolbar";
 import type { EntityIcon } from "../components/icons/iconTypes";
 import { GlobalInfoContext } from "../context/globalInfo";
-import {
-  getMyTeamAssignments,
-  listServicePlans,
-  type MyScheduleOccurrence,
-} from "../api/auth";
-import type { ServicePlanSummary } from "../types/servicePlan";
-import { useChurchServiceTimeZone } from "../context/churchServiceTimeZone";
 import { useAppInstallChrome } from "../hooks/useAppInstallChrome";
 import { useSelector } from "../hooks";
 import {
@@ -43,7 +32,7 @@ import {
   selectDisplayOutputsChurchId,
   selectDisplayOutputsLoaded,
 } from "../store/displayOutputsSlice";
-import { canEditSongContent, hasControllerAccess } from "../utils/accessTiers";
+import { hasControllerAccess } from "../utils/accessTiers";
 import {
   normalizeControllerIconColor,
   normalizeControllerIcon,
@@ -75,23 +64,13 @@ import {
   HomeSectionHeading,
 } from "./home/HomeNavigation";
 import { DisplayOutputDirectory } from "./home/DisplayOutputDirectory";
-import { PAGE_APPEARANCES } from "./pageAppearances";
+import PersonalizedHomeDashboard from "./home/PersonalizedHomeDashboard";
+import { getHomeShortcutDefinition, getHomeShortcutTitle } from "./home/homeShortcutCatalog";
 import {
   getPlatformCapabilities,
   isPlatformPathAvailable,
 } from "../utils/platformCapabilities";
-import {
-  readCreateItemDraft,
-  resolveCreateItemDraftOwner,
-} from "../utils/createItemDraftPersistence";
 import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../components/PrimaryNavigation/primaryNavigationShell";
-import {
-  formatHomeServiceDate,
-  formatHomeServiceTime,
-  getHomeDashboardOwnerKey,
-  getNextUserAssignment,
-  getUpcomingServicePlan,
-} from "./home/homeDashboard";
 
 type HomeLink = {
   title: string;
@@ -126,69 +105,30 @@ const useCompactHomeLayout = () => {
   return isCompact;
 };
 
-const MobileHomeAction = ({ link }: { link: HomeLink }) => (
-  <Link
-    to={link.to}
-    className="flex min-h-[92px] min-w-0 flex-col items-start justify-between gap-3 rounded-xl border border-gray-700 bg-gray-900/60 p-3 text-left transition-colors hover:bg-gray-800/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
-  >
-    <Icon svg={link.icon} size="md" className={link.iconColorClass} />
-    <span className="flex w-full min-w-0 items-center justify-between gap-2 text-sm font-semibold leading-snug text-white">
-      <span className="break-words">{link.title}</span>
-      <ArrowRight aria-hidden className="size-4 shrink-0 text-gray-500" />
-    </span>
-  </Link>
-);
-
-const secondaryControllers: HomeLink[] = [
-  {
-    title: "Board moderation",
-    to: "/boards/controller",
-    ...PAGE_APPEARANCES.boardModeration,
-    description: "Review and present audience posts.",
-  },
-  {
-    title: "Credits Editor",
-    to: "/credits-editor",
-    ...PAGE_APPEARANCES.creditsEditor,
-    description: "Prepare and run service credits.",
-  },
-];
-
-const songLibraryLink: HomeLink = {
-  title: "Song Library",
-  to: "/song-library",
-  icon: Music2,
-  iconColorClass: "text-cyan-300",
-  description: "Browse songs. Editing depends on your access.",
+const getShortcutLink = (id: string): HomeLink => {
+  const definition = getHomeShortcutDefinition(id);
+  if (!definition) throw new Error(`Unknown Home shortcut: ${id}`);
+  return {
+    title: getHomeShortcutTitle(definition, "desktop"),
+    to: definition.to,
+    icon: definition.icon,
+    iconColorClass: definition.iconColorClass,
+    iconRef: definition.iconRef,
+    description: definition.description,
+  };
 };
 
-const servicePlansLink: HomeLink = {
-  title: "Service Plans",
-  to: "/teams-and-services/services",
-  icon: CalendarClock,
-  iconColorClass: "text-blue-300",
-  description: "Browse plans and prepare upcoming services.",
-};
-
+const secondaryControllers: HomeLink[] = [getShortcutLink("board-moderation"), getShortcutLink("presentation-credits")];
+const songLibraryLink = getShortcutLink("song-library");
+const servicePlansLink = getShortcutLink("service-plans");
+const myScheduleLink = getShortcutLink("my-schedule");
+const myTeamsLink = getShortcutLink("my-teams");
+const serviceWorkspaceLink = getShortcutLink("service-workspace");
+const serviceViewerLink = getShortcutLink("service-viewer");
 const adminLinks: HomeLink[] = [
-  {
-    title: "Resources",
-    to: "/resources",
-    ...PAGE_APPEARANCES.resources,
-    description: "Access shared files and church resources.",
-  },
-  {
-    title: "Administration",
-    to: "/account",
-    ...PAGE_APPEARANCES.churchAdministration,
-    description: "Manage settings, devices, and access.",
-  },
-  {
-    title: "Teams and Services",
-    to: "/teams-and-services",
-    ...PAGE_APPEARANCES.teamsAndServices,
-    description: "Organize volunteers, schedules, and services.",
-  },
+  getShortcutLink("resources"),
+  getShortcutLink("administration"),
+  getShortcutLink("teams-and-services"),
 ];
 
 const guestLockedFeatures: HomeLink[] = [
@@ -264,22 +204,13 @@ const Welcome = () => {
   const globalInfo = useContext(GlobalInfoContext);
   const {
     loginState,
-    role,
     access,
     controllerAccess,
-    permissions,
-    canViewTeams,
-    canViewServices,
     sessionKind,
     churchId,
-    churchName,
-    userId,
-    hostId,
-    database,
   } = globalInfo || {};
   const navigationAccess = globalInfo || {};
   const { installMenuItems, installHelpDialogs } = useAppInstallChrome();
-  const { timeZone: churchTimeZone } = useChurchServiceTimeZone();
   const capabilities = getPlatformCapabilities();
   const controllerProfiles = useSelector(selectControllerProfiles);
   const controllerProfilesLoaded = useSelector(selectControllerProfilesLoaded);
@@ -297,34 +228,11 @@ const Welcome = () => {
   const [displayOutputsExpanded, setDisplayOutputsExpanded] = useState(false);
   const [displayOutputsDetailsOpen, setDisplayOutputsDetailsOpen] =
     useState(false);
-  const [nextServiceState, setNextServiceState] = useState<{
-    ownerKey: string;
-    plans: ServicePlanSummary[];
-  } | null>(null);
-  const [nextAssignmentState, setNextAssignmentState] = useState<{
-    ownerKey: string;
-    occurrence: MyScheduleOccurrence | null;
-    timeZone?: string;
-  } | null>(null);
   const isLoggedIn = loginState === "success";
   const isGuest = loginState === "guest";
   const effectiveControllerAccess = controllerAccess ?? access;
   const isMusicAccess = isLoggedIn && effectiveControllerAccess === "music";
   const hasOperatorControllerAccess = hasControllerAccess(effectiveControllerAccess);
-  const dashboardOwnerKey = getHomeDashboardOwnerKey({
-    loginState,
-    sessionKind,
-    churchId,
-    userId,
-    hostId,
-    database,
-    role,
-    access,
-    controllerAccess,
-    canViewTeams,
-    canViewServices,
-    permissions,
-  });
   const controllerRegistryMatchesChurch =
     Boolean(churchId) && controllerProfilesChurchId === churchId;
   const displayRegistryMatchesChurch =
@@ -433,82 +341,16 @@ const Welcome = () => {
     ? []
     : secondaryControllers.filter((link) => isPathEligible(link.to));
 
-  const showServiceWorkspace = isPathEligible("/current-service");
-  const showCurrentServiceViewer = isPathEligible("/current-service/view");
-  const showSongLibrary = isPathEligible("/song-library");
-  const showServicePlans = isPathEligible("/teams-and-services/services");
-  const showMySchedule = isPathEligible("/my-schedule");
+  const showServiceWorkspace = isPathEligible(serviceWorkspaceLink.to);
+  const showCurrentServiceViewer = isPathEligible(serviceViewerLink.to);
+  const showSongLibrary = isPathEligible(songLibraryLink.to);
+  const showServicePlans = isPathEligible(servicePlansLink.to);
+  const showMySchedule = isPathEligible(myScheduleLink.to);
   const showMyTeams =
     isLoggedIn &&
     sessionKind === "human" &&
-    !canViewTeams &&
-    isPathEligible("/teams-and-services/groups");
-
-  const mobileQuickActions: HomeLink[] = [];
-  if (showServiceWorkspace) mobileQuickActions.push({ title: "Current Service Workspace", to: "/current-service", ...PAGE_APPEARANCES.serviceWorkspace });
-  else if (showServicePlans) mobileQuickActions.push(servicePlansLink);
-  if (showMySchedule) mobileQuickActions.push({ title: "My Schedule", to: "/my-schedule", ...PAGE_APPEARANCES.mySchedule });
-  if (showSongLibrary) mobileQuickActions.push(songLibraryLink);
-  if (showCurrentServiceViewer && !showServiceWorkspace) mobileQuickActions.push({ title: "Current Service Viewer", to: "/current-service/view", ...PAGE_APPEARANCES.currentServiceViewer });
-  if (visiblePrimaryControllers[0]) mobileQuickActions.push(visiblePrimaryControllers[0]);
-  const mobileActions = mobileQuickActions
-    .filter((link, index, links) => links.findIndex((candidate) => candidate.to === link.to) === index)
-    .slice(0, 4);
-
-  useEffect(() => {
-    if (!isCompactViewport || !showServicePlans || !churchId) {
-      setNextServiceState(null);
-      return undefined;
-    }
-    let cancelled = false;
-    setNextServiceState((current) => current?.ownerKey === dashboardOwnerKey ? current : null);
-    void listServicePlans(churchId)
-      .then((result) => {
-        if (cancelled) return;
-        setNextServiceState({ ownerKey: dashboardOwnerKey, plans: result.servicePlans });
-      })
-      .catch(() => {
-        if (!cancelled) setNextServiceState({ ownerKey: dashboardOwnerKey, plans: [] });
-      });
-    return () => { cancelled = true; };
-  }, [churchId, dashboardOwnerKey, isCompactViewport, showServicePlans]);
-
-  useEffect(() => {
-    if (!isCompactViewport || !showMySchedule || !churchId || !capabilities.scheduling) {
-      setNextAssignmentState(null);
-      return undefined;
-    }
-    let cancelled = false;
-    setNextAssignmentState((current) => current?.ownerKey === dashboardOwnerKey ? current : null);
-    void getMyTeamAssignments(churchId)
-      .then((result) => {
-        if (cancelled) return;
-        const next = getNextUserAssignment(result.occurrences);
-        setNextAssignmentState({ ownerKey: dashboardOwnerKey, occurrence: next, timeZone: result.serviceTimeZone });
-      })
-      .catch(() => {
-        if (!cancelled) setNextAssignmentState({ ownerKey: dashboardOwnerKey, occurrence: null });
-      });
-    return () => { cancelled = true; };
-  }, [capabilities.scheduling, churchId, dashboardOwnerKey, isCompactViewport, showMySchedule]);
-
-  const songDraftOwner = useMemo(() => resolveCreateItemDraftOwner({
-    churchId,
-    userId,
-    hostId,
-    sessionKind,
-    loginState,
-    databaseKey: database,
-    context: "song-library",
-  }), [churchId, database, hostId, loginState, sessionKind, userId]);
-  const hasResumableSongDraft = Boolean(showSongLibrary && readCreateItemDraft(songDraftOwner));
-  const dashboardServiceState = nextServiceState?.ownerKey === dashboardOwnerKey ? nextServiceState : null;
-  const dashboardAssignmentState = nextAssignmentState?.ownerKey === dashboardOwnerKey ? nextAssignmentState : null;
-  const nextService = dashboardServiceState
-    ? getUpcomingServicePlan(dashboardServiceState.plans, new Date(), churchTimeZone)
-    : null;
-  const nextAssignment = dashboardAssignmentState?.occurrence ?? null;
-  const assignmentTimeZone = churchTimeZone || dashboardAssignmentState?.timeZone;
+    !globalInfo?.canViewTeams &&
+    isPathEligible(myTeamsLink.to);
 
   const displayMetadataPending =
     capabilities.displayOutputs &&
@@ -556,141 +398,32 @@ const Welcome = () => {
   };
 
   return (
-    <main className={cn("flex h-dvh flex-col overflow-y-auto bg-homepage-canvas text-white", PRIMARY_NAVIGATION_CLEARANCE_CLASS)}>
-      <header
-        data-testid="home-toolbar"
-        className="relative w-full shrink-0 border-b border-gray-700"
-      >
-        <div className="relative mx-auto flex h-[48px] min-h-[48px] w-full items-center justify-between gap-2 px-2 py-0 text-base sm:px-4 sm:text-lg lg:px-8">
-          <div className="flex shrink-0 items-center gap-2">
-            <HomeToolbarMenu extraMenuItems={installMenuItems} />
-          </div>
-          <div className="flex min-w-0 flex-1 items-center justify-end gap-2 sm:gap-4">
-            {!isLoggedIn ? (
-              <Button
-                variant="tertiary"
-                component="link"
-                to="/login"
-                padding="px-4 py-1"
-              >
-                Sign in
-              </Button>
-            ) : null}
-            <UserSection variant="compact" />
-          </div>
-          <span
-            role="img"
-            aria-label="WorshipSync"
-            className="pointer-events-none absolute left-1/2 hidden -translate-x-1/2 select-none items-center gap-2 lg:flex"
-          >
-            <img
-              src={`${import.meta.env.BASE_URL}logo192.png`}
-              alt=""
-              className="h-6 w-auto object-contain"
-            />
-            <img
-              src={WorshipSyncWordmark}
-              alt=""
-              className="h-4 w-auto object-contain"
-              width={1204}
-              height={94}
-            />
+    <main className={cn(
+      "flex h-dvh min-h-0 flex-col bg-homepage-canvas text-white",
+      isCompactViewport ? "overflow-hidden" : "overflow-y-auto",
+      PRIMARY_NAVIGATION_CLEARANCE_CLASS,
+    )}>
+      <AppToolbar
+        title="Home"
+        icon={LayoutDashboard}
+        extraMenuItems={installMenuItems}
+        centerBrand={(
+          <span role="img" aria-label="WorshipSync" className="pointer-events-none hidden select-none items-center gap-2 lg:flex">
+            <img src={`${import.meta.env.BASE_URL}logo192.png`} alt="" className="h-6 w-auto object-contain" />
+            <img src={WorshipSyncWordmark} alt="" className="h-4 w-auto object-contain" width={1204} height={94} />
           </span>
-        </div>
-      </header>
+        )}
+        actions={!isLoggedIn ? (
+          <Button variant="tertiary" component="link" to="/login" padding="px-4 py-1">
+            Sign in
+          </Button>
+        ) : null}
+      />
 
       {isCompactViewport ? (
-      <section data-testid="home-mobile" className="mx-auto flex w-full max-w-lg flex-1 flex-col gap-5 px-4 pb-8 pt-5">
-        <div className="space-y-1">
-          <h1 className="text-xl font-semibold leading-tight text-white">
-            {isGuest ? "Explore WorshipSync" : churchName?.trim() ? `Welcome to ${churchName.trim()}` : "Welcome back"}
-          </h1>
-          <p className="text-sm text-gray-400">{isGuest ? "Try the sample workspace and see how worship teams stay in sync." : "Your next service and everyday tools are ready here."}</p>
+        <div data-testid="home-mobile" className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain">
+          <PersonalizedHomeDashboard platformNoticeMessage={platformNoticeMessage} />
         </div>
-
-        {platformNoticeMessage ? (
-          <p role="status" className="rounded-lg border border-cyan-400/25 bg-cyan-500/5 px-3 py-2.5 text-sm text-gray-200">{platformNoticeMessage}</p>
-        ) : null}
-        {isGuest ? (
-          <section className="rounded-xl border border-orange-400/25 bg-orange-500/5 p-3" aria-label="Offline demo">
-            <p className="text-sm font-semibold text-orange-100">Sample content</p>
-            <p className="mt-1 text-xs leading-relaxed text-gray-300">This demo uses sample songs and plans. Sign in to open your church content.</p>
-          </section>
-        ) : null}
-
-        {showServicePlans && nextService ? (
-          <section className="rounded-xl border border-cyan-400/25 bg-gradient-to-br from-cyan-500/10 to-gray-900/70 p-4" aria-labelledby="home-next-service-heading">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-cyan-200">
-              <Icon svg={CalendarDays} size="sm" />
-              <h2 id="home-next-service-heading">Upcoming service</h2>
-            </div>
-            <p className="mt-3 text-lg font-semibold leading-snug text-white">{nextService.name || "Service"}</p>
-            <p className="mt-1 text-sm text-gray-300">
-              {formatHomeServiceDate(nextService.startsAt || nextService.date, churchTimeZone)}
-                            {nextService.startsAt && formatHomeServiceTime(nextService.startsAt, churchTimeZone)
-                ? ` · ${formatHomeServiceTime(nextService.startsAt, churchTimeZone)}`
-                : ""}
-            </p>
-            <Link
-              to="/teams-and-services/services"
-              state={{ openServicePlan: { churchId, planKey: nextService.planKey } }}
-              className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-lg bg-cyan-500/15 px-3 text-sm font-semibold text-cyan-100 hover:bg-cyan-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
-            >
-              Open this service plan <ArrowRight aria-hidden className="size-4" />
-            </Link>
-          </section>
-        ) : null}
-
-        {nextAssignment ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-4" aria-labelledby="home-next-assignment-heading">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-teal-200">
-              <Icon svg={CalendarClock} size="sm" />
-              <h2 id="home-next-assignment-heading">My next assignment</h2>
-            </div>
-            <p className="mt-3 text-base font-semibold text-white">{nextAssignment.name || "Service"}</p>
-            <p className="mt-1 text-sm text-gray-300">
-              {formatHomeServiceDate(nextAssignment.startsAt, assignmentTimeZone)}
-              {formatHomeServiceTime(nextAssignment.startsAt, assignmentTimeZone)
-                ? ` · ${formatHomeServiceTime(nextAssignment.startsAt, assignmentTimeZone)}`
-                : ""}
-            </p>
-            {nextAssignment.serving.filter((slot) => slot.isMe).length ? (
-              <p className="mt-1 text-xs text-gray-400">{nextAssignment.serving.filter((slot) => slot.isMe).map((slot) => slot.positionName).join(" · ")}</p>
-            ) : null}
-            <Link to="/my-schedule" className="mt-3 inline-flex min-h-[32px] max-md:min-h-[44px] items-center gap-2 text-sm font-semibold text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
-              View my schedule <ArrowRight aria-hidden className="size-4" />
-            </Link>
-          </section>
-        ) : null}
-
-        {mobileActions.length ? (
-          <section aria-labelledby="home-quick-actions-heading">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <h2 id="home-quick-actions-heading" className="text-base font-semibold text-white">Quick actions</h2>
-              <Link to="/more" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center gap-1 text-sm font-medium text-cyan-200 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">More <ArrowRight aria-hidden className="size-4" /></Link>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              {mobileActions.map((link) => <MobileHomeAction key={link.to} link={link} />)}
-            </div>
-          </section>
-        ) : null}
-
-        {hasResumableSongDraft && canEditSongContent(access) ? (
-          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/30 bg-amber-500/10 p-3" aria-labelledby="home-continue-heading">
-            <div className="min-w-0 flex-1">
-              <h2 id="home-continue-heading" className="text-sm font-semibold text-amber-100">Continue working</h2>
-              <p className="mt-0.5 text-xs text-amber-100/80">An unfinished song draft is saved on this device.</p>
-            </div>
-            <Link to="/song-library/create" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-amber-200/40 px-3 text-sm font-semibold text-amber-50 hover:bg-amber-400/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-200">Resume draft <ArrowRight aria-hidden className="size-4" /></Link>
-          </section>
-        ) : null}
-
-        <div className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-gray-800 pt-4 text-xs text-gray-400">
-          <Link to="/support" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Support</Link>
-          <Link to="/privacy" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Privacy</Link>
-          <Link to="/terms" className="min-h-[32px] max-md:min-h-[44px] inline-flex items-center underline underline-offset-2">Terms</Link>
-        </div>
-      </section>
       ) : null}
 
       {!isCompactViewport ? <div
@@ -777,37 +510,25 @@ const Welcome = () => {
             >
               {showMySchedule ? (
                 <HomeNavigationLink
-                  title="My schedule"
-                  to="/my-schedule"
-                  {...PAGE_APPEARANCES.mySchedule}
-                  description="View assignments and availability."
+                  {...myScheduleLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
               {showMyTeams ? (
                 <HomeNavigationLink
-                  title="My teams"
-                  to="/teams-and-services/groups"
-                  {...PAGE_APPEARANCES.myTeams}
-                  description="See your teams and responsibilities."
+                  {...myTeamsLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
               {showServiceWorkspace ? (
                 <HomeNavigationLink
-                  title="Service Workspace"
-                  to="/current-service"
-                  {...PAGE_APPEARANCES.serviceWorkspace}
-                  description="Prepare and manage the service plan."
+                  {...serviceWorkspaceLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
               {showCurrentServiceViewer ? (
                 <HomeNavigationLink
-                  title="Current Service"
-                  to="/current-service/view"
-                  {...PAGE_APPEARANCES.currentServiceViewer}
-                  description="Follow the current order of service."
+                  {...serviceViewerLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
@@ -994,38 +715,6 @@ const Welcome = () => {
           </HomeNavigationSection>
         ) : null}
 
-        <footer className="mt-1 flex w-full flex-wrap items-center justify-center gap-x-4 gap-y-2 border-t border-gray-700 pt-4 text-sm text-gray-300">
-          <Button
-            component="link"
-            to="/support"
-            variant="none"
-            className="h-auto cursor-pointer p-0 font-normal text-gray-300 underline underline-offset-2 hover:text-white"
-          >
-            Support
-          </Button>
-          <span aria-hidden className="text-gray-700">
-            {"\u00b7"}
-          </span>
-          <Button
-            component="link"
-            to="/privacy"
-            variant="none"
-            className="h-auto cursor-pointer p-0 font-normal text-gray-300 underline underline-offset-2 hover:text-white"
-          >
-            Privacy Policy
-          </Button>
-          <span aria-hidden className="text-gray-700">
-            {"\u00b7"}
-          </span>
-          <Button
-            component="link"
-            to="/terms"
-            variant="none"
-            className="h-auto cursor-pointer p-0 font-normal text-gray-300 underline underline-offset-2 hover:text-white"
-          >
-            Terms of Service
-          </Button>
-        </footer>
       </div> : null}
 
       <PrimaryNavigation />

@@ -26,7 +26,22 @@ import {
 import type { filteredItemsListType } from "./FilteredItems";
 import HighlightWords from "./HighlightWords";
 import Checkbox from "../Checkbox/Checkbox";
-import type { ItemLibraryAuditDisplay } from "../../utils/itemLibraryPresentation";
+import {
+  getCompactItemLibraryMetadata,
+  type ItemLibraryAuditDisplay,
+  type ItemLibrarySortField,
+} from "../../utils/itemLibraryPresentation";
+
+export const FILTERED_COMPACT_LIBRARY_ROW_PADDING =
+  "py-1 pl-2 pr-1 sm:pl-4 sm:pr-4";
+export const FILTERED_COMPACT_LIBRARY_GRID_COLUMNS =
+  "grid grid-cols-[minmax(0,1fr)_auto] gap-1";
+export const FILTERED_COMPACT_LIBRARY_SELECTION_GRID_COLUMNS =
+  "grid grid-cols-[44px_minmax(0,1fr)_auto] gap-1";
+export const FILTERED_COMPACT_LIBRARY_HEADER_GRID_COLUMNS =
+  "grid grid-cols-[minmax(0,1fr)]";
+export const FILTERED_COMPACT_LIBRARY_SELECTION_HEADER_GRID_COLUMNS =
+  "grid grid-cols-[44px_minmax(0,1fr)] gap-1";
 
 export const FILTERED_ITEM_GRID_COLUMNS =
   "grid gap-1 grid-cols-[20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[20px_minmax(0,1fr)_15rem]";
@@ -65,6 +80,7 @@ type FilteredItemProps = {
   onSelectionChange?: (selected: boolean) => void;
   libraryColumns?: boolean;
   auditDisplay?: ItemLibraryAuditDisplay;
+  compactSortField?: ItemLibrarySortField;
   compactLayout?: boolean;
   stackCompactActions?: boolean;
   compactAddAction?: boolean;
@@ -98,6 +114,7 @@ const FilteredItem = ({
   onSelectionChange,
   libraryColumns = false,
   auditDisplay,
+  compactSortField = "name",
   compactLayout = false,
   stackCompactActions = false,
   compactAddAction = false,
@@ -107,6 +124,13 @@ const FilteredItem = ({
   const addFeedbackTimeoutRef = useRef<number | null>(null);
   const canAdd = showAddButton ?? canMutateLibrary;
   const canDelete = showDelete ?? canMutateLibrary;
+  const compactMetadata = getCompactItemLibraryMetadata({
+    sortField: compactSortField,
+    auditDisplay,
+    artistName,
+    songKey,
+    arrangementCount,
+  });
 
   useEffect(() => () => {
     if (addFeedbackTimeoutRef.current !== null) {
@@ -146,9 +170,11 @@ const FilteredItem = ({
     if (compactLayout) {
       rowColumns = stackCompactActions
         ? selectionMode
-          ? "grid grid-cols-[44px_minmax(0,1fr)] gap-x-2 gap-y-1"
+          ? "grid grid-cols-[44px_minmax(0,1fr)] gap-x-1 gap-y-1"
           : "grid grid-cols-1 gap-y-1"
-        : "grid grid-cols-[20px_minmax(0,1fr)_auto] gap-1";
+        : selectionMode
+          ? FILTERED_COMPACT_LIBRARY_SELECTION_GRID_COLUMNS
+          : FILTERED_COMPACT_LIBRARY_GRID_COLUMNS;
     } else {
       rowColumns = selectionMode
         ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
@@ -183,17 +209,20 @@ const FilteredItem = ({
         "flex min-h-0 flex-col overflow-hidden border-b border-gray-700 transition-colors hover:bg-cyan-500/10",
         index % 2 === 0 ? "bg-white/[0.035]" : "bg-white/[0.065]",
       )}
+      data-stack-compact-actions={stackCompactActions}
     >
       <div
         className={cn(
           "grid items-center gap-1 py-2 pl-2 pr-1 sm:pl-4 sm:pr-4",
           libraryColumns && !compactLayout && "gap-2 py-0.5",
-          libraryColumns && compactLayout && "py-1",
+          libraryColumns && compactLayout && FILTERED_COMPACT_LIBRARY_ROW_PADDING,
           rowColumns,
         )}
       >
         {selectionMode ? (
           <Checkbox
+            label={compactLayout ? `Select ${item.name}` : undefined}
+            hideLabel
             checked={selected}
             onCheckedChange={(checked) => onSelectionChange?.(checked)}
             aria-label={`Select ${item.name}`}
@@ -228,7 +257,7 @@ const FilteredItem = ({
             compactLayout
               ? stackCompactActions
                 ? selectionMode ? "col-start-2 row-start-1" : "col-start-1 row-start-1"
-                : "col-start-2 row-start-1"
+                : selectionMode ? "col-start-2 row-start-1" : "col-start-1 row-start-1"
               : nameColumn,
             "row-start-1 flex min-w-0 items-center gap-2",
           )}
@@ -257,17 +286,18 @@ const FilteredItem = ({
                   allowPartial
                   inline
                 />
-                {item.type === "song" && artistName ? (
+                {item.type === "song" && artistName && !compactLayout ? (
                   <span className="block truncate text-sm text-gray-400" title={artistName}>
                     {artistName}
                   </span>
                 ) : null}
-                {compactLayout && (songKey || arrangementCount) ? (
-                  <span className="block text-xs leading-5 text-gray-500">
-                    {[
-                      songKey ? `Key ${songKey}` : "",
-                      arrangementCount ? `${arrangementCount} ${arrangementCount === 1 ? "arrangement" : "arrangements"}` : "",
-                    ].filter(Boolean).join(" · ")}
+                {compactLayout && compactMetadata ? (
+                  <span
+                    className="block whitespace-normal break-words text-sm leading-5 text-gray-400"
+                    data-testid="item-library-secondary-metadata"
+                    title={artistName || compactMetadata}
+                  >
+                    {compactMetadata}
                   </span>
                 ) : null}
               </button>
@@ -284,7 +314,7 @@ const FilteredItem = ({
                 allowPartial
               />
             )}
-            {item.type === "song" && artistName && !detailsFromTitle ? (
+            {item.type === "song" && artistName && !detailsFromTitle && !compactLayout ? (
               <p className="truncate text-sm text-gray-400" title={artistName}>
                 {artistName}
               </p>
@@ -313,7 +343,7 @@ const FilteredItem = ({
             compactLayout && stackCompactActions
               ? cn(selectionMode ? "col-span-2 col-start-1" : "col-start-1", "row-start-2")
               : compactLayout && libraryColumns
-                ? "col-start-3 row-start-1"
+                ? cn(selectionMode ? "col-start-3" : "col-start-2", "row-start-1")
                 : compactLayout
                   ? cn(selectionMode ? "col-start-4" : "col-start-3", "row-start-1")
                   : libraryColumns

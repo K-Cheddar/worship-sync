@@ -1,5 +1,6 @@
 import {
   COLLAPSED_FILTERED_ITEM_ROW_HEIGHT,
+  getCompactFilteredItemActionLayout,
   estimateFilteredItemRowHeight,
   getLibraryItemVirtualKey,
   isFilteredItemLyricsExpanded,
@@ -22,7 +23,6 @@ describe("estimateFilteredItemRowHeight", () => {
       estimateFilteredItemRowHeight(
         baseItem({ matchedWords: "The Lord is my shepherd" }),
         false,
-        false,
       ),
     ).toBeGreaterThanOrEqual(COLLAPSED_FILTERED_ITEM_ROW_HEIGHT);
   });
@@ -31,11 +31,9 @@ describe("estimateFilteredItemRowHeight", () => {
     const collapsed = estimateFilteredItemRowHeight(
       baseItem({ matchedWords: "short line" }),
       false,
-      false,
     );
     const expanded = estimateFilteredItemRowHeight(
       baseItem({ matchedWords: "short line", showWords: true }),
-      false,
       false,
     );
 
@@ -48,12 +46,11 @@ describe("estimateFilteredItemRowHeight", () => {
     const withoutArtist = estimateFilteredItemRowHeight(
       baseItem({ name: title }),
       false,
-      false,
     );
     const withArtist = estimateFilteredItemRowHeight(
       baseItem({ name: title }),
       false,
-      true,
+      { hasArtist: true },
     );
 
     expect(withArtist).toBeGreaterThan(withoutArtist);
@@ -63,46 +60,121 @@ describe("estimateFilteredItemRowHeight", () => {
     const shortTitle = estimateFilteredItemRowHeight(
       baseItem({ name: "Short title" }),
       false,
-      false,
     );
     const longTitle = estimateFilteredItemRowHeight(
       baseItem({
         name: "697 - Shout With Joy To God, All The Earth! A Very Long Hymn Title That Keeps Going",
       }),
       false,
-      false,
     );
 
     expect(longTitle).toBeGreaterThan(shortTitle);
   });
 
-  it("accounts for compact song artist and key/arrangement lines", () => {
+  it("accounts for compact secondary metadata wrapping beneath the title", () => {
     const item = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens" });
-    const titleAndArtist = estimateFilteredItemRowHeight(item, false, true, true, false, true, 260);
-    const titleArtistAndVersion = estimateFilteredItemRowHeight(item, false, true, true, false, true, 260, true);
+    const titleAndArtist = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026 · Fixture artist",
+    });
+    const titleArtistAndVersion = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026 · Traditional · Key G · 2 arrangements",
+    });
 
     expect(titleArtistAndVersion).toBeGreaterThan(titleAndArtist);
   });
 
-  it("estimates compact titles beyond four wrapped lines", () => {
+  it("remeasures for a longer author metadata line", () => {
+    const item = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens" });
+    const shortMetadata = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      selectionMode: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026 · Fixture artist",
+    });
+    const longMetadata = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      selectionMode: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026 · The editor responsible for all music and arrangements",
+    });
+
+    expect(longMetadata).toBeGreaterThan(shortMetadata);
+  });
+
+  it("estimates compact titles from the available width with selection and actions", () => {
     const fourLines = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens Again" });
     const manyLines = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens Again And Again And Again And Again" });
 
     expect(
-      estimateFilteredItemRowHeight(manyLines, false, false, true, true, true, 240),
+      estimateFilteredItemRowHeight(manyLines, false, {
+        compactLayout: true,
+        selectionMode: true,
+        libraryWidth: 240,
+        compactActionWidths: [44, 44],
+      }),
     ).toBeGreaterThan(
-      estimateFilteredItemRowHeight(fourLines, false, false, true, true, true, 240),
+      estimateFilteredItemRowHeight(fourLines, false, {
+        compactLayout: true,
+        selectionMode: true,
+        libraryWidth: 240,
+        compactActionWidths: [44, 44],
+      }),
     );
   });
 
-  it("estimates the stacked action row for compact library columns", () => {
+  it("keeps selection and a single overflow action on one ordinary compact row", () => {
     const item = baseItem();
-    const desktopLibraryRow = estimateFilteredItemRowHeight(item, false, false, false);
-    const compactLibraryRow = estimateFilteredItemRowHeight(item, false, false, true, false, false, 320);
-    const stackedSelectionRow = estimateFilteredItemRowHeight(item, false, false, true, true, true, 280);
+    const layout = getCompactFilteredItemActionLayout(320, true, [44]);
+    const height = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      selectionMode: true,
+      libraryWidth: 320,
+      compactActionWidths: [44],
+    });
 
-    expect(compactLibraryRow).toBeGreaterThan(desktopLibraryRow);
-    expect(stackedSelectionRow).toBeGreaterThan(compactLibraryRow);
+    expect(layout.stackActions).toBe(false);
+    expect(height).toBe(53);
+  });
+
+  it("stacks actual compact actions only when the remaining title width is too narrow", () => {
+    const item = baseItem();
+    const layout = getCompactFilteredItemActionLayout(260, true, [44, 44]);
+    const stackedHeight = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      selectionMode: true,
+      libraryWidth: 260,
+      compactActionWidths: [44, 44],
+    });
+
+    expect(layout.stackActions).toBe(true);
+    expect(layout.titleWidth).toBe(192);
+    expect(stackedHeight).toBe(101);
+  });
+
+  it("does not display or reserve metadata for a single arrangement", () => {
+    const item = baseItem({ name: "Short title" });
+    const standardRow = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026",
+    });
+    const oneArrangement = estimateFilteredItemRowHeight(item, false, {
+      compactLayout: true,
+      libraryWidth: 360,
+      compactActionWidths: [44],
+      compactMetadata: "Updated Nov 2, 2026",
+    });
+
+    expect(oneArrangement).toBe(standardRow);
   });
 });
 

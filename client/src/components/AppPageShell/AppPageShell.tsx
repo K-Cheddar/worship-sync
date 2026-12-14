@@ -1,8 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import Icon from "../Icon/Icon";
-import HomeToolbarMenu from "../HomeToolbarMenu/HomeToolbarMenu";
-import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
+import AppToolbar from "../AppToolbar/AppToolbar";
 import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { useSelector } from "../../hooks";
 import type { RootState } from "../../store/store";
@@ -21,8 +19,7 @@ import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../PrimaryNavigation/primary
  * are `overflow: hidden`, and the outer `main` is a bounded `h-dvh` so the
  * header stays put while the body scrolls under it.
  *
- * Extracted from the header that Account and Teams both hand-roll; they can
- * adopt it when convenient rather than being churned for it now.
+ * All ordinary signed-in pages use AppToolbar for their application header.
  */
 const AppPageShell = ({
   title,
@@ -56,23 +53,14 @@ const AppPageShell = ({
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       <div className="mx-auto flex min-h-0 w-full flex-1 flex-col px-2 pb-6 sm:px-4 lg:px-6">
-        <div className="flex h-[48px] min-h-[48px] w-full shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-gray-700 py-0">
-          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2">
-            {showAccountNavigation ? <HomeToolbarMenu /> : null}
-            <div className="flex min-w-0 items-center gap-2">
-              <h1 className="flex min-w-0 items-center gap-2 truncate text-base font-semibold sm:text-lg">
-                {icon ? (
-                  <Icon svg={icon} size="md" className={iconColorClass} />
-                ) : null}
-                <span className="truncate">{title}</span>
-              </h1>
-              {description ? (
-                <p className="hidden min-w-0 truncate text-xs text-gray-400 sm:block">{description}</p>
-              ) : null}
-            </div>
-          </div>
-          {showAccountNavigation ? <UserSection variant="responsiveCompact" /> : null}
-        </div>
+        <AppToolbar
+          title={title}
+          icon={icon}
+          iconColorClass={iconColorClass}
+          description={description}
+          showNavigation={showAccountNavigation}
+          showAccount={showAccountNavigation}
+        />
 
         <section
           className={cn(

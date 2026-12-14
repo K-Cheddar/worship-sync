@@ -170,7 +170,7 @@ describe("FilteredItems", () => {
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     await waitFor(() => expect(callback).toHaveBeenLastCalledWith(true));
 
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close drawer" }));
     await waitFor(() => expect(callback).toHaveBeenLastCalledWith(false));
   });
 
@@ -587,11 +587,11 @@ describe("FilteredItems", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText("Traditional")).toBeInTheDocument();
+      expect(screen.getByTestId("item-library-secondary-metadata")).toHaveTextContent("Traditional");
     });
     expect(screen.getByRole("button", { name: "View song details for Song with artist" })).toBeInTheDocument();
     expect(screen.queryByText("Artist")).not.toBeInTheDocument();
-    expect(screen.getByText("Traditional")).toHaveClass("text-sm");
+    expect(screen.getByTestId("item-library-secondary-metadata")).toHaveClass("text-sm");
     expect(screen.queryByRole("img", { name: "song" })).not.toBeInTheDocument();
   });
 
@@ -725,7 +725,7 @@ describe("FilteredItems", () => {
 
     const results = screen.getByTestId("filtered-items-results");
     await waitFor(() => expect(results).toHaveAttribute("data-search-query", "chorus"));
-    await user.click(screen.getByRole("button", { name: "Sort library results" }));
+    await user.click(screen.getByRole("button", { name: /^Sort library results/ }));
     await user.click(screen.getByRole("menuitemradio", { name: "Name A–Z" }));
     const sortedRows = within(results).getAllByRole("listitem");
     expect(sortedRows.map((row) => row.getAttribute("data-item-id"))).toEqual(["a-song", "z-song"]);
@@ -778,9 +778,15 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    expect(screen.getByRole("checkbox", { name: "Select Custom 00" })).toBeInTheDocument();
+    const compactHeader = screen.getByRole("group", { name: "Compact library controls" });
+    expect(within(compactHeader).getByRole("checkbox", { name: "Select all matching items" })).toBeInTheDocument();
+    expect(within(compactHeader).getByRole("button", { name: /^Sort library results/ })).toBeInTheDocument();
+    const firstRowCheckbox = screen.getByRole("checkbox", { name: "Select Custom 00" });
     const selectAll = await screen.findByRole("checkbox", { name: "Select all matching items" });
     await waitFor(() => expect(selectAll).toBeEnabled());
+    await user.click(firstRowCheckbox);
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+    expect(selectAll).toHaveAttribute("data-state", "indeterminate");
     await user.click(selectAll);
     expect(screen.getByText("Delete selected (35)")).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox", { name: /^Select Custom/ }).length).toBeLessThan(items.length);
@@ -900,7 +906,7 @@ describe("FilteredItems", () => {
     expect(screen.queryByText("Artist")).not.toBeInTheDocument();
     expect(screen.queryByText("Actions")).not.toBeInTheDocument();
     expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-library-layout", "compact");
-    expect(screen.getByRole("button", { name: "Sort library results" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Sort library results/ })).toBeInTheDocument();
     expect(screen.queryByText("Updated")).not.toBeInTheDocument();
     expect(screen.queryByText("Updated by")).not.toBeInTheDocument();
     expect(screen.queryAllByRole("columnheader")).toHaveLength(0);
@@ -1249,6 +1255,8 @@ describe("FilteredItems", () => {
       arrangements: [{ id: "arrangement-1", name: "Default", formattedLyrics: [], songOrder: [], slides: [] }],
       slides: [],
       songMetadata: { artistName: "Traditional" },
+      updatedAt: "2026-11-02T12:00:00.000Z",
+      updatedBy: "Song Editor",
     } as any;
     const custom = { _id: "standalone-custom", name: "Custom card", type: "free", listId: "standalone-custom" } as any;
     const timer = { _id: "standalone-timer", name: "Ten minute timer", type: "timer", listId: "standalone-timer" } as any;
@@ -1287,8 +1295,42 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("heading", { name: "Songs", level: 2 })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Create song" })).toHaveAttribute("href", "/song-library/create");
-    expect(screen.getByRole("checkbox", { name: "Select all matching songs" })).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Select A Long Song Title That Can Wrap Across The Narrow Library Row" })).toBeInTheDocument();
+    const compactHeader = screen.getByRole("group", { name: "Compact library controls" });
+    const selectAll = within(compactHeader).getByRole("checkbox", { name: "Select all matching songs" });
+    const selectSong = screen.getByRole("checkbox", { name: "Select A Long Song Title That Can Wrap Across The Narrow Library Row" });
+    const sortButton = within(compactHeader).getByRole("button", { name: /^Sort library results/ });
+    expect(selectAll).toBeInTheDocument();
+    expect(sortButton).toHaveTextContent("Default order");
+    expect(screen.getByTestId("item-library-secondary-metadata")).toHaveTextContent("Traditional");
+    expect(screen.queryByText(/1 arrangement/)).not.toBeInTheDocument();
+
+    await user.click(sortButton);
+    await user.click(screen.getByRole("menuitemradio", { name: "Name A–Z" }));
+    expect(sortButton).toHaveTextContent("Name A–Z");
+    const songTitle = screen.getByRole("button", { name: "View song details for A Long Song Title That Can Wrap Across The Narrow Library Row" });
+    expect(songTitle).toHaveTextContent("Traditional");
+    expect(songTitle).toHaveTextContent("Updated Nov 2, 2026");
+
+    await user.click(sortButton);
+    await user.click(screen.getByRole("menuitemradio", { name: "Newest updated" }));
+    expect(sortButton).toHaveTextContent("Newest updated");
+    expect(songTitle).toHaveTextContent("Nov 2, 2026");
+
+    await user.click(sortButton);
+    await user.click(screen.getByRole("menuitemradio", { name: "Updated by A–Z" }));
+    expect(sortButton).toHaveTextContent("Updated by A–Z");
+    expect(songTitle).toHaveTextContent("Song Editor");
+
+    await user.click(sortButton);
+    await user.click(screen.getByRole("menuitemradio", { name: "Default order" }));
+    expect(sortButton).toHaveTextContent("Default order");
+
+    await user.click(selectSong);
+    expect(screen.getByRole("group", { name: "Selection actions" })).toHaveTextContent("1 selected");
+    expect(selectAll).toHaveAttribute("data-state", "checked");
+    expect(screen.queryByRole("dialog", { name: "Song details" })).not.toBeInTheDocument();
+    await user.click(selectSong);
+    expect(screen.queryByRole("group", { name: "Selection actions" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Actions for A Long Song Title That Can Wrap Across The Narrow Library Row" }));
     expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
@@ -1325,6 +1367,7 @@ describe("FilteredItems", () => {
 
     expect(await screen.findByRole("button", { name: "View song details for View-only Song" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Create song" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Select all matching songs" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Actions for View-only Song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();

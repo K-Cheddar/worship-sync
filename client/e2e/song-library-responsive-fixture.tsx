@@ -63,8 +63,12 @@ const songDocs = songNames.map((name, index) => ({
   }],
   slides: [],
   songMetadata: { artistName: index % 2 === 0 ? "Fixture artist" : "Traditional" },
-  updatedAt: `2026-11-${String(index + 1).padStart(2, "0")}T12:00:00.000Z`,
-  updatedBy: index % 2 === 0 ? "Fixture editor" : "Music team",
+  ...(index === 2 ? {} : {
+    updatedAt: `2026-11-${String(index + 1).padStart(2, "0")}T12:00:00.000Z`,
+    updatedBy: index === 1
+      ? "The Worship Music Editorial Team"
+      : index % 2 === 0 ? "Fixture editor" : "Music team",
+  }),
   ...(index === 0 ? {
     arrangements: [
       {
@@ -521,27 +525,7 @@ const ControllerLibraryFixture = () => {
   );
 };
 
-const Fixture = () => {
-  if (controllerLibraryFixtureMode) {
-    return (
-      <Provider store={store}>
-        <GlobalInfoContext.Provider value={globalInfo}>
-          <ChurchServiceTimeZoneProvider>
-            <ToastProvider>
-              <ResponsiveControllerInfoProvider>
-                <PresentationControllerModeProvider>
-                  <MemoryRouter initialEntries={["/controller"]}>
-                    <ControllerLibraryFixture />
-                  </MemoryRouter>
-                </PresentationControllerModeProvider>
-              </ResponsiveControllerInfoProvider>
-            </ToastProvider>
-          </ChurchServiceTimeZoneProvider>
-        </GlobalInfoContext.Provider>
-      </Provider>
-    );
-  }
-
+const SongLibraryFixture = () => {
   const standalone = standaloneContext;
   const editorMode = editorFixtureMode;
   const creationMode = new URLSearchParams(window.location.search).get("create") === "1";
@@ -669,6 +653,24 @@ const Fixture = () => {
     </Provider>
   );
 };
+
+const Fixture = () => controllerLibraryFixtureMode ? (
+  <Provider store={store}>
+    <GlobalInfoContext.Provider value={globalInfo}>
+      <ChurchServiceTimeZoneProvider>
+        <ToastProvider>
+          <ResponsiveControllerInfoProvider>
+            <PresentationControllerModeProvider>
+              <MemoryRouter initialEntries={["/controller"]}>
+                <ControllerLibraryFixture />
+              </MemoryRouter>
+            </PresentationControllerModeProvider>
+          </ResponsiveControllerInfoProvider>
+        </ToastProvider>
+      </ChurchServiceTimeZoneProvider>
+    </GlobalInfoContext.Provider>
+  </Provider>
+) : <SongLibraryFixture />;
 
 window.localStorage.setItem("worshipsync_presentation_controller_mode", controllerEditorFixtureMode || controllerLibraryFixtureMode || !standaloneContext ? new URLSearchParams(window.location.search).get("mode") || "edit" : "present");
 document.documentElement.classList.add("dark");

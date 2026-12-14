@@ -13,7 +13,7 @@ import { ChevronLeft, ChevronRight, ListChecks } from "lucide-react";
 import { onValue, ref } from "firebase/database";
 import { shallowEqual } from "react-redux";
 import Button from "../../components/Button/Button";
-import HomeToolbarMenu from "../../components/HomeToolbarMenu/HomeToolbarMenu";
+import AppToolbar from "../../components/AppToolbar/AppToolbar";
 import { SectionTabs } from "../../components/SectionTabs/SectionTabs";
 import {
   Tabs,
@@ -27,7 +27,6 @@ import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
 import { ChurchServiceTimeZoneNotice } from "../Teams/components/ChurchServiceTimeZoneGate";
 import CreditsPreview from "../../containers/Credits/Credits";
-import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
 import { useDispatch, useSelector, useSyncMonitorSettings } from "../../hooks";
 import type { CreditsInfo, ServiceTime } from "../../types";
 import {
@@ -291,19 +290,15 @@ const WorkspacePage = ({
 }: ServiceHeadingProps & {
   children: ReactNode;
 }) => (
-  <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas p-3 text-white lg:p-4">
-    <header className="mb-3 flex h-[48px] min-h-[48px] shrink-0 flex-nowrap items-center gap-2 rounded-xl border border-gray-700 bg-gray-900/60 px-2 py-0">
-      <HomeToolbarMenu />
-      <ServiceHeading
+  <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas px-3 pb-3 text-white lg:px-4 lg:pb-4">
+    <AppToolbar
+      title={<ServiceHeading
         service={service}
         occurrence={occurrence}
         occurrenceServices={occurrenceServices}
         timingPlan={timingPlan}
-      />
-      <div className="ml-auto shrink-0">
-        <UserSection variant="compact" />
-      </div>
-    </header>
+      />}
+    />
     <ChurchServiceTimeZoneNotice area="current service" />
     {children}
   </main>

@@ -13,16 +13,31 @@ import { controllerProfilesSlice, setControllerProfilesForChurch } from "../src/
 import { displayOutputsSlice, setDisplayOutputsForChurch } from "../src/store/displayOutputsSlice";
 import { getDefaultControllerProfiles } from "../src/utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../src/utils/displayOutputs";
+import { calendarDateInTimeZone } from "../src/utils/teamScheduleOccurrences";
 import "../src/index.css";
 
 const initialMode = new URLSearchParams(window.location.search).get("mode") || "admin";
 const initialGuest = initialMode === "guest";
 const churchId = "home-launcher-smoke-church";
+const serviceStartsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+const serviceDate = calendarDateInTimeZone(new Date(serviceStartsAt), "America/New_York");
 const store = configureStore({
   reducer: {
     controllerProfiles: controllerProfilesSlice.reducer,
     displayOutputs: displayOutputsSlice.reducer,
-      undoable: (state = { present: { preferences: { scrollbarWidth: "thin" } } }) => state,
+      undoable: (state = { present: {
+        preferences: { scrollbarWidth: "thin" },
+        serviceTimes: {
+          list: [{
+            id: "service-1",
+            name: "Sunday Worship",
+            timerType: "countdown",
+            reccurence: "one_time",
+            dateTimeISO: serviceStartsAt,
+          }],
+          isInitialized: true,
+        },
+      } }) => state,
   },
 });
 
@@ -72,6 +87,7 @@ const AppFixture = () => {
   const globalInfo = {
     churchId: isGuest || isEntry ? "" : churchId,
     churchName: "Grace Community Church",
+    user: isGuest || isEntry ? "" : isVolunteer ? "Fixture Volunteer" : "Fixture Administrator",
     userId: isGuest || isEntry ? "" : isVolunteer ? "fixture-volunteer" : "fixture-admin",
     loginState: isEntry ? "idle" : isGuest ? "guest" : "success",
     bootstrapStatus: "ready",

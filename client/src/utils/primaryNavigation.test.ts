@@ -11,6 +11,8 @@ describe("primary navigation destinations", () => {
   it("shows only supported, permission-aware destinations for a human account", () => {
     expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "view" }, canViewServices: true }, web).map(({ id }) => id))
       .toEqual(["home", "plans", "songs", "schedule", "more"]);
+    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "view" }, canViewServices: true }, web).find(({ id }) => id === "schedule"))
+      .toMatchObject({ label: "My Schedule", path: "/my-schedule" });
     expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "none" }, canViewServices: false }, web).map(({ id }) => id))
       .toEqual(["home", "songs", "schedule", "more"]);
   });

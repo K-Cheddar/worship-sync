@@ -32,7 +32,14 @@ const fixturePlugin = {
       if (source === "../hooks") return "\0home-launcher-hooks";
       if (source === "../context/churchServiceTimeZone") return "virtual:home-launcher-timezone";
     }
+    if (file.endsWith("/src/pages/home/PersonalizedHomeDashboard.tsx") && source === "../../context/churchServiceTimeZone") {
+      return "virtual:home-launcher-timezone";
+    }
     if (file.endsWith("/src/components/AppPageShell/AppPageShell.tsx")) {
+      if (source === "../HomeToolbarMenu/HomeToolbarMenu") return "\0home-launcher-menu";
+      if (source === "../../containers/Toolbar/ToolbarElements/UserSection") return "\0home-launcher-user";
+    }
+    if (file.endsWith("/src/components/AppToolbar/AppToolbar.tsx")) {
       if (source === "../HomeToolbarMenu/HomeToolbarMenu") return "\0home-launcher-menu";
       if (source === "../../containers/Toolbar/ToolbarElements/UserSection") return "\0home-launcher-user";
     }
@@ -77,13 +84,20 @@ try {
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
-  const futureStart = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  const localDate = `${futureStart.getFullYear()}-${String(futureStart.getMonth() + 1).padStart(2, "0")}-${String(futureStart.getDate()).padStart(2, "0")}`;
-  const startsAt = futureStart.toISOString();
+  page.on("console", (message) => { if (message.type() === "error") console.error("[home launcher] browser console:", message.text()); });
+  const startsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const serviceDateParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(startsAt));
+  const serviceDateFields = Object.fromEntries(serviceDateParts.map(({ type, value }) => [type, value]));
+  const serviceDate = `${serviceDateFields.year}-${serviceDateFields.month}-${serviceDateFields.day}`;
   await page.route("**/api/churches/home-launcher-smoke-church/service-plans", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
-    body: JSON.stringify({ success: true, servicePlans: [{ planKey: `service-1@${localDate}`, serviceId: "service-1", date: localDate, name: "Sunday Worship", startsAt }] }),
+    body: JSON.stringify({ success: true, servicePlans: [{ planKey: `service-1@${serviceDate}`, serviceId: "service-1", date: serviceDate, name: "Sunday Worship", startsAt }] }),
   }));
   await page.route("**/api/churches/home-launcher-smoke-church/my-team-assignments", (route) => route.fulfill({
     status: 200,
@@ -96,9 +110,9 @@ try {
         occurrenceId: "assignment-1",
         name: "Sunday Worship",
         serviceIds: ["service-1"],
-        date: localDate,
+        date: serviceDate,
         startsAt,
-        serving: [{ name: "Fixture Volunteer", isMe: true, scheduleId: "schedule-1", teamId: "band", teamName: "Band", positionId: "keys", positionName: "Keys", columnKey: "fixture-column", isPrimary: true }],
+        serving: [{ name: "Fixture Volunteer", isMe: true, scheduleId: "schedule-1", teamId: "band", teamName: "Band", positionId: "keys", positionName: "Keys", columnKey: "fixture-column", isPrimary: true, response: "pending" }],
         plan: null,
       }],
     }),
@@ -106,10 +120,28 @@ try {
 
   const baseUrl = "http://127.0.0.1:3116/e2e/home-launcher-entry.html";
   await page.goto(`${baseUrl}#/home`);
-  await page.getByRole("heading", { name: "Upcoming service" }).waitFor();
-  await page.getByRole("heading", { name: "My next assignment" }).waitFor();
-  assert.equal(await page.getByText("Sunday Worship").count(), 2, "the upcoming service and personal assignment summaries should both use authorized fixture data");
-  assert.equal(await page.getByText("Keys").count(), 1);
+  try {
+    await page.getByRole("heading", { name: "Sunday Worship" }).waitFor({ timeout: 7000 });
+  } catch (error) {
+    console.error("[home launcher] rendered Home:", await page.locator("body").innerText());
+    console.error("[home launcher] page errors:", pageErrors);
+    throw error;
+  }
+  await page.getByRole("heading", { name: "Needs attention" }).waitFor();
+  const serviceCard = page.getByRole("heading", { name: "Sunday Worship" }).locator("xpath=ancestor::section");
+  assert.equal(await page.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment information should share one card");
+  assert.equal(await serviceCard.getByText("Keys").count(), 1);
+  assert.equal(await page.getByText("Awaiting response").count(), 1);
+  await page.getByRole("link", { name: "Review" }).waitFor();
+  const defaultShortcuts = page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a");
+  assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
+    "Current Service Workspace",
+    "Current Service Viewer",
+    "Resources",
+    "Teams and Services",
+    "Administration",
+    "My Schedule",
+  ], "the six recommended destinations should appear in the requested order");
 
   const mobileWidths = [320, 360, 390, 430, 768];
   for (const width of mobileWidths) {
@@ -141,11 +173,57 @@ try {
     console.log(`[home launcher] inspected ${width}x844 with five authorized destinations`);
   }
 
-  await page.getByRole("link", { name: /Open this service plan/ }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Customize" }).click();
+  const shortcutDialog = page.getByRole("dialog", { name: "Customize Quick access" });
+  const selectedShortcutRows = shortcutDialog.locator("section[aria-labelledby='home-shortcuts-selected-heading'] li");
+  await shortcutDialog.getByRole("button", { name: "Reorder Current Service Workspace" }).focus();
+  await page.keyboard.press("ArrowDown");
+  const reorderedShortcutText = (await selectedShortcutRows.allTextContents()).join(" ");
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-customize-390x844.png"), animations: "disabled" });
+  assert.ok(reorderedShortcutText.indexOf("Current Service Viewer") < reorderedShortcutText.indexOf("Current Service Workspace"), "keyboard sorting should reorder selected shortcuts");
+  await shortcutDialog.getByRole("button", { name: "Add Song Library" }).click();
+  await shortcutDialog.getByRole("button", { name: "Add More" }).click();
+  await shortcutDialog.getByRole("button", { name: "Save" }).click();
+  const quickAccess = page.locator("section[aria-labelledby='home-quick-access-heading']");
+  assert.equal(await quickAccess.getByRole("link", { name: /^Song Library/ }).count(), 1, "an explicitly selected primary destination should appear in Quick access");
+  assert.equal(await quickAccess.getByRole("link", { name: /^More/ }).count(), 1, "an explicitly selected primary destination should appear in Quick access");
+  assert.equal(await quickAccess.locator("div.grid a").count(), 8, "Quick access should support eight selected destinations");
+  await page.setViewportSize({ width: 390, height: 500 });
+  await quickAccess.locator("div.grid a").last().scrollIntoViewIfNeeded();
+  const scrollMetrics = await page.evaluate(() => {
+    const scrollArea = document.querySelector("[data-testid='home-mobile']");
+    const lastShortcut = document.querySelector("section[aria-labelledby='home-quick-access-heading'] div.grid a:last-child");
+    const navigation = document.querySelector("[data-testid='primary-navigation']");
+    return {
+      scrollTop: scrollArea?.scrollTop ?? 0,
+      scrollHeight: scrollArea?.scrollHeight ?? 0,
+      clientHeight: scrollArea?.clientHeight ?? 0,
+      lastShortcutBottom: lastShortcut?.getBoundingClientRect().bottom ?? 0,
+      navigationTop: navigation?.getBoundingClientRect().top ?? 0,
+      pageScrollTop: document.querySelector("main")?.scrollTop ?? 0,
+    };
+  });
+  assert.ok(scrollMetrics.scrollHeight > scrollMetrics.clientHeight, "the Home content region should own scrolling when dashboard content exceeds the viewport");
+  assert.ok(scrollMetrics.scrollTop > 0, "the last shortcut should be reachable by scrolling the Home content region");
+  assert.ok(scrollMetrics.lastShortcutBottom <= scrollMetrics.navigationTop + 1, "the last shortcut should scroll fully above bottom navigation");
+  assert.equal(scrollMetrics.pageScrollTop, 0, "compact Home should scroll inside its content region");
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-shortcut-overflow-390x500.png"), animations: "disabled" });
+  await page.reload();
+  await page.getByTestId("home-mobile").waitFor();
+  assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 1, "saved shortcuts should persist for the same local owner");
+  assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a").count(), 8);
+  await page.getByRole("button", { name: "Customize" }).click();
+  const restoreDialog = page.getByRole("dialog", { name: "Customize Quick access" });
+  await restoreDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
+  await restoreDialog.getByRole("button", { name: "Save" }).click();
+  assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 0, "restoring defaults should remove the explicit primary destination");
+
+  await page.getByRole("link", { name: "Open plan" }).click();
   await page.getByTestId("fixture-plans").waitFor();
-  assert.equal(await page.getByTestId("opened-service-plan").textContent(), `service-1@${localDate}`, "Home should open the specific upcoming service plan");
+  assert.equal(await page.getByTestId("opened-service-plan").textContent(), `service-1@${serviceDate}`, "Home should open the specific upcoming service plan");
   await page.goBack();
-  await page.getByRole("heading", { name: "Upcoming service" }).waitFor();
+  await page.getByRole("heading", { name: "Sunday Worship" }).waitFor();
 
   await page.getByRole("link", { name: "Songs" }).click();
   await page.getByTestId("fixture-songs").waitFor();

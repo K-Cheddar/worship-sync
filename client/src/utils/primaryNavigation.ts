@@ -1,21 +1,33 @@
 import type { PlatformCapabilities } from "./platformCapabilities";
 import { isNavigationPathEligible, type NavigationAccessContext } from "./navigationEligibility";
+import type { LucideIcon } from "lucide-react";
 
 export type PrimaryDestinationId = "home" | "plans" | "songs" | "schedule" | "more";
 
 export type PrimaryNavigationAccess = NavigationAccessContext;
 
 export type PrimaryDestination = {
-  id: PrimaryDestinationId;
+  id: string;
   label: string;
   path: string;
+  icon?: LucideIcon;
+  /** Additional route prefixes that select this item, such as grouped sections. */
+  activePaths?: readonly string[];
+};
+
+export type ContextualPrimaryNavigation = {
+  destinations: readonly PrimaryDestination[];
+  /** Route used to select an item while a workspace route is pending. */
+  activePath?: string;
+  pendingPath?: string | null;
+  onNavigate?: (path: string) => void;
 };
 
 const DESTINATIONS: readonly PrimaryDestination[] = [
   { id: "home", label: "Home", path: "/home" },
   { id: "plans", label: "Plans", path: "/teams-and-services/services" },
   { id: "songs", label: "Songs", path: "/song-library" },
-  { id: "schedule", label: "Schedule", path: "/my-schedule" },
+  { id: "schedule", label: "My Schedule", path: "/my-schedule" },
   { id: "more", label: "More", path: "/more" },
 ];
 

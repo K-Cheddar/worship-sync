@@ -18,6 +18,9 @@ const waitForOpenDialog = (page) => page.waitForFunction(() => {
   const dialog = dialogs.at(-1);
   return Boolean(dialog && Number(getComputedStyle(dialog).opacity) >= 0.99);
 });
+const waitForCompactSortMenuToClose = (page) => page.waitForFunction(
+  () => !document.querySelector('[role="menuitemradio"]'),
+);
 const viteOptions = {
   configFile: false,
   root,
@@ -122,6 +125,46 @@ try {
   assert.equal(await page.getByRole("listitem").count(), 8, "standalone mode contains songs only");
   assert(await page.locator("[role=checkbox]").count() > 0, "eligible song rows expose selection checkboxes directly");
   assert.equal(await page.getByRole("button", { name: "Sort library results" }).count(), 1);
+  const multiArrangementRow = page.locator('[role="listitem"][data-item-id="responsive-song-1"]');
+  await multiArrangementRow.getByText("2 arrangements").waitFor();
+  await multiArrangementRow.getByText("Key G", { exact: false }).waitFor();
+  assert.equal(await page.getByTestId("filtered-items-compact-header").getByRole("status").innerText(), "8 songs");
+  assert.equal(await page.locator('[role="listitem"][data-item-id="responsive-song-3"]').getByText(/arrangement/i).count(), 0, "ordinary one-arrangement songs omit arrangement metadata");
+  const standaloneSortButton = page.getByRole("button", { name: "Sort library results" });
+  assert.equal(await standaloneSortButton.innerText(), "Default order");
+  const multiArrangementTitle = multiArrangementRow.getByTestId("item-library-title");
+  const longSongRow = page.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+  assert((await multiArrangementTitle.innerText()).includes("Updated Nov 1, 2026 · Chris Tomlin · Key G · 2 arrangements"), "default sorting shows the update date with compact song metadata");
+  assert((await longSongRow.getByTestId("item-library-title").innerText()).includes("Updated Nov 2, 2026"), "the update date remains visible under default sorting");
+  await standaloneSortButton.click();
+  await page.getByRole("menuitemradio", { name: "Name A–Z" }).click();
+  await waitForCompactSortMenuToClose(page);
+  assert.equal(await standaloneSortButton.innerText(), "Name A–Z");
+  assert((await multiArrangementTitle.innerText()).includes("Updated Nov 1, 2026 · Chris Tomlin · Key G · 2 arrangements"), "name sorting keeps the date, artist, key, and arrangement details");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-sort-name-390.png"), fullPage: true });
+  const nameSortedLongRowHeight = (await longSongRow.boundingBox()).height;
+  await standaloneSortButton.click();
+  await page.getByRole("menuitemradio", { name: "Newest updated" }).click();
+  await waitForCompactSortMenuToClose(page);
+  assert.equal(await standaloneSortButton.innerText(), "Newest updated");
+  const updatedDateTitle = longSongRow.getByTestId("item-library-title");
+  assert((await updatedDateTitle.innerText()).includes("Nov 2, 2026"), "updated-date sorting shows the full formatted date beneath a long title");
+  assert((await updatedDateTitle.innerText()).includes("Traditional"), "updated-date sorting retains the artist");
+  const missingAuditRow = page.locator('[role="listitem"][data-item-id="responsive-song-3"]');
+  assert((await missingAuditRow.getByTestId("item-library-title").innerText()).includes("—"), "missing update dates are shown accurately");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-sort-updated-date-390.png"), fullPage: true });
+  await standaloneSortButton.click();
+  await page.getByRole("menuitemradio", { name: "Updated by A–Z" }).click();
+  await waitForCompactSortMenuToClose(page);
+  assert.equal(await standaloneSortButton.innerText(), "Updated by A–Z");
+  const updatedByTitle = longSongRow.getByTestId("item-library-title");
+  assert((await updatedByTitle.innerText()).includes("The Worship Music Editorial Team"), "updated-by sorting shows the full author beneath a long title");
+  assert((await longSongRow.boundingBox()).height > nameSortedLongRowHeight, "a wrapping author increases the measured virtual row height");
+  assert((await missingAuditRow.getByTestId("item-library-title").innerText()).includes("—"), "missing authors are shown accurately");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-sort-updated-by-390.png"), fullPage: true });
+  await standaloneSortButton.click();
+  await page.getByRole("menuitemradio", { name: "Default order" }).click();
+  await waitForCompactSortMenuToClose(page);
 
   const narrowMetrics = await longTitleButton.locator("span.text-base.font-medium").evaluate((element) => {
     const style = getComputedStyle(element);
@@ -167,6 +210,7 @@ try {
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-lyrics-390.png"), fullPage: true });
   await page.setViewportSize({ width: 1280, height: 900 });
   await waitForOpenDialog(page);
+  await page.evaluate(() => new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame))));
   for (const action of detailActions) {
     const actionHeight = await measureHeight(action);
     const actionDetails = await action.evaluate((element) => ({
@@ -288,25 +332,57 @@ try {
   await page.getByRole("button", { name: "Clear selection" }).click();
   assert.equal(await page.getByRole("group", { name: "Selection actions" }).count(), 0, "selection actions collapse after clearing");
 
+  const individualSongCheckbox = page.getByRole("checkbox", { name: "Select Amazing Grace" });
+  await individualSongCheckbox.click();
+  assert.equal(await page.getByRole("status").filter({ hasText: "1 selected" }).count(), 1, "an individual checkbox selects only its song");
+  assert.equal(await page.getByRole("heading", { name: "Song details" }).count(), 0, "checkbox activation does not open the title");
+  await page.getByRole("button", { name: "View song details for Amazing Grace" }).click();
+  await page.getByRole("heading", { name: "Song details" }).waitFor();
+  await page.getByRole("button", { name: "Close drawer" }).click();
+  await page.getByRole("button", { name: "Actions for Amazing Grace" }).click();
+  await page.getByRole("menuitem", { name: "Add to service plan" }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.getByRole("status").filter({ hasText: "1 selected" }).count(), 1, "title and overflow interactions leave checkbox selection intact");
+  await individualSongCheckbox.click();
+  assert.equal(await page.getByRole("group", { name: "Selection actions" }).count(), 0);
+
   const search = page.getByRole("textbox", { name: "Search" });
   await search.fill("Amazing Grace");
+  assert.equal(await standaloneSortButton.innerText(), "Relevance", "the sort control reports relevance for an active song search");
   await page.getByRole("button", { name: "Search online by song title" }).click();
   const mobileOnlineHeading = page.getByText("Online song matches", { exact: true });
   await mobileOnlineHeading.waitFor();
   const mobileOnlineBounds = await mobileOnlineHeading.boundingBox();
   const mobileResultsBounds = await page.getByTestId("filtered-items-results").boundingBox();
   assert(mobileOnlineBounds && mobileResultsBounds && mobileOnlineBounds.y >= mobileResultsBounds.y && mobileOnlineBounds.y < 844, "standalone online results are visible above local matches on mobile");
-  const mobileResultRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
-  const mobileLibraryIndex = mobileResultRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  const mobileSongResults = page.getByTestId("filtered-items-results");
+  const mobileResultRows = await mobileSongResults.getByRole("listitem").allInnerTexts();
+  const mobileLibraryIndex = await mobileSongResults.getByRole("listitem").evaluateAll((rows) => rows.findIndex((row) => row.getAttribute("data-item-id") === "responsive-song-1"));
   assert(mobileResultRows[0].toLowerCase().includes("online song matches") && mobileResultRows[1].includes("Test Song") && mobileLibraryIndex > 1, `standalone mobile results separate online matches above the church library: ${JSON.stringify(mobileResultRows)}`);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-online-390.png"), fullPage: true });
   await search.fill("");
 
   await search.fill("santo digno");
+  assert.equal(await standaloneSortButton.innerText(), "Relevance", "relevance sorting remains selected for matching lyrics");
   const spanishSong = "Santo, Santo, Santo — El Señor es bueno";
   await page.getByRole("button", { name: `View song details for ${spanishSong}` }).waitFor();
   assert.equal(await page.getByRole("status").filter({ hasText: "1 song found" }).count(), 1);
+  const matchingLyricsRow = page.locator('[role="listitem"][data-item-id="responsive-song-8"]');
+  assert((await matchingLyricsRow.getByTestId("item-library-title").innerText()).includes("Updated Nov 8, 2026"), "relevance mode keeps the update date with matching lyrics");
+  await matchingLyricsRow.getByRole("button", { name: `Actions for ${spanishSong}` }).click();
+  const hideMatchingLyrics = page.getByRole("menuitem", { name: "Hide lyrics" });
+  if (await hideMatchingLyrics.count()) await hideMatchingLyrics.click();
+  else await page.keyboard.press("Escape");
+  await matchingLyricsRow.getByText(/su amor permanece para siempre/i).waitFor({ state: "hidden" });
+  const collapsedLyricsHeight = await matchingLyricsRow.evaluate((row) => row.getBoundingClientRect().height);
   await page.getByRole("button", { name: "Show lyrics" }).click();
+  await matchingLyricsRow.getByText(/su amor permanece para siempre/i).waitFor();
+  await page.waitForFunction(({ rowHeight }) => {
+    const row = document.querySelector('[role="listitem"][data-item-id="responsive-song-8"]');
+    return Boolean(row && row.getBoundingClientRect().height > rowHeight);
+  }, { rowHeight: collapsedLyricsHeight });
+  const expandedLyricsHeight = await matchingLyricsRow.evaluate((row) => row.getBoundingClientRect().height);
+  assert(expandedLyricsHeight > collapsedLyricsHeight, "matching lyric expansion increases the measured virtual row height");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-lyrics-search-390.png"), fullPage: true });
   await search.fill("Amazing Grace");
   const amazingGrace = page.getByRole("button", { name: "View song details for Amazing Grace" });
@@ -328,7 +404,7 @@ try {
   await page.screenshot({ path: resolve(screenshotDir, "song-library-artist-search-390.png"), fullPage: true });
   await search.fill("");
 
-  for (const width of [320, 360, 390, 430, 768, 1024, 1440]) {
+  for (const width of [320, 360, 375, 390, 430, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForTimeout(150);
     assert.equal(await primaryNavigation.isVisible(), width < 1024, `shared primary navigation visibility at ${width}px`);
@@ -377,6 +453,55 @@ try {
       assert(name && updated && updatedBy);
       assert(name.width > updated.width && name.width > updatedBy.width, `Name receives the widest table column at ${width}px`);
     }
+    if (width <= 430) {
+      const simpleSongRow = page.locator('[role="listitem"][data-item-id="responsive-song-3"]');
+      const selectAll = page.getByTestId("filtered-items-compact-header").getByRole("checkbox", { name: "Select all matching songs" });
+      const rowCheckbox = simpleSongRow.getByRole("checkbox", { name: "Select Be Thou My Vision" });
+      const rowTitle = simpleSongRow.getByTestId("item-library-title");
+      const rowActions = simpleSongRow.getByRole("button", { name: "Actions for Be Thou My Vision" });
+      const [rowBounds, headerCheckboxBounds, rowCheckboxBounds, titleBounds, actionBounds] = await Promise.all([
+        simpleSongRow.boundingBox(),
+        selectAll.boundingBox(),
+        rowCheckbox.boundingBox(),
+        rowTitle.boundingBox(),
+        rowActions.boundingBox(),
+      ]);
+      const sortBounds = await page.getByTestId("filtered-items-compact-header")
+        .getByRole("button", { name: "Sort library results" }).boundingBox();
+      const resultCount = page.getByTestId("filtered-items-compact-header").getByRole("status");
+      const countBounds = await resultCount.boundingBox();
+      const countFits = await resultCount.evaluate((element) => element.scrollWidth <= element.clientWidth);
+      const [headerTargetBounds, rowTargetBounds] = await Promise.all([
+        selectAll.evaluate((checkbox) => {
+          const bounds = checkbox.parentElement.getBoundingClientRect();
+          return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+        }),
+        rowCheckbox.evaluate((checkbox) => {
+          const bounds = checkbox.closest("label").getBoundingClientRect();
+          return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+        }),
+      ]);
+      assert(rowBounds && headerCheckboxBounds && rowCheckboxBounds && titleBounds && actionBounds);
+      assert(headerTargetBounds.width >= 44 && headerTargetBounds.height >= 44, `Select all keeps a 44px touch area at ${width}px`);
+      assert(rowTargetBounds.width >= 44 && rowTargetBounds.height >= 44, `row selection keeps a 44px touch area at ${width}px`);
+      assert(sortBounds && countBounds);
+      assert(countFits, `song count stays fully visible beside the sort control at ${width}px`);
+      assert(Math.abs(sortBounds.x - titleBounds.x) <= 1, `sort control aligns over the song name column at ${width}px`);
+      assert(countBounds.x >= sortBounds.x + sortBounds.width, `song count follows the sort control on the opposite side at ${width}px`);
+      assert(rowBounds.height >= 48 && rowBounds.height <= 56, `single-line standalone row is 48–56px at ${width}px (measured ${rowBounds.height})`);
+      assert.equal(await simpleSongRow.getAttribute("data-stack-compact-actions"), "false", `ordinary standalone actions stay on the title row at ${width}px`);
+      assert(Math.abs((headerTargetBounds.x + headerTargetBounds.width / 2) - (rowTargetBounds.x + rowTargetBounds.width / 2)) <= 1, `Select all aligns with row checkboxes at ${width}px`);
+      assert(Math.abs((rowCheckboxBounds.y + rowCheckboxBounds.height / 2) - (actionBounds.y + actionBounds.height / 2)) <= 1, `checkbox and overflow menu share a centered row at ${width}px`);
+      assert(titleBounds.height >= 44, `title remains touch-sized at ${width}px`);
+      assert.equal(await simpleSongRow.getByText(/arrangement/i).count(), 0, "single arrangements do not add row metadata");
+      assert(await page.getByTestId("filtered-items-compact-header").getByRole("status").count() === 1);
+      assert(await page.getByTestId("filtered-items-compact-header").getByRole("button", { name: "Sort library results" }).count() === 1);
+      const checkboxAlignment = Math.abs(
+        (headerTargetBounds.x + headerTargetBounds.width / 2) -
+        (rowTargetBounds.x + rowTargetBounds.width / 2),
+      );
+      console.log(`Standalone ${width}px: ordinary row ${rowBounds.height.toFixed(1)}px; Select all center delta ${checkboxAlignment.toFixed(1)}px.`);
+    }
     await page.screenshot({ path: resolve(screenshotDir, `song-library-${width}.png`), fullPage: true });
   }
 
@@ -387,8 +512,9 @@ try {
   await desktopOnlineHeading.waitFor();
   const desktopOnlineBounds = await desktopOnlineHeading.boundingBox();
   assert(desktopOnlineBounds && desktopOnlineBounds.y < 900, "standalone online results are visible above local matches on desktop");
-  const desktopResultRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
-  const desktopLibraryIndex = desktopResultRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  const desktopSongResults = page.getByTestId("filtered-items-results");
+  const desktopResultRows = await desktopSongResults.getByRole("listitem").allInnerTexts();
+  const desktopLibraryIndex = await desktopSongResults.getByRole("listitem").evaluateAll((rows) => rows.findIndex((row) => row.getAttribute("data-item-id") === "responsive-song-1"));
   assert(desktopResultRows[0].toLowerCase().includes("online song matches") && desktopResultRows[1].includes("Test Song") && desktopLibraryIndex > 1, "standalone desktop results separate online matches above the church library");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-online-1440.png"), fullPage: true });
   await search.fill("");
@@ -403,18 +529,25 @@ try {
   await page.getByText("No songs in your library yet.").waitFor();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-empty-390.png"), fullPage: true });
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?access=view");
-  await page.getByText("Read-only access. You can browse song details; editing is unavailable.").waitFor();
-  assert.equal(await page.getByRole("link", { name: "Create song" }).count(), 0);
-  await page.getByRole("button", { name: `View song details for ${longTitle}` }).waitFor();
-  await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
-  assert.equal(await page.getByRole("menuitem", { name: "Add to service plan" }).count(), 1, "service-plan access remains available to a read-only song user");
-  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "details remain on the title action");
-  assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 0);
-  assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 0);
-  await page.keyboard.press("Escape");
-  await page.screenshot({ path: resolve(screenshotDir, "song-library-read-only-390.png"), fullPage: true });
+  for (const width of [320, 360, 375, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?access=view");
+    await page.getByText("Read-only access. You can browse song details; editing is unavailable.").waitFor();
+    assert.equal(await page.getByRole("link", { name: "Create song" }).count(), 0);
+    assert.equal(await page.getByRole("checkbox").count(), 0, `read-only access hides selection at ${width}px`);
+    await page.getByRole("button", { name: `View song details for ${longTitle}` }).waitFor();
+    const readOnlyRow = page.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+    assert.equal(await readOnlyRow.getAttribute("data-stack-compact-actions"), "false", `read-only overflow stays beside its title at ${width}px`);
+    if (width === 390) {
+      await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
+      assert.equal(await page.getByRole("menuitem", { name: "Add to service plan" }).count(), 1, "service-plan access remains available to a read-only song user");
+      assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "details remain on the title action");
+      assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 0);
+      assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 0);
+      await page.keyboard.press("Escape");
+      await page.screenshot({ path: resolve(screenshotDir, "song-library-read-only-390.png"), fullPage: true });
+    }
+  }
 
   const controllerLibraryUrl = "http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?controller-library=1&access=full";
   await page.evaluate(() => localStorage.setItem("worshipsync_presentation_controller_mode", "edit"));
@@ -427,33 +560,77 @@ try {
     await page.getByRole("button", { name: "View song details for A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen" }).waitFor();
     await page.waitForFunction(() => Number(document.querySelector('[data-testid="filtered-items-results"]')?.getAttribute("data-library-width")) > 0);
     assert.equal(await library.getAttribute("data-library-layout"), "compact", `controller library is compact at ${width}px`);
-    assert.equal(await library.getAttribute("data-stack-compact-actions"), "true", `controller actions stack at ${width}px`);
-    const metrics = await page.getByTestId("item-library-title").first().evaluate((title) => {
-      const row = title.closest('[role="listitem"]');
+    const controllerLongRow = page.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+    const metrics = await controllerLongRow.evaluate((row) => {
+      const title = row.querySelector('[data-testid="item-library-title"]');
+      const actions = row.querySelector('button[aria-label^="Actions for"]');
+      const checkbox = row.querySelector('[role="checkbox"]');
       const rowBounds = row.getBoundingClientRect();
       const titleBounds = title.getBoundingClientRect();
+      const actionBounds = actions.getBoundingClientRect();
+      const checkboxBounds = checkbox.getBoundingClientRect();
       const results = document.querySelector('[data-testid="filtered-items-results"]');
       return {
         rowWidth: rowBounds.width,
+        rowHeight: rowBounds.height,
+        titleX: titleBounds.x,
         titleWidth: titleBounds.width,
         titleHeight: titleBounds.height,
+        stackActions: row.getAttribute("data-stack-compact-actions"),
+        actionCenterDelta: Math.abs(
+          (titleBounds.y + titleBounds.height / 2) - (actionBounds.y + actionBounds.height / 2),
+        ),
+        checkboxCenterDelta: Math.abs(
+          (titleBounds.y + titleBounds.height / 2) - (checkboxBounds.y + checkboxBounds.height / 2),
+        ),
         libraryWidth: Number(results?.getAttribute("data-library-width")),
         whiteSpace: getComputedStyle(title.querySelector("span.text-base")).whiteSpace,
         documentWidth: document.documentElement.scrollWidth,
       };
     });
+    const headerCheckboxBounds = await page.getByTestId("filtered-items-compact-header")
+      .getByRole("checkbox", { name: "Select all matching items" }).boundingBox();
+    const controllerSortBounds = await page.getByTestId("filtered-items-compact-header")
+      .getByRole("button", { name: "Sort library results" }).boundingBox();
+    const controllerResultCount = page.getByTestId("filtered-items-compact-header").getByRole("status");
+    assert(await controllerResultCount.evaluate((element) => element.scrollWidth <= element.clientWidth), `controller item count remains visible at ${width}px`);
+    const rowCheckbox = controllerLongRow.getByRole("checkbox", { name: `Select ${longTitle}` });
+    const rowCheckboxBounds = await rowCheckbox.boundingBox();
+    const [headerTargetBounds, rowTargetBounds] = await Promise.all([
+      page.getByTestId("filtered-items-compact-header")
+        .getByRole("checkbox", { name: "Select all matching items" })
+        .evaluate((checkbox) => {
+          const bounds = checkbox.parentElement.getBoundingClientRect();
+          return { x: bounds.x, width: bounds.width, height: bounds.height };
+        }),
+      rowCheckbox.evaluate((checkbox) => {
+        const bounds = checkbox.closest("label").getBoundingClientRect();
+        return { x: bounds.x, width: bounds.width, height: bounds.height };
+      }),
+    ]);
     assert(metrics.libraryWidth >= 200 && metrics.libraryWidth <= 360, `controller content width is measured from its real panel at ${width}px: ${JSON.stringify(metrics)}`);
     measuredControllerLibraryWidths.push(metrics.libraryWidth);
-    assert(metrics.titleWidth / metrics.rowWidth >= 0.55, `title gets at least 55% of the row at ${width}px: ${JSON.stringify(metrics)}`);
+    assert(metrics.titleWidth >= 112, `controller title keeps a readable width at ${width}px: ${JSON.stringify(metrics)}`);
     assert.equal(metrics.whiteSpace, "normal", `long controller titles wrap at word boundaries at ${width}px`);
     assert(metrics.titleHeight > 24, `long controller titles use multiple lines at ${width}px`);
     assert.equal(metrics.documentWidth <= width, true, `controller shell has no horizontal overflow at ${width}px`);
+    assert(headerCheckboxBounds && controllerSortBounds && rowCheckboxBounds);
+    assert(headerTargetBounds.width >= 44 && headerTargetBounds.height >= 44 && rowTargetBounds.width >= 44 && rowTargetBounds.height >= 44, `controller checkboxes keep 44px touch areas at ${width}px`);
+    assert(Math.abs(controllerSortBounds.x - metrics.titleX) <= 1, `controller sort control aligns over the title column at ${width}px`);
+    assert(Math.abs((headerTargetBounds.x + headerTargetBounds.width / 2) - (rowTargetBounds.x + rowTargetBounds.width / 2)) <= 1, `controller Select all aligns with row checkboxes at ${width}px`);
+    if (metrics.stackActions === "false") {
+      assert(metrics.actionCenterDelta <= 1, `inline controller actions remain centered with the title at ${width}px: ${JSON.stringify(metrics)}`);
+      assert(metrics.checkboxCenterDelta <= 1, `controller selection and title share a row at ${width}px: ${JSON.stringify(metrics)}`);
+    }
+    console.log(`Controller Edit ${width}px: long row ${metrics.rowHeight.toFixed(1)}px; title ${metrics.titleWidth.toFixed(1)}px; actions ${metrics.stackActions === "true" ? "stacked" : "inline"}.`);
     assert(await page.getByRole("checkbox", { name: "Select all matching items" }).count() === 1, `edit mode exposes select all at ${width}px`);
     assert(await page.getByRole("button", { name: /Add to outline: A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen/ }).count() === 1, `compact Add to outline action is present at ${width}px`);
     if (width === 390) {
       await page.getByRole("group", { name: "Item type filters" }).getByRole("button", { name: "Songs", exact: true }).click();
       const controllerSearch = page.getByRole("textbox").first();
+      const controllerSortButton = page.getByRole("button", { name: "Sort library results" });
       await controllerSearch.fill("Amazing Grace");
+      assert.equal(await controllerSortButton.innerText(), "Relevance", "controller sort control reports relevance for an active song search");
       await page.getByRole("button", { name: "Search online by song title" }).click();
       const controllerOnlineHeading = page.getByText("Online song matches", { exact: true });
       await controllerOnlineHeading.waitFor();
@@ -461,10 +638,39 @@ try {
       const resultsBounds = await library.boundingBox();
       assert(onlineBounds && resultsBounds && onlineBounds.y >= resultsBounds.y && onlineBounds.y < 844, "controller online results are visible above local matches on mobile");
       const rows = await library.getByRole("listitem").allInnerTexts();
-      const localIndex = rows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+      const localIndex = await library.getByRole("listitem").evaluateAll((items) => items.findIndex((item) => item.getAttribute("data-item-id") === "responsive-song-1"));
       assert(rows[0].toLowerCase().includes("online song matches") && rows[1].includes("Test Song") && localIndex > 1, "controller mobile results separate online matches above the church library");
       await page.screenshot({ path: resolve(screenshotDir, "controller-library-online-390.png"), fullPage: true });
       await controllerSearch.fill("");
+      assert.equal(await controllerSortButton.innerText(), "Default order");
+      const controllerLongSongRow = library.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+      const controllerLongSongTitle = controllerLongSongRow.getByTestId("item-library-title");
+      await controllerSortButton.click();
+      await page.getByRole("menuitemradio", { name: "Name A–Z" }).click();
+      await waitForCompactSortMenuToClose(page);
+      assert((await controllerLongSongTitle.innerText()).includes("Traditional"), "controller name sorting retains the song artist");
+      assert((await controllerLongSongTitle.innerText()).includes("Updated Nov 2, 2026"), "controller name sorting always shows the update date");
+      await page.screenshot({ path: resolve(screenshotDir, "controller-library-sort-name-390.png"), fullPage: true });
+      const controllerNameSortedHeight = (await controllerLongSongRow.boundingBox()).height;
+      await controllerSortButton.click();
+      await page.getByRole("menuitemradio", { name: "Newest updated" }).click();
+      await waitForCompactSortMenuToClose(page);
+      assert.match(await controllerSortButton.getAttribute("aria-label"), /current order: Newest updated/);
+      assert((await controllerLongSongTitle.innerText()).includes("Nov 2, 2026"), "controller updated-date sorting shows the full date");
+      const controllerMissingAuditRow = library.locator('[role="listitem"][data-item-id="responsive-song-3"]');
+      assert((await controllerMissingAuditRow.getByTestId("item-library-title").innerText()).includes("—"), "controller rows show missing dates accurately");
+      await page.screenshot({ path: resolve(screenshotDir, "controller-library-sort-updated-date-390.png"), fullPage: true });
+      await controllerSortButton.click();
+      await page.getByRole("menuitemradio", { name: "Updated by A–Z" }).click();
+      await waitForCompactSortMenuToClose(page);
+      assert.match(await controllerSortButton.getAttribute("aria-label"), /current order: Updated by A–Z/);
+      assert((await controllerLongSongTitle.innerText()).includes("The Worship Music Editorial Team"), "controller updated-by sorting shows the full author");
+      assert((await controllerLongSongRow.boundingBox()).height > controllerNameSortedHeight, "controller author wrapping updates the measured virtual row height");
+      assert((await controllerMissingAuditRow.getByTestId("item-library-title").innerText()).includes("—"), "controller rows show missing authors accurately");
+      await page.screenshot({ path: resolve(screenshotDir, "controller-library-sort-updated-by-390.png"), fullPage: true });
+      await controllerSortButton.click();
+      await page.getByRole("menuitemradio", { name: "Default order" }).click();
+      await waitForCompactSortMenuToClose(page);
     }
     await page.screenshot({ path: resolve(screenshotDir, `controller-library-edit-${width}.png`), fullPage: true });
   }
@@ -484,8 +690,9 @@ try {
   await desktopControllerOnlineHeading.waitFor();
   const desktopControllerOnlineBounds = await desktopControllerOnlineHeading.boundingBox();
   assert(desktopControllerOnlineBounds && desktopControllerOnlineBounds.y < 900, "controller online results are visible above local matches on desktop");
-  const desktopControllerRows = await page.getByTestId("filtered-items-results").getByRole("listitem").allInnerTexts();
-  const desktopControllerLibraryIndex = desktopControllerRows.findIndex((row) => row.startsWith("Amazing Grace\n"));
+  const desktopControllerSongResults = page.getByTestId("filtered-items-results");
+  const desktopControllerRows = await desktopControllerSongResults.getByRole("listitem").allInnerTexts();
+  const desktopControllerLibraryIndex = await desktopControllerSongResults.getByRole("listitem").evaluateAll((rows) => rows.findIndex((row) => row.getAttribute("data-item-id") === "responsive-song-1"));
   assert(desktopControllerRows[0].toLowerCase().includes("online song matches") && desktopControllerRows[1].includes("Test Song") && desktopControllerLibraryIndex > 1, "controller desktop results separate online matches above the church library");
   await page.screenshot({ path: resolve(screenshotDir, "controller-library-online-1440.png"), fullPage: true });
 
@@ -533,15 +740,38 @@ try {
   await artistRow.getByText("Chris Tomlin").waitFor();
   await controllerSearch.fill("Be Thou My Vision");
   const noArtistRow = page.locator('[role="listitem"][data-item-id="responsive-song-3"]');
-  await noArtistRow.getByText("Be Thou My Vision").waitFor();
+  await noArtistRow.getByTestId("item-library-title").waitFor();
   assert.equal(await noArtistRow.getByText("Fixture artist").count(), 0, "rows without artist data stay clean");
   await page.getByRole("button", { name: "Clear search" }).click();
 
-  await page.goto(`${controllerLibraryUrl}&mode=present`);
-  await page.getByTestId("controller-library-panel").waitFor();
-  assert.equal(await page.getByRole("checkbox").count(), 0, "present mode hides bulk selection checkboxes");
-  assert.equal(await page.getByRole("button", { name: /Add to outline:/ }).count() > 0, true, "present mode keeps Add to outline available");
-  await page.screenshot({ path: resolve(screenshotDir, "controller-library-present-375.png"), fullPage: true });
+  for (const width of [320, 360, 375, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`${controllerLibraryUrl}&mode=present`);
+    await page.getByTestId("controller-library-panel").waitFor();
+    assert.equal(await page.getByRole("checkbox").count(), 0, `present mode hides bulk selection at ${width}px`);
+    const presentLongRow = page.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+    const presentTitle = presentLongRow.getByTestId("item-library-title");
+    const presentAdd = presentLongRow.getByRole("button", { name: `Add to outline: ${longTitle}` });
+    const presentActions = presentLongRow.getByRole("button", { name: `Actions for ${longTitle}` });
+    const [presentRowBounds, titleBounds, addBounds, actionBounds] = await Promise.all([
+      presentLongRow.boundingBox(),
+      presentTitle.boundingBox(),
+      presentAdd.boundingBox(),
+      presentActions.boundingBox(),
+    ]);
+    assert(presentRowBounds && titleBounds && addBounds && actionBounds);
+    assert(titleBounds.width >= 112, `Present mode preserves long titles beside Add to outline at ${width}px`);
+    if (await presentLongRow.getAttribute("data-stack-compact-actions") === "false") {
+      assert(Math.abs((titleBounds.y + titleBounds.height / 2) - (addBounds.y + addBounds.height / 2)) <= 1);
+      assert(Math.abs((titleBounds.y + titleBounds.height / 2) - (actionBounds.y + actionBounds.height / 2)) <= 1);
+    } else {
+      assert(addBounds.y >= titleBounds.y + titleBounds.height, `stacked Present actions retain the full title row at ${width}px`);
+    }
+    console.log(`Controller Present ${width}px: long row ${presentRowBounds.height.toFixed(1)}px; title ${titleBounds.width.toFixed(1)}px; actions ${await presentLongRow.getAttribute("data-stack-compact-actions") === "true" ? "stacked" : "inline"}.`);
+    if (width === 375) {
+      await page.screenshot({ path: resolve(screenshotDir, "controller-library-present-375.png"), fullPage: true });
+    }
+  }
 
   await page.evaluate(() => localStorage.setItem("worshipsync_presentation_controller_mode", "edit"));
   await page.goto(`${controllerLibraryUrl}&large=350`);
@@ -555,6 +785,10 @@ try {
       .map((row) => row.getAttribute("data-item-id"));
     return after.length > 0 && after[0] !== before[0];
   }, beforeScroll);
+  await page.waitForFunction(() => {
+    const results = document.querySelector('[data-testid="filtered-items-results"]');
+    return Boolean(results && results.scrollTop + results.clientHeight >= results.scrollHeight - 2);
+  });
   const afterScroll = await virtualResults.locator('[role="listitem"][data-item-id]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-item-id")));
   assert.notDeepEqual(afterScroll, beforeScroll, "virtual scrolling advances through the controller library");
   assert(afterScroll.some((id) => id?.startsWith("synthetic-song-")), "controller virtualization renders synthetic library songs after scrolling");
@@ -562,7 +796,16 @@ try {
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
-  await page.getByRole("textbox").first().waitFor({ timeout: 5000 });
+  try {
+    await page.getByRole("textbox").first().waitFor({ timeout: 5000 });
+  } catch (error) {
+    console.error("Song creation fixture diagnostic", {
+      pageErrors,
+      text: (await page.locator("body").innerText()).slice(0, 2000),
+      html: (await page.locator("#root").innerHTML()).slice(0, 3000),
+    });
+    throw error;
+  }
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-390.png"), fullPage: true });
   await page.setViewportSize({ width: 768, height: 1024 });
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-768.png"), fullPage: true });
@@ -580,7 +823,7 @@ try {
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-320x640.png"), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByLabel("TXT song file").setInputFiles({
+  await page.getByRole("region", { name: "Song creation methods" }).getByLabel("TXT song file").setInputFiles({
     name: "fixture-song.txt",
     mimeType: "text/plain",
     buffer: Buffer.from("Title: Fixture TXT Song\nArtist: Fixture Artist\nVerse 1\nWords for review\nCCLI Song # 12345", "utf8"),
@@ -596,7 +839,7 @@ try {
   const desktopCreateForm = await page.getByRole("textbox").first().boundingBox();
   assert(desktopCreateForm && desktopCreateForm.x > 0 && desktopCreateForm.x + desktopCreateForm.width < 1440, "desktop creation form is centered within the available width");
   await page.getByRole("textbox").first().fill("Test Song");
-  await page.getByRole("button", { name: "Find lyrics online" }).click();
+  await page.getByRole("region", { name: "Song creation methods" }).getByRole("button", { name: "Find lyrics online" }).click();
   await page.getByRole("heading", { name: "Choose song" }).waitFor();
   const desktopForm = await page.getByLabel("Song name:").boundingBox();
   const desktopResults = await page.getByRole("heading", { name: "Choose song" }).boundingBox();
@@ -606,7 +849,7 @@ try {
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("textbox").first().fill("Test Song");
-  await page.getByRole("button", { name: "Find lyrics online" }).click();
+  await page.getByRole("region", { name: "Song creation methods" }).getByRole("button", { name: "Find lyrics online" }).click();
   await page.getByRole("heading", { name: "Choose song" }).waitFor();
   assert.equal(await page.getByLabel("Song name:").isVisible().catch(() => false), false, "mobile search focuses on results without squeezing the form beside them");
   await page.getByRole("button", { name: "Use Lyrics" }).first().waitFor();
@@ -980,11 +1223,11 @@ try {
   await page.getByText("Online song matches", { exact: true }).waitFor();
   assert(await largeResults.evaluate((element) => element.scrollTop === 0), "online search returns a long library to the visible first section");
   const largeResultRows = await largeResults.getByRole("listitem").allInnerTexts();
-  const largeLibraryIndex = largeResultRows.findIndex((row) => row.startsWith("Synthetic Song"));
+  const largeLibraryIndex = await largeResults.getByRole("listitem").evaluateAll((rows) => rows.findIndex((row) => row.getAttribute("data-item-id") === "synthetic-song-1"));
   assert(largeResultRows[0].toLowerCase().includes("online song matches") && largeResultRows[1].includes("Test Song") && largeLibraryIndex > 1, "online results remain visible above 2,000 matching local songs");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-online-large-local-results.png"), fullPage: false });
   assert.deepEqual(pageErrors, [], "responsive library fixture has no browser errors");
-  console.log(`PASS responsive Song Library at 320, 360, 390, 430, 768, 1024, and 1440px; search, details, read-only access, and controller behavior verified. Screenshots: ${screenshotDir}`);
+  console.log(`PASS responsive Song Library at 320, 360, 375, 390, 430, 768, 1024, and 1440px; search, details, read-only access, and controller behavior verified. Screenshots: ${screenshotDir}`);
 } finally {
   await browser.close();
   await server.close();

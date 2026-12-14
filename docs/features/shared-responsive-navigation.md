@@ -13,10 +13,10 @@ Provide one predictable set of destinations for ordinary WorshipSync workflows o
 | Home | `/home` | Guest, human, and operator workstation sessions allowed to open Home |
 | Plans | `/teams-and-services/services` | Signed-in human session with service-plan capability and view permission; legacy `/plans` links continue to redirect |
 | Songs | `/song-library` | Session allowed by current route rules and song-library capability |
-| Schedule | `/my-schedule` | Signed-in human session with scheduling capability; personal schedule stays self-scoped |
+| My Schedule | `/my-schedule` | Signed-in human session with scheduling capability; personal schedule stays self-scoped |
 | More | `/more` | Guest, human, and operator workstation sessions allowed to open the ordinary application |
 
-The selected primary destination follows the current pathname. Plans covers nested Service Plans routes. Song creation is a focused route and never presents the primary bar. Workstation sessions do not receive Plans or Schedule shortcuts. Guest sessions receive Home, Songs, and More when the Song Library route allows access. Display-linked sessions keep their existing output routes and do not enter this shell.
+The selected primary destination follows the current pathname. Plans covers nested Service Plans routes. Song creation is a focused route and never presents the primary bar. Workstation sessions do not receive Plans or My Schedule shortcuts. Guest sessions receive Home, Songs, and More when the Song Library route allows access. Display-linked sessions keep their existing output routes and do not enter this shell.
 
 ## Responsive shell
 
@@ -27,20 +27,43 @@ The selected primary destination follows the current pathname. Plans covers nest
 - Shared shell clearance is zero at desktop widths and includes the fixed bar plus the bottom safe area below the desktop breakpoint. Modal dialogs and the actual Song Library details drawer suppress the bar while active; closing either restores it. Navigation is also absent from authentication, public/accountless routes, song creation, presentation controllers, dedicated output pages, and Current Service Workspace/Viewer surfaces.
 - Browser history, deep links, native route handling, dirty-edit confirmation, and Phase 1 song draft persistence remain active.
 
+## Contextual workspace navigation
+
+Teams and Services replaces the global destinations with Home and each non-empty authorized group: Services, Scheduling, and Teams. Each group opens its first available section, and its selected state follows every available section route, including nested routes and pending lazy-route navigation. Existing secondary tabs still navigate within the selected group. Home leaves the workspace and restores global navigation; other app destinations remain in the guarded application menu.
+
+Church Administration replaces the global destinations with Home, Access, Service Tools, and Settings. The existing Account group definition supplies each group's platform-supported sections and default destination. Existing route tabs and the desktop sidebar remain in place.
+
+Both modes use the same fixed bar, icon and selected-state treatment, touch targets, safe-area handling, modal suppression, and shared shell clearance. Only one bottom bar is rendered. Contextual destinations do not grant route access. Teams and Services selections, including Home and application-menu links, pass through its existing unsaved-change and save-in-progress guard. Account retains its existing pending-route behavior and route authorization.
+
 ## More
 
 More groups only destinations supported by the current session, platform capabilities, and permissions: enabled presentation and auxiliary controller profiles from the shared registry, Credits Editor, Board moderation, Current Service Workspace, Current Service Viewer, My Teams, Teams and Services, Resources, Church Administration, display links and copyable browser-source URLs, and support/privacy/terms. Account preferences and device/integration settings remain reachable from the existing account menu and Church administration route. The two Current Service surfaces remain separate because workspace editing and following a live plan serve different tasks. Song Library, Plans, and Schedule remain primary destinations and are not repeated as More links.
 
 ## Phone Home
 
-Phone Home provides:
+Below 1024 CSS pixels, Home is a compact dashboard shared by mobile web, installed PWA, Capacitor, and narrow desktop windows. It keeps the shared application toolbar and bottom navigation. The existing Home directory remains at desktop widths. The dashboard uses a short personal greeting and church name, then service and assignment information, meaningful tasks, and Quick access. It does not add an introductory explanation.
 
-- An upcoming service plan when a permitted plan has a future start time or date.
-- The signed-in user's next dated assignment from the existing self-scoped schedule endpoint.
-- A small set of frequent, permission-aware actions selected for the user's session and role.
-- A resume action when an editable song draft is available under the existing scoped draft owner.
+### Service and personal schedule
 
-The optional plan and assignment requests run independently and only for authorized signed-in users at compact widths. Request state is scoped to the current account, church, role, access, permissions, and database. Assignments must identify the current user with `serving[].isMe`; dates and times use the church time zone where available. The plan card opens that exact saved plan. Empty or failed results do not create empty cards. The existing full Home directory remains the desktop experience. No scheduling automation, notifications, favorites, or recent-song history is added.
+- Upcoming service selection uses authorized service definitions from the current church's initialized client state and the church's authoritative time zone. Combined services remain one occurrence. The saved service-plan list is loaded independently and matched by stable plan, service/occurrence, and date identity, never by display name.
+- A scheduled service without a saved plan is shown as scheduled and has no Open plan action. A saved plan action opens that exact plan. Service plan errors, time-zone errors, loading, and genuinely absent upcoming services have distinct UI states.
+- Service in progress appears only when the exact current occurrence's authorized runtime snapshot marks it live (`manual` or `anchored`). Passing the scheduled start time alone is not enough. Workspace and Viewer actions follow the existing route permissions.
+- Assignments come from the existing self-scoped `getMyTeamAssignments` endpoint. Only rows with `serving[].isMe` are displayed. Declined primary positions are not upcoming commitments; shadow positions remain labeled as shadows. Pending/accepted primary status is shown only from the current user's returned data. Multiple positions are retained.
+- Service and assignment data are combined only when their date and stable occurrence/service identities match. A distinct next assignment is shown separately. Assignment links open that occurrence through the existing My Schedule workflow.
+
+### Needs attention
+
+This section is absent when there is no useful action. It supports the current user's pending primary assignments, an unfinished song creation draft, and recoverable existing-song or autosave edits found in the existing owner-scoped local recovery stores. Recovery discovery does not scan the church library. Save/recovery task actions use the existing Song Library editor. No notification or general task system is added.
+
+### Quick access and preferences
+
+For authenticated human users, recommended defaults follow this order and are filtered by current route eligibility and platform support: Current Service Workspace, Current Service Viewer, Resources, Teams and Services, Administration, My Schedule. Any unavailable destination is skipped; no substitute is silently added. Guest/demo sessions keep eligible sample-workflow defaults, and workstations keep enabled controllers in configured order. Users may explicitly add other eligible destinations, including the remaining primary-navigation routes.
+
+The shared shortcut catalog reuses page appearances, controller profiles and identities, More destinations, platform capabilities, and navigation eligibility. Customization supports add/remove, sortable keyboard and pointer reordering, restore defaults, Save/Cancel, and up to eight shortcuts. Cancel leaves the saved preference untouched, and an empty saved list is distinct from an uninitialized preference. Permission- or registry-hidden IDs remain saved through ordinary edits and become visible again when eligible; explicitly restoring recommended defaults replaces those hidden IDs. Invalid IDs never bypass current authorization.
+
+Preferences use a versioned, narrowly scoped `localStorage` record keyed by church plus authenticated user, workstation host, or separate demo owner. They are local to the current browser/app installation and do not synchronize across devices. This keeps existing preference and account synchronization infrastructure unchanged. Switching account, church, host, or session owner selects a separate record.
+
+Plan, assignment, and recovery requests remain independent of initial shell/navigation rendering and are canceled or ignored after account, church, role, permission, or database ownership changes. Controller shortcuts wait for the current church's configured registry. Existing authorization remains authoritative.
 
 ## Entry and loading
 
@@ -50,14 +73,18 @@ Startup continues using the existing WorshipSync bootstrap presentation and real
 
 ## Boundaries
 
-This contract changes only responsive navigation and ordinary-app entry surfaces. It does not alter access tiers, route authorization, persistence, synchronization, service planning, presentation rendering, dedicated display output, native OAuth, or Phase 3 Song Library/editor workflows.
+This contract covers responsive navigation and ordinary-app entry surfaces. It does not change access tiers, route authorization, content persistence or synchronization, service planning, presentation rendering, dedicated display output, native OAuth, or Phase 3 Song Library/editor workflows. Home shortcut preferences use the separate local-only setting described above.
 
 ## Product decisions
+
+- **2026-12-14 - Restore contextual mobile workspace navigation.** Teams and Services uses Home plus its authorized Services, Scheduling, and Teams groups; Church Administration uses Home plus its existing Access, Service Tools, and Settings groups. Both reuse the shared bar, preserve their route tabs and guards, and return to global navigation through Home. **Approval source:** WorshipSync - Restore Contextual Mobile Workspace Navigation request.
 
 - **2026-12-06 — Use Home, Plans, Songs, Schedule, and More.** Plans maps to `/teams-and-services/services`; Schedule maps to the self-scoped My Schedule; More is curated from available tools and current permissions. **Approval source:** Mobile & Song Library UX Improvements, Phase 2 request.
 - **2026-12-06 — Replace feature-specific mobile shortcut bars.** Teams and Services and Church Administration keep their nested route tabs and desktop navigation, but their fixed mobile bottom group shortcuts are replaced by the shared bar. **Approval source:** Mobile & Song Library UX Improvements, Phase 2 request.
 - **2026-12-06 — Select layout by available width.** Use the same responsive breakpoints for mobile web, PWA, and native Capacitor layouts. Preserve existing desktop navigation and immersive output layouts. **Approval source:** Mobile & Song Library UX Improvements, Phase 2 request.
 
+**2026-12-14 - Personalize responsive Home.** Lead with relevant service responsibilities and actionable tasks, then customizable permission-aware Quick access, preserving desktop Home and the established navigation shell. Shortcut preferences remain local and scoped to church plus account, workstation, or demo owner. **Approval source:** WorshipSync Personalized Home Dashboard request.
+
 ## Verification references
 
-`client/src/utils/navigationEligibility.test.ts`, `client/src/utils/primaryNavigation.test.ts`, `client/src/components/PrimaryNavigation/PrimaryNavigation.test.tsx`, `client/src/pages/More.test.ts`, `client/src/pages/home/homeDashboard.test.ts`, `client/src/pages/home/DisplayOutputDirectory.test.tsx`, `client/src/pages/__tests__/Home.test.tsx`, `client/src/pages/AppEntry.test.tsx`, `client/src/utils/sessionRouteAccess.test.ts`, `client/e2e/home-launcher.mjs`, `client/e2e/account-responsive-navigation.mjs`, and `client/e2e/my-schedule-service-cards.mjs` cover shared eligibility, output-copy behavior, Home ownership/date rules, selected states, guest and role differences, More link access, account navigation, Home entry, signed-in My Schedule navigation, and responsive browser rendering. Song Library drawer visibility and dismissal behavior remain covered by `client/src/pages/SongLibrary.test.tsx` and `client/src/components/FilteredItems/FilteredItems.test.tsx`.
+`client/src/utils/navigationEligibility.test.ts`, `client/src/utils/primaryNavigation.test.ts`, `client/src/components/PrimaryNavigation/PrimaryNavigation.test.tsx`, `client/src/pages/More.test.ts`, `client/src/pages/home/homeDashboard.test.ts`, `client/src/pages/home/homeShortcutCatalog.test.ts`, `client/src/pages/home/homeShortcutPreference.test.ts`, `client/src/pages/home/DisplayOutputDirectory.test.tsx`, `client/src/pages/__tests__/Home.test.tsx`, `client/src/pages/__tests__/MySchedule.test.tsx`, `client/src/utils/songLibraryEditRecovery.test.ts`, `client/src/pages/SongLibrary.test.tsx`, `client/src/pages/AppEntry.test.tsx`, `client/src/utils/sessionRouteAccess.test.ts`, `client/e2e/home-launcher.mjs`, `client/e2e/account-responsive-navigation.mjs`, and `client/e2e/my-schedule-service-cards.mjs` cover shared eligibility, shortcut defaults and ownership, service/assignment states, recovery actions, selected states, guest and role differences, More link access, account navigation, Home entry, signed-in My Schedule navigation, and responsive browser rendering. Song Library drawer visibility and dismissal behavior also remains covered by `client/src/components/FilteredItems/FilteredItems.test.tsx`.

@@ -4,6 +4,11 @@ import {
   formatHomeServiceDate,
   getHomeDashboardOwnerKey,
   getNextUserAssignment,
+  getNextUserAssignmentSlots,
+  getPendingUserAssignments,
+  getPlanForOccurrence,
+  homeOccurrenceMatches,
+  isServicePlanMarkedLive,
   getUpcomingServicePlan,
 } from "./homeDashboard";
 
@@ -55,6 +60,59 @@ describe("Home dashboard selectors", () => {
     ];
 
     expect(getNextUserAssignment(occurrences, now)?.occurrenceId).toBe("mine-next");
+  });
+
+  it("ignores declined primary slots while retaining shadow and other own positions", () => {
+    const now = new Date("2026-12-06T12:00:00.000Z");
+    const multiPosition = {
+      ...assignment("mine-next", "2026-12-08T12:00:00.000Z", true),
+      serving: [
+        { ...assignment("declined", "2026-12-08T12:00:00.000Z", true).serving[0], isPrimary: true, response: "declined" as const },
+        { ...assignment("shadow", "2026-12-08T12:00:00.000Z", true).serving[0], isPrimary: false },
+        { ...assignment("pending", "2026-12-08T12:00:00.000Z", true).serving[0], positionName: "Keys", isPrimary: true, response: "pending" as const },
+        { ...assignment("accepted", "2026-12-08T12:00:00.000Z", true).serving[0], positionName: "Vocals", isPrimary: true, response: "accepted" as const },
+        { ...assignment("another-person", "2026-12-08T12:00:00.000Z", false).serving[0], response: undefined },
+      ],
+    };
+
+    expect(getNextUserAssignment([multiPosition], now)?.occurrenceId).toBe("mine-next");
+    expect(getNextUserAssignmentSlots(multiPosition).map((slot) => [slot.positionName, slot.isPrimary, slot.response])).toEqual([
+      ["Singer", false, undefined],
+      ["Keys", true, "pending"],
+      ["Vocals", true, "accepted"],
+    ]);
+    expect(getPendingUserAssignments([multiPosition], now)).toHaveLength(1);
+  });
+
+  it("matches a combined service by date and stable service identities, never by its name", () => {
+    const service = {
+      occurrenceId: "generated-combined-occurrence",
+      logicalOccurrenceId: "group:combined@2026-12-13",
+      serviceId: "early",
+      serviceIds: ["early", "late"],
+      groupId: "combined",
+      name: "Early & Late",
+      startsAt: "2026-12-13T14:00:00.000Z",
+      serviceDate: "2026-12-13",
+    };
+    const assignmentOccurrence = {
+      occurrenceId: "team-schedule-occurrence",
+      serviceIds: ["late", "early"],
+      date: "2026-12-13",
+    };
+    expect(homeOccurrenceMatches(service, assignmentOccurrence)).toBe(true);
+    expect(getPlanForOccurrence([
+      { planKey: "group:combined@2026-12-13", serviceId: "early", date: "2026-12-13", name: "Plan" },
+    ], service)?.planKey).toBe("group:combined@2026-12-13");
+    expect(homeOccurrenceMatches(service, { ...assignmentOccurrence, date: "2026-12-14" })).toBe(false);
+    expect(homeOccurrenceMatches(service, { ...assignmentOccurrence, serviceIds: ["different"] })).toBe(false);
+  });
+
+  it("requires explicit runtime live state instead of treating schedule timing as active", () => {
+    expect(isServicePlanMarkedLive({ service: { live: { mode: "manual" } } })).toBe(true);
+    expect(isServicePlanMarkedLive({ service: { live: { mode: "anchored" } } })).toBe(true);
+    expect(isServicePlanMarkedLive({ service: { live: { mode: "schedule" } } })).toBe(false);
+    expect(isServicePlanMarkedLive(null)).toBe(false);
   });
 
   it("changes request ownership when account, session, church, or permissions change", () => {

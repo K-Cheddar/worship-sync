@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import PrimaryNavigation from "./PrimaryNavigation";
 import { GlobalInfoContext } from "../../context/globalInfo";
+import { CalendarDays, Home as HomeIcon, Users } from "lucide-react";
 
 jest.mock("../../utils/platformCapabilities", () => ({
   ...jest.requireActual<typeof import("../../utils/platformCapabilities")>("../../utils/platformCapabilities"),
@@ -41,5 +42,48 @@ describe("PrimaryNavigation", () => {
   it("does not render in a focused song editor route", () => {
     renderAt("/song-library/create");
     expect(screen.queryByRole("navigation", { name: "Primary navigation" })).not.toBeInTheDocument();
+  });
+
+  it("uses one shared bar for contextual workspace groups and follows pending nested routes", () => {
+    const contextual = {
+      destinations: [
+        { id: "home", label: "Home", path: "/home", activePaths: ["/home"], icon: HomeIcon },
+        {
+          id: "scheduling",
+          label: "Scheduling",
+          path: "/teams-and-services/schedules",
+          activePaths: ["/teams-and-services/schedules", "/teams-and-services/forms"],
+          icon: CalendarDays,
+        },
+        {
+          id: "teams",
+          label: "Teams",
+          path: "/teams-and-services/groups",
+          activePaths: ["/teams-and-services/groups", "/teams-and-services/members"],
+          icon: Users,
+        },
+      ],
+      activePath: "/teams-and-services/forms/availability",
+      pendingPath: "/teams-and-services/forms/availability",
+      onNavigate: jest.fn(),
+    };
+
+    render(
+      <GlobalInfoContext.Provider value={{ loginState: "success", sessionKind: "human" } as never}>
+        <MemoryRouter initialEntries={["/teams-and-services/forms/availability"]}>
+          <PrimaryNavigation contextual={contextual} />
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Home",
+      "Scheduling",
+      "Teams",
+    ]);
+    expect(within(nav).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-busy", "true");
+    expect(within(nav).queryByRole("link", { name: "Plans" })).not.toBeInTheDocument();
   });
 });

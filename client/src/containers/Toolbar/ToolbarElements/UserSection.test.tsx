@@ -136,6 +136,30 @@ describe("UserSection", () => {
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
   });
 
+  it("keeps the application toolbar account summary horizontal and touch accessible", () => {
+    const globalInfo = createMockGlobalInfo({
+      user: "Alex Operator",
+      userEmail: "alex@example.com",
+      churchName: "Fixture Church",
+      sessionKind: "human",
+    });
+    const controllerInfo = createMockControllerContext();
+
+    render(
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="toolbarCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const accountButton = screen.getByRole("button", { name: /Account: Alex Operator/i });
+    expect(accountButton).toHaveClass("max-lg:min-h-[44px]!", "max-lg:min-w-[44px]!", "lg:min-h-0!");
+    expect(accountButton).toHaveTextContent("Synced");
+    expect(accountButton).toHaveTextContent("Alex");
+    expect(accountButton).toHaveClass("font-normal");
+  });
+
   it("shows Syncing while content replication is active without a pending autosave", () => {
     const databaseName = "toolbar-replication-status";
     const activity = trackContentReplication(databaseName);

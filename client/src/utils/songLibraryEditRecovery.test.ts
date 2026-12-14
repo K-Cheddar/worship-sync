@@ -5,6 +5,7 @@ import {
   createSongLibraryEditRecoveryId,
   deleteSongLibraryEditRecovery,
   listSongLibraryEditRecoveries,
+  listSongLibraryEditRecoveriesForOwner,
   putSongLibraryEditRecovery,
 } from "./songLibraryEditRecovery";
 
@@ -103,5 +104,18 @@ describe("song library edit recovery", () => {
     const recoveryId = createSongLibraryEditRecoveryId(ownerA, "song-a");
     await putSongLibraryEditRecovery(draft(recoveryId, ownerA, "song-a"), 0);
     await expect(listSongLibraryEditRecoveries(ownerA, "song-b")).resolves.toEqual([]);
+  });
+
+  it("discovers only recoveries owned by the current account, church, and database", async () => {
+    const ownerAId = createSongLibraryEditRecoveryId(ownerA, "song-a");
+    const ownerBId = createSongLibraryEditRecoveryId(ownerB, "song-b");
+    const otherChurchId = createSongLibraryEditRecoveryId({ ...ownerA, churchId: "church-b" }, "song-c");
+    await putSongLibraryEditRecovery(draft(ownerAId, ownerA, "song-a"), 0);
+    await putSongLibraryEditRecovery(draft(ownerBId, ownerB, "song-b"), 0);
+    await putSongLibraryEditRecovery(draft(otherChurchId, { ...ownerA, churchId: "church-b" }, "song-c"), 0);
+
+    await expect(listSongLibraryEditRecoveriesForOwner(ownerA)).resolves.toEqual([
+      expect.objectContaining({ id: ownerAId, itemId: "song-a" }),
+    ]);
   });
 });

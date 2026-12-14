@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
   CalendarDays,
@@ -847,6 +848,8 @@ const OccurrenceDetail = ({
 };
 
 const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
   const context = useContext(GlobalInfoContext);
   const { showToast } = useToast();
   const churchId = access?.churchId || context?.churchId || "";
@@ -1247,6 +1250,14 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     () => occurrences.filter(hasDatedStartsAt),
     [occurrences],
   );
+
+  useEffect(() => {
+    const requestedOccurrenceId = (location.state as { openOccurrenceId?: unknown } | null)?.openOccurrenceId;
+    if (status !== "ready" || typeof requestedOccurrenceId !== "string") return;
+    const isVisibleToThisUser = datedOccurrences.some((item) => item.occurrenceId === requestedOccurrenceId);
+    if (isVisibleToThisUser) setSelectedId(requestedOccurrenceId);
+    navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
+  }, [datedOccurrences, location.hash, location.pathname, location.search, location.state, navigate, status]);
 
   /**
    * Services this person is on that fall inside one of their own blockouts,

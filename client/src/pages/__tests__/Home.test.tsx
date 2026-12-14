@@ -29,6 +29,10 @@ import {
   getDefaultControllerProfiles,
 } from "../../utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../../utils/displayOutputs";
+import type { ServiceTime } from "../../types";
+import { initialCreateItemState } from "../../store/createItemSlice";
+import { resolveCreateItemDraftOwner, saveCreateItemDraft } from "../../utils/createItemDraftPersistence";
+import { calendarDateInTimeZone } from "../../utils/teamScheduleOccurrences";
 import { getHomeNavigationCacheKey, readHomeNavigationMetadata, writeHomeNavigationMetadata } from "../home/homeNavigationCache";
 import * as platformCapabilities from "../../utils/platformCapabilities";
 
@@ -52,7 +56,7 @@ jest.mock("../../containers/Toolbar/ToolbarElements/UserSection", () => () => (
 
 jest.mock("../../context/churchServiceTimeZone", () => ({
   ...jest.requireActual<typeof import("../../context/churchServiceTimeZone")>("../../context/churchServiceTimeZone"),
-  useChurchServiceTimeZone: () => ({ timeZone: "UTC" }),
+  useChurchServiceTimeZone: () => ({ status: "ready", timeZone: "America/New_York", isConfigured: true }),
 }));
 
 jest.mock("../../utils/environment", () => ({
@@ -117,6 +121,8 @@ type HomeStoreOptions = {
   profilesLoaded?: boolean;
   displayOutputs?: ReturnType<typeof getDefaultDisplayOutputs>;
   displayOutputsLoaded?: boolean;
+  services?: ServiceTime[];
+  servicesInitialized?: boolean;
 };
 
 const createHomeStore = (options: HomeStoreOptions = {}) =>
@@ -124,6 +130,10 @@ const createHomeStore = (options: HomeStoreOptions = {}) =>
     reducer: {
       controllerProfiles: controllerProfilesSlice.reducer,
       displayOutputs: displayOutputsSlice.reducer,
+      undoable: (state = { present: { serviceTimes: {
+        list: options.services ?? [],
+        isInitialized: options.servicesInitialized ?? false,
+      } } }) => state,
     },
     preloadedState: {
       controllerProfiles: {
@@ -137,6 +147,10 @@ const createHomeStore = (options: HomeStoreOptions = {}) =>
         isLoaded: options.displayOutputsLoaded ?? true,
         syncedChurchId: options.displayOutputsLoaded === false ? null : "church-1",
       },
+      undoable: { present: { serviceTimes: {
+        list: options.services ?? [],
+        isInitialized: options.servicesInitialized ?? false,
+      } } },
     },
   });
 
@@ -159,6 +173,16 @@ const render = (
 const HomeLocationProbe = () => {
   const location = useLocation();
   return <output data-testid="home-location-state">{JSON.stringify(location.state)}</output>;
+};
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
 };
 
 const homeWithGlobalContext = (globalInfo: unknown) => (
@@ -234,14 +258,107 @@ describe("Home", () => {
     }
   });
 
+  it("keeps navigation usable while optional service and assignment requests load, then distinguishes no upcoming service", async () => {
+    setHomeViewport(390);
+    const planRequest = deferred<Awaited<ReturnType<typeof authApi.listServicePlans>>>();
+    const assignmentRequest = deferred<Awaited<ReturnType<typeof authApi.getMyTeamAssignments>>>();
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockReturnValue(planRequest.promise);
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockReturnValue(assignmentRequest.promise);
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        access: "none",
+        controllerAccess: "none",
+        canViewTeams: false,
+        canViewServices: true,
+        permissions: { teams: "none", services: "view", teamScopes: {} },
+      })), { services: [], servicesInitialized: true });
+
+      expect(await screen.findByText(/Checking upcoming service plans/)).toBeInTheDocument();
+      expect(await screen.findByText(/Loading your assignments/)).toBeInTheDocument();
+      expect(screen.getByRole("navigation", { name: "Primary navigation" })).toBeInTheDocument();
+
+      await act(async () => {
+        planRequest.resolve({ success: true, servicePlans: [] });
+        assignmentRequest.resolve({ success: true, member: null, occurrences: [] });
+      });
+      expect(await screen.findByRole("heading", { name: "No upcoming service scheduled" })).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Needs attention" })).not.toBeInTheDocument();
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("reports optional service and assignment failures as unavailable instead of absent", async () => {
+    setHomeViewport(390);
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockRejectedValue(new Error("offline"));
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockRejectedValue(new Error("offline"));
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        access: "none",
+        controllerAccess: "none",
+        canViewTeams: false,
+        canViewServices: true,
+        permissions: { teams: "none", services: "view", teamScopes: {} },
+      })), {
+        services: [{ id: "community", name: "Community gathering", timerType: "countdown", reccurence: "one_time", dateTimeISO: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }],
+        servicesInitialized: true,
+      });
+
+      expect(await screen.findByText(/Upcoming service plan information is temporarily unavailable/)).toBeInTheDocument();
+      expect(await screen.findByText(/Your assignments are temporarily unavailable/)).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "No upcoming service scheduled" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Needs attention" })).not.toBeInTheDocument();
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("puts an unfinished song draft in Needs attention with the existing resume route", async () => {
+    setHomeViewport(390);
+    const context = createMockGlobalContext();
+    const draftOwner = resolveCreateItemDraftOwner({
+      churchId: context.churchId,
+      userId: context.userId,
+      hostId: context.hostId,
+      sessionKind: context.sessionKind,
+      loginState: context.loginState,
+      databaseKey: context.database,
+      context: "song-library",
+    });
+    expect(saveCreateItemDraft(draftOwner, {
+      ...initialCreateItemState,
+      name: "Saved draft",
+      text: "Unfinished lyrics",
+    })).toBe(true);
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      renderHomeWithGlobalOverrides(context);
+      const attention = await screen.findByRole("region", { name: "Needs attention" });
+      expect(within(attention).getByText("Unfinished song draft")).toBeInTheDocument();
+      expect(within(attention).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/song-library/create");
+      expect(within(attention).getByText("Saved on this device")).toBeInTheDocument();
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
   it("shows the nearest plan and the user's own assignment, then removes the plan card after service access is reduced", async () => {
     setHomeViewport(390);
     const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const assignmentStartsAt = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
-    const planKey = `sabbath@${serviceStartsAt}`;
+    const serviceDate = calendarDateInTimeZone(new Date(serviceStartsAt), "America/New_York");
+    const planKey = `sabbath@${serviceDate}`;
     const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({
       success: true,
-      servicePlans: [{ planKey, serviceId: "sabbath", date: serviceStartsAt.slice(0, 10), startsAt: serviceStartsAt, name: "Next Sabbath" }],
+      servicePlans: [{ planKey, serviceId: "sabbath", date: serviceDate, startsAt: serviceStartsAt, name: "Next Sabbath" }],
     });
     const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
       success: true,
@@ -259,7 +376,7 @@ describe("Home", () => {
         {
           occurrenceId: "my-next-service",
           name: "My Assigned Service",
-          serviceIds: ["sabbath"],
+          serviceIds: ["other-service"],
           date: assignmentStartsAt.slice(0, 10),
           startsAt: assignmentStartsAt,
           serving: [{ isMe: true, positionName: "Keys" }],
@@ -272,14 +389,23 @@ describe("Home", () => {
     });
 
     try {
-      const view = render(homeWithGlobalContext(currentContext));
-      expect(await screen.findByRole("heading", { name: "Upcoming service" })).toBeInTheDocument();
-      expect(screen.getByText("Next Sabbath")).toBeInTheDocument();
+      const view = render(homeWithGlobalContext(currentContext), {
+        services: [{
+          id: "sabbath",
+          name: "Sabbath",
+          timerType: "countdown",
+          reccurence: "one_time",
+          dateTimeISO: serviceStartsAt,
+        }],
+        servicesInitialized: true,
+      });
+      expect(await screen.findByRole("heading", { name: "Sabbath" })).toBeInTheDocument();
+      expect(screen.getByText("Sabbath")).toBeInTheDocument();
       expect(screen.getByText("My Assigned Service")).toBeInTheDocument();
       expect(screen.queryByText("Someone Else's Service")).not.toBeInTheDocument();
       expect(screen.getByText("Keys")).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("link", { name: /Open this service plan/i }));
+      fireEvent.click(screen.getByRole("link", { name: /Open plan/i }));
       expect(await screen.findByTestId("home-location-state")).toHaveTextContent(
         JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }),
       );
@@ -290,11 +416,160 @@ describe("Home", () => {
         canViewTeams: false,
         canViewServices: false,
       })));
-      await waitFor(() => expect(screen.queryByRole("heading", { name: "Upcoming service" })).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Sabbath" })).not.toBeInTheDocument());
       expect(plansRequest).toHaveBeenCalledTimes(1);
       expect(assignmentsRequest).toHaveBeenCalledTimes(2);
     } finally {
       plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("shows scheduled service information without offering a nonexistent plan action", async () => {
+    setHomeViewport(390);
+    const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        access: "none",
+        controllerAccess: "none",
+        canViewTeams: false,
+        canViewServices: true,
+        permissions: { teams: "none", services: "view", teamScopes: {} },
+      })), {
+        services: [{ id: "community", name: "Community gathering", timerType: "countdown", reccurence: "one_time", dateTimeISO: serviceStartsAt }],
+        servicesInitialized: true,
+      });
+
+      const heading = await screen.findByRole("heading", { name: "Community gathering" });
+      const serviceCard = heading.closest("section");
+      expect(serviceCard).not.toBeNull();
+      expect(within(serviceCard!).getByText("No service plan has been saved for this service yet.")).toBeInTheDocument();
+      expect(within(serviceCard!).queryByRole("link", { name: /Open plan|Open Viewer|Open Workspace/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: /No upcoming service scheduled/i })).not.toBeInTheDocument();
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("combines a matching combined service with the user's own pending, accepted, and shadow responsibilities", async () => {
+    setHomeViewport(390);
+    const user = userEvent.setup();
+    const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const serviceDate = calendarDateInTimeZone(new Date(serviceStartsAt), "America/New_York");
+    const planKey = `group:combined@${serviceDate}`;
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({
+      success: true,
+      servicePlans: [{ planKey, serviceId: "early", serviceIds: ["early", "late"], groupId: "combined", date: serviceDate, startsAt: serviceStartsAt, name: "Combined plan" }],
+    });
+    const assignmentId = "my-combined-assignment";
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      serviceTimeZone: "America/New_York",
+      occurrences: [{
+        occurrenceId: assignmentId,
+        name: "Early Service & Late Service",
+        serviceIds: ["late", "early"],
+        date: serviceDate,
+        startsAt: serviceStartsAt,
+        plan: null,
+        serving: [
+          { memberId: "me", name: "Me", isMe: true, isPrimary: true, response: "pending", scheduleId: "schedule", teamId: "worship", teamName: "Worship", positionId: "keys", positionName: "Keys", columnKey: "keys" },
+          { memberId: "me", name: "Me", isMe: true, isPrimary: true, response: "accepted", scheduleId: "schedule", teamId: "worship", teamName: "Worship", positionId: "vocals", positionName: "Vocals", columnKey: "vocals" },
+          { memberId: "me", name: "Me", isMe: true, isPrimary: false, scheduleId: "schedule", teamId: "media", teamName: "Media", positionId: "monitor", positionName: "Monitor", columnKey: "monitor" },
+          { memberId: "other", name: "Teammate", isMe: false, isPrimary: true, scheduleId: "schedule", teamId: "media", teamName: "Media", positionId: "stream", positionName: "Stream", columnKey: "stream", response: "declined" },
+        ],
+      }] as never,
+    });
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        permissions: { teams: "view", services: "view", teamScopes: {} },
+        canViewTeams: true,
+        canViewServices: true,
+      })), {
+        services: [
+          { id: "early", name: "Early Service", timerType: "countdown", reccurence: "one_time", dateTimeISO: serviceStartsAt, serviceGroupId: "combined" },
+          { id: "late", name: "Late Service", timerType: "countdown", reccurence: "one_time", dateTimeISO: serviceStartsAt, serviceGroupId: "combined" },
+        ],
+        servicesInitialized: true,
+      });
+
+      const serviceHeading = await screen.findByRole("heading", { name: /Early Service.*Late Service/ });
+      const serviceCard = serviceHeading.closest("section");
+      expect(serviceCard).not.toBeNull();
+      expect(screen.getAllByRole("heading", { name: /Early Service.*Late Service/ })).toHaveLength(1);
+      expect(within(serviceCard!).getByText("Keys")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Awaiting response")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Vocals")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Accepted")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Monitor")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Shadow assignment")).toBeInTheDocument();
+      expect(within(serviceCard!).queryByText("Stream")).not.toBeInTheDocument();
+      expect(within(serviceCard!).getByRole("link", { name: "Open plan" })).toHaveAttribute("href", "/teams-and-services/services");
+      expect(within(serviceCard!).getByRole("link", { name: "My assignment" })).toHaveAttribute("href", "/my-schedule");
+
+      await user.click(within(serviceCard!).getByRole("link", { name: "My assignment" }));
+      expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openOccurrenceId: assignmentId }));
+      await user.click(within(serviceCard!).getByRole("link", { name: "Open plan" }));
+      expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }));
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it.each([
+    ["manual", true],
+    ["schedule", false],
+  ] as const)("uses the saved service runtime mode (%s) to decide whether a service is in progress", async (mode, expectedLive) => {
+    setHomeViewport(390);
+    const startsAt = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const date = calendarDateInTimeZone(new Date(startsAt), "America/New_York");
+    const planKey = `active-service@${date}`;
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({
+      success: true,
+      servicePlans: [{ planKey, serviceId: "active-service", date, startsAt, name: "Active plan" }],
+    });
+    const viewerRequest = jest.spyOn(authApi, "getServicePlanViewer").mockResolvedValue({
+      success: true,
+      plan: null,
+      snapshot: { service: { live: { mode } } } as never,
+    });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        access: "none",
+        controllerAccess: "none",
+        canViewTeams: false,
+        canViewServices: true,
+        permissions: { teams: "none", services: "view", teamScopes: {} },
+      })), {
+        services: [{ id: "active-service", name: "Current service", timerType: "countdown", reccurence: "one_time", dateTimeISO: startsAt }],
+        servicesInitialized: true,
+      });
+
+      await waitFor(() => expect(viewerRequest).toHaveBeenCalledWith("church-1", planKey));
+      const activeServiceStatus = expectedLive
+        ? await screen.findByText("Service in progress")
+        : screen.queryByText("Service in progress");
+      const viewerDestination = screen.queryByRole("link", { name: "Open Viewer" })?.getAttribute("href") ?? null;
+      expect(Boolean(activeServiceStatus)).toBe(expectedLive);
+      expect(viewerDestination).toBe(expectedLive ? "/current-service/view" : null);
+      expect(viewerRequest).toHaveBeenCalledTimes(1);
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      viewerRequest.mockRestore();
       assignmentsRequest.mockRestore();
     }
   });
@@ -1023,16 +1298,9 @@ describe("Home", () => {
       screen.getByRole("link", { name: /^Teams and Services\b/i }),
     ).toHaveAttribute("href", "/teams-and-services");
 
-    expect(screen.getByRole("link", { name: /^Support$/i })).toHaveAttribute(
-      "href",
-      "/support",
-    );
-    expect(
-      screen.getByRole("link", { name: /Privacy Policy/i }),
-    ).toHaveAttribute("href", "/privacy");
-    expect(
-      screen.getByRole("link", { name: /Terms of Service/i }),
-    ).toHaveAttribute("href", "/terms");
+    expect(screen.queryByRole("link", { name: /^Support$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Privacy Policy/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Terms of Service/i })).not.toBeInTheDocument();
 
     expect(
       screen.getByText(
@@ -1068,6 +1336,35 @@ describe("Home", () => {
       screen.getByRole("button", { name: /Download again/i }),
     ).toBeInTheDocument();
     openSpy.mockRestore();
+  });
+
+  it("cancels shortcut edits without persisting them and saves an intentionally empty selection", async () => {
+    setHomeViewport(390);
+    const user = userEvent.setup();
+    renderHomeWithGlobalOverrides();
+
+    const workspaceShortcut = screen.getByRole("link", { name: /Current Service Workspace/i });
+    expect(workspaceShortcut).toHaveAttribute("href", "/current-service");
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    const dialog = screen.getByRole("dialog", { name: "Customize Quick access" });
+    const selectedSection = within(dialog).getByRole("region", { name: "Selected shortcuts" });
+    await user.click(within(selectedSection).getByRole("button", { name: "Remove Current Service Workspace" }));
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("link", { name: /Current Service Workspace/i })).toHaveAttribute("href", "/current-service");
+
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    const reopenedDialog = screen.getByRole("dialog", { name: "Customize Quick access" });
+    const reopenedSelection = within(reopenedDialog).getByRole("region", { name: "Selected shortcuts" });
+    while (within(reopenedSelection).queryAllByRole("button", { name: /^Remove /i }).length > 0) {
+      await user.click(within(reopenedSelection).getAllByRole("button", { name: /^Remove /i })[0]);
+    }
+    await user.click(within(reopenedDialog).getByRole("button", { name: "Save" }));
+
+    expect(screen.getByText("No shortcuts selected.")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Current Service Workspace/i })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    expect(screen.getByText(/save this empty selection/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
   it.each(["none", "view", "music", "full"] as const)(

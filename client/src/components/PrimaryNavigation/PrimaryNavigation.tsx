@@ -8,10 +8,12 @@ import {
   getPrimaryNavigationDestinations,
   isPrimaryNavigationRoute,
   type PrimaryDestinationId,
+  type ContextualPrimaryNavigation,
 } from "../../utils/primaryNavigation";
 import Icon from "../Icon/Icon";
 import { cn } from "../../utils/cnHelper";
 import { PRIMARY_NAVIGATION_HEIGHT_STYLE } from "./primaryNavigationShell";
+import { isUnmodifiedLeftClick } from "../../hooks/usePendingRouteNavigation";
 
 const icons = {
   home: HomeIcon,
@@ -21,10 +23,19 @@ const icons = {
   more: MoreHorizontal,
 } satisfies Record<PrimaryDestinationId, typeof HomeIcon>;
 
-const PrimaryNavigation = ({ hidden = false }: { hidden?: boolean }) => {
+const matchesDestinationPath = (pathname: string, path: string) =>
+  pathname === path || pathname.startsWith(`${path}/`);
+
+const PrimaryNavigation = ({
+  hidden = false,
+  contextual,
+}: {
+  hidden?: boolean;
+  contextual?: ContextualPrimaryNavigation;
+}) => {
   const { pathname } = useLocation();
   const context = useContext(GlobalInfoContext);
-  const destinations = getPrimaryNavigationDestinations(
+  const destinations = contextual?.destinations ?? getPrimaryNavigationDestinations(
     context || {},
     getPlatformCapabilities(),
   );
@@ -50,7 +61,14 @@ const PrimaryNavigation = ({ hidden = false }: { hidden?: boolean }) => {
     return null;
   }
 
-  const activeDestination = getActivePrimaryDestination(pathname);
+  const activePath = contextual?.activePath ?? pathname;
+  const activeDestination = contextual
+    ? destinations.find((destination) =>
+        [destination.path, ...(destination.activePaths ?? [])].some((path) =>
+          matchesDestinationPath(activePath, path),
+        ),
+      )?.id
+    : getActivePrimaryDestination(pathname);
 
   return (
     <nav
@@ -64,12 +82,24 @@ const PrimaryNavigation = ({ hidden = false }: { hidden?: boolean }) => {
     >
       {destinations.map((destination) => {
         const active = destination.id === activeDestination;
-        const DestinationIcon = icons[destination.id];
+        const DestinationIcon = destination.icon ?? icons[destination.id as PrimaryDestinationId] ?? MoreHorizontal;
+        const pending = Boolean(
+          contextual?.pendingPath &&
+            [destination.path, ...(destination.activePaths ?? [])].some((path) =>
+              matchesDestinationPath(contextual.pendingPath!, path),
+            ),
+        );
         return (
           <Link
             key={destination.id}
             to={destination.path}
             aria-current={active ? "page" : undefined}
+            aria-busy={pending || undefined}
+            onClick={(event) => {
+              if (!contextual?.onNavigate || !isUnmodifiedLeftClick(event)) return;
+              event.preventDefault();
+              contextual.onNavigate(destination.path);
+            }}
             className={cn(
               "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300",
               active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200",

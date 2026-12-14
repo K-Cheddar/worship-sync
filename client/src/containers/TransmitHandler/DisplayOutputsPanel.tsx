@@ -1,4 +1,5 @@
 import {
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
@@ -80,6 +81,30 @@ import {
 } from "../../utils/displayMirrorSettingsWriter";
 import { updateDisplayMirrorSettingLocal } from "../../store/displayMirrorSettingsSlice";
 import useDisplayMirrorSettings from "./useDisplayMirrorSettings";
+
+type RegistrySortableContextProps = {
+  enabled: boolean;
+  items: string[];
+  onDragEnd: (event: DragEndEvent) => void;
+  children: ReactNode;
+};
+
+const RegistrySortableProvider = ({
+  items,
+  onDragEnd,
+  children,
+}: Omit<RegistrySortableContextProps, "enabled">) => {
+  const sensors = useSensors();
+
+  return (
+    <DndContext onDragEnd={onDragEnd} sensors={sensors}>
+      <SortableContext items={items}>{children}</SortableContext>
+    </DndContext>
+  );
+};
+
+const RegistrySortableContext = ({ enabled, ...props }: RegistrySortableContextProps) =>
+  enabled ? <RegistrySortableProvider {...props} /> : <>{props.children}</>;
 
 /** Route a screen opens to render a given output. */
 const getScreenPath = getDisplayOutputScreenPath;
@@ -177,7 +202,6 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     () => pushOutputs.map((output) => output.id),
     [pushOutputs],
   );
-  const sensors = useSensors();
 
   const {
     isElectron,
@@ -727,7 +751,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           defaults over real names, order, and enabled state. `disabled` on a
           fieldset reaches every control inside, including ones added later. */}
       <fieldset
-        className="contents"
+        className="flex min-w-0 flex-col gap-3 border-0 p-0"
         disabled={!isRegistryLoaded || !canConfigureDisplays}
         aria-busy={!isRegistryLoaded}
       >
@@ -755,9 +779,12 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           </div>
         )}
 
-        <DndContext onDragEnd={isRegistryManager ? handleDragEnd : undefined} sensors={sensors}>
-          <SortableContext items={isRegistryManager ? pushOutputIds : []}>
-            <div className="@container w-full min-w-0">
+        <RegistrySortableContext
+          enabled={isRegistryManager}
+          items={pushOutputIds}
+          onDragEnd={handleDragEnd}
+        >
+          <div className="@container w-full min-w-0">
             <ul className={cn(
               "grid min-w-0 grid-cols-1 gap-3",
               visibleOutputs.length > 1 && "@[760px]:grid-cols-2",
@@ -1047,9 +1074,8 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                 </SortableDisplayOutputRow>
               ))}
             </ul>
-            </div>
-          </SortableContext>
-        </DndContext>
+          </div>
+        </RegistrySortableContext>
 
         {visibleOutputs.length === 0 && isControllerView && (
           <p className="rounded-md border border-dashed border-white/20 px-3 py-5 text-center text-sm text-gray-300">

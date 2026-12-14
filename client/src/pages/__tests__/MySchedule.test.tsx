@@ -1,7 +1,7 @@
 /* eslint-disable testing-library/no-node-access -- Compare the decorative icon SVG directly to verify its identity. */
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { Provider } from "react-redux";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import store from "../../store/store";
 import userEvent from "@testing-library/user-event";
 import type { ContextType } from "react";
@@ -188,6 +188,11 @@ const renderPersonalPage = (operations: MyScheduleOperations) =>
     </Provider>,
   );
 
+const MyScheduleLocationProbe = () => {
+  const location = useLocation();
+  return <output data-testid="my-schedule-location-state">{JSON.stringify(location.state)}</output>;
+};
+
 const openFirstService = async (user: ReturnType<typeof userEvent.setup>) => {
   const tile = await screen.findByRole("button", {
     name: /Open Sunday Gathering/i,
@@ -254,6 +259,49 @@ describe("MySchedule", () => {
     expect(titleIcon?.parentElement).toHaveClass(
       PAGE_APPEARANCES.mySchedule.iconColorClass,
     );
+  });
+
+  it("opens a dashboard assignment only when it appears in the current self-scoped schedule", async () => {
+    const targetId = "dashboard-assignment-target";
+    respond([occurrence({ occurrenceId: targetId })]);
+    render(
+      <Provider store={store}>
+        <MemoryRouter initialEntries={[{
+          pathname: "/my-schedule",
+          state: { openOccurrenceId: targetId },
+        }]}>
+          <GlobalInfoContext.Provider value={{ churchId: "church-1", churchName: "Northside", role: "member" } as ContextType<typeof GlobalInfoContext>}>
+            <MySchedule />
+            <MyScheduleLocationProbe />
+          </GlobalInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("button", { name: "Back" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sunday Gathering" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("my-schedule-location-state")).toHaveTextContent("null"));
+  });
+
+  it("does not open a dashboard occurrence that is absent from the current self-scoped schedule", async () => {
+    respond([occurrence({ occurrenceId: "another-self-scoped-occurrence" })]);
+    render(
+      <Provider store={store}>
+        <MemoryRouter initialEntries={[{
+          pathname: "/my-schedule",
+          state: { openOccurrenceId: "not-in-my-schedule" },
+        }]}>
+          <GlobalInfoContext.Provider value={{ churchId: "church-1", churchName: "Northside", role: "member" } as ContextType<typeof GlobalInfoContext>}>
+            <MySchedule />
+            <MyScheduleLocationProbe />
+          </GlobalInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "My schedule" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("my-schedule-location-state")).toHaveTextContent("null"));
   });
 
   it("shows a schedule-shaped skeleton while the initial assignments load", async () => {

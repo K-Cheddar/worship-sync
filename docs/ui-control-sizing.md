@@ -3,6 +3,19 @@
 WorshipSync uses shared controls so ordinary actions stay dense on desktop and
 remain easy to tap on phones.
 
+The ordinary signed-in application toolbar is `AppToolbar`, shared by both
+application page shells and pages that own their body layout. Keep its 48px
+content row, adding only the device's top safe-area inset when present. Account
+information stays in one compact
+horizontal summary at desktop widths; routine controls render near 32px on
+desktop and preserve at least 44px touch targets on narrow touch layouts. Keep
+icons compact, align the menu, page identity, optional church mark, actions,
+and account section on one row, and let long names and titles truncate without
+creating horizontal overflow. Do not add page-specific toolbar sizing props.
+Specialized editor, presentation, moderation, authentication, public viewer,
+and physical display headers may keep their own layout when required by their
+workflow.
+
 - App-facing buttons, icon buttons, inputs, selects, search actions, and dropdown
   triggers use an explicit 32px desktop minimum and a 44px minimum below the
   `md` breakpoint. Use literal pixel utilities for these dimensions: the

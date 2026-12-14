@@ -98,6 +98,24 @@ export const listSongLibraryEditRecoveries = async (
   });
 };
 
+/** Lists only this owner's recoverable edits from the dedicated local recovery store. */
+export const listSongLibraryEditRecoveriesForOwner = async (
+  owner: ItemContentOwner,
+) => {
+  const database = await openDatabase();
+  return new Promise<SongLibraryEditRecovery[]>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, "readonly");
+    const request = transaction.objectStore(STORE_NAME).getAll();
+    request.onerror = () => reject(request.error ?? new Error("Could not read local edit recovery."));
+    request.onsuccess = () => resolve(
+      (request.result as SongLibraryEditRecovery[])
+        .filter((record) => sameOwner(record.owner, owner))
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+    );
+    transaction.onerror = () => reject(transaction.error ?? new Error("Could not read local edit recovery."));
+  });
+};
+
 /** Each editor gets its own record. A revision check prevents a resumed tab from replacing a newer copy. */
 export const putSongLibraryEditRecovery = async (
   record: SongLibraryEditRecovery,
