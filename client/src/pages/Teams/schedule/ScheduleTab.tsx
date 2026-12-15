@@ -18,7 +18,6 @@ import {
   ClipboardPaste,
   Copy,
   Link2,
-  MoreHorizontal,
   MessageSquareText,
   Send,
   Plus,
@@ -26,6 +25,7 @@ import {
   Users,
   Wand2,
   Pencil,
+  LayoutGrid,
 } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Menu from "../../../components/Menu/Menu";
@@ -78,10 +78,11 @@ import {
 } from "./schedulePeriodUtils";
 import { useScheduleWorkspacePeriod } from "./useScheduleWorkspacePeriod";
 import ScheduleStaffingSummary from "./ScheduleStaffingSummary";
-import ScheduleWorkspaceToolbar, {
+import ScheduleToolbar, {
+  SchedulePublicationBanner,
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
-} from "./ScheduleWorkspaceToolbar";
+} from "./ScheduleToolbar";
 import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
 import { getScheduleSendScope, resolveScheduleWorkspace } from "./scheduleWorkspaceModel";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
@@ -149,6 +150,7 @@ import {
 import {
   readScheduleOrganizeMode,
   writeScheduleOrganizeMode,
+  OCCURRENCE_ORGANIZE_OPTIONS,
   type OccurrenceOrganizeMode,
 } from "../occurrenceOrganizeMode";
 import {
@@ -6689,85 +6691,7 @@ const ScheduleTab = ({
     />
   );
 
-  const scheduleActionsMenuItems: MenuItemType[] = [
-    ...(isChurchAdmin ? createScheduleCsvMenuItems({
-      churchId,
-      onImport: () => setScheduleImportOpen(true),
-      onExportError: (error) => showApiErrorToast(showToast, error, "Could not download schedules CSV."),
-      exportBusy: scheduleCsvBusy,
-      setExportBusy: setScheduleCsvBusy,
-    }) : []),
-    ...(canEdit
-      ? [{
-        element: (
-          <span className="flex items-center gap-2">
-            <Plus className="h-4 w-4" aria-hidden />
-            Create schedule
-          </span>
-        ),
-        onClick: () => setFormState({ mode: "create-custom" }),
-      }]
-      : []),
-    {
-      text: "Schedule history",
-      onClick: () => setIsBrowsingSchedules(true),
-    },
-    ...(canEdit && selectedSchedule && !selectedSchedule.scheduleId.startsWith("virtual:")
-      ? [
-        {
-          element: (
-            <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="flex items-center gap-2">
-                <MessageSquareText className="h-4 w-4" aria-hidden />
-                Messages
-                {scheduleMessagesRequiringAttention > 0 ? (
-                  <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 py-0.5 text-xs font-semibold text-amber-200">
-                    {scheduleMessagesRequiringAttention}
-                  </span>
-                ) : null}
-              </span>
-              {scheduleNotificationIntents.length > 0 ? (
-                <span className="pl-6 text-xs text-gray-400">
-                  {pendingScheduleMessageCount} pending · {scheduleNotificationCounts.delivered} delivered · {scheduleNotificationCounts.failed} failed
-                </span>
-              ) : null}
-            </span>
-          ),
-          onClick: () => {
-            if (shouldOverlayMembers) handleMembersPanelOpenChange(false);
-            setScheduleMessagesOpen(true);
-          },
-          "aria-expanded": scheduleMessagesOpen,
-        },
-        {
-          element: (
-            <span className="flex items-center gap-2">
-              <Pencil className="h-4 w-4" aria-hidden />
-              {selectedSchedule.source === "generated-period"
-                ? "Schedule details"
-                : "Edit schedule"}
-            </span>
-          ),
-          onClick: () => setFormState({
-            mode: "edit",
-            scheduleId: selectedSchedule.scheduleId,
-          }),
-        },
-        {
-          element: (
-            <span className="flex items-center gap-2">
-              <Copy className="h-4 w-4" aria-hidden />
-              Copy schedule
-            </span>
-          ),
-          onClick: handleCopySchedule,
-        },
-      ]
-      : []),
-  ];
-
-  const scheduleAutoFillMenuItem: MenuItemType | undefined = canEdit
-    ? {
+  const scheduleAutoFillMenuItem: MenuItemType | undefined = canEdit ? {
       element: (
         <span className="flex items-center gap-2">
           <Wand2 className="h-4 w-4" aria-hidden />
@@ -6776,9 +6700,55 @@ const ScheduleTab = ({
       ),
       onClick: () => setAutoFillConfirmOpen(true),
       disabled: autoFilling,
-    }
-    : undefined;
-  const scheduleWorkspaceMoreMenuItems: MenuItemType[] = [
+    } : undefined;
+  const scheduleMessagesMenuItem: MenuItemType | undefined = canEdit && selectedSchedule && !selectedSchedule.scheduleId.startsWith("virtual:") ? {
+    element: (
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex items-center gap-2">
+          <MessageSquareText className="h-4 w-4" aria-hidden />
+          Messages
+          {scheduleMessagesRequiringAttention > 0 ? (
+            <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 py-0.5 text-xs font-semibold text-amber-200">
+              {scheduleMessagesRequiringAttention}
+            </span>
+          ) : null}
+        </span>
+        {scheduleNotificationIntents.length > 0 ? (
+          <span className="pl-6 text-xs text-gray-400">
+            {pendingScheduleMessageCount} pending · {scheduleNotificationCounts.delivered} delivered · {scheduleNotificationCounts.failed} failed
+          </span>
+        ) : null}
+      </span>
+    ),
+    onClick: () => {
+      if (shouldOverlayMembers) handleMembersPanelOpenChange(false);
+      setScheduleMessagesOpen(true);
+    },
+    "aria-expanded": scheduleMessagesOpen,
+  } : undefined;
+  const scheduleManagementMenuItems: MenuItemType[] = [
+    ...(canEdit && selectedSchedule && !selectedSchedule.scheduleId.startsWith("virtual:") ? [
+      {
+        element: (
+          <span className="flex items-center gap-2">
+            <Pencil className="h-4 w-4" aria-hidden />
+            {selectedSchedule.source === "generated-period" ? "Schedule details" : "Edit schedule"}
+          </span>
+        ),
+        onClick: () => setFormState({ mode: "edit", scheduleId: selectedSchedule.scheduleId }),
+      },
+      {
+        element: <span className="flex items-center gap-2"><Copy className="h-4 w-4" aria-hidden />Copy schedule</span>,
+        onClick: handleCopySchedule,
+      },
+    ] : []),
+    ...(canEdit ? [{
+      element: <span className="flex items-center gap-2"><Plus className="h-4 w-4" aria-hidden />Create schedule</span>,
+      onClick: () => setFormState({ mode: "create-custom" }),
+    }] : []),
+    { text: "Schedule history", onClick: () => setIsBrowsingSchedules(true) },
+  ];
+  const scheduleExportMenuItems: MenuItemType[] = [
     {
       element: (
         <span className="flex items-center gap-2">
@@ -6803,6 +6773,50 @@ const ScheduleTab = ({
       }]
       : []),
   ];
+  const scheduleCsvMenuItems = isChurchAdmin ? createScheduleCsvMenuItems({
+    churchId,
+    onImport: () => setScheduleImportOpen(true),
+    onExportError: (error) => showApiErrorToast(showToast, error, "Could not download schedules CSV."),
+    exportBusy: scheduleCsvBusy,
+    setExportBusy: setScheduleCsvBusy,
+  }) : [];
+  const schedulePasteFromExcelMenuItem: MenuItemType | undefined = SHOW_PASTE_FROM_EXCEL ? {
+    element: <span className="flex items-center gap-2"><ClipboardPaste className="h-4 w-4" aria-hidden />Paste from Excel</span>,
+    onClick: () => setPasteRowOpen(true),
+  } : undefined;
+  const scheduleMenuGroups: MenuItemType[][] = [
+    [scheduleAutoFillMenuItem, scheduleMessagesMenuItem].filter((item): item is MenuItemType => Boolean(item)),
+    [
+      ...(scheduleHasMultipleServices ? [{
+        element: <span className="flex items-center gap-2"><CalendarDays className="h-4 w-4" aria-hidden />Organize</span>,
+        subItems: OCCURRENCE_ORGANIZE_OPTIONS.map((option) => ({
+          text: `${organizeMode === option.value ? "✓ " : ""}${option.label}`,
+          onClick: () => changeOrganizeMode(option.value),
+        })),
+      }] : []),
+      {
+        element: <span className="flex items-center gap-2"><LayoutGrid className="h-4 w-4" aria-hidden />Layout</span>,
+        subItems: scheduleLayoutOptions.map((option) => ({
+          text: `${scheduleLayout === option.value ? "✓ " : ""}${option.label}`,
+          onClick: () => changeScheduleLayout(option.value),
+        })),
+      },
+    ],
+    [...scheduleManagementMenuItems, ...(schedulePasteFromExcelMenuItem ? [schedulePasteFromExcelMenuItem] : [])],
+    scheduleExportMenuItems,
+    scheduleCsvMenuItems,
+  ].filter((group) => group.length > 0);
+  const scheduleActionsMenuItems = scheduleMenuGroups.flatMap((group, index) => [
+    ...(index > 0 ? [{ separator: true }] : []),
+    ...group,
+  ]).map((item) => item.separator ? item : ({
+    ...item,
+    disabled: item.disabled || isScheduleActionPending,
+    subItems: item.subItems?.map((subItem) => ({
+      ...subItem,
+      disabled: subItem.disabled || isScheduleActionPending,
+    })),
+  }));
 
   const schedulePublicationStatus = resolveSchedulePublicationStatus(selectedSchedule);
   const scheduleLifecycleStatus = schedulePublicationStatus || (
@@ -6814,12 +6828,8 @@ const ScheduleTab = ({
   if (copyingLink) publishAndCopyButtonLabel = "Copying…";
   if (isPublicationPending) publishAndCopyButtonLabel = "Publishing…";
 
-  const scheduleWorkflowActions = (
-    <div
-      className="flex flex-wrap items-center justify-end gap-2"
-      role="group"
-      aria-label="Schedule actions"
-    >
+  const scheduleSendAction = (
+    <>
       {canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
         <Popover
           open={isConfirmingSend}
@@ -6834,6 +6844,7 @@ const ScheduleTab = ({
               svg={Send}
               iconSize="sm"
               disabled={isScheduleActionPending || sendRecipientCount === 0}
+                className="schedule-toolbar-send-target min-w-[8rem] flex-1 sm:flex-none"
             >
               {isPreparingScheduleSend ? "Preparing…" : "Send schedule"}
             </Button>
@@ -6902,21 +6913,7 @@ const ScheduleTab = ({
           </PopoverContent>
         </Popover>
       ) : null}
-      <Menu
-        align="end"
-        menuItems={scheduleActionsMenuItems}
-        TriggeringButton={
-          <Button
-            variant="tertiary"
-            svg={MoreHorizontal}
-            iconSize="sm"
-            ref={scheduleActionsTriggerRef}
-            aria-label="More schedule options"
-            disabled={isScheduleActionPending}
-          />
-        }
-      />
-    </div>
+    </>
   );
   return (
     <div className={scheduleTabRootClassName}>
@@ -6953,7 +6950,7 @@ const ScheduleTab = ({
       ) : (
         <>
           <h2 className="sr-only">Schedules</h2>
-          <header className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+          <header className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
             <div role="group" aria-label="Team schedule identity" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
               {scheduleReturnTo ? (
                 <TeamsReturnBackButton
@@ -6967,13 +6964,57 @@ const ScheduleTab = ({
                 <span className="truncate">Team schedule</span>
               </h1>
             </div>
-            {scheduleWorkflowActions}
+            <ScheduleToolbar
+              membersControl={selectedSchedule && shouldOverlayMembers ? (
+                <Button
+                  type="button"
+                  variant="tertiary"
+                  svg={Users}
+                  iconSize="sm"
+                  ref={membersDrawerTriggerRef}
+                  data-schedule-members-trigger
+                  aria-controls="schedule-members-panel"
+                  aria-expanded={membersPanelOpen}
+                  aria-pressed={membersPanelOpen}
+                  aria-label="Members"
+                  disabled={isScheduleActionPending}
+                  title={membersPanelOpen ? "Hide Members panel" : "Show Members panel"}
+                  className={cn("schedule-toolbar-icon-target gap-1.5", membersPanelOpen ? "bg-gray-700 text-white" : "text-gray-300")}
+                  onClick={() => {
+                    setMembersDrawerAnimationsEnabled(true);
+                    if (!membersPanelOpen) setScheduleMessagesOpen(false);
+                    setMembersPanelOpen((open) => !open);
+                  }}
+                >
+                  <span className="hidden sm:inline">Members</span>
+                </Button>
+              ) : null}
+              canEdit={canEdit}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              undoBlockedByPendingSave={undoBlockedByPendingSave}
+              redoBlockedByPendingSave={redoBlockedByPendingSave}
+              autoFilling={autoFilling}
+              undoLabel={undoLabel}
+              redoLabel={redoLabel}
+              undoShortcut={undoShortcut}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              sendAction={scheduleSendAction}
+              menuItems={scheduleActionsMenuItems}
+              actionsTriggerRef={scheduleActionsTriggerRef}
+              actionsDisabled={isScheduleActionPending}
+            />
           </header>
 
-          <section className={cn(panelShellClassName, "w-full shrink-0 px-3 py-3")}>
-            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-start sm:gap-4">
+          <section
+            role="group"
+            aria-label="Schedule selection"
+            className={cn(panelShellClassName, "w-full min-w-0 shrink-0 p-2 sm:p-2.5")}
+          >
+            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
               <Select
-                className="w-full sm:w-60"
+                className="w-full sm:w-60 lg:w-56"
                 label="Team"
                 labelLayout="inline"
                 value={workspaceTeamId}
@@ -7006,27 +7047,42 @@ const ScheduleTab = ({
                 }}
                 onNavigate={shiftPeriod}
                 disabled={isScheduleActionPending}
-                className="min-w-0 flex-1 sm:min-w-0"
+                className="min-w-0 flex-1"
                 labelLayout="inline"
               />
             </div>
+          </section>
             {viewingSavedSchedule ? (
-              <div role="status" className="mt-3 flex flex-wrap items-center gap-2 text-sm text-gray-300">
+              <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-gray-300">
                 Viewing the saved version. Current service additions are hidden.
                 <Button variant="tertiary" disabled={isScheduleActionPending} onClick={() => setViewingSavedSchedule(false)}>Return to current schedule</Button>
               </div>
             ) : null}
             {periodScheduleMatch.ownershipConflict && !viewingSavedSchedule ? (
-              <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100">
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100">
                 <span>
                   {ownershipConflictServiceNames.length
                     ? `${ownershipConflictServiceNames.slice(0, 3).join(", ")}${ownershipConflictServiceNames.length > 3 ? `, and ${ownershipConflictServiceNames.length - 3} more` : ""} are owned by multiple schedules. Their saved assignments are preserved; manage schedule ownership before changing them.`
                     : "Some service occurrences are owned by multiple schedules. Their saved assignments are preserved; manage schedule ownership before changing them."}
                 </span>
-                <Button variant="tertiary" onClick={() => setIsBrowsingSchedules(true)}>Manage schedules</Button>
+                <Button variant="tertiary" disabled={isScheduleActionPending} onClick={() => setIsBrowsingSchedules(true)}>Manage schedules</Button>
               </div>
             ) : null}
-          </section>
+          <SchedulePublicationBanner
+            lifecycleStatus={scheduleLifecycleStatus}
+            canEdit={canEdit}
+            isScheduleActionPending={isScheduleActionPending}
+            isPublicationPending={isPublicationPending}
+            onPublicationChange={() => void handleSchedulePublication()}
+          />
+          {selectedSchedule ? (
+            <ScheduleStaffingSummary
+              serviceCount={scheduleOccurrences.length}
+              filled={staffingProgress.filled}
+              required={staffingProgress.required}
+              staffingStarted={!selectedSchedule.scheduleId.startsWith("virtual:")}
+            />
+          ) : null}
 
           {canShowScheduleWorkspace ? (
             <section
@@ -7035,80 +7091,12 @@ const ScheduleTab = ({
               aria-busy={isScheduleActionPending}
               className={cn(
                 panelClassName,
+                "pt-2",
                 scheduleWorkspacePanelClassName,
                 getScheduleWorkspacePublicationClassName(schedulePublicationStatus),
               )}
             >
               <div className="shrink-0">
-                <ScheduleWorkspaceToolbar
-                  staffingSummary={selectedSchedule ? (
-                    <ScheduleStaffingSummary
-                      serviceCount={scheduleOccurrences.length}
-                      filled={staffingProgress.filled}
-                      required={staffingProgress.required}
-                      staffingStarted={!selectedSchedule.scheduleId.startsWith("virtual:")}
-                    />
-                  ) : null}
-                  membersControl={selectedSchedule && shouldOverlayMembers ? (
-                    <Button
-                      type="button"
-                      variant="tertiary"
-                      svg={Users}
-                      iconSize="sm"
-                      ref={membersDrawerTriggerRef}
-                      data-schedule-members-trigger
-                      aria-controls="schedule-members-panel"
-                      aria-expanded={membersPanelOpen}
-                      aria-pressed={membersPanelOpen}
-                      aria-label="Members"
-                      title={membersPanelOpen ? "Hide Members panel" : "Show Members panel"}
-                      className={cn(
-                        "gap-1.5",
-                        membersPanelOpen ? "bg-gray-700 text-white" : "text-gray-300",
-                      )}
-                      onClick={() => {
-                        setMembersDrawerAnimationsEnabled(true);
-                        if (!membersPanelOpen) setScheduleMessagesOpen(false);
-                        setMembersPanelOpen((open) => !open);
-                      }}
-                    >
-                      <span className="hidden sm:inline">Members</span>
-                    </Button>
-                  ) : null}
-                  canEdit={canEdit}
-                  canUndo={canUndo}
-                  canRedo={canRedo}
-                  undoBlockedByPendingSave={undoBlockedByPendingSave}
-                  redoBlockedByPendingSave={redoBlockedByPendingSave}
-                  autoFilling={autoFilling}
-                  undoLabel={undoLabel}
-                  redoLabel={redoLabel}
-                  undoShortcut={undoShortcut}
-                  onUndo={handleUndo}
-                  onRedo={handleRedo}
-                  pasteFromExcelControl={SHOW_PASTE_FROM_EXCEL ? (
-                    <Button
-                      variant="tertiary"
-                      svg={ClipboardPaste}
-                      iconSize="sm"
-                      onClick={() => setPasteRowOpen(true)}
-                    >
-                      Paste from Excel
-                    </Button>
-                  ) : null}
-                  autoFillMenuItem={scheduleAutoFillMenuItem}
-                  lifecycleStatus={scheduleLifecycleStatus}
-                  isScheduleActionPending={isScheduleActionPending}
-                  isPublicationPending={isPublicationPending}
-                  onPublicationChange={() => void handleSchedulePublication()}
-                  showOrganizeOptions={scheduleHasMultipleServices}
-                  organizeMode={organizeMode}
-                  onOrganizeModeChange={changeOrganizeMode}
-                  scheduleLayout={scheduleLayout}
-                  scheduleLayoutOptions={scheduleLayoutOptions}
-                  onScheduleLayoutChange={changeScheduleLayout}
-                  moreMenuItems={scheduleWorkspaceMoreMenuItems}
-                />
                 {/* A modal, not a popover: this opens from a menu item, and
                      * the menu's own focus handling as it closes dismisses a
                      * non-modal popover before anyone can reach Continue. Same
@@ -8171,5 +8159,4 @@ const ScheduleTab = ({
     </div>
   );
 };
-
 export default ScheduleTab;

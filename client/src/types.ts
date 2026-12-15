@@ -50,6 +50,7 @@ export type MenuSubItemType = {
 };
 
 export type MenuItemType = {
+  separator?: boolean;
   text?: string;
   onClick?: () => void;
   to?: string;

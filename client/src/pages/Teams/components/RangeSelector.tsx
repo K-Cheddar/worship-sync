@@ -3,7 +3,6 @@ import { useState } from "react";
 import Button from "../../../components/Button/Button";
 import DateRangePicker from "@/components/ui/DateRangePicker";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
-import { useMediaQuery } from "../../../hooks/useMediaQuery";
 import { cn } from "@/utils/cnHelper";
 import {
   formatResolvedDateRange,
@@ -36,7 +35,6 @@ const RangeSelector = ({
   className,
   labelLayout = "stacked",
 }: RangeSelectorProps) => {
-  const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [popoverOpen, setPopoverOpen] = useState(false);
   const selectedLabel = RANGE_PRESET_OPTIONS.find(
     (option) => option.value === preset,
@@ -46,10 +44,11 @@ const RangeSelector = ({
   const renderPresetButtons = (mobile = false) => (
     <div
       className={cn(
-        mobile ? "flex flex-col gap-1" : "flex flex-wrap gap-1.5",
+        mobile ? "flex flex-col gap-1" : "flex w-max flex-nowrap gap-1.5",
       )}
       role="group"
       aria-label="Date range presets"
+      data-testid={mobile ? "range-preset-dropdown-options" : "range-preset-buttons"}
     >
       {RANGE_PRESET_OPTIONS.map((option) => {
         const selected = preset === option.value;
@@ -63,7 +62,7 @@ const RangeSelector = ({
             aria-label={option.label}
             disabled={disabled}
             className={cn(
-              mobile ? "w-full text-left text-sm max-md:min-h-0 max-md:px-2 max-md:py-1.5" : "text-xs",
+              mobile ? "w-full text-left text-sm max-md:min-h-0 max-md:px-2 max-md:py-1.5" : "shrink-0 text-xs",
               selected && "border border-cyan-500/50 bg-cyan-950/40 text-cyan-100",
             )}
             onClick={() => {
@@ -80,8 +79,9 @@ const RangeSelector = ({
 
   return (
     <div
+      data-testid="range-selector"
       className={cn(
-        "min-w-0",
+        "min-w-0 flex-1",
         labelLayout === "inline" ? "flex items-start gap-2" : "flex flex-col gap-1.5",
         className,
       )}
@@ -89,10 +89,14 @@ const RangeSelector = ({
       <span className={cn("px-0.5 text-sm font-semibold", labelLayout === "inline" && "shrink-0 pt-1")}>
         Range
       </span>
-      <div className={cn("flex min-w-0 flex-col gap-1.5", labelLayout === "inline" && "flex-1")}>
-        {isDesktop ? (
-          renderPresetButtons()
-        ) : (
+      <div
+        data-testid="range-selector-controls"
+        className={cn("@container/range-selector flex min-w-0 flex-col gap-1.5", labelLayout === "inline" && "flex-1")}
+      >
+        <div className="hidden @min-[36rem]/range-selector:block">
+          {renderPresetButtons()}
+        </div>
+        <div className="block @min-[36rem]/range-selector:hidden">
           <Popover
             open={!disabled && popoverOpen}
             onOpenChange={(open) => { if (!disabled) setPopoverOpen(open); }}
@@ -114,8 +118,8 @@ const RangeSelector = ({
               {renderPresetButtons(true)}
             </PopoverContent>
           </Popover>
-        )}
-        <div className="flex min-w-0 items-center gap-1">
+        </div>
+        <div className="flex min-w-0 flex-nowrap items-center gap-1">
           {showNavigation ? (
             <Button
               type="button"
@@ -139,7 +143,7 @@ const RangeSelector = ({
               disabled={disabled}
             />
           ) : (
-            <p className="min-w-0 px-0.5 text-xs text-gray-400" aria-live="polite">
+            <p className="min-w-0 flex-1 truncate whitespace-nowrap px-0.5 text-xs text-gray-400" aria-live="polite" title={formatResolvedDateRange(range)}>
               {formatResolvedDateRange(range)}
               {summary ? ` · ${summary}` : null}
             </p>
