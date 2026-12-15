@@ -1062,7 +1062,7 @@ export const createTeamsAuthHandlers = ({
     const schedules = coverage?.status === "ready" &&
         coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION
       ? await listVolunteerSchedulesFromIndexes(churchId, member.memberId)
-      : await listAllTeamSchedulesForVolunteerFallback(churchId);
+      : await listVolunteerSchedulesFromTeamsFallback(churchId, member);
 
     /** occurrenceId -> { startsAt, serving[], plan } */
     const byOccurrence = new Map();
@@ -5451,30 +5451,47 @@ export const createTeamsAuthHandlers = ({
     );
   };
 
-  const listAllTeamSchedulesForVolunteerFallback = async (churchId) => {
-    const schedules = [];
-    let startAfterId = "";
-    let page;
-    do {
-      page = await queryDocs(
-        COLLECTIONS.teamSchedules,
-        [{ field: "churchId", value: churchId }],
-        {
-          limit: TEAM_COLLECTION_QUERY_LIMIT,
-          orderById: true,
-          startAfterId,
-          includeDocumentId: true,
-        },
-      );
-      schedules.push(...page.map((schedule) => ({
-        scheduleId: schedule.documentId || schedule.id,
-        ...schedule,
-      })));
-      startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
-        ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
-        : "";
-    } while (startAfterId);
-    return schedules;
+  const listVolunteerSchedulesFromTeamsFallback = async (churchId, member) => {
+    const teamIds = await collectMemberTeamIds(member, churchId);
+    const scheduleById = new Map();
+    for (let offset = 0; offset < teamIds.length; offset += 30) {
+      const batch = teamIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(
+          COLLECTIONS.teamSchedules,
+          [
+            { field: "churchId", value: churchId },
+            { field: "teamId", op: "in", value: batch },
+          ],
+          {
+            limit: TEAM_COLLECTION_QUERY_LIMIT,
+            orderById: true,
+            startAfterId,
+            includeDocumentId: true,
+          },
+        );
+        page.forEach((schedule) => {
+          const scheduleId = schedule.documentId || schedule.id;
+          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+
+    // Keep guests and newly indexed assignments discoverable during backfill
+    // without scanning every schedule in the church.
+    const assignedSchedules = await listVolunteerAssignedSchedulesFromIndex(
+      churchId,
+      member.memberId,
+    );
+    assignedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+    return [...scheduleById.values()].sort((left, right) =>
+      new Date(left.createdAt || 0).getTime() - new Date(right.createdAt || 0).getTime(),
+    );
   };
 
   const listTeamEntitiesByDocumentIdsForChurch = async (

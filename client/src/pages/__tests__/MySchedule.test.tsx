@@ -278,7 +278,7 @@ describe("MySchedule", () => {
       </Provider>,
     );
 
-    expect(await screen.findByRole("button", { name: "Back" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Back to My Schedule" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Sunday Gathering" })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("my-schedule-location-state")).toHaveTextContent("null"));
   });
@@ -300,7 +300,7 @@ describe("MySchedule", () => {
     );
 
     expect(await screen.findByRole("heading", { name: "My schedule" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to My Schedule" })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("my-schedule-location-state")).toHaveTextContent("null"));
   });
 
@@ -375,21 +375,85 @@ describe("MySchedule", () => {
     expect(screen.getByRole("heading", { name: "Sunday Gathering" })).toBeInTheDocument();
     expect(screen.getAllByText("Director")).toHaveLength(2);
     expect(screen.getAllByText("Media").some((element) => element.classList.contains("text-[10px]"))).toBe(true);
-    expect(
-      screen.getByRole("navigation", { name: /My schedule service view/i }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Schedule" })).toHaveAttribute(
+    expect(screen.getByRole("tablist")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Team schedule" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(screen.getByRole("tab", { name: "Service plan" })).toBeInTheDocument();
-    expect(
-      screen.getByRole("group", { name: /Schedule layout/i }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By date" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "By position" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Grid" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save as PDF" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: /Schedule layout/i })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: "Save this service as PDF" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "View full schedule" })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Save this service as PDF" }));
+    expect(await screen.findByRole("dialog", { name: "PDF preview" })).toBeInTheDocument();
+  });
+
+  it("keeps the service roster selected, with full schedule and jump actions available", async () => {
+    const user = userEvent.setup();
+    const december19 = occurrence({
+      occurrenceId: "service-19@2098-12-19",
+      name: "Service on December 19",
+      date: "2098-12-19",
+      startsAt: "2098-12-19T15:00:00.000Z",
+      serving: [
+        me({ scheduleId: "schedule-19" }),
+        other({ name: "Ada December 19", columnKey: "pos-camera::0" }),
+      ],
+    });
+    const december26 = occurrence({
+      occurrenceId: "service-26@2098-12-26",
+      name: "Service on December 26",
+      date: "2098-12-26",
+      startsAt: "2098-12-26T15:00:00.000Z",
+      serving: [
+        me({ scheduleId: "schedule-26" }),
+        other({ name: "Grace December 26", columnKey: "pos-camera::0" }),
+      ],
+    });
+    mockGetMyTeamAssignments.mockResolvedValue({
+      success: true,
+      serviceTimeZone: "America/New_York",
+      member: { memberId: "m1", updatedAt: STAMP },
+      occurrences: [december19, december26],
+    } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /Open Service on December 19/i }));
+    expect(screen.getByRole("heading", { name: "Service on December 19" })).toBeInTheDocument();
+    expect(screen.getByText("Ada December 19")).toBeInTheDocument();
+    expect(screen.queryByText("Grace December 26")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "By date" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Next service" }));
+    expect(screen.getByRole("heading", { name: "Service on December 26" })).toBeInTheDocument();
+    expect(screen.getByText("Grace December 26")).toBeInTheDocument();
+    expect(screen.queryByText("Ada December 19")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Previous service" }));
+    expect(screen.getByRole("heading", { name: "Service on December 19" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "View full schedule" }));
+    expect(screen.getByRole("heading", { name: "Full schedule" })).toBeInTheDocument();
+    expect(screen.getByText("Ada December 19")).toBeInTheDocument();
+    expect(screen.getByText("Grace December 26")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Schedule layout" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: "Save full schedule as PDF" })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Return to this service roster" }));
+    expect(screen.getByText("Ada December 19")).toBeInTheDocument();
+    expect(screen.queryByText("Grace December 26")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "Jump to service" }));
+    const jumpDialog = screen.getByRole("dialog", { name: "Jump to service" });
+    await user.click(within(jumpDialog).getByRole("combobox", { name: /^Service/ }));
+    await user.click(screen.getByRole("option", { name: /Service on December 26/ }));
+    await user.click(within(jumpDialog).getByRole("button", { name: "Go to service" }));
+    expect(screen.getByRole("heading", { name: "Service on December 26" })).toBeInTheDocument();
+    expect(screen.getByText("Grace December 26")).toBeInTheDocument();
+    expect(screen.queryByText("Ada December 19")).not.toBeInTheDocument();
   });
 
   it("uses the compact Organize toggle and switches the actual My Schedule grouping", async () => {
@@ -813,12 +877,14 @@ describe("MySchedule", () => {
     });
   });
 
-  it("shows the public schedule table with the viewer highlighted", async () => {
+  it("shows the full schedule table with the viewer highlighted", async () => {
     const user = userEvent.setup();
     respond([occurrence()]);
     renderPage();
 
     await openFirstService(user);
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "View full schedule" }));
     await user.click(
       within(screen.getByRole("group", { name: "Schedule layout" }))
         .getByRole("button", { name: "Grid" }),
@@ -829,6 +895,60 @@ describe("MySchedule", () => {
     expect(scheduleTable.getByText("Ada R.")).toBeInTheDocument();
     expect(scheduleTable.getByText("Director")).toBeInTheDocument();
     expect(scheduleTable.getByText("Camera")).toBeInTheDocument();
+  });
+
+  it("shows the current service roster in expandable team sections and finds collapsed teams", async () => {
+    const user = userEvent.setup();
+    respond([occurrence({
+      serving: [
+        me(),
+        other(),
+        other({
+          teamId: "team-worship",
+          teamName: "Worship",
+          positionId: "pos-keys",
+          positionName: "Keyboard player",
+          columnKey: "pos-keys::0",
+          name: "Mira Longname",
+        }),
+      ],
+    })]);
+    renderPage();
+    await openFirstService(user);
+
+    expect(screen.getByRole("tab", { name: "Team schedule" })).toBeInTheDocument();
+    const roster = screen.getByRole("region", { name: "Team schedule" });
+    expect(within(roster).getByText("Director")).toBeInTheDocument();
+    expect(within(roster).getByText("Kevin Cheddar")).toBeInTheDocument();
+    expect(within(roster).getByText("You")).toBeInTheDocument();
+    expect(within(roster).queryByText("Keyboard player")).not.toBeInTheDocument();
+
+    await user.type(within(roster).getByRole("textbox", { name: /Search team schedule:/i }), "Mira");
+    expect(within(roster).getByText("Keyboard player")).toBeInTheDocument();
+    expect(within(roster).getByRole("button", { name: /Worship.*1 assignment/i })).toHaveAttribute("aria-expanded", "true");
+    expect(within(roster).queryByText("Director")).not.toBeInTheDocument();
+
+    await user.clear(within(roster).getByRole("textbox", { name: /Search team schedule:/i }));
+    await user.click(within(roster).getByRole("button", { name: /Worship.*1 assignment/i }));
+    expect(within(roster).getByText("Keyboard player")).toBeInTheDocument();
+    expect(within(roster).getByText("Director")).toBeInTheDocument();
+  });
+
+  it("filters the service roster by team", async () => {
+    const user = userEvent.setup();
+    respond([occurrence({
+      serving: [
+        me(),
+        other({ teamId: "team-worship", teamName: "Worship", positionName: "Keys", columnKey: "keys::0" }),
+      ],
+    })]);
+    renderPage();
+    await openFirstService(user);
+
+    await user.click(screen.getByRole("combobox", { name: /Team:/i }));
+    await user.click(within(await screen.findByRole("listbox")).getByRole("option", { name: "Worship" }));
+    expect(screen.getByRole("button", { name: /Worship.*1 assignment/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Media.*2 assignments/i })).not.toBeInTheDocument();
   });
 
   it("opens the service plan tab with the public service plan chrome", async () => {

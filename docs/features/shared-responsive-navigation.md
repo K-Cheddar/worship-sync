@@ -21,7 +21,7 @@ The selected primary destination follows the current pathname. Plans covers nest
 ## Responsive shell
 
 - The shared bar is fixed to the bottom of the viewport below the 1024 CSS-pixel desktop breakpoint. The same CSS-width rules apply to browser, PWA, and Capacitor surfaces; native-platform detection does not select the layout.
-- The bar uses readable labels, icons, selected-state styling and semantics, visible keyboard focus, at least 44px touch height, and left/right/bottom safe-area insets. Phone and tablet widths use the same destinations.
+- The bar uses readable labels, icons, selected-state styling and semantics, visible keyboard focus, at least 44px touch height, and left/right/bottom safe-area insets. Labels may wrap to a second line at narrow widths; the bar does not grow to fit one long label. Phone and tablet widths use the same destinations.
 - At desktop widths, existing toolbar menus, workspace headers, sidebars, and Home directory remain in place. No additional desktop navigation rail is introduced.
 - Shared page shells reserve navigation clearance once and preserve page scroll ownership. Existing route tabs remain secondary navigation inside Teams and Church Administration. Plan-editor action bars remain above the shared bar.
 - Shared shell clearance is zero at desktop widths and includes the fixed bar plus the bottom safe area below the desktop breakpoint. Modal dialogs and the actual Song Library details drawer suppress the bar while active; closing either restores it. Navigation is also absent from authentication, public/accountless routes, song creation, presentation controllers, dedicated output pages, and Current Service Workspace/Viewer surfaces.
@@ -41,12 +41,15 @@ More groups only destinations supported by the current session, platform capabil
 
 ## Phone Home
 
-Below 1024 CSS pixels, Home is a compact dashboard shared by mobile web, installed PWA, Capacitor, and narrow desktop windows. It keeps the shared application toolbar and bottom navigation. The existing Home directory remains at desktop widths. The dashboard uses a short personal greeting and church name, then service and assignment information, meaningful tasks, and Quick access. It does not add an introductory explanation.
+Below 1024 CSS pixels, Home is a compact dashboard shared by mobile web, installed PWA, Capacitor, and narrow desktop windows. It keeps the shared application toolbar and bottom navigation. The existing Home directory remains at desktop widths. The dashboard hierarchy is a short personal greeting and church name, Quick access, What's happening, then Needs attention. It does not add an introductory explanation.
+
+Quick access stays in the same position while service, assignment, live-state, recovery, or controller-registry requests load. Optional requests never block Home. A controller shortcut selected in a saved preference keeps its slot while the current controller registry loads; shortcut identities and order remain intact when entries become eligible again. The two-column grid keeps equal-height tiles within each row, and Home recommends four to six shortcuts where the current session has enough eligible destinations, up to the existing maximum of eight.
 
 ### Service and personal schedule
 
 - Upcoming service selection uses authorized service definitions from the current church's initialized client state and the church's authoritative time zone. Combined services remain one occurrence. The saved service-plan list is loaded independently and matched by stable plan, service/occurrence, and date identity, never by display name.
-- A scheduled service without a saved plan is shown as scheduled and has no Open plan action. A saved plan action opens that exact plan. Service plan errors, time-zone errors, loading, and genuinely absent upcoming services have distinct UI states.
+- A known service occurrence appears as soon as its schedule and church time zone are ready, without waiting for optional plan or assignment requests. The What's happening heading groups the service in progress, upcoming service, and a personal upcoming assignment when it is for a different occurrence. Matching service and assignment details stay in one card.
+- A scheduled service without a saved plan is shown as upcoming and has no Open plan or generic Current Service Workspace action. A saved-plan action carries the exact church and plan key. The Current Service Workspace action is offered from a live-service card only when its automatic occurrence matches that card. Generic Current Service shortcuts remain in Quick access. Service plan failures, time-zone failures, loading, and genuinely absent upcoming services have distinct UI states; unavailable plan data is never shown as a confirmed missing plan.
 - Service in progress appears only when the exact current occurrence's authorized runtime snapshot marks it live (`manual` or `anchored`). Passing the scheduled start time alone is not enough. Workspace and Viewer actions follow the existing route permissions.
 - Assignments come from the existing self-scoped `getMyTeamAssignments` endpoint. Only rows with `serving[].isMe` are displayed. Declined primary positions are not upcoming commitments; shadow positions remain labeled as shadows. Pending/accepted primary status is shown only from the current user's returned data. Multiple positions are retained.
 - Service and assignment data are combined only when their date and stable occurrence/service identities match. A distinct next assignment is shown separately. Assignment links open that occurrence through the existing My Schedule workflow.
@@ -54,6 +57,8 @@ Below 1024 CSS pixels, Home is a compact dashboard shared by mobile web, install
 ### Needs attention
 
 This section is absent when there is no useful action. It supports the current user's pending primary assignments, an unfinished song creation draft, and recoverable existing-song or autosave edits found in the existing owner-scoped local recovery stores. Recovery discovery does not scan the church library. Save/recovery task actions use the existing Song Library editor. No notification or general task system is added.
+
+Outstanding actions appear as compact full-row links with a count. Assignment rows retain the exact occurrence ID, recovery rows retain the song ID, and the draft action retains its existing create route. Long lists start with the first three tasks and expose an accessible View all control. Existing service or assignment details are not expanded a second time inside the task list.
 
 ### Quick access and preferences
 
@@ -64,6 +69,8 @@ The shared shortcut catalog reuses page appearances, controller profiles and ide
 Preferences use a versioned, narrowly scoped `localStorage` record keyed by church plus authenticated user, workstation host, or separate demo owner. They are local to the current browser/app installation and do not synchronize across devices. This keeps existing preference and account synchronization infrastructure unchanged. Switching account, church, host, or session owner selects a separate record.
 
 Plan, assignment, and recovery requests remain independent of initial shell/navigation rendering and are canceled or ignored after account, church, role, permission, or database ownership changes. Controller shortcuts wait for the current church's configured registry. Existing authorization remains authoritative.
+
+Home and shared mobile navigation links show immediate busy feedback on the activated control, retain their dimensions and readable labels, and prevent a repeated ordinary activation. Modified clicks retain native browser behavior. Quick access, plan, assignment, song, workspace, viewer, and task links preserve their existing route state. Busy state clears on history navigation, redirects, failures, and route completion. Existing route chunk loading and chunk recovery remains in place; display-rendering routes never receive navigation indicators.
 
 ## Entry and loading
 

@@ -1,6 +1,5 @@
 import { useContext, useEffect, useId, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import { ArrowUpRight, Pencil } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronUp, ClipboardCheck, ClipboardList, LoaderCircle, Pencil } from "lucide-react";
 import { getMyTeamAssignments, getServicePlanViewer, listServicePlans } from "../../api/auth";
 import type { MyScheduleOccurrence } from "../../api/auth";
 import type { ServicePlanSummary } from "../../types/servicePlan";
@@ -29,6 +28,7 @@ import {
   formatHomeServiceDate,
   formatHomeServiceTime,
   getCurrentServiceCandidate,
+  getCurrentServiceWorkspaceCandidate,
   getHomeDashboardOwnerKey,
   getNextUserAssignment,
   getNextUserAssignmentSlots,
@@ -54,6 +54,7 @@ import {
 import { mergeShortcutSelectionPreservingHidden } from "./homeShortcutPreferences";
 import HomeShortcutCustomizationDialog from "./HomeShortcutCustomizationDialog";
 import { HomeNavigationIcon } from "./HomeNavigation";
+import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
 
 type RequestState<T> = {
   ownerKey: string;
@@ -64,6 +65,7 @@ type RequestState<T> = {
 const EMPTY_SERVICES: ServiceTime[] = [];
 
 type RecoveryTask = { itemId: string; title: string; kind: "edit" | "save" };
+type ShortcutSlot = { id: string; entry: HomeShortcutCatalogEntry } | { id: string; loading: true };
 
 const firstNameFromDisplay = (displayName?: string) => {
   const name = displayName?.trim();
@@ -104,23 +106,36 @@ const assignmentResponsibilities = (occurrence: MyScheduleOccurrence) => {
 };
 
 const ShortcutTile = ({ entry }: { entry: HomeShortcutCatalogEntry }) => (
-  <Link
+  <PendingNavigationLink
     to={entry.to}
-    className="flex min-h-14 min-w-0 items-center gap-2 rounded-xl border border-gray-700 bg-gray-900/65 px-3 py-2 text-left text-sm font-semibold text-white transition-colors hover:border-gray-600 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+    data-shortcut-id={entry.id}
+    pendingLabel={getHomeShortcutTitle(entry)}
+    className="flex min-h-14 min-w-0 items-center gap-[8px] rounded-xl border border-gray-700 bg-gray-900/65 px-[12px] py-2 text-left text-sm font-semibold text-white transition-colors hover:border-gray-600 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
   >
-    <HomeNavigationIcon
-      icon={entry.icon}
-      iconRef={entry.iconRef}
-      iconColorClass={entry.iconColorClass}
-      className="flex size-8 shrink-0 items-center justify-center"
-      size="md"
-    />
-    <span className="min-w-0 flex-1 break-words leading-snug">{getHomeShortcutTitle(entry)}</span>
-  </Link>
+    {(isPending) => (
+      <>
+        {isPending ? (
+          <span aria-hidden className="flex size-[32px] shrink-0 items-center justify-center">
+            <LoaderCircle className="size-[20px] shrink-0 animate-spin" />
+          </span>
+        ) : (
+          <HomeNavigationIcon
+            icon={entry.icon}
+            iconRef={entry.iconRef}
+            iconColorClass={entry.iconColorClass}
+            className="flex size-[32px] shrink-0 items-center justify-center"
+            size="md"
+          />
+        )}
+        <span className="min-w-0 flex-1 break-words leading-snug">{getHomeShortcutTitle(entry)}</span>
+      </>
+    )}
+  </PendingNavigationLink>
 );
 
 const HomeServiceCard = ({
   title,
+  label,
   occurrence,
   assignment,
   plan,
@@ -130,8 +145,10 @@ const HomeServiceCard = ({
   viewerEligible,
   live = false,
   noPlan = false,
+  planStatus,
 }: {
   title: string;
+  label: string;
   occurrence: TeamScheduleOccurrence | MyScheduleOccurrence;
   assignment?: MyScheduleOccurrence | null;
   plan?: ServicePlanSummary | null;
@@ -141,6 +158,7 @@ const HomeServiceCard = ({
   viewerEligible: boolean;
   live?: boolean;
   noPlan?: boolean;
+  planStatus?: "loading" | "error";
 }) => {
   const headingId = useId();
   const dateTime = scheduleLabel(occurrence, timeZone);
@@ -158,23 +176,19 @@ const HomeServiceCard = ({
     >
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0">
-          {live ? <p className="text-xs font-semibold uppercase tracking-wide text-emerald-200">Service in progress</p> : null}
+          <p className={`text-xs font-semibold uppercase tracking-wide ${live ? "text-emerald-200" : "text-cyan-100"}`}>{label}</p>
           <h2 id={headingId} className="mt-0.5 break-words text-base font-semibold text-white">{title}</h2>
           <p className="mt-0.5 text-sm text-gray-300">{dateTime}</p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex w-full flex-wrap gap-2">
           {live ? (
-            workspaceEligible ? <Button component="link" to="/current-service" variant="primary" className="min-h-10">Open Workspace</Button>
-              : viewerEligible ? <Button component="link" to="/current-service/view" variant="primary" className="min-h-10">Open Viewer</Button>
+            workspaceEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Workspace for ${title}`} to="/current-service" variant="primary" className="relative min-h-10 pl-8">Open Workspace</Button>
+              : viewerEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Viewer for ${title}`} to="/current-service/view" variant="primary" className="relative min-h-10 pl-8">Open Viewer</Button>
                 : null
           ) : planTo ? (
-            <Button component="link" to={planTo} state={planState} variant="secondary" className="min-h-10">Open plan</Button>
-          ) : workspaceEligible ? (
-            <Button component="link" to="/current-service" variant="secondary" className="min-h-10">Open Workspace</Button>
-          ) : viewerEligible && !noPlan ? (
-            <Button component="link" to="/current-service/view" variant="secondary" className="min-h-10">Open Viewer</Button>
+            <Button component="link" pendingNavigation pendingLabel={`Open plan for ${title}`} to={planTo} state={planState} variant="secondary" svg={ClipboardList} className="min-h-10 flex-1 justify-center">Open plan</Button>
           ) : null}
-          {assignment ? <Button component="link" to="/my-schedule" state={assignmentState} variant="tertiary" className="min-h-10">My assignment</Button> : null}
+          {assignment ? <Button component="link" pendingNavigation pendingLabel={`My assignment for ${title}`} to="/my-schedule" state={assignmentState} variant="tertiary" svg={ClipboardCheck} className="min-h-10 flex-1 justify-center">My assignment</Button> : null}
         </div>
       </div>
       {assignment && responsibilities.length ? (
@@ -190,6 +204,8 @@ const HomeServiceCard = ({
           </ul>
         </div>
       ) : null}
+      {planStatus === "loading" && !live ? <p role="status" className="mt-2 text-xs text-gray-400">Checking plan details…</p> : null}
+      {planStatus === "error" && !live ? <p role="status" className="mt-2 text-xs text-amber-200">Plan details are temporarily unavailable.</p> : null}
       {noPlan && !live ? <p className="mt-2 text-xs text-gray-400">No service plan has been saved for this service yet.</p> : null}
     </section>
   );
@@ -238,9 +254,17 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const preference = readHomeShortcutPreference(identity);
   const selectedIds = preference.initialized ? preference.selectedIds : recommendedIds;
   const catalogById = useMemo(() => new Map(catalog.map((entry) => [entry.id, entry])), [catalog]);
-  const selectedEntries = selectedIds.map((id) => catalogById.get(id)).filter((entry): entry is HomeShortcutCatalogEntry => Boolean(entry));
+  const selectedShortcutSlots = selectedIds.flatMap<ShortcutSlot>((id) => {
+    const entry = catalogById.get(id);
+    if (entry) return [{ id, entry }];
+    if (id.startsWith("controller:") && !controllerRegistryReady) return [{ id, loading: true as const }];
+    return [];
+  });
   const hiddenPreferenceIds = selectedIds.filter((id) => !catalogById.has(id));
+  const controllerShortcutsLoading = !controllerRegistryReady && info?.sessionKind === "workstation" &&
+    !preference.initialized && recommendedIds.length === 0;
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [attentionExpanded, setAttentionExpanded] = useState(false);
   const [plansState, setPlansState] = useState<RequestState<ServicePlanSummary[]> | null>(null);
   const [assignmentsState, setAssignmentsState] = useState<RequestState<{ occurrences: MyScheduleOccurrence[]; serviceTimeZone?: string }> | null>(null);
   const [recoveryState, setRecoveryState] = useState<RequestState<RecoveryTask[]> | null>(null);
@@ -356,6 +380,12 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const activeCandidate = timeZone && servicesInitialized && canViewServiceDirectory
     ? getCurrentServiceCandidate(services, now, timeZone)
     : null;
+  const workspaceCandidate = timeZone && servicesInitialized && canViewServiceDirectory
+    ? getCurrentServiceWorkspaceCandidate(services, now, timeZone)
+    : null;
+  const workspaceMatchesActiveService = Boolean(
+    activeCandidate && workspaceCandidate?.occurrenceId === activeCandidate.occurrenceId,
+  );
   const plans = plansState?.ownerKey === dashboardOwnerKey && plansState.status === "ready" ? plansState.value ?? [] : [];
   const activePlan = activeCandidate ? getPlanForOccurrence(plans, activeCandidate) : null;
   const upcomingPlan = scheduledService ? getPlanForOccurrence(plans, scheduledService) : null;
@@ -457,123 +487,56 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     ? recoveryState.value ?? []
     : [];
   const unresolvedDraft = hasSongDraft;
-  const pendingPrimaryRows = pendingAssignments.flatMap((occurrence) => occurrence.serving
-    .filter((slot) => slot.isMe && slot.isPrimary && slot.response === "pending")
-    .map((slot) => ({ occurrence, slot })));
+  const pendingAssignmentTasks = pendingAssignments.flatMap((occurrence) => {
+    const positions = occurrence.serving
+      .filter((slot) => slot.isMe && slot.isPrimary && slot.response === "pending")
+      .map((slot) => slot.positionName);
+    if (!positions.length) return [];
+    return [{
+      id: `assignment-${occurrence.occurrenceId}`,
+      title: "Assignment response needed",
+      detail: `${positions.join(", ")} · ${scheduleLabel(occurrence, timeZone || assignmentsState?.value?.serviceTimeZone)}`,
+      to: "/my-schedule",
+      state: { openOccurrenceId: occurrence.occurrenceId },
+    }];
+  });
+  const attentionItems = [
+    ...pendingAssignmentTasks,
+    ...(unresolvedDraft ? [{
+      id: "song-draft",
+      title: "Continue song draft",
+      detail: "Saved on this device",
+      to: "/song-library/create",
+      state: undefined,
+    }] : []),
+    ...recoveryTasks.map((task) => ({
+      id: `${task.kind}-${task.itemId}`,
+      title: task.kind === "edit" ? "Recover song edits" : "Review saved song changes",
+      detail: task.title,
+      to: "/song-library",
+      state: { openSongId: task.itemId },
+    })),
+  ];
   const assignmentRequestFailed = currentAssignmentState?.status === "error";
   const occurrencePlanLoading = canViewServiceDirectory && (!currentPlanState || currentPlanState.status === "loading");
   const occurrencePlanError = currentPlanState?.status === "error";
   const upcomingServiceMissing = serviceOccurrencesReady && currentPlanState?.status === "ready" && !scheduledService && !futurePlanFallback;
-  const assignmentLabel = (occurrence: MyScheduleOccurrence) => occurrence.name || "Scheduled service";
+  const upcomingPlanUnavailable = serviceOccurrencesReady && occurrencePlanError && !scheduledService;
+  const recoveryRequestFailed = recoveryState?.ownerKey === recoveryOwnerKey && recoveryState.status === "error";
+  const visibleAttentionItems = attentionExpanded ? attentionItems : attentionItems.slice(0, 3);
+  const assignmentRequestLoading = canViewSchedule && (currentAssignmentState?.status ?? "loading") === "loading";
 
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-4 px-4 pb-6 pt-3 sm:px-5">
-      {platformNoticeMessage ? <p role="status" className="rounded-lg border border-cyan-400/25 bg-cyan-500/5 px-3 py-2.5 text-sm text-gray-200">{platformNoticeMessage}</p> : null}
       <header className="flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold leading-tight tracking-tight text-white">{getGreeting(info?.sessionKind, info?.loginState, info?.user, info?.operatorName)}</h1>
           {info?.churchName?.trim() ? <p className="mt-0.5 truncate text-sm text-gray-400">{info.churchName.trim()}</p> : null}
         </div>
       </header>
+      {platformNoticeMessage ? <p role="status" className="rounded-lg border border-cyan-400/25 bg-cyan-500/5 px-3 py-2.5 text-sm text-gray-200">{platformNoticeMessage}</p> : null}
 
-      {liveConfirmed && activeCandidate ? (
-        <HomeServiceCard
-          title={activeCandidate.name}
-          occurrence={activeCandidate}
-          assignment={activeAssignment}
-          plan={activePlan}
-          timeZone={timeZone || "UTC"}
-          churchId={churchId}
-          workspaceEligible={canViewWorkspace}
-          viewerEligible={canViewServiceViewer}
-          live
-        />
-      ) : null}
-
-      {canViewServiceDirectory ? (
-        timeZoneStatus === "error" || (timeZoneStatus === "ready" && !contextTimeZone) ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-3" role="status">Service time information is temporarily unavailable.</section>
-        ) : !serviceOccurrencesReady ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-3" role="status">Loading upcoming service information…</section>
-        ) : occurrencePlanLoading ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-3" role="status">Checking upcoming service plans…</section>
-        ) : occurrencePlanError ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-3" role="status">Upcoming service plan information is temporarily unavailable.</section>
-        ) : scheduledService || futurePlanFallback ? (
-          <HomeServiceCard
-            title={scheduledServiceTitle}
-            occurrence={upcomingOccurrence!}
-            assignment={upcomingMatchingAssignment}
-            plan={upcomingServicePlan}
-            timeZone={timeZone || "UTC"}
-            churchId={churchId}
-            workspaceEligible={canViewWorkspace}
-            viewerEligible={canViewServiceViewer}
-            noPlan={!upcomingServicePlan}
-          />
-        ) : upcomingServiceMissing ? (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/45 px-3 py-2.5">
-            <h2 className="text-sm font-semibold text-white">No upcoming service scheduled</h2>
-            <p className="mt-0.5 text-xs text-gray-400">No future service occurrence or saved plan is available.</p>
-          </section>
-        ) : (
-          <section className="rounded-xl border border-gray-700 bg-gray-900/55 p-3" role="status">Loading upcoming service information…</section>
-        )
-      ) : null}
-
-      {independentAssignment ? (
-        <HomeServiceCard
-          title={assignmentLabel(independentAssignment)}
-          occurrence={independentAssignment}
-          assignment={independentAssignment}
-          timeZone={timeZone || assignmentsState?.value?.serviceTimeZone}
-          churchId={churchId}
-          workspaceEligible={canViewWorkspace}
-          viewerEligible={canViewServiceViewer}
-          noPlan={false}
-        />
-      ) : null}
-      {canViewSchedule && currentAssignmentState?.status === "loading" ? <p role="status" className="text-sm text-gray-400">Loading your assignments…</p> : null}
-      {canViewSchedule && assignmentRequestFailed ? <p role="status" className="text-sm text-gray-400">Your assignments are temporarily unavailable.</p> : null}
-
-      {(pendingPrimaryRows.length > 0 || unresolvedDraft || recoveryTasks.length > 0) ? (
-        <section aria-labelledby="home-attention-heading" className="rounded-xl border border-amber-300/25 bg-amber-500/5 p-3">
-          <div className="flex items-center justify-between gap-3">
-            <h2 id="home-attention-heading" className="text-sm font-semibold text-amber-100">Needs attention</h2>
-          </div>
-          <ul className="mt-2 space-y-2">
-            {pendingAssignments.map((occurrence) => {
-              const pendingPositions = occurrence.serving
-                .filter((slot) => slot.isMe && slot.isPrimary && slot.response === "pending")
-                .map((slot) => slot.positionName);
-              if (!pendingPositions.length) return null;
-              return (
-                <li key={`pending-${occurrence.occurrenceId}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-950/40 px-2.5 py-2">
-                  <div className="min-w-0">
-                    <p className="break-words text-sm font-medium text-white">Respond to {occurrence.name || "your assignment"}</p>
-                    <p className="mt-0.5 text-xs text-amber-100/80">{pendingPositions.join(", ")} · {scheduleLabel(occurrence, timeZone || assignmentsState?.value?.serviceTimeZone)}</p>
-                  </div>
-                  <Button component="link" to="/my-schedule" state={{ openOccurrenceId: occurrence.occurrenceId }} variant="secondary" className="min-h-10 shrink-0">Review</Button>
-                </li>
-              );
-            })}
-            {unresolvedDraft ? (
-              <li className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-950/40 px-2.5 py-2">
-                <div className="min-w-0"><p className="text-sm font-medium text-white">Unfinished song draft</p><p className="mt-0.5 text-xs text-gray-400">Saved on this device</p></div>
-                <Button component="link" to="/song-library/create" variant="secondary" className="min-h-10 shrink-0">Continue</Button>
-              </li>
-            ) : null}
-            {recoveryTasks.map((task) => (
-              <li key={`${task.kind}-${task.itemId}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-950/40 px-2.5 py-2">
-                <div className="min-w-0"><p className="break-words text-sm font-medium text-white">{task.kind === "edit" ? "Recover song edits" : "Review saved song changes"}</p><p className="mt-0.5 break-words text-xs text-gray-400">{task.title}</p></div>
-                <Button component="link" to="/song-library" state={{ openSongId: task.itemId }} variant="secondary" className="min-h-10 shrink-0">Review</Button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      <section aria-labelledby="home-quick-access-heading" className="mt-1">
+      <section aria-labelledby="home-quick-access-heading" data-testid="home-quick-access">
         <div className="mb-2 flex items-center justify-between gap-3">
           <h2 id="home-quick-access-heading" className="text-sm font-semibold text-white">Quick access</h2>
           {canSaveShortcuts ? (
@@ -582,17 +545,174 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
             </Button>
           ) : null}
         </div>
-        {selectedEntries.length ? (
-          <div className="grid grid-cols-2 gap-2">
-            {selectedEntries.map((entry) => <ShortcutTile key={entry.id} entry={entry} />)}
+        {selectedShortcutSlots.length || controllerShortcutsLoading ? (
+          <div data-testid="home-quick-access-grid" className="grid auto-rows-fr grid-cols-2 items-stretch gap-2">
+            {selectedShortcutSlots.map((slot) => "entry" in slot ? (
+              <ShortcutTile key={slot.id} entry={slot.entry} />
+            ) : (
+              <div key={slot.id} data-shortcut-id={slot.id} role="status" aria-label="Loading saved shortcut" className="flex min-h-14 items-center gap-[8px] rounded-xl border border-gray-700 bg-gray-900/45 px-[12px] py-2">
+                <span aria-hidden className="size-[32px] shrink-0 animate-pulse rounded-lg bg-gray-700/70" />
+                <span aria-hidden className="h-3 w-24 animate-pulse rounded bg-gray-700/70" />
+                <span className="sr-only">Loading saved shortcut.</span>
+              </div>
+            ))}
+            {controllerShortcutsLoading && !selectedShortcutSlots.length ? [0, 1].map((slot) => (
+              <div key={`loading-controller-${slot}`} role="status" aria-label="Loading Quick access shortcuts" className="flex min-h-14 items-center gap-[8px] rounded-xl border border-gray-700 bg-gray-900/45 px-[12px] py-2">
+                <span aria-hidden className="size-[32px] shrink-0 animate-pulse rounded-lg bg-gray-700/70" />
+                <span aria-hidden className="h-3 w-24 animate-pulse rounded bg-gray-700/70" />
+                {slot === 0 ? <span className="sr-only">Loading Quick access shortcuts.</span> : null}
+              </div>
+            )) : null}
           </div>
         ) : (
-          <p className="rounded-lg border border-dashed border-gray-700 px-3 py-2 text-sm text-gray-400">No shortcuts selected.</p>
+          <p className="rounded-lg border border-dashed border-gray-700 px-3 py-2 text-sm text-gray-400">
+            {preference.initialized && selectedIds.length
+              ? "Your saved shortcuts aren't available for this session."
+              : "No shortcuts selected."}
+          </p>
         )}
-        {selectedEntries.length === 0 && !preference.initialized && recommendedIds.length === 0 ? (
-          <Link to="/more" className="mt-2 inline-flex min-h-10 items-center gap-1 text-sm text-cyan-200 underline underline-offset-4">Browse tools<ArrowUpRight aria-hidden className="size-4" /></Link>
+        {!selectedShortcutSlots.length && !controllerShortcutsLoading && !preference.initialized && recommendedIds.length === 0 ? (
+          <PendingNavigationLink to="/more" pendingLabel="Browse tools" className="mt-2 inline-flex min-h-10 items-center gap-1 text-sm text-cyan-200 underline underline-offset-4">
+            {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="size-4 animate-spin" /> : null}Browse tools<ArrowUpRight aria-hidden className="size-4" /></>}
+          </PendingNavigationLink>
         ) : null}
       </section>
+
+      {canViewServiceDirectory || canViewSchedule ? (
+        <section aria-labelledby="home-happening-heading" className="space-y-2">
+          <h2 id="home-happening-heading" className="text-sm font-semibold text-white">What's happening</h2>
+          <div className="space-y-2">
+            {canViewServiceDirectory ? (
+              timeZoneStatus === "error" || (timeZoneStatus === "ready" && !contextTimeZone) ? (
+                <p role="status" className="rounded-lg border border-gray-700 bg-gray-900/55 px-3 py-2 text-sm text-gray-300">Service time information is temporarily unavailable.</p>
+              ) : !serviceOccurrencesReady ? (
+                <div role="status" aria-label="Loading service information" className="rounded-lg border border-gray-700 bg-gray-900/45 p-3">
+                  <span aria-hidden className="block h-3 w-2/3 animate-pulse rounded bg-gray-700/70" />
+                  <span className="sr-only">Loading service information.</span>
+                </div>
+              ) : (
+                <>
+                  {activeCandidate ? (
+                    <HomeServiceCard
+                      title={activeCandidate.name}
+                      label={liveConfirmed ? "Service in progress" : liveState?.unavailable ? "Live status unavailable" : liveState?.planKey ? "Service not marked live" : "Checking service status"}
+                      occurrence={activeCandidate}
+                      assignment={activeAssignment}
+                      plan={activePlan}
+                      timeZone={timeZone || "UTC"}
+                      churchId={churchId}
+                      workspaceEligible={canViewWorkspace && workspaceMatchesActiveService}
+                      viewerEligible={canViewServiceViewer}
+                      live={liveConfirmed}
+                      planStatus={!activePlan && occurrencePlanLoading ? "loading" : !activePlan && occurrencePlanError ? "error" : undefined}
+                      noPlan={!activePlan && currentPlanState?.status === "ready"}
+                    />
+                  ) : null}
+                  {scheduledService || futurePlanFallback ? (
+                    <HomeServiceCard
+                      title={scheduledServiceTitle}
+                      label="Upcoming service"
+                      occurrence={upcomingOccurrence!}
+                      assignment={upcomingMatchingAssignment}
+                      plan={upcomingServicePlan}
+                      timeZone={timeZone || "UTC"}
+                      churchId={churchId}
+                      workspaceEligible={canViewWorkspace}
+                      viewerEligible={canViewServiceViewer}
+                      noPlan={!upcomingServicePlan && currentPlanState?.status === "ready"}
+                      planStatus={!upcomingServicePlan && occurrencePlanLoading ? "loading" : !upcomingServicePlan && occurrencePlanError ? "error" : undefined}
+                    />
+                  ) : upcomingPlanUnavailable ? (
+                    <p role="status" className="rounded-lg border border-gray-700 bg-gray-900/55 px-3 py-2 text-sm text-gray-300">Upcoming service information is temporarily unavailable.</p>
+                  ) : upcomingServiceMissing ? (
+                    <div className="rounded-lg border border-gray-700 bg-gray-900/45 px-3 py-2.5">
+                      <h3 className="text-sm font-semibold text-white">No upcoming service scheduled</h3>
+                      <p className="mt-0.5 text-xs text-gray-400">No future service occurrence or saved plan is available.</p>
+                    </div>
+                  ) : (
+                    <div role="status" aria-label="Loading upcoming service information" className="rounded-lg border border-gray-700 bg-gray-900/45 p-3">
+                      <span aria-hidden className="block h-3 w-2/3 animate-pulse rounded bg-gray-700/70" />
+                      <span className="sr-only">Loading upcoming service information.</span>
+                    </div>
+                  )}
+                </>
+              )
+            ) : null}
+
+            {independentAssignment ? (
+              <HomeServiceCard
+                title={independentAssignment.name || "Scheduled service"}
+                label="Your upcoming assignment"
+                occurrence={independentAssignment}
+                assignment={independentAssignment}
+                timeZone={timeZone || assignmentsState?.value?.serviceTimeZone}
+                churchId={churchId}
+                workspaceEligible={canViewWorkspace}
+                viewerEligible={canViewServiceViewer}
+                noPlan={false}
+              />
+            ) : null}
+            {assignmentRequestLoading ? (
+              <div role="status" aria-label="Loading assignment information" className="flex items-center gap-2 px-1 py-1">
+                <span aria-hidden className="h-2.5 w-20 animate-pulse rounded bg-gray-700/70" />
+                <span className="sr-only">Loading assignment information.</span>
+              </div>
+            ) : null}
+            {canViewSchedule && assignmentRequestFailed ? <p role="status" className="px-1 text-sm text-gray-400">Your assignments are temporarily unavailable.</p> : null}
+          </div>
+        </section>
+      ) : null}
+
+      {attentionItems.length || recoveryRequestFailed ? (
+        <section aria-labelledby="home-attention-heading" className="rounded-xl border border-amber-300/25 bg-amber-500/5 p-3">
+          <div className="flex items-center justify-between gap-3">
+            <h2 id="home-attention-heading" className="text-sm font-semibold text-amber-100">
+              Needs attention{attentionItems.length ? ` (${attentionItems.length})` : ""}
+            </h2>
+            {attentionItems.length ? <span className="sr-only">{attentionItems.length} outstanding tasks.</span> : null}
+          </div>
+          {attentionItems.length ? (
+            <ul className="mt-2 space-y-1.5">
+              {visibleAttentionItems.map((task) => (
+                <li key={task.id}>
+                  <PendingNavigationLink
+                    to={task.to}
+                    state={task.state}
+                    pendingLabel={task.title}
+                    aria-label={`${task.title}: ${task.detail}`}
+                    className="flex min-h-12 w-full items-center gap-2.5 rounded-lg bg-gray-950/40 px-2.5 py-2 text-left text-sm text-white transition-colors hover:bg-gray-900/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+                  >
+                    {(isPending) => (
+                      <>
+                        <span aria-hidden className="flex size-5 shrink-0 items-center justify-center text-amber-200">
+                          {isPending ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUpRight className="size-4" />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block break-words font-medium">{task.title}</span>
+                          <span className="mt-0.5 block break-words text-xs text-gray-300">{task.detail}</span>
+                        </span>
+                      </>
+                    )}
+                  </PendingNavigationLink>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {attentionItems.length > 3 ? (
+            <Button
+              type="button"
+              variant="tertiary"
+              aria-expanded={attentionExpanded}
+              className="mt-2 min-h-10 px-2 text-xs"
+              onClick={() => setAttentionExpanded((current) => !current)}
+            >
+              {attentionExpanded ? <ChevronUp aria-hidden className="mr-1.5 size-3.5" /> : <ChevronDown aria-hidden className="mr-1.5 size-3.5" />}
+              {attentionExpanded ? "Show fewer" : `View all ${attentionItems.length} tasks`}
+            </Button>
+          ) : null}
+          {recoveryRequestFailed ? <p role="status" className="mt-2 text-xs text-amber-100/80">Saved song changes are temporarily unavailable.</p> : null}
+        </section>
+      ) : null}
 
       {customizeOpen ? (
         <HomeShortcutCustomizationDialog

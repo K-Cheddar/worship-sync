@@ -12,11 +12,14 @@ import {
   ArrowLeft,
   CalendarDays,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
   Copy,
   ExternalLink,
+  MoreHorizontal,
+  Printer,
   TriangleAlert,
   X,
 } from "lucide-react";
@@ -65,6 +68,21 @@ import {
 import ScheduleExportTable from "./Teams/schedule/ScheduleExportTable";
 import SchedulePdfExportButton from "./Teams/schedule/SchedulePdfExportButton";
 import type { ScheduleExportLayout } from "./Teams/schedule/scheduleExportPdf";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "../components/ui/DropdownMenu";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  lineTabsListShellClassName,
+  lineTabsTriggerSmClassName,
+} from "@/components/ui/tabs";
+import Modal from "../components/Modal/Modal";
 import { cn } from "@/utils/cnHelper";
 import { isOccurrenceToday } from "../utils/teamScheduleOccurrences";
 
@@ -93,6 +111,139 @@ const MY_SCHEDULE_ORGANIZE_OPTIONS = [
 ];
 
 type DetailTab = "schedule" | "servicePlan";
+type PdfExportScope = "service" | "fullSchedule";
+
+type ScheduleTeam = {
+  id: string;
+  name: string;
+  assignments: MyScheduleServing[];
+  isMine: boolean;
+};
+
+const getScheduleTeams = (occurrence: MyScheduleOccurrence): ScheduleTeam[] => {
+  const teams = new Map<string, ScheduleTeam>();
+  occurrence.serving.forEach((person) => {
+    const id = person.teamId || person.teamName || "team";
+    const team = teams.get(id) || {
+      id,
+      name: person.teamName || "Team",
+      assignments: [],
+      isMine: false,
+    };
+    team.assignments.push(person);
+    team.isMine ||= person.isMe;
+    teams.set(id, team);
+  });
+  return [...teams.values()].sort((left, right) =>
+    Number(right.isMine) - Number(left.isMine) || left.name.localeCompare(right.name),
+  );
+};
+
+const TeamScheduleRoster = ({ occurrence }: { occurrence: MyScheduleOccurrence }) => {
+  const teams = useMemo(() => getScheduleTeams(occurrence), [occurrence]);
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set(teams.filter((team) => team.isMine).map((team) => team.id)),
+  );
+  const [teamFilter, setTeamFilter] = useState(ALL_TEAMS);
+  const [query, setQuery] = useState("");
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const visibleTeams = teams
+    .filter((team) => teamFilter === ALL_TEAMS || team.id === teamFilter)
+    .map((team) => {
+      const teamMatches = normalizedQuery && team.name.toLocaleLowerCase().includes(normalizedQuery);
+      const assignments = normalizedQuery && !teamMatches
+        ? team.assignments.filter((person) =>
+          `${person.positionName} ${person.name}`.toLocaleLowerCase().includes(normalizedQuery),
+        )
+        : team.assignments;
+      return { ...team, assignments, matches: Boolean(teamMatches || assignments.length) };
+    })
+    .filter((team) => !normalizedQuery || team.matches);
+  const showFilters = teams.length > 1;
+
+  return (
+    <section className="space-y-3" aria-label="Team schedule">
+      {showFilters ? (
+        <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_13rem]">
+          <SearchInput
+            label="Search team schedule"
+            hideLabel
+            placeholder="Search teams, positions, or people"
+            value={query}
+            onChange={setQuery}
+            showSearchIconWhenEmpty
+            inputClassName="min-h-9 max-md:min-h-11"
+          />
+          <Select
+            label="Team"
+            hideLabel
+            value={teamFilter}
+            options={[
+              { value: ALL_TEAMS, label: "All teams" },
+              ...teams.map((team) => ({ value: team.id, label: team.name })),
+            ]}
+            onChange={(value) => setTeamFilter(String(value))}
+          />
+        </div>
+      ) : null}
+
+      {visibleTeams.length ? (
+        <div className="space-y-2">
+          {visibleTeams.map((team) => {
+            const isExpanded = Boolean(normalizedQuery && team.matches) || expanded.has(team.id);
+            return (
+              <section key={team.id} className="overflow-hidden rounded-lg border border-gray-700/80 bg-gray-900/45">
+                <button
+                  type="button"
+                  className="flex min-h-10 w-full items-center gap-2 px-3 text-left hover:bg-gray-800/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-400 max-md:min-h-11"
+                  aria-expanded={isExpanded}
+                  onClick={() => setExpanded((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(team.id)) next.delete(team.id);
+                    else next.add(team.id);
+                    return next;
+                  })}
+                >
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold text-gray-100">{team.name}</span>
+                  <span className="shrink-0 text-xs text-gray-400">{team.assignments.length} {team.assignments.length === 1 ? "assignment" : "assignments"}</span>
+                  <ChevronDown className={cn("size-4 shrink-0 text-gray-400 transition-transform", isExpanded && "rotate-180")} aria-hidden="true" />
+                </button>
+                {isExpanded ? (
+                  <div className="border-t border-gray-700/70">
+                    <div className="hidden grid-cols-[minmax(0,1fr)_minmax(8rem,0.8fr)] gap-3 bg-gray-950/30 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-400 md:grid">
+                      <span>Position</span><span>Assigned to</span>
+                    </div>
+                    <div className="divide-y divide-gray-700/60">
+                      {team.assignments.map((person, index) => (
+                        <div
+                          key={`${person.columnKey}-${person.memberId || person.name}-${index}`}
+                          className={cn(
+                            "grid min-w-0 gap-0.5 px-3 py-2 md:grid-cols-[minmax(0,1fr)_minmax(8rem,0.8fr)] md:items-center md:gap-3 md:py-1.5",
+                            person.isMe && "bg-cyan-950/35 ring-1 ring-inset ring-cyan-700/35",
+                          )}
+                        >
+                          <span className="min-w-0 break-words text-[13px] leading-snug text-gray-200">{person.positionName || "Position"}</span>
+                          <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-gray-400">
+                            <span className="min-w-0 break-words">{person.name}</span>
+                            {person.isMe ? <span className="rounded-full bg-cyan-900/80 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-cyan-100">You</span> : null}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="rounded-lg border border-gray-700/70 px-3 py-5 text-center text-sm text-gray-400">
+          {normalizedQuery ? "No teams or assignments match your search." : "No team assignments are available for this service."}
+        </p>
+      )}
+    </section>
+  );
+};
 
 const plansForOccurrence = (occurrence: MyScheduleOccurrence) =>
   occurrence.plans?.length
@@ -325,6 +476,8 @@ const AssignmentResponseRow = ({
     );
   } else if (slot.isPrimary && isPast) {
     answerStatus = <span className="shrink-0 text-[11px] text-gray-400">No response recorded</span>;
+  } else if (slot.isPrimary) {
+    answerStatus = <span className="shrink-0 text-[11px] font-medium text-amber-200">Awaiting response</span>;
   } else if (!slot.isPrimary) {
     answerStatus = <span className="shrink-0 text-[11px] text-gray-400">Shadow assignment</span>;
   }
@@ -336,36 +489,38 @@ const AssignmentResponseRow = ({
   };
 
   return (
-    <div className="min-w-0">
-      {slot.teamName ? (
+      <div className="grid min-w-0 gap-1.5 rounded-lg border border-gray-700/60 bg-gray-950/25 p-2.5 md:grid-cols-1 md:px-3">
+      <div className="min-w-0">
+        {slot.teamName ? (
+          <span
+            className="block truncate text-[10px] font-medium leading-tight text-gray-400"
+            title={slot.teamName}
+          >
+            {slot.teamName}
+          </span>
+        ) : null}
         <span
-          className="block truncate text-[10px] font-medium leading-tight text-gray-400"
-          title={slot.teamName}
+          className="block min-w-0 whitespace-normal break-words text-[13px] font-medium leading-snug text-gray-100 sm:text-sm"
+          title={slot.positionName || role}
         >
-          {slot.teamName}
+          {slot.positionName || "Your assignment"}
         </span>
-      ) : null}
-      <span
-        className="block min-w-0 whitespace-normal break-words text-[13px] font-medium leading-snug text-gray-100 sm:text-sm"
-        title={slot.positionName || role}
-      >
-        {slot.positionName || "Your assignment"}
-      </span>
+      </div>
 
-      <div className="mt-0.5 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 md:justify-start">
         {answerStatus}
         {responseAttempt?.status === "saving" ? (
           <span role="status" className="ml-auto shrink-0 text-xs text-gray-300">Saving…</span>
         ) : responseAttempt?.status === "checking" ? (
           <span role="status" className="ml-auto shrink-0 text-xs text-gray-300">Checking saved response…</span>
         ) : showChoices ? (
-          <div className="ml-auto flex shrink-0 gap-1.5">
+          <div className="ml-auto grid w-full grid-cols-2 gap-2 max-md:ml-0 md:ml-0 md:flex md:w-auto md:shrink-0">
             <Button
               type="button"
               variant="none"
               svg={Check}
               iconSize="sm"
-              className="justify-center rounded-md bg-emerald-700 px-2.5 text-xs font-semibold text-white hover:bg-emerald-600"
+              className="min-h-[32px] min-w-0 w-full justify-center rounded-md bg-emerald-700 px-2.5 text-xs font-semibold text-white hover:bg-emerald-600 max-md:!min-h-[44px] md:w-auto"
               disabled={disabled}
               aria-label={`Accept ${role || "this assignment"}`}
               onClick={() => choose("accepted")}
@@ -377,7 +532,7 @@ const AssignmentResponseRow = ({
               variant="none"
               svg={X}
               iconSize="sm"
-              className="justify-center rounded-md bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600"
+              className="min-h-[32px] min-w-0 w-full justify-center rounded-md bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600 max-md:!min-h-[44px] md:w-auto"
               disabled={disabled}
               aria-label={`Decline ${role || "this assignment"}`}
               onClick={() => choose("declined")}
@@ -598,13 +753,18 @@ const OccurrenceDetail = ({
   const [tab, setTab] = useState<DetailTab>("schedule");
   const [scheduleLayout, setScheduleLayout] =
     useState<ScheduleExportLayout>("byDate");
+  const [fullScheduleOccurrenceId, setFullScheduleOccurrenceId] =
+    useState<string | null>(null);
+  const [jumpDialogOpen, setJumpDialogOpen] = useState(false);
+  const [jumpTarget, setJumpTarget] = useState(occurrence.occurrenceId);
+  const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
+  const [pdfExportScope, setPdfExportScope] = useState<PdfExportScope>("service");
   const [planSelection, setPlanSelection] = useState<{
     occurrenceId: string;
     planId: string;
   } | null>(null);
   const serviceName = occurrenceServiceLabel(occurrence);
-  const role = myRoleLabel(occurrence);
-  const myPrimaryAssignments = occurrence.serving.filter((person) => person.isMe && person.isPrimary);
+  const myAssignments = occurrence.serving.filter((person) => person.isMe);
   const plans = plansForOccurrence(occurrence);
   const selectedPlanId = planSelection?.occurrenceId === occurrence.occurrenceId
     ? planSelection.planId
@@ -613,10 +773,21 @@ const OccurrenceDetail = ({
   const teamUrl = plan?.publicUrls?.team;
   const generalUrl = plan?.publicUrls?.general || teamUrl;
   const canShare = Boolean(plan?.published && teamUrl);
-  const scheduleModel = useMemo(
+  const showingFullSchedule = fullScheduleOccurrenceId === occurrence.occurrenceId;
+  const selectedServiceScheduleModel = useMemo(
+    () => ({
+      ...buildMyScheduleExportModelForOccurrences([occurrence], timeZone),
+      scheduleName: serviceName,
+    }),
+    [occurrence, serviceName, timeZone],
+  );
+  const fullScheduleModel = useMemo(
     () => buildMyScheduleExportModelForOccurrences(scheduleOccurrences, timeZone),
     [scheduleOccurrences, timeZone],
   );
+  const pdfModel = pdfExportScope === "fullSchedule"
+    ? fullScheduleModel
+    : selectedServiceScheduleModel;
   const planNameCounts = new Map<string, number>();
   plans.forEach((candidate) => {
     const name = candidate.name.trim() || "Service plan";
@@ -631,126 +802,116 @@ const OccurrenceDetail = ({
   });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 lg:flex-row">
-      <nav
-        className="shrink-0 rounded-xl border border-gray-700 bg-gray-950/70 p-3 lg:w-44 lg:p-4"
-        aria-label="My schedule service view"
-      >
-        <div className="flex gap-1 lg:flex-col lg:gap-2" role="tablist">
+    <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col">
+    <Tabs
+      value={tab}
+      onValueChange={(next) => setTab(next as DetailTab)}
+      className="flex min-h-0 w-full flex-1 flex-col gap-0"
+    >
+      <header className="mb-3 space-y-2 border-b border-gray-800 pb-3">
+        <div className="flex min-w-0 items-center gap-1.5">
           <Button
             type="button"
-            variant="none"
-            svg={CalendarDays}
+            variant="tertiary"
+            svg={ArrowLeft}
             iconSize="sm"
-            role="tab"
-            aria-selected={tab === "schedule"}
-            className={cn(
-              "min-h-0 flex-1 justify-start rounded-lg border px-3 py-2.5 text-left text-sm font-semibold transition-colors lg:flex-none",
-              tab === "schedule"
-                ? "border-cyan-400/40 bg-cyan-500/15 text-white"
-                : "border-transparent text-gray-200 hover:bg-gray-800 hover:text-white",
-            )}
-            onClick={() => setTab("schedule")}
+            aria-label="Back to My Schedule"
+            onClick={onBack}
           >
-            Schedule
+            <span className="sm:hidden">Back</span>
+            <span className="hidden sm:inline">Back to My Schedule</span>
           </Button>
-          <Button
-            type="button"
-            variant="none"
-            svg={ClipboardList}
-            iconSize="sm"
-            role="tab"
-            aria-selected={tab === "servicePlan"}
-            className={cn(
-              "min-h-0 flex-1 justify-start rounded-lg border px-3 py-2.5 text-left text-sm font-semibold transition-colors lg:flex-none",
-              tab === "servicePlan"
-                ? "border-cyan-400/40 bg-cyan-500/15 text-white"
-                : "border-transparent text-gray-200 hover:bg-gray-800 hover:text-white",
-            )}
-            onClick={() => setTab("servicePlan")}
-          >
-            Service plan
-          </Button>
-        </div>
-      </nav>
-
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-gray-700/80 bg-gray-950/70">
-        <header className="shrink-0 space-y-2 border-b border-gray-800 px-3 py-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Service navigation">
             <Button
               type="button"
-              variant="tertiary"
-              svg={ArrowLeft}
+              variant="secondary"
+              svg={ChevronLeft}
               iconSize="sm"
-              className="max-md:min-h-0"
-              onClick={onBack}
-            >
-              Back
-            </Button>
-            <div
-              className="flex shrink-0 items-center gap-1"
-              role="group"
-              aria-label="Service navigation"
-            >
-              <Button
-                type="button"
-                variant="secondary"
-                svg={ChevronLeft}
-                iconSize="sm"
-                className="max-md:min-h-0"
-                aria-label="Previous service"
-                disabled={!onPrevious}
-                onClick={onPrevious}
-              />
-              <Button
-                type="button"
-                variant="secondary"
-                svg={ChevronRight}
-                iconSize="sm"
-                className="max-md:min-h-0"
-                aria-label="Next service"
-                disabled={!onNext}
-                onClick={onNext}
-              />
-            </div>
+              aria-label="Previous service"
+              disabled={!onPrevious}
+              onClick={() => {
+                setFullScheduleOccurrenceId(null);
+                onPrevious?.();
+              }}
+            />
+            <Button
+              type="button"
+              variant="secondary"
+              svg={ChevronRight}
+              iconSize="sm"
+              aria-label="Next service"
+              disabled={!onNext}
+              onClick={() => {
+                setFullScheduleOccurrenceId(null);
+                onNext?.();
+              }}
+            />
           </div>
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-            <div className="min-w-0 flex-1">
-              <h2 className="truncate text-base font-semibold text-gray-50 sm:text-lg">
-                {serviceName}
-              </h2>
-              <p className="mt-0.5 text-xs text-gray-400">
-                {formatWhen(occurrence.startsAt, timeZone)}
-              </p>
-              {/* The role line is redundant once each slot renders its own row
-                with the same label plus its answer. */}
-              {role && myPrimaryAssignments.length === 0 ? (
-                <p className="mt-1 text-sm text-orange-300">{role}</p>
-              ) : null}
-              {/* Opening a tile must not drop the warning the tile carried. */}
-              {blockoutLabel ? (
-                <p className="mt-1 flex items-start gap-1.5 text-sm text-amber-300">
-                  <Icon svg={TriangleAlert} size="sm" className="mt-0.5 shrink-0" />
-                  <span>
-                    You are scheduled here but marked yourself away{" "}
-                    {blockoutLabel}. Your team lead sees this on the schedule.
-                  </span>
-                </p>
-              ) : null}
-            </div>
-            {jumpOptions.length > 1 ? (
-              <Select
-                label="Jump to"
-                className="w-full sm:w-56"
-                value={occurrence.occurrenceId}
-                options={jumpOptions}
-                onChange={(value) => onJump(String(value))}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="secondary"
+                svg={MoreHorizontal}
+                iconSize="sm"
+                aria-label="More actions"
+                title="More actions"
               />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-52">
+              <DropdownMenuItem onSelect={() => {
+                setPdfExportScope(showingFullSchedule ? "fullSchedule" : "service");
+                setPdfPreviewOpen(true);
+              }}>
+                <Printer aria-hidden="true" />
+                {showingFullSchedule ? "Save full schedule as PDF" : "Save this service as PDF"}
+              </DropdownMenuItem>
+              {jumpOptions.length > 1 ? (
+                <DropdownMenuItem onSelect={() => {
+                  setJumpTarget(occurrence.occurrenceId);
+                  setJumpDialogOpen(true);
+                }}>
+                  <CalendarDays aria-hidden="true" />
+                  Jump to service
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuItem
+                onSelect={() => setFullScheduleOccurrenceId(
+                  showingFullSchedule ? null : occurrence.occurrenceId,
+                )}
+              >
+                {showingFullSchedule ? "Return to this service roster" : "View full schedule"}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="mt-0.5 hidden size-9 shrink-0 items-center justify-center rounded-lg bg-cyan-900/45 text-cyan-300 sm:flex" aria-hidden="true">
+            <CalendarDays className="size-4" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="break-words text-base font-semibold leading-snug text-gray-50 sm:text-lg">
+              {serviceName}
+            </h2>
+            <p className="mt-0.5 text-xs text-gray-400">{formatWhen(occurrence.startsAt, timeZone)}</p>
+            {blockoutLabel ? (
+              <p className="mt-1 flex items-start gap-1.5 text-sm text-amber-300">
+                <Icon svg={TriangleAlert} size="sm" className="mt-0.5 shrink-0" />
+                <span>You are scheduled here but marked yourself away {blockoutLabel}. Your team lead sees this on the schedule.</span>
+              </p>
             ) : null}
           </div>
-          {myPrimaryAssignments.length > 0 ? (
-            <div className="space-y-2">
-              {myPrimaryAssignments.map((slot) => {
+        </div>
+      </header>
+
+      <div className="grid min-w-0 flex-1 gap-3 md:grid-cols-[minmax(15rem,0.72fr)_minmax(0,1.8fr)] lg:gap-4">
+        <aside className="min-w-0 space-y-3">
+          <section className="rounded-xl border border-gray-700/80 bg-gray-900/55 p-3 sm:p-4">
+            <h3 className="mb-3 text-sm font-semibold text-gray-100">Your assignment</h3>
+            {myAssignments.length ? (
+              <div className="space-y-2">
+                {myAssignments.map((slot) => {
                   const key = `${slot.scheduleId}\u0000${occurrence.occurrenceId}\u0000${slot.columnKey}`;
                   const responseAttempt = responseAttempts.get(key);
                   return (
@@ -765,84 +926,152 @@ const OccurrenceDetail = ({
                     />
                   );
                 })}
-            </div>
-          ) : null}
-        </header>
+              </div>
+            ) : (
+              <p className="text-sm text-gray-300">{myRoleLabel(occurrence) || "Your assignment details are unavailable."}</p>
+            )}
+          </section>
+        </aside>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3 sm:p-4">
-          {tab === "schedule" ? (
-            <>
-              <div className="flex w-full flex-wrap items-end justify-end gap-2">
-                <SchedulePdfExportButton
-                  model={scheduleModel}
-                  layout={scheduleLayout}
+        <section className="min-w-0" aria-label="Service information">
+          <TabsList
+            variant="line"
+            className={cn(lineTabsListShellClassName, "min-h-[32px] max-md:min-h-[44px] md:w-fit md:flex-none")}
+          >
+            <TabsTrigger value="schedule" className={lineTabsTriggerSmClassName}>Team schedule</TabsTrigger>
+            <TabsTrigger value="servicePlan" className={lineTabsTriggerSmClassName}>Service plan</TabsTrigger>
+          </TabsList>
+
+      <TabsContent value="schedule" className="min-w-0 space-y-4 pt-3 pb-4">
+        {showingFullSchedule ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-gray-100">Full schedule</h3>
+              <p className="text-xs text-gray-400">
+                {scheduleOccurrences.length} scheduled service{scheduleOccurrences.length === 1 ? "" : "s"}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="textLink"
+              className="min-h-[32px] max-md:min-h-[44px] text-xs text-gray-300"
+              onClick={() => setFullScheduleOccurrenceId(null)}
+            >
+              Return to this service
+            </Button>
+          </div>
+        ) : null}
+        {showingFullSchedule ? (
+          <SegmentedControl
+            ariaLabel="Schedule layout"
+            variant="compact"
+            value={scheduleLayout}
+            onChange={setScheduleLayout}
+            options={SCHEDULE_LAYOUT_OPTIONS}
+            fullWidth
+          />
+        ) : null}
+        {showingFullSchedule ? (
+          <ScheduleExportTable model={fullScheduleModel} theme="board-attendee" layout={scheduleLayout} />
+        ) : (
+          <TeamScheduleRoster key={occurrence.occurrenceId} occurrence={occurrence} />
+        )}
+      </TabsContent>
+
+      <TabsContent value="servicePlan" className="min-w-0 flex-1 space-y-4 pt-3 pb-4">
+        {plans.length > 1 ? (
+          <Select
+            label="Service plan"
+            className="w-full sm:max-w-sm"
+            value={plan?.planId || ""}
+            options={planOptions}
+            onChange={(value) => setPlanSelection({
+              occurrenceId: occurrence.occurrenceId,
+              planId: value,
+            })}
+          />
+        ) : null}
+        {canShare && teamUrl ? (
+          <section className="rounded-lg border border-gray-700/80 bg-gray-900/50 p-3">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
+              Public service plan
+            </p>
+            <div className="flex flex-col gap-3 sm:flex-row sm:gap-4">
+              <div className="min-w-0 flex-1">
+                <ShareViewActions
+                  label="Detailed view"
+                  url={teamUrl}
+                  onCopy={onCopyLink}
+                  onView={onViewLink}
                 />
               </div>
-              <SegmentedControl
-                ariaLabel="Schedule layout"
-                variant="admin"
-                value={scheduleLayout}
-                onChange={setScheduleLayout}
-                options={SCHEDULE_LAYOUT_OPTIONS}
-                fullWidth
-              />
-              <ScheduleExportTable
-                model={scheduleModel}
-                theme="board-attendee"
-                layout={scheduleLayout}
-              />
-            </>
-          ) : (
-            <>
-              {plans.length > 1 ? (
-                <Select
-                  label="Service plan"
-                  className="w-full sm:max-w-sm"
-                  value={plan?.planId || ""}
-                  options={planOptions}
-                  onChange={(value) => setPlanSelection({
-                    occurrenceId: occurrence.occurrenceId,
-                    planId: value,
-                  })}
-                />
+              {generalUrl ? (
+                <div className="min-w-0 flex-1">
+                  <ShareViewActions
+                    label="Simple view"
+                    url={generalUrl}
+                    onCopy={onCopyLink}
+                    onView={onViewLink}
+                  />
+                </div>
               ) : null}
-              {canShare && teamUrl ? (
-                <section className="rounded-lg border border-gray-700/80 bg-gray-900/50 p-3">
-                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
-                    Public service plan
-                  </p>
-                  <div className="flex flex-col gap-3 sm:flex-row sm:gap-4">
-                    <div className="min-w-0 flex-1">
-                      <ShareViewActions
-                        label="Detailed view"
-                        url={teamUrl}
-                        onCopy={onCopyLink}
-                        onView={onViewLink}
-                      />
-                    </div>
-                    {generalUrl ? (
-                      <div className="min-w-0 flex-1">
-                        <ShareViewActions
-                          label="Simple view"
-                          url={generalUrl}
-                          onCopy={onCopyLink}
-                          onView={onViewLink}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                </section>
-              ) : null}
-              <MyScheduleServicePlanPanel
-                occurrence={occurrence}
-                plan={plan}
-                churchName={churchName}
-                timeZone={timeZone}
-              />
-            </>
-          )}
-        </div>
+            </div>
+          </section>
+        ) : null}
+        <MyScheduleServicePlanPanel
+          occurrence={occurrence}
+          plan={plan}
+          churchName={churchName}
+          timeZone={timeZone}
+        />
+      </TabsContent>
+        </section>
       </div>
+    </Tabs>
+
+      <Modal
+        isOpen={jumpDialogOpen}
+        onClose={() => setJumpDialogOpen(false)}
+        title="Jump to service"
+        description="Choose a scheduled service to open."
+        size="sm"
+        contentPadding="p-4"
+      >
+        <div className="space-y-4">
+          <Select
+            label="Service"
+            className="w-full"
+            contentClassName="max-md:w-[var(--radix-select-trigger-width)] max-md:max-w-[calc(100vw-1rem)]"
+            value={jumpTarget}
+            options={jumpOptions}
+            onChange={(value) => setJumpTarget(String(value))}
+          />
+          <div className="flex justify-end gap-2">
+            <Button variant="tertiary" onClick={() => setJumpDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!jumpTarget || jumpTarget === occurrence.occurrenceId}
+              onClick={() => {
+                setFullScheduleOccurrenceId(null);
+                onJump(jumpTarget);
+                setJumpDialogOpen(false);
+              }}
+            >
+              Go to service
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <SchedulePdfExportButton
+        model={pdfModel}
+        layout={scheduleLayout}
+        hideTrigger
+        open={pdfPreviewOpen}
+        onOpenChange={setPdfPreviewOpen}
+      />
     </div>
   );
 };
@@ -1401,6 +1630,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     () =>
       navigable.map((occurrence) => ({
         value: occurrence.occurrenceId,
+        className: "block min-w-0 whitespace-normal break-words",
         label: `${occurrenceServiceLabel(occurrence)} · ${formatWhen(occurrence.startsAt, serviceTimeZone)}`,
       })),
     [navigable, serviceTimeZone],

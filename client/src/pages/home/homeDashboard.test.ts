@@ -1,7 +1,10 @@
 import type { MyScheduleOccurrence } from "../../api/auth";
+import type { ServiceTime } from "../../types";
 import type { ServicePlanSummary } from "../../types/servicePlan";
 import {
   formatHomeServiceDate,
+  getCurrentServiceCandidate,
+  getCurrentServiceWorkspaceCandidate,
   getHomeDashboardOwnerKey,
   getNextUserAssignment,
   getNextUserAssignmentSlots,
@@ -38,6 +41,19 @@ const assignment = (
 });
 
 describe("Home dashboard selectors", () => {
+  it("only treats a live service card as a Workspace destination when automatic occurrences match", () => {
+    const now = new Date("2026-12-14T15:00:00.000Z");
+    const services: ServiceTime[] = [
+      { id: "early", name: "Early service", timerType: "countdown", reccurence: "one_time", dateTimeISO: "2026-12-14T13:00:00.000Z" },
+      { id: "late", name: "Late service", timerType: "countdown", reccurence: "one_time", dateTimeISO: "2026-12-14T14:30:00.000Z" },
+    ];
+
+    const homeOccurrence = getCurrentServiceCandidate(services, now, "UTC");
+    const workspaceOccurrence = getCurrentServiceWorkspaceCandidate(services, now, "UTC");
+
+    expect(homeOccurrence?.occurrenceId).toBe(workspaceOccurrence?.occurrenceId);
+  });
+
   it("selects the nearest future plan, including a service dated today in the church timezone", () => {
     const now = new Date("2026-12-06T02:00:00.000Z");
     const plans: ServicePlanSummary[] = [

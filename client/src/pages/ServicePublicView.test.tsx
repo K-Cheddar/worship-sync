@@ -362,6 +362,21 @@ describe("ServicePublicView equipment assignments", () => {
     expect(within(panel).getByText("Red")).toBeInTheDocument();
   });
 
+  it("centers embedded reading widths and can defer service identity to its parent", () => {
+    render(
+      <ServicePublicView
+        snapshot={detailedSnapshot}
+        embedded
+        hideServiceIdentity
+      />,
+    );
+
+    expect(screen.queryByRole("heading", { name: detailedSnapshot.service.title })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /switch to/i })).toBeInTheDocument();
+    // eslint-disable-next-line testing-library/no-node-access
+    expect(screen.getByRole("complementary", { name: "Equipment assignments" }).parentElement?.parentElement?.parentElement).toHaveClass("mx-auto", "w-full", "max-w-6xl");
+  });
+
   it("shows songs and scripture beneath the item title", () => {
     render(
       <ServicePublicView

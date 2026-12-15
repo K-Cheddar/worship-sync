@@ -1,4 +1,4 @@
-import { CalendarDays, ClipboardList, Home as HomeIcon, MoreHorizontal, Music2 } from "lucide-react";
+import { CalendarDays, ClipboardList, Home as HomeIcon, LoaderCircle, MoreHorizontal, Music2 } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useContext, useEffect, useState } from "react";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -13,7 +13,10 @@ import {
 import Icon from "../Icon/Icon";
 import { cn } from "../../utils/cnHelper";
 import { PRIMARY_NAVIGATION_HEIGHT_STYLE } from "./primaryNavigationShell";
-import { isUnmodifiedLeftClick } from "../../hooks/usePendingRouteNavigation";
+import {
+  isUnmodifiedLeftClick,
+  PendingNavigationLink,
+} from "../../hooks/usePendingRouteNavigation";
 
 const icons = {
   home: HomeIcon,
@@ -89,22 +92,8 @@ const PrimaryNavigation = ({
               matchesDestinationPath(contextual.pendingPath!, path),
             ),
         );
-        return (
-          <Link
-            key={destination.id}
-            to={destination.path}
-            aria-current={active ? "page" : undefined}
-            aria-busy={pending || undefined}
-            onClick={(event) => {
-              if (!contextual?.onNavigate || !isUnmodifiedLeftClick(event)) return;
-              event.preventDefault();
-              contextual.onNavigate(destination.path);
-            }}
-            className={cn(
-              "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300",
-              active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200",
-            )}
-          >
+        const content = (isPending: boolean) => (
+          <>
             <span
               aria-hidden="true"
               className={cn(
@@ -112,10 +101,43 @@ const PrimaryNavigation = ({
                 active ? "bg-cyan-500/15 text-cyan-300" : "text-gray-400",
               )}
             >
-              <Icon svg={DestinationIcon} size="sm" />
+              {isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Icon svg={DestinationIcon} size="sm" />}
             </span>
-            <span className="max-w-full truncate">{destination.label}</span>
-          </Link>
+            <span data-primary-navigation-label className="max-w-full whitespace-normal break-words text-center text-[10px] leading-[1.05] md:text-[11px]">{destination.label}</span>
+          </>
+        );
+        const linkClassName = "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300";
+        return (
+          contextual?.onNavigate ? (
+            <Link
+              key={destination.id}
+              to={destination.path}
+              aria-label={destination.label}
+              aria-current={active ? "page" : undefined}
+              aria-busy={pending || undefined}
+              aria-disabled={pending || undefined}
+              onClick={(event) => {
+                if (!isUnmodifiedLeftClick(event)) return;
+                event.preventDefault();
+                if (!pending) contextual.onNavigate?.(destination.path);
+              }}
+              className={cn(linkClassName, active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200")}
+            >
+              {content(pending)}
+              {pending ? <span className="sr-only" role="status" aria-live="polite">Opening {destination.label}.</span> : null}
+            </Link>
+          ) : (
+            <PendingNavigationLink
+              key={destination.id}
+              to={destination.path}
+              pendingLabel={destination.label}
+              aria-label={destination.label}
+              aria-current={active ? "page" : undefined}
+              className={cn(linkClassName, active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200")}
+            >
+              {content}
+            </PendingNavigationLink>
+          )
         );
       })}
     </nav>

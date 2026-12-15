@@ -77,6 +77,7 @@ const MyScheduleServicePlanPanel = ({
           connection={connection}
           error={error}
           embedded
+          hideServiceIdentity
           onRefresh={() => void refresh()}
         />
       );
@@ -97,6 +98,7 @@ const MyScheduleServicePlanPanel = ({
       scrollbarWidth={scrollbarWidth}
       snapshot={staticSnapshot}
       embedded
+      hideServiceIdentity
     />
   );
 };

@@ -13,14 +13,14 @@ import { controllerProfilesSlice, setControllerProfilesForChurch } from "../src/
 import { displayOutputsSlice, setDisplayOutputsForChurch } from "../src/store/displayOutputsSlice";
 import { getDefaultControllerProfiles } from "../src/utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../src/utils/displayOutputs";
-import { calendarDateInTimeZone } from "../src/utils/teamScheduleOccurrences";
 import "../src/index.css";
 
-const initialMode = new URLSearchParams(window.location.search).get("mode") || "admin";
+const query = new URLSearchParams(window.location.search);
+const initialMode = query.get("mode") || "admin";
+const delayControllerRegistry = query.get("delayRegistry") === "1";
 const initialGuest = initialMode === "guest";
 const churchId = "home-launcher-smoke-church";
 const serviceStartsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-const serviceDate = calendarDateInTimeZone(new Date(serviceStartsAt), "America/New_York");
 const store = configureStore({
   reducer: {
     controllerProfiles: controllerProfilesSlice.reducer,
@@ -42,7 +42,7 @@ const store = configureStore({
 });
 
 const defaultProfiles = getDefaultControllerProfiles();
-store.dispatch(setControllerProfilesForChurch({
+const loadControllerProfiles = () => store.dispatch(setControllerProfilesForChurch({
   churchId,
   data: initialGuest ? defaultProfiles : [
     { ...defaultProfiles[0], name: "Text Master", order: 0 },
@@ -63,6 +63,9 @@ store.dispatch(setControllerProfilesForChurch({
     },
   ],
 }));
+
+if (delayControllerRegistry) window.setTimeout(loadControllerProfiles, 1_500);
+else loadControllerProfiles();
 
 store.dispatch(setDisplayOutputsForChurch({
   churchId,

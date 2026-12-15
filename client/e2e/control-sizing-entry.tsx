@@ -1,4 +1,5 @@
 import React from "react";
+import { Check } from "lucide-react";
 import { createRoot } from "react-dom/client";
 import Button from "@/components/Button/Button";
 import Checkbox from "@/components/Checkbox/Checkbox";
@@ -23,9 +24,11 @@ function ControlSizingFixture() {
       <h1 className="text-lg font-semibold">Shared control sizing</h1>
       <div className="flex flex-wrap items-center gap-2">
         <Button>Save</Button>
+        <Button svg={Check}>Save with icon</Button>
         <Button controlSize="prominent">Continue</Button>
         <Button svg={undefined} aria-label="Compact action" className="size-8 justify-center p-0" />
         <UiButton>Primitive action</UiButton>
+        <UiButton><Check aria-hidden="true" />Primitive icon</UiButton>
         <UiButton size="icon" aria-label="Primitive icon action" />
       </div>
       <Input aria-label="Name" value="Amazing Grace" readOnly />

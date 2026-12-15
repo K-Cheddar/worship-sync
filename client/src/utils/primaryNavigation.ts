@@ -25,7 +25,7 @@ export type ContextualPrimaryNavigation = {
 
 const DESTINATIONS: readonly PrimaryDestination[] = [
   { id: "home", label: "Home", path: "/home" },
-  { id: "plans", label: "Plans", path: "/teams-and-services/services" },
+  { id: "plans", label: "Services", path: "/teams-and-services/services" },
   { id: "songs", label: "Songs", path: "/song-library" },
   { id: "schedule", label: "My Schedule", path: "/my-schedule" },
   { id: "more", label: "More", path: "/more" },

@@ -33,9 +33,26 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("http://127.0.0.1:3129/e2e/control-sizing.html");
   const measure = (locator) => locator.evaluate((element) => element.getBoundingClientRect().height);
+  const measureIconAndGap = (button) => {
+    const icon = button.querySelector("svg").getBoundingClientRect();
+    const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+    let textNode = walker.nextNode();
+    while (textNode && !textNode.textContent?.trim()) textNode = walker.nextNode();
+    const range = document.createRange();
+    range.selectNodeContents(textNode);
+    const text = range.getBoundingClientRect();
+    return {
+      iconWidth: icon.width,
+      iconHeight: icon.height,
+      gap: Math.round((text.left - icon.right) * 100) / 100,
+      cssGap: Number.parseFloat(getComputedStyle(button).columnGap),
+    };
+  };
   const desktopControls = [
-    page.getByRole("button", { name: "Save" }),
+    page.getByRole("button", { name: "Save", exact: true }),
+    page.getByRole("button", { name: "Save with icon" }),
     page.getByRole("button", { name: "Primitive action" }),
+    page.getByRole("button", { name: "Primitive icon", exact: true }),
     page.getByRole("button", { name: "Primitive icon action" }),
     page.getByRole("textbox", { name: "Name" }),
     page.getByRole("combobox", { name: "Library" }),
@@ -50,6 +67,10 @@ try {
     const height = await measure(control);
     assert(Math.abs(height - 32) <= 1, `shared desktop control is 32px (measured ${height})`);
   }
+  const appIconMetrics = await page.getByRole("button", { name: "Save with icon" }).evaluate(measureIconAndGap);
+  const primitiveIconMetrics = await page.getByRole("button", { name: "Primitive icon", exact: true }).evaluate(measureIconAndGap);
+  assert.deepEqual(appIconMetrics, { iconWidth: 16, iconHeight: 16, gap: 6, cssGap: 6 }, "app Button renders a 16px icon with a 6px label gap");
+  assert.deepEqual(primitiveIconMetrics, { iconWidth: 16, iconHeight: 16, gap: 8, cssGap: 8 }, "UI Button primitive renders a 16px icon with an 8px label gap");
   assert.equal(await measure(page.getByRole("button", { name: "Continue" })), 44, "prominent Button is 44px on desktop");
   assert.equal(await measure(page.getByRole("button", { name: "Clear search" })), 32, "search icon action is 32px on desktop");
   await page.screenshot({ path: resolve(screenshotDir, "controls-desktop-1280.png"), fullPage: true });
@@ -72,8 +93,10 @@ try {
   mobilePage.on("pageerror", (error) => errors.push(error.message));
   await mobilePage.goto("http://127.0.0.1:3129/e2e/control-sizing.html");
   const mobileControls = [
-    mobilePage.getByRole("button", { name: "Save" }),
+    mobilePage.getByRole("button", { name: "Save", exact: true }),
+    mobilePage.getByRole("button", { name: "Save with icon" }),
     mobilePage.getByRole("button", { name: "Primitive action" }),
+    mobilePage.getByRole("button", { name: "Primitive icon", exact: true }),
     mobilePage.getByRole("button", { name: "Primitive icon action" }),
     mobilePage.getByRole("textbox", { name: "Name" }),
     mobilePage.getByRole("combobox", { name: "Library" }),
@@ -87,6 +110,10 @@ try {
   for (const [index, control] of mobileControls.entries()) {
     const height = await measure(control);
     assert(height >= 44, `shared mobile target ${index + 1} is at least 44px (measured ${height}; classes: ${await control.getAttribute("class")})`);
+  }
+  for (const [label, expectedGap] of [["Save with icon", 6], ["Primitive icon", 8]]) {
+    const metrics = await mobilePage.getByRole("button", { name: label, exact: true }).evaluate(measureIconAndGap);
+    assert.deepEqual(metrics, { iconWidth: 16, iconHeight: 16, gap: expectedGap, cssGap: expectedGap }, `${label} keeps its compact icon and gap on mobile`);
   }
   assert(await mobilePage.getByRole("switch", { name: "Show clock:" }).evaluate((element) => element.getBoundingClientRect().width) >= 44, "switch itself has a 44px mobile hit area width");
   assert.equal(await measure(mobilePage.getByRole("button", { name: "Continue" })), 44, "prominent Button remains a 44px mobile target");

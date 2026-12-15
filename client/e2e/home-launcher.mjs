@@ -127,12 +127,12 @@ try {
     console.error("[home launcher] page errors:", pageErrors);
     throw error;
   }
-  await page.getByRole("heading", { name: "Needs attention" }).waitFor();
+  await page.getByRole("heading", { name: /^Needs attention/ }).waitFor();
   const serviceCard = page.getByRole("heading", { name: "Sunday Worship" }).locator("xpath=ancestor::section");
   assert.equal(await page.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment information should share one card");
   assert.equal(await serviceCard.getByText("Keys").count(), 1);
   assert.equal(await page.getByText("Awaiting response").count(), 1);
-  await page.getByRole("link", { name: "Review" }).waitFor();
+  await page.getByRole("link", { name: /Assignment response needed/ }).waitFor();
   const defaultShortcuts = page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a");
   assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
     "Current Service Workspace",
@@ -143,7 +143,33 @@ try {
     "My Schedule",
   ], "the six recommended destinations should appear in the requested order");
 
-  const mobileWidths = [320, 360, 390, 430, 768];
+  const shortcutVisuals = await defaultShortcuts.evaluateAll((links) => links.map((link) => {
+    const icon = link.querySelector("[data-testid='home-navigation-icon']");
+    const glyph = icon?.querySelector("svg");
+    const label = link.querySelector("span.min-w-0.flex-1");
+    const iconBounds = icon?.getBoundingClientRect();
+    const glyphBounds = glyph?.getBoundingClientRect();
+    const labelBounds = label?.getBoundingClientRect();
+    return {
+      tileHeight: link.getBoundingClientRect().height,
+      iconWidth: iconBounds?.width ?? 0,
+      iconHeight: iconBounds?.height ?? 0,
+      glyphWidth: glyphBounds?.width ?? 0,
+      glyphHeight: glyphBounds?.height ?? 0,
+      gap: Number.parseFloat(getComputedStyle(link).columnGap),
+      labelGap: (labelBounds?.x ?? 0) - (iconBounds?.right ?? 0),
+    };
+  }));
+  assert.ok(shortcutVisuals.every((item) => item.iconWidth === 32 && item.iconHeight === 32),
+    `Quick access shortcuts should share 32px icon containers: ${JSON.stringify(shortcutVisuals)}`);
+  assert.ok(shortcutVisuals.every((item) => item.glyphWidth === 20 && item.glyphHeight === 20),
+    `Quick access Lucide and WorshipSync icons should share 20px glyph bounds: ${JSON.stringify(shortcutVisuals)}`);
+  assert.ok(shortcutVisuals.every((item) => item.gap === 8 && item.labelGap === 8),
+    `Quick access shortcuts should keep an 8px icon-label gap: ${JSON.stringify(shortcutVisuals)}`);
+  assert.equal(new Set(shortcutVisuals.map((item) => item.tileHeight)).size, 1,
+    `Quick access tiles in each grid row should share equal height: ${JSON.stringify(shortcutVisuals)}`);
+
+  const mobileWidths = [320, 360, 375, 390, 430, 768];
   for (const width of mobileWidths) {
     await page.setViewportSize({ width, height: 844 });
     await page.getByTestId("home-mobile").waitFor();
@@ -151,7 +177,16 @@ try {
       const nav = document.querySelector('[data-testid="primary-navigation"]');
       const links = [...(nav?.querySelectorAll("a") ?? [])].map((link) => {
         const bounds = link.getBoundingClientRect();
-        return { label: link.textContent?.trim(), width: bounds.width, height: bounds.height, right: bounds.right };
+        const label = link.querySelector("[data-primary-navigation-label]");
+        return {
+          label: link.getAttribute("aria-label"),
+          visibleLabel: label?.textContent?.trim(),
+          labelWidth: label?.clientWidth ?? 0,
+          labelScrollWidth: label?.scrollWidth ?? 0,
+          width: bounds.width,
+          height: bounds.height,
+          right: bounds.right,
+        };
       });
       return {
         viewportWidth: window.innerWidth,
@@ -165,6 +200,9 @@ try {
     assert.equal(measurements.active, "Home", `Home should be selected at ${width}px`);
     assert.equal(measurements.links.length, 5, `authorized mobile navigation should have five destinations at ${width}px`);
     assert.ok(measurements.links.every((link) => link.height >= 44 && link.right <= width + 1), `navigation targets should fit and remain touch-sized at ${width}px`);
+    const scheduleLabel = measurements.links.find((link) => link.label === "My Schedule");
+    assert.equal(scheduleLabel?.visibleLabel, "My Schedule", `My Schedule should remain fully labeled at ${width}px`);
+    assert.ok(scheduleLabel && scheduleLabel.labelScrollWidth <= scheduleLabel.labelWidth, `My Schedule should not be clipped at ${width}px`);
     assert.ok(measurements.navHeight >= 64, "the navigation bar should include comfortable controls and safe-area space");
     if (screenshotDirectory) {
       await mkdir(screenshotDirectory, { recursive: true });
@@ -190,23 +228,24 @@ try {
   assert.equal(await quickAccess.getByRole("link", { name: /^More/ }).count(), 1, "an explicitly selected primary destination should appear in Quick access");
   assert.equal(await quickAccess.locator("div.grid a").count(), 8, "Quick access should support eight selected destinations");
   await page.setViewportSize({ width: 390, height: 500 });
-  await quickAccess.locator("div.grid a").last().scrollIntoViewIfNeeded();
+  const lastAttentionLink = page.getByRole("region", { name: /^Needs attention/ }).getByRole("link").last();
+  await lastAttentionLink.scrollIntoViewIfNeeded();
   const scrollMetrics = await page.evaluate(() => {
     const scrollArea = document.querySelector("[data-testid='home-mobile']");
-    const lastShortcut = document.querySelector("section[aria-labelledby='home-quick-access-heading'] div.grid a:last-child");
+    const lastTask = document.querySelector("section[aria-labelledby='home-attention-heading'] a:last-of-type");
     const navigation = document.querySelector("[data-testid='primary-navigation']");
     return {
       scrollTop: scrollArea?.scrollTop ?? 0,
       scrollHeight: scrollArea?.scrollHeight ?? 0,
       clientHeight: scrollArea?.clientHeight ?? 0,
-      lastShortcutBottom: lastShortcut?.getBoundingClientRect().bottom ?? 0,
+      lastTaskBottom: lastTask?.getBoundingClientRect().bottom ?? 0,
       navigationTop: navigation?.getBoundingClientRect().top ?? 0,
       pageScrollTop: document.querySelector("main")?.scrollTop ?? 0,
     };
   });
   assert.ok(scrollMetrics.scrollHeight > scrollMetrics.clientHeight, "the Home content region should own scrolling when dashboard content exceeds the viewport");
-  assert.ok(scrollMetrics.scrollTop > 0, "the last shortcut should be reachable by scrolling the Home content region");
-  assert.ok(scrollMetrics.lastShortcutBottom <= scrollMetrics.navigationTop + 1, "the last shortcut should scroll fully above bottom navigation");
+  assert.ok(scrollMetrics.scrollTop > 0, `the last shortcut should scroll inside Home: ${JSON.stringify(scrollMetrics)}`);
+  assert.ok(scrollMetrics.lastTaskBottom <= scrollMetrics.navigationTop + 1, "the last task should scroll fully above bottom navigation");
   assert.equal(scrollMetrics.pageScrollTop, 0, "compact Home should scroll inside its content region");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-shortcut-overflow-390x500.png"), animations: "disabled" });
   await page.reload();
@@ -264,7 +303,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("home-mobile").waitFor();
   const volunteerNavLabels = await page.getByTestId("primary-navigation").locator("a").allTextContents();
-  assert.deepEqual(volunteerNavLabels.map((label) => label.trim()), ["Home", "Schedule", "More"], "restricted volunteers should see only permitted primary destinations");
+  assert.deepEqual(volunteerNavLabels.map((label) => label.trim()), ["Home", "My Schedule", "More"], "restricted volunteers should see only permitted primary destinations");
   assert.equal(await page.getByRole("link", { name: "Songs" }).count(), 0, "route authorization remains authoritative for Song Library visibility");
   assert.equal(await page.getByRole("link", { name: "Plans" }).count(), 0);
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-volunteer-390x844.png"), animations: "disabled" });
@@ -298,6 +337,159 @@ try {
     assert.ok((await page.evaluate(() => document.documentElement.scrollWidth)) <= width, `desktop Home should not overflow at ${width}px`);
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-${width}x900.png`), animations: "disabled" });
   }
+
+  const delayedContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const delayedPage = await delayedContext.newPage();
+  const delayedPageErrors = [];
+  delayedPage.on("pageerror", (error) => delayedPageErrors.push(error.message));
+  const delayedPlanGate = deferred();
+  const delayedAssignmentGate = deferred();
+  const delayedPlanStarted = deferred();
+  const delayedAssignmentsStarted = deferred();
+  await delayedContext.addInitScript(() => {
+    const key = `worshipsync.home-shortcuts.v1:${encodeURIComponent(JSON.stringify(["home-launcher-smoke-church", "account:fixture-admin"]))}`;
+    localStorage.setItem(key, JSON.stringify({
+      version: 1,
+      selectedIds: ["controller:presentation", "resources", "my-schedule"],
+    }));
+  });
+  await delayedPage.route("**/api/churches/home-launcher-smoke-church/service-plans", async (route) => {
+    delayedPlanStarted.resolve();
+    await delayedPlanGate.promise;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true, servicePlans: [{ planKey: `service-1@${serviceDate}`, serviceId: "service-1", date: serviceDate, name: "Sunday Worship", startsAt }] }),
+    });
+  });
+  await delayedPage.route("**/api/churches/home-launcher-smoke-church/my-team-assignments", async (route) => {
+    delayedAssignmentsStarted.resolve();
+    await delayedAssignmentGate.promise;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        success: true,
+        serviceTimeZone: "America/New_York",
+        member: { memberId: "volunteer-1", name: "Fixture Volunteer" },
+        occurrences: [{
+          occurrenceId: `service-1@${startsAt}`,
+          name: "Sunday Worship",
+          serviceIds: ["service-1"],
+          date: serviceDate,
+          startsAt,
+          serving: [{ name: "Fixture Volunteer", isMe: true, scheduleId: "schedule-1", teamId: "band", teamName: "Band", positionId: "keys", positionName: "Keys", columnKey: "fixture-column", isPrimary: true, response: "pending" }],
+          plan: null,
+        }],
+      }),
+    });
+  });
+  await delayedPage.goto(`${baseUrl}?delayRegistry=1#/home`);
+  await Promise.all([delayedPlanStarted.promise, delayedAssignmentsStarted.promise]);
+  await delayedPage.getByRole("heading", { name: "Sunday Worship" }).waitFor();
+  await delayedPage.getByText("Checking plan details…").waitFor();
+  await delayedPage.getByRole("status", { name: "Loading assignment information" }).waitFor();
+  await delayedPage.locator('[data-shortcut-id="controller:presentation"]').waitFor();
+  await delayedPage.getByRole("link", { name: "Resources" }).waitFor();
+
+  const measureQuickAccess = () => delayedPage.evaluate(() => {
+    const quickAccess = document.querySelector("[data-testid='home-quick-access']");
+    const bounds = (id) => {
+      const element = document.querySelector(`[data-shortcut-id='${id}']`);
+      const rect = element?.getBoundingClientRect();
+      return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
+    };
+    const quickRect = quickAccess?.getBoundingClientRect();
+    return {
+      section: quickRect ? { x: quickRect.x, y: quickRect.y, width: quickRect.width, height: quickRect.height } : null,
+      resources: bounds("resources"),
+      schedule: bounds("my-schedule"),
+    };
+  });
+  const beforeDashboardResponses = await measureQuickAccess();
+  assert.ok(beforeDashboardResponses.section, "Quick access should render while service and assignment requests are pending");
+  if (screenshotDirectory) {
+    await mkdir(screenshotDirectory, { recursive: true });
+    await delayedPage.screenshot({ path: join(screenshotDirectory, "home-delayed-390x844-before.png"), animations: "disabled" });
+  }
+
+  await delayedPage.locator('[data-shortcut-id="controller:presentation"][href]').waitFor();
+  const afterControllerRegistry = await measureQuickAccess();
+  assert.deepEqual(afterControllerRegistry.section, beforeDashboardResponses.section, "controller entries should not resize Quick access");
+  assert.deepEqual(afterControllerRegistry.resources, beforeDashboardResponses.resources, "the saved Resources shortcut should not move when the controller registry loads");
+  assert.deepEqual(afterControllerRegistry.schedule, beforeDashboardResponses.schedule, "the saved My Schedule shortcut should not move when the controller registry loads");
+
+  delayedPlanGate.resolve();
+  await delayedPage.getByRole("link", { name: "Open plan" }).waitFor();
+  const afterPlanResponse = await measureQuickAccess();
+  assert.deepEqual(afterPlanResponse.section, beforeDashboardResponses.section, "plan details should not move Quick access");
+  delayedAssignmentGate.resolve();
+  await delayedPage.getByRole("link", { name: /Assignment response needed/ }).waitFor();
+  await delayedPage.getByRole("heading", { name: /^Needs attention/ }).waitFor();
+  const afterDashboardResponses = await measureQuickAccess();
+  assert.deepEqual(afterDashboardResponses.section, beforeDashboardResponses.section, "service and assignment cards should not move Quick access");
+  assert.deepEqual(afterDashboardResponses.resources, beforeDashboardResponses.resources, "dashboard responses should not move the customized Resources shortcut");
+  assert.deepEqual(afterDashboardResponses.schedule, beforeDashboardResponses.schedule, "dashboard responses should not move the customized My Schedule shortcut");
+  assert.equal(await delayedPage.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment details should remain combined");
+  if (screenshotDirectory) await delayedPage.screenshot({ path: join(screenshotDirectory, "home-delayed-390x844-after.png"), animations: "disabled" });
+  assert.deepEqual(delayedPageErrors, [], "delayed Home data should not report browser errors");
+  await delayedContext.close();
+
+  const actionContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const actionPage = await actionContext.newPage();
+  const actionPageErrors = [];
+  actionPage.on("pageerror", (error) => actionPageErrors.push(error.message));
+  await actionContext.addInitScript(() => {
+    const key = `worshipsync.home-shortcuts.v1:${encodeURIComponent(JSON.stringify(["home-launcher-smoke-church", "account:fixture-admin"]))}`;
+    localStorage.setItem(key, JSON.stringify({ version: 1, selectedIds: ["my-schedule"] }));
+  });
+  await actionPage.route("**/api/churches/home-launcher-smoke-church/service-plans", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ success: true, servicePlans: [] }),
+  }));
+  await actionPage.route("**/api/churches/home-launcher-smoke-church/my-team-assignments", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ success: true, serviceTimeZone: "America/New_York", member: { memberId: "volunteer-1", name: "Fixture Volunteer" }, occurrences: [] }),
+  }));
+  await actionPage.goto(`${baseUrl}#/home`);
+  await actionPage.getByTestId("home-quick-access-grid").getByRole("link", { name: "My Schedule" }).waitFor();
+  const actionLink = actionPage.locator('[data-shortcut-id="my-schedule"]');
+  const beforeActivationBounds = await actionLink.boundingBox();
+  await actionPage.evaluate(() => {
+    window.__pendingNavigationFrames = [];
+    window.__pendingFrameCount = 0;
+    window.__pendingPushStateCount = 0;
+    const originalPushState = window.history.pushState.bind(window.history);
+    window.history.pushState = ((...args) => {
+      window.__pendingPushStateCount += 1;
+      return originalPushState(...args);
+    });
+    window.requestAnimationFrame = (callback) => {
+      window.__pendingNavigationFrames.push(callback);
+      window.__pendingFrameCount += 1;
+      return window.__pendingFrameCount;
+    };
+    window.cancelAnimationFrame = () => {};
+  });
+  await actionLink.click();
+  assert.equal(await actionLink.getAttribute("aria-busy"), "true", "the activated shortcut should announce pending navigation immediately");
+  assert.match(await actionLink.locator("[role='status']").textContent(), /Opening My Schedule/);
+  await actionLink.click({ force: true });
+  assert.equal(await actionPage.evaluate(() => window.__pendingFrameCount), 1, "repeated activation should schedule one navigation");
+  assert.deepEqual(await actionLink.boundingBox(), beforeActivationBounds, "pending feedback should preserve shortcut dimensions");
+  await actionPage.evaluate(() => {
+    const scheduledFrame = window.__pendingNavigationFrames.shift();
+    scheduledFrame?.(performance.now());
+  });
+  await actionPage.getByTestId("fixture-schedule").waitFor();
+  assert.equal(await actionPage.evaluate(() => window.location.hash), "#/my-schedule");
+  assert.equal(await actionPage.evaluate(() => window.__pendingPushStateCount), 1, "repeated activation should create one history entry");
+  assert.deepEqual(actionPageErrors, [], "pending Home navigation should not report browser errors");
+  assert.deepEqual(pageErrors, [], "the responsive Home and More fixture should not report browser errors");
+  await actionContext.close();
+
   assert.deepEqual(pageErrors, [], "the responsive Home and More fixture should not report browser errors");
   console.log("PASS responsive Home, More, onboarding, route selection, and viewport checks");
 
@@ -310,4 +502,10 @@ try {
 
 async function screenlessWait(page, label) {
   await page.getByRole("heading", { name: label }).waitFor();
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
 }

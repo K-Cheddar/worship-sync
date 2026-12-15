@@ -338,6 +338,8 @@ export type ServicePublicViewProps = {
    * main and the fixed "Follow live" dock.
    */
   embedded?: boolean;
+  /** The parent already identifies this service in its surrounding page. */
+  hideServiceIdentity?: boolean;
   onRefresh?: () => void;
 };
 
@@ -352,6 +354,7 @@ const ServicePublicView = ({
   connection = "connected",
   error = "",
   embedded = false,
+  hideServiceIdentity = false,
   onRefresh,
   filterPreference,
   activeItemId = null,
@@ -620,8 +623,8 @@ const ServicePublicView = ({
 
   const body = (
     <>
-      <div className={cn(
-        embedded ? "px-0 pb-4 pt-0" : "mx-auto px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6",
+      <div data-testid="service-public-reading-width" className={cn(
+        embedded ? "mx-auto w-full px-0 pb-4 pt-0" : "mx-auto w-full px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6",
         hasServingTeams ? "max-w-6xl" : "max-w-3xl",
       )}>
         <div className={cn(hasServingTeams && "lg:grid lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start lg:gap-4")}>
@@ -634,26 +637,30 @@ const ServicePublicView = ({
             )}>
               <div className={cn("rounded-xl p-3 shadow-lg sm:p-4", chrome.headerCard)}>
                 <div className="flex items-start gap-3">
-                  <ChurchLogoImg
-                    src={snapshot.churchLogoUrl || ""}
-                    alt=""
-                    variant="board-attendee"
-                    className="!mt-0 !size-11 !rounded-md sm:!size-12"
-                  />
-                  <div className="min-w-0 flex-1">
-                    {snapshot.churchName ? (
-                      <p
-                        className={cn("text-xs font-medium", chrome.churchName)}
-                        style={churchNameBrandStyle}
-                      >
-                        {snapshot.churchName}
+                  {!hideServiceIdentity ? (
+                    <ChurchLogoImg
+                      src={snapshot.churchLogoUrl || ""}
+                      alt=""
+                      variant="board-attendee"
+                      className="!mt-0 !size-11 !rounded-md sm:!size-12"
+                    />
+                  ) : null}
+                  {!hideServiceIdentity ? (
+                    <div className="min-w-0 flex-1">
+                      {snapshot.churchName ? (
+                        <p
+                          className={cn("text-xs font-medium", chrome.churchName)}
+                          style={churchNameBrandStyle}
+                        >
+                          {snapshot.churchName}
+                        </p>
+                      ) : null}
+                      <h1 className="text-lg font-bold leading-snug tracking-tight sm:text-xl">{service.title}</h1>
+                      <p className={cn("mt-0.5 text-xs sm:text-sm", chrome.meta)}>
+                        {formatServiceDate(service.startsAt, service.timezone)} · starts {formatServiceTime(Date.parse(service.startsAt), service.timezone)}
                       </p>
-                    ) : null}
-                    <h1 className="text-lg font-bold leading-snug tracking-tight sm:text-xl">{service.title}</h1>
-                    <p className={cn("mt-0.5 text-xs sm:text-sm", chrome.meta)}>
-                      {formatServiceDate(service.startsAt, service.timezone)} · starts {formatServiceTime(Date.parse(service.startsAt), service.timezone)}
-                    </p>
-                  </div>
+                    </div>
+                  ) : null}
                   <div className="flex shrink-0 items-center gap-2">
                     <Button
                       variant="none"

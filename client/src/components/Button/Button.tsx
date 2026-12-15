@@ -1,18 +1,11 @@
-import React, {
-  forwardRef,
-  FunctionComponent,
-  ReactNode,
-  useContext,
-  useMemo,
-  useRef,
-} from "react";
-import { FileQuestion } from "lucide-react";
+import React, { forwardRef, FunctionComponent, ReactNode, useRef } from "react";
+import { FileQuestion, LoaderCircle } from "lucide-react";
 import { Link } from "react-router-dom";
 import ShadcnButton, { type ButtonVariantProps } from "@/components/ui/Button";
 import Icon from "../Icon/Icon";
 import { cn } from "@/utils/cnHelper";
 import Spinner from "../Spinner/Spinner";
-import { ControllerInfoContext } from "../../context/controllerInfo";
+import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
 
 export type ButtonProps = Omit<
   React.HTMLProps<HTMLButtonElement | HTMLAnchorElement>,
@@ -46,6 +39,8 @@ export type ButtonProps = Omit<
   component?: "button" | "link";
   to?: string;
   state?: unknown;
+  pendingNavigation?: boolean;
+  pendingLabel?: string;
 };
 
 type UiVariant = NonNullable<ButtonVariantProps["variant"]>;
@@ -73,7 +68,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       variant = "primary",
       wrap = false,
       iconPosition = "left",
-      gap = "gap-1",
+      gap = "gap-[6px]",
       padding,
       isSelected = false,
       truncate = false,
@@ -86,6 +81,8 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       component = "button",
       to,
       state,
+      pendingNavigation = false,
+      pendingLabel,
       onClick,
       disabled = false,
       size: _htmlSize,
@@ -96,20 +93,20 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
     const fallbackRef = useRef<HTMLButtonElement | HTMLAnchorElement>(null);
     const buttonRef = ref || fallbackRef;
 
-    const { isMobile } = useContext(ControllerInfoContext) || {};
-
-    // Prefer explicit iconSize. Default xl when isMobile is for controller touch
-    // targets; that context flag is sticky, so settings pages should pass iconSize.
-    const iconSize = useMemo(() => _iconSize || "md", [_iconSize]);
-    const mobileIconSize = !_iconSize && isMobile ? "xl" : undefined;
+    const iconSize = _iconSize || "sm";
 
     const iconColor =
       variant === "cta" || variant === "destructive" || variant === "secondary"
         ? (color ?? "#ffffff")
         : color;
 
-    const iconWProps = (
-      <Icon svg={svg || FileQuestion} color={iconColor} size={iconSize} mobileSize={mobileIconSize} />
+    const renderIcon = (isPending = false) => (
+      <Icon
+        svg={isPending && svg ? LoaderCircle : svg || FileQuestion}
+        color={iconColor}
+        size={iconSize}
+        svgClassName={isPending && svg ? "animate-spin" : undefined}
+      />
     );
 
     const _padding = padding
@@ -144,11 +141,11 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       className
     );
 
-    const commonContent = (
+    const commonContent = (isPending = false) => (
       <>
-        {svg && iconPosition === "left" && iconWProps}
+        {svg && iconPosition === "left" && renderIcon(isPending)}
         {children}
-        {svg && iconPosition === "right" && iconWProps}
+        {svg && iconPosition === "right" && renderIcon(isPending)}
         {image && <img src={image} alt={image} />}
         {isLoading && (
           <Spinner
@@ -163,6 +160,42 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
     const refProp = buttonRef as React.Ref<HTMLButtonElement>;
 
     if (component === "link") {
+      const link = pendingNavigation && !disabled ? (
+        <PendingNavigationLink
+          ref={refProp as React.Ref<HTMLAnchorElement>}
+          to={to || "#"}
+          state={state}
+          pendingLabel={pendingLabel || (typeof children === "string" ? children : "this page")}
+          {...rest}
+          aria-label={rest["aria-label"] ?? (typeof children === "string" ? children : pendingLabel)}
+          onClick={onClick as React.MouseEventHandler<HTMLAnchorElement>}
+        >
+          {(isPending) => (
+            <>
+              {isPending && !svg ? <LoaderCircle aria-hidden="true" className="absolute left-2 size-4 animate-spin" /> : null}
+              {commonContent(isPending)}
+            </>
+          )}
+        </PendingNavigationLink>
+      ) : (
+        <Link
+          to={disabled ? "#" : to || "#"}
+          state={state}
+          {...rest}
+          aria-disabled={disabled || undefined}
+          aria-busy={isLoading || rest["aria-busy"] || undefined}
+          tabIndex={disabled ? -1 : rest.tabIndex}
+          onClick={(e) => {
+            if (disabled) {
+              e.preventDefault();
+              return;
+            }
+            onClick?.(e as React.MouseEvent<HTMLAnchorElement>);
+          }}
+        >
+          {commonContent()}
+        </Link>
+      );
       return (
         <ShadcnButton
           ref={refProp}
@@ -171,26 +204,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
           size={uiSize}
           className={layoutClassName}
         >
-          <Link
-            to={disabled ? "#" : to || "#"}
-            state={state}
-            {...rest}
-            aria-disabled={disabled || undefined}
-            aria-busy={isLoading || rest["aria-busy"] || undefined}
-            tabIndex={disabled ? -1 : rest.tabIndex}
-            onClick={(e) => {
-              if (disabled) {
-                e.preventDefault();
-                return;
-              }
-              if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                e.preventDefault();
-              }
-              onClick?.(e as React.MouseEvent<HTMLAnchorElement>);
-            }}
-          >
-            {commonContent}
-          </Link>
+          {link}
         </ShadcnButton>
       );
     }
@@ -207,7 +221,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
         {...rest}
         aria-busy={isLoading || rest["aria-busy"] || undefined}
       >
-        {commonContent}
+        {commonContent()}
       </ShadcnButton>
     );
   }

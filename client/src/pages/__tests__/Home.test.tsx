@@ -274,8 +274,11 @@ describe("Home", () => {
         permissions: { teams: "none", services: "view", teamScopes: {} },
       })), { services: [], servicesInitialized: true });
 
-      expect(await screen.findByText(/Checking upcoming service plans/)).toBeInTheDocument();
-      expect(await screen.findByText(/Loading your assignments/)).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Quick access" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "What's happening" })).toBeInTheDocument();
+      expect(await screen.findByRole("status", { name: "Loading upcoming service information" })).toBeInTheDocument();
+      expect(await screen.findByRole("status", { name: "Loading assignment information" })).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "No upcoming service scheduled" })).not.toBeInTheDocument();
       expect(screen.getByRole("navigation", { name: "Primary navigation" })).toBeInTheDocument();
 
       await act(async () => {
@@ -309,7 +312,7 @@ describe("Home", () => {
         servicesInitialized: true,
       });
 
-      expect(await screen.findByText(/Upcoming service plan information is temporarily unavailable/)).toBeInTheDocument();
+      expect(await screen.findByText(/Plan details are temporarily unavailable/)).toBeInTheDocument();
       expect(await screen.findByText(/Your assignments are temporarily unavailable/)).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "No upcoming service scheduled" })).not.toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Needs attention" })).not.toBeInTheDocument();
@@ -340,10 +343,48 @@ describe("Home", () => {
     const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
     try {
       renderHomeWithGlobalOverrides(context);
-      const attention = await screen.findByRole("region", { name: "Needs attention" });
-      expect(within(attention).getByText("Unfinished song draft")).toBeInTheDocument();
-      expect(within(attention).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/song-library/create");
+      const attention = await screen.findByRole("region", { name: /^Needs attention/ });
+      expect(within(attention).getByText("Continue song draft")).toBeInTheDocument();
+      expect(within(attention).getByRole("link", { name: /Continue song draft/ })).toHaveAttribute("href", "/song-library/create");
       expect(within(attention).getByText("Saved on this device")).toBeInTheDocument();
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("counts every outstanding response and expands a long Needs attention list accessibly", async () => {
+    setHomeViewport(390);
+    const user = userEvent.setup();
+    const assignments = Array.from({ length: 5 }, (_, index) => {
+      const startsAt = new Date(Date.now() + (index + 1) * 24 * 60 * 60 * 1000).toISOString();
+      return {
+        occurrenceId: `pending-${index}`,
+        name: `Service ${index + 1}`,
+        serviceIds: [`service-${index}`],
+        date: calendarDateInTimeZone(new Date(startsAt), "America/New_York"),
+        startsAt,
+        serving: [{ isMe: true, isPrimary: true, response: "pending" as const, positionName: `Position ${index + 1}` }],
+        plan: null,
+      };
+    });
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      serviceTimeZone: "America/New_York",
+      occurrences: assignments as never,
+    });
+    try {
+      renderHomeWithGlobalOverrides({ permissions: { teams: "view", services: "view", teamScopes: {} } });
+      const attention = await screen.findByRole("region", { name: /^Needs attention/ });
+      expect(within(attention).getByRole("heading", { name: "Needs attention (5)" })).toBeInTheDocument();
+      expect(within(attention).getAllByRole("link", { name: /Assignment response needed/ })).toHaveLength(3);
+      const viewAll = within(attention).getByRole("button", { name: "View all 5 tasks" });
+      expect(viewAll).toHaveAttribute("aria-expanded", "false");
+      await user.click(viewAll);
+      expect(within(attention).getAllByRole("link", { name: /Assignment response needed/ })).toHaveLength(5);
+      expect(within(attention).getByRole("button", { name: "Show fewer" })).toHaveAttribute("aria-expanded", "true");
     } finally {
       plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
@@ -401,14 +442,14 @@ describe("Home", () => {
       });
       expect(await screen.findByRole("heading", { name: "Sabbath" })).toBeInTheDocument();
       expect(screen.getByText("Sabbath")).toBeInTheDocument();
-      expect(screen.getByText("My Assigned Service")).toBeInTheDocument();
+      expect(await screen.findByText("My Assigned Service")).toBeInTheDocument();
       expect(screen.queryByText("Someone Else's Service")).not.toBeInTheDocument();
       expect(screen.getByText("Keys")).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("link", { name: /Open plan/i }));
-      expect(await screen.findByTestId("home-location-state")).toHaveTextContent(
+      await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(
         JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }),
-      );
+      ));
 
       view.rerender(homeWithGlobalContext(createMockGlobalContext({
         role: "member",
@@ -446,11 +487,49 @@ describe("Home", () => {
       const heading = await screen.findByRole("heading", { name: "Community gathering" });
       const serviceCard = heading.closest("section");
       expect(serviceCard).not.toBeNull();
-      expect(within(serviceCard!).getByText("No service plan has been saved for this service yet.")).toBeInTheDocument();
+      expect(await within(serviceCard!).findByText("No service plan has been saved for this service yet.")).toBeInTheDocument();
       expect(within(serviceCard!).queryByRole("link", { name: /Open plan|Open Viewer|Open Workspace/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: /No upcoming service scheduled/i })).not.toBeInTheDocument();
       expect(plansRequest).toHaveBeenCalledTimes(1);
       expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("shows a known upcoming occurrence while plan details load and keeps generic Workspace in Quick access", async () => {
+    setHomeViewport(390);
+    const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const planRequest = deferred<Awaited<ReturnType<typeof authApi.listServicePlans>>>();
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockReturnValue(planRequest.promise);
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      render(homeWithGlobalContext(createMockGlobalContext({
+        role: "admin",
+        access: "full",
+        controllerAccess: "full",
+        canViewTeams: true,
+        canViewServices: true,
+        canEditServices: true,
+        permissions: { teams: "edit", services: "edit", teamScopes: {} },
+      })), {
+        services: [{ id: "community", name: "Community gathering", timerType: "countdown", reccurence: "one_time", dateTimeISO: serviceStartsAt }],
+        servicesInitialized: true,
+      });
+
+      const serviceHeading = await screen.findByRole("heading", { name: "Community gathering" });
+      const serviceCard = serviceHeading.closest("section");
+      expect(serviceCard).not.toBeNull();
+      expect(within(serviceCard!).getByText("Checking plan details…")).toBeInTheDocument();
+      expect(within(serviceCard!).queryByRole("link", { name: /Open Workspace/ })).not.toBeInTheDocument();
+      expect(within(serviceCard!).queryByRole("link", { name: /Open plan/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Current Service Workspace" })).toHaveAttribute("href", "/current-service");
+      expect(screen.queryByText("No service plan has been saved for this service yet.")).not.toBeInTheDocument();
+
+      await act(async () => planRequest.resolve({ success: true, servicePlans: [] }));
+      expect(await screen.findByText("No service plan has been saved for this service yet.")).toBeInTheDocument();
+      expect(within(serviceCard!).queryByRole("link", { name: /Open Workspace|Open plan/ })).not.toBeInTheDocument();
     } finally {
       plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
@@ -504,7 +583,7 @@ describe("Home", () => {
       const serviceCard = serviceHeading.closest("section");
       expect(serviceCard).not.toBeNull();
       expect(screen.getAllByRole("heading", { name: /Early Service.*Late Service/ })).toHaveLength(1);
-      expect(within(serviceCard!).getByText("Keys")).toBeInTheDocument();
+      expect(await within(serviceCard!).findByText("Keys")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Awaiting response")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Vocals")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Accepted")).toBeInTheDocument();
@@ -515,9 +594,9 @@ describe("Home", () => {
       expect(within(serviceCard!).getByRole("link", { name: "My assignment" })).toHaveAttribute("href", "/my-schedule");
 
       await user.click(within(serviceCard!).getByRole("link", { name: "My assignment" }));
-      expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openOccurrenceId: assignmentId }));
+      await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openOccurrenceId: assignmentId })));
       await user.click(within(serviceCard!).getByRole("link", { name: "Open plan" }));
-      expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }));
+      await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } })));
       expect(plansRequest).toHaveBeenCalledTimes(1);
       expect(assignmentsRequest).toHaveBeenCalledTimes(1);
     } finally {
@@ -1481,13 +1560,13 @@ describe("Home", () => {
     const overlayLink = screen.getByRole("link", {
       name: /^Overlays\b/i,
     });
-    // Button omits aria-busy when idle (`isLoading || undefined`).
+    // Busy state is opt-in and remains absent before activation.
     expect(overlayLink).not.toHaveAttribute("aria-busy");
 
     await user.click(overlayLink);
 
     expect(overlayLink).toHaveAttribute("aria-busy", "true");
-    expect(overlayLink).toHaveClass("ring-2", "ring-cyan-400/30");
+    expect(within(overlayLink).getByRole("status")).toHaveTextContent("Opening Overlays.");
   });
 
   it("offers install app and desktop download from the menu when both are available", async () => {
@@ -1685,6 +1764,7 @@ describe("Home", () => {
   });
 
   it("places Service Workspace beside My schedule, not under Controllers", () => {
+    setHomeViewport(1440);
     render(
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
@@ -1697,8 +1777,9 @@ describe("Home", () => {
       </MemoryRouter>,
     );
 
-    const scheduleLink = screen.getByRole("link", { name: /My schedule/i });
-    const workspaceLink = screen.getByRole("link", {
+    const tools = within(screen.getByRole("region", { name: "Personal and service tools" }));
+    const scheduleLink = tools.getByRole("link", { name: /My schedule/i });
+    const workspaceLink = tools.getByRole("link", {
       name: /Service Workspace/i,
     });
     const controllersHeading = screen.getByRole("heading", {

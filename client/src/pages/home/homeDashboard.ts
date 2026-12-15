@@ -6,6 +6,7 @@ import { calendarDateInTimeZone, getOccurrenceDate } from "../../utils/teamSched
 import { getServicePlanKey } from "../../utils/servicePlanKeys";
 import {
   listCurrentServiceOccurrences,
+  pickCurrentServiceOccurrence,
   resolveCurrentServiceOccurrence,
 } from "../../utils/currentServiceResolution";
 
@@ -98,6 +99,20 @@ export const getCurrentServiceCandidate = (
   // labels the service active; Home waits for the saved plan's live state.
   return resolution.reason === "in-progress" ? resolution.occurrence : null;
 };
+
+/** The automatic occurrence selected when Current Service Workspace opens. */
+export const getCurrentServiceWorkspaceCandidate = (
+  services: ServiceTime[],
+  now = new Date(),
+  timeZone = "UTC",
+): TeamScheduleOccurrence | null => pickCurrentServiceOccurrence(
+  listCurrentServiceOccurrences(services, now.getTime(), {
+    lookbackDays: 2,
+    lookaheadDays: 7,
+    timeZone,
+  }),
+  now.getTime(),
+);
 
 export const getPlanForOccurrence = (
   plans: ServicePlanSummary[],

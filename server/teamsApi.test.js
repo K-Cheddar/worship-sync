@@ -12001,6 +12001,53 @@ test("my assignments returns only the caller's own member and slots", async (t) 
   assert.ok(Array.isArray(res.payload.occurrences));
 });
 
+test("My Schedule's unindexed fallback reads the volunteer's teams instead of church-wide schedules", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const adminContext = await createAdminContext("my_assignments_team_fallback");
+  const volunteerUserId = "teams_api_volunteer_my_assignments_team_fallback";
+  const volunteerContext = await createHumanContext("my_assignments_team_fallback_volunteer", {
+    userId: volunteerUserId,
+    churchId: adminContext.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "none" },
+  });
+  const assigned = await seedAssignedSchedule(adminContext, "team_fallback");
+  await publishTestSchedule(adminContext, assigned.scheduleId);
+  await callHandler(authHandlers.unlinkTeamRosterMember, {
+    context: adminContext,
+    params: { memberId: assigned.memberId },
+  });
+  await callHandler(authHandlers.linkTeamRosterMember, {
+    context: adminContext,
+    params: { memberId: assigned.memberId },
+    body: { userId: volunteerUserId },
+  });
+  const reads = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.type === "queryDocs") reads.push(event);
+  });
+  let result;
+  try {
+    result = await callHandler(authHandlers.getMyTeamAssignments, { context: volunteerContext });
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
+
+  assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+  assert.ok(result.payload.occurrences.some((entry) => entry.occurrenceId === assigned.occurrenceId));
+  const scheduleReads = reads.filter((event) => event.collectionName === COLLECTIONS.teamSchedules);
+  assert.ok(scheduleReads.some((event) => event.filters?.some((filter) =>
+    filter.field === "teamId" && filter.op === "in" && filter.value.includes(assigned.media.teamId),
+  )));
+  assert.ok(scheduleReads.some((event) => event.filters?.some((filter) =>
+    filter.field === "assignedMemberIds" && filter.value === assigned.memberId,
+  )));
+  assert.ok(scheduleReads.every((event) =>
+    event.filters?.some((filter) => filter.field === "teamId" || filter.field === "assignedMemberIds"),
+  ), "the fallback must never issue an unscoped church-wide teamSchedules query");
+});
+
 test("my assignments is empty rather than an error when nothing is claimed", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("my_assignments_unlinked");
@@ -23672,8 +23719,25 @@ test("my schedule excludes Draft assignments, teammate joins and legacy response
 test("my schedule matches plans by church date across UTC midnight and combined legacy occurrences", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("volunteer_church_date_plans");
+  const readerUserId = "teams_api_volunteer_church_date_plans";
+  const readerContext = await createHumanContext("volunteer_church_date_plans_reader", {
+    userId: readerUserId,
+    churchId: context.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "none" },
+  });
   await setDoc(COLLECTIONS.churches, context.churchId, { serviceTimeZone: "America/New_York" }, { merge: true });
   const assigned = await seedPublishedAssignedSchedule(context, "volunteer_church_date_plans", { serviceDate: "2026-10-31" });
+  await callHandler(authHandlers.unlinkTeamRosterMember, {
+    context,
+    params: { memberId: assigned.memberId },
+  });
+  await callHandler(authHandlers.linkTeamRosterMember, {
+    context,
+    params: { memberId: assigned.memberId },
+    body: { userId: readerUserId },
+  });
   const cases = [
     {
       occurrenceId: "fall-service@2026-10-31",
@@ -23805,7 +23869,7 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   });
   let result;
   try {
-    result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+    result = await callHandler(authHandlers.getMyTeamAssignments, { context: readerContext });
   } finally {
     setAuthReadObserverForServerTests(null);
   }
@@ -23838,7 +23902,7 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   const rosterQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamRosterMembers);
   assert.equal(rosterQueries.length, 3);
   assert.ok(rosterQueries.some((event) =>
-    event.filters?.some((filter) => filter.field === "userId" && filter.value === "teams_api_admin_volunteer_church_date_plans"),
+    event.filters?.some((filter) => filter.field === "userId" && filter.value === readerUserId),
   ));
   assert.ok(rosterQueries.some((event) =>
     event.filters?.some((filter) => filter.field === "memberId" && filter.value === assigned.memberId),

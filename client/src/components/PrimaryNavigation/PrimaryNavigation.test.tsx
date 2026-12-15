@@ -28,14 +28,14 @@ describe("PrimaryNavigation", () => {
     renderAt("/teams-and-services/plans");
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(nav).toHaveClass("lg:hidden");
-    expect(screen.getByRole("link", { name: "Plans" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Services" })).toHaveAttribute("aria-current", "page");
     expect(screen.getAllByRole("link")).toHaveLength(5);
     for (const link of screen.getAllByRole("link")) expect(link).toHaveClass("min-h-11");
   });
 
-  it("omits Plans and Schedule for a guest session", () => {
+  it("omits Services and Schedule for a guest session", () => {
     renderAt("/home", { loginState: "guest", sessionKind: null, canViewServices: false });
-    expect(screen.getAllByRole("link").map((link) => link.textContent)).toEqual(["Home", "Songs", "More"]);
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("aria-label"))).toEqual(["Home", "Songs", "More"]);
     expect(screen.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   });
 
@@ -77,13 +77,13 @@ describe("PrimaryNavigation", () => {
     );
 
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
-    expect(within(nav).getAllByRole("link").map((link) => link.textContent)).toEqual([
+    expect(within(nav).getAllByRole("link").map((link) => link.getAttribute("aria-label"))).toEqual([
       "Home",
       "Scheduling",
       "Teams",
     ]);
     expect(within(nav).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-current", "page");
     expect(within(nav).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-busy", "true");
-    expect(within(nav).queryByRole("link", { name: "Plans" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("link", { name: "Services" })).not.toBeInTheDocument();
   });
 });

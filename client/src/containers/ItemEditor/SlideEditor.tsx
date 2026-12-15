@@ -1825,7 +1825,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
                 svg={svgMap.get(type) ?? FileQuestion}
                 color={iconColorMap.get(type)}
                 size="md"
-                overrideSmallMobile
               />
             </span>
             {!isPresentMode && type === "song" ? (

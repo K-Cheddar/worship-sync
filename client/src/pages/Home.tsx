@@ -414,7 +414,7 @@ const Welcome = () => {
           </span>
         )}
         actions={!isLoggedIn ? (
-          <Button variant="tertiary" component="link" to="/login" padding="px-4 py-1">
+          <Button variant="tertiary" component="link" pendingNavigation pendingLabel="Sign in" to="/login" padding="px-4 py-1">
             Sign in
           </Button>
         ) : null}
@@ -747,8 +747,9 @@ const Welcome = () => {
             <Button
               variant="cta"
               component="link"
+              pendingNavigation
+              pendingLabel="Sign in"
               to="/login"
-              onClick={closeLockedFeaturePrompt}
             >
               Sign in
             </Button>

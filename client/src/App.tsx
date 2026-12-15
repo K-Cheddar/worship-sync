@@ -44,6 +44,10 @@ import { lazyRoute } from "./utils/lazyRoute";
 import { ChatProvider } from "./chat/ChatContext";
 import ChatWindowHost from "./chat/ChatWindowHost";
 import { useDocumentPageTitle } from "./hooks/useDocumentPageTitle";
+import {
+  PendingRouteNavigationProvider,
+  PendingRouteReady,
+} from "./hooks/usePendingRouteNavigation";
 import WebUpdateCoordinator from "./components/WebUpdateCoordinator/WebUpdateCoordinator";
 import { RehearsalPlaybackProvider } from "./components/RehearsalPlayer/RehearsalPlaybackContext";
 import StartupDiagnosticsPanel from "./components/StartupDiagnosticsPanel";
@@ -377,7 +381,8 @@ export const AppRoutes = () => {
   }
 
   return (
-    <>
+    <PendingRouteNavigationProvider>
+      <PendingRouteReady routePath={location.pathname} />
       <WebUpdateCoordinator
         isTransparentRoute={isTransparentDisplayRoute(location.pathname)}
       />
@@ -704,7 +709,7 @@ export const AppRoutes = () => {
           </Routes>
         </Suspense>
       </ErrorBoundary>
-    </>
+    </PendingRouteNavigationProvider>
   );
 };
 
