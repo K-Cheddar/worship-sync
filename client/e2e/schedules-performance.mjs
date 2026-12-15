@@ -15,21 +15,24 @@ const root = process.cwd();
 const fixture = [
   'import React, { Profiler } from "react";',
   'import { createRoot } from "react-dom/client";',
+  'import { Provider } from "react-redux";',
+  'import { configureStore } from "@reduxjs/toolkit";',
   'import { HashRouter, Route, Routes } from "react-router-dom";',
   'import TeamsAndServices from "/src/pages/Teams/TeamsAndServices";',
   'import { GlobalInfoContext } from "/src/context/globalInfo";',
   'import { ToastProvider } from "/src/context/toastContext";',
   'import "/src/index.css";',
   'window.__schedulesProfile = { longTasks: [], commits: [], memberDetailsMs: 0, memberDetailsCount: 0 };',
+  'const fixtureStore = configureStore({ reducer: (state = { undoable: { present: { preferences: { scrollbarWidth: "0px" } } }, controllerProfiles: { list: [], isLoaded: true, syncedChurchId: "fixture-church", remoteRevision: 0 } }) => state });',
   'try { new PerformanceObserver((list) => list.getEntries().forEach((entry) => window.__schedulesProfile.longTasks.push({ startTime: entry.startTime, duration: entry.duration }))).observe({ entryTypes: ["longtask"] }); } catch {}',
   'const onRender = (id, phase, actualDuration, baseDuration, startTime, commitTime) => window.__schedulesProfile.commits.push({ id, phase, actualDuration, startTime, commitTime });',
   'createRoot(document.getElementById("root")).render(',
-  '  <GlobalInfoContext.Provider value={{ loginState: "loggedIn", churchId: "fixture-church", churchName: "Fixture Church", role: "admin" }}>',
+  '  <Provider store={fixtureStore}><GlobalInfoContext.Provider value={{ loginState: "loggedIn", churchId: "fixture-church", churchName: "Fixture Church", role: "admin" }}>',
   '    <ToastProvider><Profiler id="teams-shell" onRender={onRender}><HashRouter><Routes>',
   '      <Route path="/teams-and-services/*" element={<TeamsAndServices />} />',
   '      <Route path="/home" element={<div>Home</div>} />',
   '    </Routes></HashRouter></Profiler></ToastProvider>',
-  '  </GlobalInfoContext.Provider>',
+  '  </GlobalInfoContext.Provider></Provider>',
   ');',
 ].join("\n");
 
@@ -342,7 +345,18 @@ try {
           scrollWidth: toolbar.scrollWidth,
         },
         selection: { top: selectionBounds.top, bottom: selectionBounds.bottom, left: selectionBounds.left, right: selectionBounds.right, scrollWidth: selection.scrollWidth, clientWidth: selection.clientWidth },
-        range: { width: rangeBounds.width, presetButtonsVisible, presetDropdownVisible, dateSummary: dateSummary ? { top: dateSummary.getBoundingClientRect().top, height: dateSummary.getBoundingClientRect().height, whiteSpace: getComputedStyle(dateSummary).whiteSpace } : null },
+        range: {
+          width: rangeBounds.width,
+          presetButtonsVisible,
+          presetDropdownVisible,
+          dateSummary: dateSummary ? {
+            top: dateSummary.getBoundingClientRect().top,
+            height: dateSummary.getBoundingClientRect().height,
+            right: dateSummary.getBoundingClientRect().right,
+            whiteSpace: getComputedStyle(dateSummary).whiteSpace,
+            nextArrowLeft: rangeControls.querySelector('[aria-label="Next period"]')?.getBoundingClientRect().left,
+          } : null,
+        },
         title: { top: titleBounds.top, bottom: titleBounds.bottom, left: titleBounds.left, right: titleBounds.right },
         header: headerBounds ? { right: headerBounds.right } : null,
         workspaceTop: workspace?.getBoundingClientRect().top ?? null,
@@ -407,6 +421,8 @@ try {
       `exactly one range preset presentation should be visible at ${viewport.width}px`);
     assert(layout.range.dateSummary?.height <= 20 && layout.range.dateSummary?.whiteSpace === "nowrap",
       `displayed date and navigation should stay on one line at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
+    assert(layout.range.dateSummary.nextArrowLeft - layout.range.dateSummary.right >= 0 && layout.range.dateSummary.nextArrowLeft - layout.range.dateSummary.right <= 12,
+      `next-period arrow should stay beside the date summary at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
     assert(layout.selection.scrollWidth <= layout.selection.clientWidth,
       `selection controls should not overflow at ${viewport.width}px: ${JSON.stringify(layout.selection)}`);
     if (viewport.width >= 1024) {

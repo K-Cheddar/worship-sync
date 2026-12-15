@@ -143,7 +143,7 @@ const RangeSelector = ({
               disabled={disabled}
             />
           ) : (
-            <p className="min-w-0 flex-1 truncate whitespace-nowrap px-0.5 text-xs text-gray-400" aria-live="polite" title={formatResolvedDateRange(range)}>
+            <p className="min-w-0 truncate whitespace-nowrap px-0.5 text-xs text-gray-400" aria-live="polite" title={formatResolvedDateRange(range)}>
               {formatResolvedDateRange(range)}
               {summary ? ` · ${summary}` : null}
             </p>
