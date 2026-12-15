@@ -213,6 +213,7 @@ export const COLLECTIONS = {
   teamQualificationAreas: "teamQualificationAreas",
   teamQualificationLevels: "teamQualificationLevels",
   teamSchedules: "teamSchedules",
+  teamScheduleAssignmentIndexCoverage: "teamScheduleAssignmentIndexCoverage",
   teamScheduleAssignmentBatchReceipts: "teamScheduleAssignmentBatchReceipts",
   teamSchedulePublicationEvents: "teamSchedulePublicationEvents",
   teamScheduleOccurrenceOwners: "teamScheduleOccurrenceOwners",
@@ -654,6 +655,7 @@ const memoryState = {
   teamQualificationAreas: new Map(),
   teamQualificationLevels: new Map(),
   teamSchedules: new Map(),
+  teamScheduleAssignmentIndexCoverage: new Map(),
   teamScheduleAssignmentBatchReceipts: new Map(),
   teamSchedulePublicationEvents: new Map(),
   teamScheduleOccurrenceOwners: new Map(),
@@ -761,6 +763,7 @@ const collectionMap = {
   [COLLECTIONS.teamQualificationAreas]: memoryState.teamQualificationAreas,
   [COLLECTIONS.teamQualificationLevels]: memoryState.teamQualificationLevels,
   [COLLECTIONS.teamSchedules]: memoryState.teamSchedules,
+  [COLLECTIONS.teamScheduleAssignmentIndexCoverage]: memoryState.teamScheduleAssignmentIndexCoverage,
   [COLLECTIONS.teamScheduleAssignmentBatchReceipts]: memoryState.teamScheduleAssignmentBatchReceipts,
   [COLLECTIONS.teamSchedulePublicationEvents]: memoryState.teamSchedulePublicationEvents,
   [COLLECTIONS.teamScheduleOccurrenceOwners]: memoryState.teamScheduleOccurrenceOwners,
@@ -1680,7 +1683,11 @@ export const queryDocs = async (
   if (db) {
     let query = db.collection(collectionName);
     for (const filter of filters) {
-      query = query.where(filter.field, filter.op || "==", filter.value);
+      query = query.where(
+        filter.field === "__name__" ? FieldPath.documentId() : filter.field,
+        filter.op || "==",
+        filter.value,
+      );
     }
     if (orderById) {
       query = query.orderBy(FieldPath.documentId());
@@ -1704,12 +1711,24 @@ export const queryDocs = async (
     .filter((item) =>
       filters.every((filter) => {
         const operator = filter.op || "==";
-        if (operator === "==") return item[filter.field] === filter.value;
+        const fieldValue = filter.field === "__name__"
+          ? item.documentId || item.id
+          : item[filter.field];
+        if (operator === "==") return fieldValue === filter.value;
         if (operator === "in") {
           return (
             Array.isArray(filter.value) &&
-            filter.value.includes(item[filter.field])
+            filter.value.includes(fieldValue)
           );
+        }
+        if (operator === "array-contains") {
+          return Array.isArray(item[filter.field]) &&
+            item[filter.field].includes(filter.value);
+        }
+        if (operator === "array-contains-any") {
+          return Array.isArray(item[filter.field]) &&
+            Array.isArray(filter.value) &&
+            filter.value.some((value) => item[filter.field].includes(value));
         }
         if (operator === ">") {
           return item[filter.field] > filter.value;

@@ -52,6 +52,11 @@ import {
 import { createVolunteerOperations } from "./volunteerOperations.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
+  TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
+  scheduleAssignedMemberIds,
+  withScheduleAssignmentIndex,
+} from "./scheduleAssignmentIndex.js";
+import {
   ASSIGNMENT_TOKEN_TTL_MS,
   createAssignmentResponseToken,
   readAssignmentResponseToken,
@@ -822,20 +827,36 @@ export const createTeamsAuthHandlers = ({
     if (churchId !== req.params.churchId) throw httpError(403, "Access required");
     const actorUid = session.user?.uid;
     if (!actorUid) throw httpError(401, "Authentication required");
-    const truncatedCollections = [];
-    const members = await listTeamCollectionForChurch(
-      COLLECTIONS.teamRosterMembers, "memberId", churchId,
-      { truncatedCollections },
+    const linkedMembers = await queryDocs(
+      COLLECTIONS.teamRosterMembers,
+      [
+        { field: "churchId", value: churchId },
+        { field: "userId", value: actorUid },
+      ],
+      { limit: 0 },
     );
+    const activeLinkedMembers = linkedMembers.filter((row) => !row.archivedAt);
+    const canonicalMembers = activeLinkedMembers.length === 1 && activeLinkedMembers[0]?.memberId
+      ? await queryDocs(
+        COLLECTIONS.teamRosterMembers,
+        [
+          { field: "churchId", value: churchId },
+          { field: "memberId", value: activeLinkedMembers[0].memberId },
+        ],
+        { limit: 0 },
+      )
+      : [];
+    const members = [...new Map(
+      [...linkedMembers, ...canonicalMembers].map((row) => [row.id, row]),
+    ).values()];
     const memberId = resolveSelfMemberId({
       churchId, userId: actorUid, members,
-      truncated: truncatedCollections.includes(COLLECTIONS.teamRosterMembers),
     });
-    if (!memberId && (truncatedCollections.length || members.some((row) => row.userId === actorUid && !row.archivedAt))) {
+    if (!memberId && activeLinkedMembers.length > 0) {
       throw httpError(409, "Your account's team member link could not be resolved. Ask an administrator to correct the links for your account.");
     }
     return { churchId, actorUid, memberId: memberId || "",
-      hasArchivedLinkedMember: members.some((row) => row.userId === actorUid && row.archivedAt) };
+      hasArchivedLinkedMember: linkedMembers.some((row) => row.archivedAt) };
   };
 
   const projectVolunteerMember = (member, access) => access === "personal" ? {
@@ -1016,6 +1037,10 @@ export const createTeamsAuthHandlers = ({
       ? church.serviceTimeZone
       : "UTC";
 
+    if (!memberId && actorUid) {
+      return { success: true, churchName: church?.name || "", serviceTimeZone, member: null, occurrences: [] };
+    }
+
     const members = await listTeamCollectionForChurch(
       COLLECTIONS.teamRosterMembers,
       "memberId",
@@ -1027,11 +1052,17 @@ export const createTeamsAuthHandlers = ({
     }
 
     const [schedules, positions, teams] = await Promise.all([
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamSchedules,
-        "scheduleId",
-        churchId,
-      ),
+      (async () => {
+        const coverage = await getDoc(
+          COLLECTIONS.teamScheduleAssignmentIndexCoverage,
+          churchId,
+        );
+        if (coverage?.status === "ready" &&
+            coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION) {
+          return listVolunteerSchedulesFromIndexes(churchId, member.memberId);
+        }
+        return listAllTeamSchedulesForVolunteerFallback(churchId);
+      })(),
       listTeamCollectionForChurch(
         COLLECTIONS.teamPositions,
         "positionId",
@@ -1083,9 +1114,10 @@ export const createTeamsAuthHandlers = ({
     const ensureOccurrence = (occurrenceId, schedule) => {
       let entry = byOccurrence.get(occurrenceId);
       if (!entry) {
-        const record = (schedule.occurrences || []).find(
-          (item) => item?.occurrenceId === occurrenceId,
-        );
+        const record = occurrenceRecordsBySchedule.get(schedule)?.get(occurrenceId) ||
+          (schedule.occurrences || []).find(
+            (item) => item?.occurrenceId === occurrenceId,
+          );
         const startsAt = record?.startsAt || "";
         const serviceIds =
           record?.serviceIds?.length > 0
@@ -1128,8 +1160,13 @@ export const createTeamsAuthHandlers = ({
 
     // First pass: only occurrences this person is on. Everything else stays
     // invisible — this endpoint must never become a roster read.
+    const occurrenceRecordsBySchedule = new Map();
     schedules.forEach((schedule) => {
       if (schedule.archivedAt || schedule.published === false) return;
+      const occurrenceRecords = new Map(
+        (schedule.occurrences || []).map((item) => [item?.occurrenceId, item]),
+      );
+      occurrenceRecordsBySchedule.set(schedule, occurrenceRecords);
       Object.entries(schedule.assignments || {}).forEach(
         ([occurrenceId, cells]) => {
           Object.entries(cells || {}).forEach(([columnKey, cell]) => {
@@ -1203,11 +1240,44 @@ export const createTeamsAuthHandlers = ({
     //
     // The public link gate stays as it is — that URL is unauthenticated,
     // whereas this reader is signed in and already assigned to the service.
-    const plans = await listTeamCollectionForChurch(
-      COLLECTIONS.servicePlans,
-      "planId",
-      churchId,
-    );
+    // A volunteer's schedule needs the exact service/date plan identities in
+    // their occurrence history. Plan document IDs are church-scoped planKeys,
+    // so a bounded document-ID query avoids reading other dates for a recurring
+    // service while preserving the established `(serviceId, date)` matching.
+    const servicePlanDocumentIds = [...new Set(
+      [...byOccurrence.values()].flatMap((entry) =>
+        isValidPortablePlainDate(entry.date)
+          ? entry.serviceIds
+            .filter(Boolean)
+            .map((serviceId) => `${churchId}::${serviceId}@${entry.date}`)
+          : [],
+      ),
+    )];
+    const plans = [];
+    for (let offset = 0; offset < servicePlanDocumentIds.length; offset += 30) {
+      const batch = servicePlanDocumentIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(
+          COLLECTIONS.servicePlans,
+          [{ field: "__name__", op: "in", value: batch }],
+          {
+            limit: TEAM_COLLECTION_QUERY_LIMIT,
+            orderById: true,
+            startAfterId,
+            includeDocumentId: true,
+          },
+        );
+        plans.push(...page.map((row) => ({
+          planId: row.documentId || row.id,
+          ...row,
+        })));
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
     // Keyed on (serviceId, date) — the identity that survives services being
     // combined or un-combined. Keying on `startsAt` alone was wrong twice
     // over: two services can start at the same instant and overwrite each
@@ -1680,7 +1750,7 @@ export const createTeamsAuthHandlers = ({
     const db = requireFirestore();
     const buildSchedule = (current) => {
       const now = nowIso();
-      return {
+      return withScheduleAssignmentIndex({
         ...(current || {}),
         ...payload,
         scheduleId,
@@ -1694,7 +1764,7 @@ export const createTeamsAuthHandlers = ({
               ...(current.createdByUid ? { createdByUid: current.createdByUid } : {}),
             }
           : { createdAt: now, createdByUid: adminUserId }),
-      };
+      });
     };
     const ownershipSignature = (schedule) =>
       [...occurrenceOwnershipEntries(schedule?.occurrences || [], timeZone).entries()]
@@ -5272,6 +5342,110 @@ export const createTeamsAuthHandlers = ({
       );
   };
 
+  const listVolunteerAssignedSchedulesFromIndex = async (churchId, memberId) => {
+    const schedules = [];
+    let startAfterId = "";
+    let page;
+    do {
+      page = await queryDocs(
+        COLLECTIONS.teamSchedules,
+        [
+          { field: "churchId", value: churchId },
+          { field: "assignedMemberIds", op: "array-contains", value: memberId },
+        ],
+        {
+          limit: TEAM_COLLECTION_QUERY_LIMIT,
+          orderById: true,
+          startAfterId,
+          includeDocumentId: true,
+        },
+      );
+      schedules.push(...page.map((schedule) => ({
+        scheduleId: schedule.documentId || schedule.id,
+        ...schedule,
+      })));
+      startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+        ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+        : "";
+    } while (startAfterId);
+    return schedules;
+  };
+
+  const listVolunteerSchedulesFromIndexes = async (churchId, memberId) => {
+    const assignedSchedules = await listVolunteerAssignedSchedulesFromIndex(churchId, memberId);
+    const occurrenceIds = [...new Set(assignedSchedules
+      .filter((schedule) => !schedule.archivedAt && schedule.published !== false)
+      .flatMap((schedule) => Object.entries(schedule.assignments || {})
+        .filter(([, cells]) => Object.values(cells || {}).some((cell) =>
+          assignmentCellMemberIds(cell).includes(memberId),
+        ))
+        .map(([occurrenceId]) => occurrenceId),
+      ))].filter(Boolean);
+    if (!occurrenceIds.length) return assignedSchedules;
+
+    const scheduleById = new Map(assignedSchedules.map((schedule) => [
+      schedule.scheduleId,
+      schedule,
+    ]));
+    for (let offset = 0; offset < occurrenceIds.length; offset += 30) {
+      const batch = occurrenceIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(
+          COLLECTIONS.teamSchedules,
+          [
+            { field: "churchId", value: churchId },
+            { field: "occurrenceIds", op: "array-contains-any", value: batch },
+          ],
+          {
+            limit: TEAM_COLLECTION_QUERY_LIMIT,
+            orderById: true,
+            startAfterId,
+            includeDocumentId: true,
+          },
+        );
+        page.forEach((schedule) => {
+          const scheduleId = schedule.documentId || schedule.id;
+          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+
+    return [...scheduleById.values()].sort((left, right) =>
+      new Date(left.createdAt || 0).getTime() - new Date(right.createdAt || 0).getTime(),
+    );
+  };
+
+  const listAllTeamSchedulesForVolunteerFallback = async (churchId) => {
+    const schedules = [];
+    let startAfterId = "";
+    let page;
+    do {
+      page = await queryDocs(
+        COLLECTIONS.teamSchedules,
+        [{ field: "churchId", value: churchId }],
+        {
+          limit: TEAM_COLLECTION_QUERY_LIMIT,
+          orderById: true,
+          startAfterId,
+          includeDocumentId: true,
+        },
+      );
+      schedules.push(...page.map((schedule) => ({
+        scheduleId: schedule.documentId || schedule.id,
+        ...schedule,
+      })));
+      startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+        ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+        : "";
+    } while (startAfterId);
+    return schedules;
+  };
+
   // Positions carry an explicit `order` so admins can arrange them; the schedule
   // columns follow this same order. Positions without an order (legacy/just
   // created) fall back to creation order, which is how they already arrive here.
@@ -7107,7 +7281,11 @@ export const createTeamsAuthHandlers = ({
         current.assignments,
       );
       if (!changed) return;
-      const patch = { assignments: nextAssignments, ...touch };
+      const patch = {
+        assignments: nextAssignments,
+        assignedMemberIds: scheduleAssignedMemberIds(nextAssignments),
+        ...touch,
+      };
       if (transaction) transaction.update(ref, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
     };
@@ -11337,6 +11515,7 @@ export const createTeamsAuthHandlers = ({
         const nextSchedule = {
           ...current,
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           guests,
           responses: prunedResponsesForAssignments(
             current.responses,
@@ -11457,6 +11636,7 @@ export const createTeamsAuthHandlers = ({
       }
       const update = {
         assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(assignments),
         guests: resolvedGuest.guests,
         // Re-derived against the new map so an answer cannot outlive the slot
         // it was about. Without this, clearing someone and putting them back
@@ -11534,6 +11714,7 @@ export const createTeamsAuthHandlers = ({
         guests,
         ...(remove ? {
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           responses: prunedResponsesForAssignments(schedule.responses, assignments),
         } : {}),
         updatedAt: nowIso(),
@@ -11752,6 +11933,7 @@ export const createTeamsAuthHandlers = ({
         const result = await applyBatch(schedule, team, candidateSchedules);
         const update = {
           assignments: result.assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
           responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
           updatedAt: nowIso(),
           updatedByUid: adminUserId,
@@ -11797,6 +11979,7 @@ export const createTeamsAuthHandlers = ({
       const result = await applyBatch(schedule, team, candidateSchedules);
       const update = {
         assignments: result.assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
         responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
         updatedAt: nowIso(),
         updatedByUid: adminUserId,
@@ -11926,6 +12109,7 @@ export const createTeamsAuthHandlers = ({
         scheduleId,
         {
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           updatedAt: nowIso(),
           updatedByUid: adminUserId,
         },
@@ -12041,6 +12225,7 @@ export const createTeamsAuthHandlers = ({
       });
       const update = {
         assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(assignments),
         updatedAt: nowIso(),
         updatedByUid: adminUserId,
       };
@@ -16621,7 +16806,7 @@ export const createTeamsAuthHandlers = ({
                   importedGuests.forEach((guest) => {
                     if (!guestIds.has(guest.guestId)) guests.push(guest);
                   });
-                  return {
+                  return withScheduleAssignmentIndex({
                     ...current,
                     name: payload.name,
                     serviceIds: [
@@ -16643,7 +16828,7 @@ export const createTeamsAuthHandlers = ({
                     guests,
                     updatedAt: nowIso(),
                     updatedByUid: admin.user.uid,
-                  };
+                  });
                 };
                 const db = requireFirestore();
                 if (db) {
@@ -21024,7 +21209,7 @@ export const createTeamsAuthHandlers = ({
             if (!changed) return { schedule: existing, updated: false };
             const now = nowIso();
             return {
-              schedule: {
+              schedule: withScheduleAssignmentIndex({
                 ...existing,
                 serviceIds,
                 occurrences: nextOccurrences,
@@ -21032,7 +21217,7 @@ export const createTeamsAuthHandlers = ({
                 iemAssignments,
                 updatedAt: now,
                 updatedByUid: admin.user.uid,
-              },
+              }),
               updated: true,
             };
           };
@@ -21074,7 +21259,7 @@ export const createTeamsAuthHandlers = ({
               }
               if (selected) throw ownershipError("The selected schedule changed while this period was opening. Refresh and try again.");
               const now = nowIso();
-              const document = {
+              const document = withScheduleAssignmentIndex({
                 ...payload,
                 published: false,
                 scheduleId,
@@ -21084,7 +21269,7 @@ export const createTeamsAuthHandlers = ({
                 updatedByUid: admin.user.uid,
                 createdAt: now,
                 createdByUid: admin.user.uid,
-              };
+              });
               await assertAndWriteScheduleOccurrenceOwners({
                 churchId,
                 teamId: payload.teamId,
@@ -21133,7 +21318,7 @@ export const createTeamsAuthHandlers = ({
               }
               if (selected) throw ownershipError("The selected schedule changed while this period was opening. Refresh and try again.");
               const now = nowIso();
-              const document = {
+              const document = withScheduleAssignmentIndex({
                 ...payload,
                 published: false,
                 scheduleId,
@@ -21143,7 +21328,7 @@ export const createTeamsAuthHandlers = ({
                 updatedByUid: admin.user.uid,
                 createdAt: now,
                 createdByUid: admin.user.uid,
-              };
+              });
               await assertAndWriteScheduleOccurrenceOwners({
                 churchId,
                 teamId: payload.teamId,
@@ -24026,6 +24211,7 @@ export const createTeamsAuthHandlers = ({
           return {
             additionalPositionSlots,
             assignments,
+            assignedMemberIds: scheduleAssignedMemberIds(assignments),
             microphoneAssignments,
             iemAssignments,
             updatedAt: nowIso(),

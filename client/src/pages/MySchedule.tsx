@@ -975,7 +975,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
    */
   const refreshOnReturn = useCallback(() => {
     if (timeOffDirtyRef.current) return;
-    load({ showLoading: false });
+    return load({ showLoading: false });
   }, [load]);
 
   useSyncOnReconnect(refreshOnReturn);

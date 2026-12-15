@@ -23640,6 +23640,9 @@ test("my schedule excludes Draft assignments, teammate joins and legacy response
   const context = await createAdminContext("volunteer_draft_boundary");
   const assigned = await seedPublishedAssignedSchedule(context, "volunteer_draft_boundary");
   const { scheduleId, occurrenceId, cellKey, memberId } = assigned;
+  const indexedSchedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+  assert.deepEqual(indexedSchedule.assignedMemberIds, [memberId]);
+  assert.deepEqual(indexedSchedule.occurrenceIds, [occurrenceId]);
   const draftId = `${scheduleId}_draft`;
   const base = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
   await setDoc(COLLECTIONS.teamSchedules, draftId, {
@@ -23706,7 +23709,41 @@ test("my schedule matches plans by church date across UTC midnight and combined 
     ...originalSchedule,
     occurrences: cases.map(({ plans, decoys, ...occurrence }) => occurrence),
     assignments: Object.fromEntries(cases.map(({ occurrenceId }) => [occurrenceId, { [assigned.cellKey]: cell }])),
+    assignedMemberIds: [assigned.memberId],
+    occurrenceIds: cases.map(({ occurrenceId }) => occurrenceId),
   }, { merge: false });
+
+  const teammateId = "cross_team_occurrence_teammate";
+  const otherTeamId = "cross_team_occurrence_team";
+  const otherPositionId = "cross_team_occurrence_position";
+  await setDoc(COLLECTIONS.teams, otherTeamId, {
+    teamId: otherTeamId,
+    churchId: context.churchId,
+    name: "Other Team",
+  });
+  await setDoc(COLLECTIONS.teamPositions, otherPositionId, {
+    positionId: otherPositionId,
+    churchId: context.churchId,
+    teamId: otherTeamId,
+    name: "Other Team Position",
+  });
+  await setDoc(COLLECTIONS.teamRosterMembers, teammateId, {
+    memberId: teammateId,
+    churchId: context.churchId,
+    firstName: "Teammate",
+    lastName: "Volunteer",
+  });
+  await setDoc(COLLECTIONS.teamSchedules, "cross_team_occurrence_schedule", {
+    scheduleId: "cross_team_occurrence_schedule",
+    churchId: context.churchId,
+    teamId: otherTeamId,
+    published: true,
+    createdAt: "2026-10-01T00:00:00.000Z",
+    occurrences: [{ occurrenceId: cases[0].occurrenceId }],
+    assignments: { [cases[0].occurrenceId]: { [`${otherPositionId}::0`]: teammateId } },
+    assignedMemberIds: [teammateId],
+    occurrenceIds: [cases[0].occurrenceId],
+  });
 
   const expectedByOccurrence = new Map();
   for (const scenario of cases) {
@@ -23727,14 +23764,133 @@ test("my schedule matches plans by church date across UTC midnight and combined 
     expectedByOccurrence.set(scenario.occurrenceId, matching);
   }
 
-  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  // Model a church with substantial unrelated roster and plan history. These
+  // documents are deliberately invisible to this volunteer's assignments.
+  for (let index = 0; index < 60; index += 1) {
+    const memberId = `unrelated_roster_member_${index}`;
+    await setDoc(COLLECTIONS.teamRosterMembers, memberId, {
+      memberId,
+      churchId: context.churchId,
+      firstName: `Unrelated${index}`,
+      lastName: "Volunteer",
+    });
+    const planId = `unrelated_service_${index}@2026-10-31`;
+    await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planId}`, {
+      planId,
+      churchId: context.churchId,
+      serviceId: `unrelated_service_${index}`,
+      date: "2026-10-31",
+      sections: [{ name: "Songs", elements: [{ title: "Unrelated plan" }] }],
+    });
+    const scheduleId = `unrelated_schedule_${index}`;
+    await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+      scheduleId,
+      churchId: context.churchId,
+      teamId: `unrelated_team_${index}`,
+      published: true,
+      assignments: { unrelated: { position: `unrelated_member_${index}` } },
+      assignedMemberIds: [`unrelated_member_${index}`],
+      occurrences: [],
+      occurrenceIds: [],
+    });
+  }
+  await setDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, context.churchId, {
+    status: "ready",
+    version: 2,
+  });
+
+  const scheduleQueries = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.type === "queryDocs") scheduleQueries.push(event);
+  });
+  let result;
+  try {
+    result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
   assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+  const assignedScheduleQuery = scheduleQueries.find((event) =>
+    event.collectionName === COLLECTIONS.teamSchedules &&
+    event.filters?.some((filter) => filter.field === "assignedMemberIds"),
+  );
+  assert.deepEqual(assignedScheduleQuery?.filters, [
+    { field: "churchId", value: context.churchId },
+    { field: "assignedMemberIds", op: "array-contains", value: assigned.memberId },
+  ]);
+  const siblingScheduleQuery = scheduleQueries.find((event) =>
+    event.collectionName === COLLECTIONS.teamSchedules &&
+    event.filters?.some((filter) => filter.field === "occurrenceIds"),
+  );
+  assert.deepEqual(siblingScheduleQuery?.filters, [
+    { field: "churchId", value: context.churchId },
+    {
+      field: "occurrenceIds",
+      op: "array-contains-any",
+      value: cases.map(({ occurrenceId }) => occurrenceId),
+    },
+  ]);
+  assert.equal(
+    scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamSchedules).length,
+    2,
+    "a fully backfilled church reads assigned schedules and exact-occurrence teammates",
+  );
+  const rosterQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamRosterMembers);
+  assert.equal(rosterQueries.length, 3);
+  assert.ok(rosterQueries.some((event) => event.filters?.length === 1));
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) => filter.field === "userId" && filter.value === "teams_api_admin_volunteer_church_date_plans"),
+  ));
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) => filter.field === "memberId" && filter.value === assigned.memberId),
+  ));
+  const planQuery = scheduleQueries.find((event) => event.collectionName === COLLECTIONS.servicePlans);
+  assert.deepEqual(planQuery?.filters?.[0], {
+    field: "__name__",
+    op: "in",
+    value: [
+      `${context.churchId}::fall-service@2026-10-31`,
+      `${context.churchId}::spring-legacy@2026-03-07`,
+      `${context.churchId}::combined-first@2026-11-01`,
+      `${context.churchId}::combined-second@2026-11-01`,
+    ],
+  });
+  assert.equal(
+    scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.servicePlans).length,
+    1,
+    "the service plan query is batched across exact church/date plan identities",
+  );
+  const rosterDocuments = await queryDocs(COLLECTIONS.teamRosterMembers, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allPlanDocuments = await queryDocs(COLLECTIONS.servicePlans, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allScheduleDocuments = await queryDocs(COLLECTIONS.teamSchedules, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const relevantPlanDocumentIds = new Set(
+    [...expectedByOccurrence.values()].flat().map((planId) => `${context.churchId}::${planId}`),
+  );
+  const relevantPlanDocuments = allPlanDocuments.filter((plan) =>
+    relevantPlanDocumentIds.has(plan.id),
+  );
+  const beforeReadEstimate = rosterDocuments.length * 2 + allPlanDocuments.length + allScheduleDocuments.length;
+  const afterReadEstimate = rosterDocuments.length + 2 + relevantPlanDocuments.length + 2;
+  assert.equal(rosterDocuments.length, 62);
+  assert.equal(allPlanDocuments.length, 65);
+  assert.equal(relevantPlanDocuments.length, 4);
+  assert.equal(allScheduleDocuments.length, 62);
+  assert.equal(beforeReadEstimate - afterReadEstimate, 181);
   assert.equal(result.payload.occurrences.length, cases.length, "combined services remain one occurrence tile");
   const byId = new Map(result.payload.occurrences.map((entry) => [entry.occurrenceId, entry]));
   assert.equal(byId.get(cases[0].occurrenceId).date, "2026-10-31");
   assert.deepEqual(byId.get(cases[0].occurrenceId).plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[0].occurrenceId));
   assert.equal(byId.get(cases[1].occurrenceId).date, "2026-03-07");
   assert.deepEqual(byId.get(cases[1].occurrenceId).plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[1].occurrenceId));
+  assert.ok(byId.get(cases[0].occurrenceId).serving.some((slot) =>
+    slot.name === "Teammate" && slot.isMe === false && slot.memberId === "",
+  ), "teammate rows from another team remain visible without exposing their member IDs");
   const combined = byId.get(cases[2].occurrenceId);
   assert.equal(combined.date, "2026-11-01");
   assert.deepEqual(combined.plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[2].occurrenceId));

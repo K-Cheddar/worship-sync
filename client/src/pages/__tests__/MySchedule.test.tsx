@@ -1990,7 +1990,7 @@ describe("MySchedule", () => {
 
       const declined = await screen.findByText("Declined");
       const position = screen.getByText("Director");
-      expect(position.parentElement).toContainElement(declined);
+      expect(position.closest(".grid")).toContainElement(declined);
       expect(declined).toHaveClass("bg-red-700", "text-white");
 
       // Answered cards state the decision rather than leaving two equal
@@ -2008,7 +2008,7 @@ describe("MySchedule", () => {
       );
 
       const accepted = await screen.findByText("Accepted");
-      expect(position.parentElement).toContainElement(accepted);
+      expect(position.closest(".grid")).toContainElement(accepted);
       // And it collapses back rather than leaving the picker open.
       expect(
         screen.queryByRole("button", { name: /Accept Director . Media/i }),
