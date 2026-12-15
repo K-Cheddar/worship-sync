@@ -23837,12 +23837,32 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   );
   const rosterQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamRosterMembers);
   assert.equal(rosterQueries.length, 3);
-  assert.ok(rosterQueries.some((event) => event.filters?.length === 1));
   assert.ok(rosterQueries.some((event) =>
     event.filters?.some((filter) => filter.field === "userId" && filter.value === "teams_api_admin_volunteer_church_date_plans"),
   ));
   assert.ok(rosterQueries.some((event) =>
     event.filters?.some((filter) => filter.field === "memberId" && filter.value === assigned.memberId),
+  ));
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) =>
+      filter.field === "memberId" &&
+      filter.op === "in" &&
+      filter.value.includes("cross_team_occurrence_teammate"),
+    ),
+  ));
+  const positionQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamPositions);
+  assert.equal(positionQueries.length, 1);
+  assert.ok(positionQueries[0].filters.some((filter) =>
+    filter.field === "positionId" && filter.op === "in" &&
+    filter.value.includes(otherPositionId) &&
+    filter.value.includes(assigned.cellKey.split("::")[0]),
+  ));
+  const teamQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teams);
+  assert.equal(teamQueries.length, 1);
+  assert.ok(teamQueries[0].filters.some((filter) =>
+    filter.field === "teamId" && filter.op === "in" &&
+    filter.value.includes(otherTeamId) &&
+    filter.value.includes(originalSchedule.teamId),
   ));
   const planQuery = scheduleQueries.find((event) => event.collectionName === COLLECTIONS.servicePlans);
   assert.deepEqual(planQuery?.filters?.[0], {
@@ -23869,19 +23889,29 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   const allScheduleDocuments = await queryDocs(COLLECTIONS.teamSchedules, [
     { field: "churchId", value: context.churchId },
   ]);
+  const allPositionDocuments = await queryDocs(COLLECTIONS.teamPositions, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allTeamDocuments = await queryDocs(COLLECTIONS.teams, [
+    { field: "churchId", value: context.churchId },
+  ]);
   const relevantPlanDocumentIds = new Set(
     [...expectedByOccurrence.values()].flat().map((planId) => `${context.churchId}::${planId}`),
   );
   const relevantPlanDocuments = allPlanDocuments.filter((plan) =>
     relevantPlanDocumentIds.has(plan.id),
   );
-  const beforeReadEstimate = rosterDocuments.length * 2 + allPlanDocuments.length + allScheduleDocuments.length;
-  const afterReadEstimate = rosterDocuments.length + 2 + relevantPlanDocuments.length + 2;
+  const beforeReadEstimate = rosterDocuments.length * 2 + allPlanDocuments.length +
+    allScheduleDocuments.length + allPositionDocuments.length + allTeamDocuments.length;
+  const afterReadEstimate = 5 + relevantPlanDocuments.length + 2 +
+    allPositionDocuments.length + allTeamDocuments.length;
   assert.equal(rosterDocuments.length, 62);
   assert.equal(allPlanDocuments.length, 65);
+  assert.equal(allPositionDocuments.length, 2);
+  assert.equal(allTeamDocuments.length, 2);
   assert.equal(relevantPlanDocuments.length, 4);
   assert.equal(allScheduleDocuments.length, 62);
-  assert.equal(beforeReadEstimate - afterReadEstimate, 181);
+  assert.equal(beforeReadEstimate - afterReadEstimate, 240);
   assert.equal(result.payload.occurrences.length, cases.length, "combined services remain one occurrence tile");
   const byId = new Map(result.payload.occurrences.map((entry) => [entry.occurrenceId, entry]));
   assert.equal(byId.get(cases[0].occurrenceId).date, "2026-10-31");
@@ -23889,7 +23919,8 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   assert.equal(byId.get(cases[1].occurrenceId).date, "2026-03-07");
   assert.deepEqual(byId.get(cases[1].occurrenceId).plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[1].occurrenceId));
   assert.ok(byId.get(cases[0].occurrenceId).serving.some((slot) =>
-    slot.name === "Teammate" && slot.isMe === false && slot.memberId === "",
+    slot.name === "Teammate" && slot.isMe === false && slot.memberId === "" &&
+    slot.teamName === "Other Team" && slot.positionName === "Other Team Position",
   ), "teammate rows from another team remain visible without exposing their member IDs");
   const combined = byId.get(cases[2].occurrenceId);
   assert.equal(combined.date, "2026-11-01");
@@ -23898,6 +23929,131 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   assert.equal(combined.plans[0].publicUrls.team.includes("published-token"), true);
   assert.equal(combined.plans[1].publicUrls, undefined, "unpublished plans do not expose private share tokens");
   assert.doesNotMatch(JSON.stringify(result.payload), /private-roster-id|Private roster name|unpublished-token|wrong-date-token/);
+});
+
+test("My Schedule read counts stay tied to assigned records across synthetic church sizes", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const measurements = [];
+  for (const { label, decoyCount } of [
+    { label: "small", decoyCount: 10 },
+    { label: "medium", decoyCount: 60 },
+    { label: "large", decoyCount: 600 },
+  ]) {
+    const context = await createAdminContext(`my_schedule_read_scale_${label}`);
+    const assigned = await seedPublishedAssignedSchedule(context, `read_scale_${label}`);
+    const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+    const serviceId = schedule.occurrences[0].serviceId;
+    const serviceDate = assigned.serviceDate;
+    const planKey = `${serviceId}@${serviceDate}`;
+    await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`, {
+      churchId: context.churchId,
+      planId: planKey,
+      planKey,
+      serviceId,
+      date: serviceDate,
+      sections: [],
+    });
+    for (let index = 0; index < decoyCount; index += 1) {
+      const suffix = String(index).padStart(4, "0");
+      const memberId = `read_scale_${label}_member_${suffix}`;
+      const teamId = `read_scale_${label}_team_${suffix}`;
+      const positionId = `read_scale_${label}_position_${suffix}`;
+      const decoyServiceId = `read_scale_${label}_service_${suffix}`;
+      const decoyPlanKey = `${decoyServiceId}@2026-12-31`;
+      const scheduleId = `read_scale_${label}_schedule_${suffix}`;
+      await Promise.all([
+        setDoc(COLLECTIONS.teamRosterMembers, memberId, {
+          memberId,
+          churchId: context.churchId,
+          firstName: `Unrelated${suffix}`,
+          lastName: "Volunteer",
+        }),
+        setDoc(COLLECTIONS.teams, teamId, {
+          teamId,
+          churchId: context.churchId,
+          name: `Unrelated Team ${suffix}`,
+        }),
+        setDoc(COLLECTIONS.teamPositions, positionId, {
+          positionId,
+          churchId: context.churchId,
+          teamId,
+          name: `Unrelated Position ${suffix}`,
+        }),
+        setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+          scheduleId,
+          churchId: context.churchId,
+          teamId,
+          published: true,
+          assignments: { unrelated: { [`${positionId}::0`]: memberId } },
+          assignedMemberIds: [memberId],
+          occurrences: [],
+          occurrenceIds: [],
+        }),
+        setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${decoyPlanKey}`, {
+          churchId: context.churchId,
+          planId: decoyPlanKey,
+          planKey: decoyPlanKey,
+          serviceId: decoyServiceId,
+          date: "2026-12-31",
+          sections: [],
+        }),
+      ]);
+    }
+    await setDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, context.churchId, {
+      status: "ready",
+      version: 2,
+    });
+
+    const observedReads = [];
+    setAuthReadObserverForServerTests((event) => observedReads.push(event));
+    let result;
+    try {
+      result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.payload.occurrences.length, 1);
+
+    const relevantCollections = new Set([
+      COLLECTIONS.teamRosterMembers,
+      COLLECTIONS.teamSchedules,
+      COLLECTIONS.teamPositions,
+      COLLECTIONS.teams,
+      COLLECTIONS.servicePlans,
+      COLLECTIONS.teamScheduleAssignmentIndexCoverage,
+    ]);
+    let afterReadCount = observedReads.filter((event) =>
+      event.type === "getDoc" && relevantCollections.has(event.collectionName),
+    ).length;
+    for (const event of observedReads) {
+      if (event.type !== "queryDocs" || !relevantCollections.has(event.collectionName)) continue;
+      afterReadCount += (await queryDocs(event.collectionName, event.filters, { limit: 0 })).length;
+    }
+
+    let beforeReadCount = 0;
+    for (const collectionName of [
+      COLLECTIONS.teamRosterMembers,
+      COLLECTIONS.teamSchedules,
+      COLLECTIONS.teamPositions,
+      COLLECTIONS.teams,
+      COLLECTIONS.servicePlans,
+    ]) {
+      const rows = await queryDocs(collectionName, [
+        { field: "churchId", value: context.churchId },
+      ], { limit: 0 });
+      beforeReadCount += rows.length * (
+        collectionName === COLLECTIONS.teamRosterMembers ? 2 : 1
+      );
+    }
+    measurements.push({ label, beforeReadCount, afterReadCount });
+  }
+
+  assert.deepEqual(measurements, [
+    { label: "small", beforeReadCount: 66, afterReadCount: 9 },
+    { label: "medium", beforeReadCount: 366, afterReadCount: 9 },
+    { label: "large", beforeReadCount: 3606, afterReadCount: 9 },
+  ]);
 });
 
 test("accept all unanswered preserves answers, ignores forged identity and safely retries partial success", async (t) => {

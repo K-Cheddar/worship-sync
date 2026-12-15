@@ -1041,67 +1041,28 @@ export const createTeamsAuthHandlers = ({
       return { success: true, churchName: church?.name || "", serviceTimeZone, member: null, occurrences: [] };
     }
 
-    const members = await listTeamCollectionForChurch(
-      COLLECTIONS.teamRosterMembers,
-      "memberId",
-      churchId,
-    );
-    const member = members.find((row) => row.memberId === memberId && !row.archivedAt && (!actorUid || row.userId === actorUid));
+    const memberRecord = memberId
+      ? await getDoc(COLLECTIONS.teamRosterMembers, memberId)
+      : null;
+    const member = memberRecord &&
+        memberRecord.churchId === churchId &&
+        (!memberRecord.memberId || memberRecord.memberId === memberId) &&
+        !memberRecord.archivedAt &&
+        (!actorUid || memberRecord.userId === actorUid)
+      ? { memberId, ...memberRecord }
+      : null;
     if (!member) {
       return { success: true, serviceTimeZone, member: null, occurrences: [] };
     }
 
-    const [schedules, positions, teams] = await Promise.all([
-      (async () => {
-        const coverage = await getDoc(
-          COLLECTIONS.teamScheduleAssignmentIndexCoverage,
-          churchId,
-        );
-        if (coverage?.status === "ready" &&
-            coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION) {
-          return listVolunteerSchedulesFromIndexes(churchId, member.memberId);
-        }
-        return listAllTeamSchedulesForVolunteerFallback(churchId);
-      })(),
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamPositions,
-        "positionId",
-        churchId,
-      ),
-      listTeamCollectionForChurch(
-        COLLECTIONS.teams,
-        "teamId",
-        churchId,
-      ),
-    ]);
-    const positionNameById = new Map(
-      positions.map((position) => [position.positionId, position.name]),
+    const coverage = await getDoc(
+      COLLECTIONS.teamScheduleAssignmentIndexCoverage,
+      churchId,
     );
-    const teamNameById = new Map(
-      teams.map((team) => [team.teamId, team.name]),
-    );
-    // `members` is the church roster already fetched to find this person.
-    const memberById = new Map(members.map((row) => [row.memberId, row]));
-
-    // Same display convention as the public schedule link the church
-    // already emails out: first name, plus last initial only when two
-    // people share one. Reused so the two views never disagree.
-    const firstNameCounts = new Map();
-    members.forEach((row) => {
-      const firstName = String(row.firstName || "")
-        .trim()
-        .toLowerCase();
-      if (!firstName) return;
-      firstNameCounts.set(
-        firstName,
-        (firstNameCounts.get(firstName) || 0) + 1,
-      );
-    });
-    const duplicateFirstNames = new Set(
-      [...firstNameCounts.entries()]
-        .filter(([, count]) => count > 1)
-        .map(([name]) => name),
-    );
+    const schedules = coverage?.status === "ready" &&
+        coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION
+      ? await listVolunteerSchedulesFromIndexes(churchId, member.memberId)
+      : await listAllTeamSchedulesForVolunteerFallback(churchId);
 
     /** occurrenceId -> { startsAt, serving[], plan } */
     const byOccurrence = new Map();
@@ -1178,6 +1139,76 @@ export const createTeamsAuthHandlers = ({
         },
       );
     });
+
+    const occurrenceSchedules = schedules.filter((schedule) =>
+      !schedule.archivedAt && schedule.published !== false &&
+      Object.keys(schedule.assignments || {}).some((occurrenceId) =>
+        byOccurrence.has(occurrenceId),
+      ),
+    );
+    const teammateMemberIds = new Set();
+    const relevantPositionIds = new Set();
+    occurrenceSchedules.forEach((schedule) => {
+      Object.entries(schedule.assignments || {}).forEach(([occurrenceId, cells]) => {
+        if (!byOccurrence.has(occurrenceId)) return;
+        Object.entries(cells || {}).forEach(([columnKey, cell]) => {
+          const [positionId] = String(columnKey).split("::");
+          if (positionId) relevantPositionIds.add(positionId);
+          assignmentCellMemberIds(cell).forEach((assignedId) => {
+            if (assignedId !== member.memberId) teammateMemberIds.add(assignedId);
+          });
+        });
+      });
+    });
+    const teamIds = [...new Set(occurrenceSchedules.map((schedule) => schedule.teamId).filter(Boolean))];
+    const [teammates, positions, teams] = await Promise.all([
+      listTeamEntitiesByDocumentIdsForChurch(
+        COLLECTIONS.teamRosterMembers,
+        "memberId",
+        churchId,
+        [...teammateMemberIds],
+      ),
+      listTeamEntitiesByDocumentIdsForChurch(
+        COLLECTIONS.teamPositions,
+        "positionId",
+        churchId,
+        [...relevantPositionIds],
+      ),
+      listTeamEntitiesByDocumentIdsForChurch(
+        COLLECTIONS.teams,
+        "teamId",
+        churchId,
+        teamIds,
+      ),
+    ]);
+    const members = [member, ...teammates];
+    const memberById = new Map(members.map((row) => [row.memberId, row]));
+    const positionNameById = new Map(
+      positions.map((position) => [position.positionId, position.name]),
+    );
+    const teamNameById = new Map(
+      teams.map((team) => [team.teamId, team.name]),
+    );
+
+    // Match the public schedule's disambiguation against people who appear
+    // together on these occurrences. Unrelated roster names do not affect the
+    // volunteer-visible serving list.
+    const firstNameCounts = new Map();
+    members.forEach((row) => {
+      const firstName = String(row.firstName || "")
+        .trim()
+        .toLowerCase();
+      if (!firstName) return;
+      firstNameCounts.set(
+        firstName,
+        (firstNameCounts.get(firstName) || 0) + 1,
+      );
+    });
+    const duplicateFirstNames = new Set(
+      [...firstNameCounts.entries()]
+        .filter(([, count]) => count > 1)
+        .map(([name]) => name),
+    );
 
     // Second pass: the full serving roster for those services, this person
     // included and flagged. One list rather than "mine" and "theirs" so it
@@ -5444,6 +5475,32 @@ export const createTeamsAuthHandlers = ({
         : "";
     } while (startAfterId);
     return schedules;
+  };
+
+  const listTeamEntitiesByDocumentIdsForChurch = async (
+    collectionName,
+    idField,
+    churchId,
+    ids,
+  ) => {
+    const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+    const entities = [];
+    for (let offset = 0; offset < uniqueIds.length; offset += 30) {
+      const batch = uniqueIds.slice(offset, offset + 30);
+      const page = await queryDocs(
+        collectionName,
+        [
+          { field: "churchId", value: churchId },
+          { field: idField, op: "in", value: batch },
+        ],
+        { limit: 0, includeDocumentId: true },
+      );
+      entities.push(...page.map((entity) => ({
+        ...entity,
+        [idField]: entity[idField] || entity.documentId || entity.id,
+      })));
+    }
+    return entities;
   };
 
   // Positions carry an explicit `order` so admins can arrange them; the schedule

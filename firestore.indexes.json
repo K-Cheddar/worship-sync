@@ -59,6 +59,22 @@
       ]
     },
     {
+      "collectionGroup": "teamPositions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "churchId", "order": "ASCENDING" },
+        { "fieldPath": "positionId", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "teams",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "churchId", "order": "ASCENDING" },
+        { "fieldPath": "teamId", "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "trustedHumanDevices",
       "queryScope": "COLLECTION",
       "fields": [
