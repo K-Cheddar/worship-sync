@@ -17,11 +17,13 @@ const signedInAdmin = {
 } as const;
 
 describe("More navigation", () => {
-  it("keeps the Current Service Workspace distinct from the Current Service Viewer", () => {
+  it("keeps the current service tools distinct and keeps former primary destinations discoverable", () => {
     const destinations = links(getMoreSections(signedInAdmin, web));
     expect(destinations).toContain("/current-service");
     expect(destinations).toContain("/current-service/view");
-    expect(destinations).not.toContain("/my-schedule");
+    expect(destinations).toContain("/my-schedule");
+    expect(destinations).toContain("/song-library");
+    expect(destinations).toContain("/teams-and-services/services");
   });
 
   it("shows enabled customized controller profiles in registry order and hides disabled profiles", () => {
@@ -50,7 +52,7 @@ describe("More navigation", () => {
     const section = getMoreSections(signedInAdmin, web, {
       controllerProfiles: profiles,
       controllerProfilesReady: true,
-    }).find((candidate) => candidate.label === "Presentation and live tools");
+    }).find((candidate) => candidate.label === "Controllers");
 
     expect(section?.links.map((link) => link.to)).toEqual([
       "/controller",
@@ -76,7 +78,7 @@ describe("More navigation", () => {
       canViewTeams: false,
       canViewServices: false,
     }, web, { controllerProfiles: profiles, controllerProfilesReady: true });
-    const controllerSection = sections.find((section) => section.label === "Presentation and live tools");
+    const controllerSection = sections.find((section) => section.label === "Controllers");
     expect(controllerSection?.links.map((link) => link.to)).toEqual(["/controller"]);
     expect(links(sections)).toContain("/resources");
     expect(links(sections)).not.toContain("/overlay-controller");
@@ -149,6 +151,6 @@ describe("More navigation", () => {
       canViewTeams: false,
       canViewServices: false,
     }, limited));
-    expect(destinations).toEqual(["/teams-and-services/groups", "/support", "/privacy", "/terms"]);
+    expect(destinations).toEqual(["/teams-and-services/groups", "/my-schedule", "/support", "/privacy", "/terms"]);
   });
 });

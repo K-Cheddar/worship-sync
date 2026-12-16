@@ -233,7 +233,7 @@ try {
   await page.goto('http://127.0.0.1:3108/account-navigation#/account/workspace?denied=1');
   await page.getByText('You need admin access to manage this church.').waitFor();
   const restrictedPrimary = page.getByRole('navigation', { name: 'Primary navigation' });
-  for (const label of ['Home', 'Songs', 'More']) assert.equal(await restrictedPrimary.getByRole('link', { name: label, exact: true }).count(), 1, 'the shared app destinations remain available outside the restricted administration section');
+  for (const label of ['Home', 'Song Library', 'More']) assert.equal(await restrictedPrimary.getByRole('link', { name: label, exact: true }).count(), 1, 'the shared app destinations remain available outside the restricted administration section');
   assert.equal(await restrictedPrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await page.getByRole('navigation', { name: 'Church administration sections' }).count(), 0, 'restricted users must not receive administration links');
 

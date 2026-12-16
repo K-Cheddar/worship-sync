@@ -1,5 +1,5 @@
 import { useContext, useEffect, useId, useMemo, useState } from "react";
-import { ArrowUpRight, ChevronDown, ChevronUp, ClipboardCheck, ClipboardList, LoaderCircle, Pencil } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronUp, ClipboardCheck, ClipboardList, Grid2X2, LoaderCircle, Pencil } from "lucide-react";
 import { getMyTeamAssignments, getServicePlanViewer, listServicePlans } from "../../api/auth";
 import type { MyScheduleOccurrence } from "../../api/auth";
 import type { ServicePlanSummary } from "../../types/servicePlan";
@@ -48,13 +48,16 @@ import {
 } from "./homeShortcutCatalog";
 import {
   getHomeShortcutPreferenceKey,
+  HOME_PREFERENCES_CHANGED_EVENT,
+  readHomeNavigationPreference,
   readHomeShortcutPreference,
-  writeHomeShortcutPreference,
+  writeHomePreferences,
 } from "./homeShortcutPreference";
 import { mergeShortcutSelectionPreservingHidden } from "./homeShortcutPreferences";
 import HomeShortcutCustomizationDialog from "./HomeShortcutCustomizationDialog";
 import { HomeNavigationIcon } from "./HomeNavigation";
 import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
+import { getRecommendedPrimaryNavigationIds } from "../../utils/primaryNavigation";
 
 type RequestState<T> = {
   ownerKey: string;
@@ -110,7 +113,7 @@ const ShortcutTile = ({ entry }: { entry: HomeShortcutCatalogEntry }) => (
     to={entry.to}
     data-shortcut-id={entry.id}
     pendingLabel={getHomeShortcutTitle(entry)}
-    className="flex min-h-14 min-w-0 items-center gap-[8px] rounded-xl border border-gray-700 bg-gray-900/65 px-[12px] py-2 text-left text-sm font-semibold text-white transition-colors hover:border-gray-600 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+    className="flex min-h-[48px] min-w-0 items-center gap-[8px] rounded-xl border border-gray-700 bg-gray-900/65 px-[12px] py-2 text-left text-sm font-semibold text-white transition-colors hover:border-gray-600 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 min-[1024px]:min-h-[44px] min-[1024px]:py-1.5"
   >
     {(isPending) => (
       <>
@@ -171,7 +174,7 @@ const HomeServiceCard = ({
 
   return (
     <section
-      className={`rounded-xl border p-3 ${live ? "border-emerald-400/35 bg-emerald-500/10" : "border-cyan-300/25 bg-gray-900/75"}`}
+      className={`rounded-xl border p-3 ${live ? "border-emerald-400/30 bg-emerald-500/[0.06]" : "border-gray-700 bg-gray-900/45"}`}
       aria-labelledby={headingId}
     >
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
@@ -180,15 +183,15 @@ const HomeServiceCard = ({
           <h2 id={headingId} className="mt-0.5 break-words text-base font-semibold text-white">{title}</h2>
           <p className="mt-0.5 text-sm text-gray-300">{dateTime}</p>
         </div>
-        <div className="flex w-full flex-wrap gap-2">
+      <div className="flex w-full flex-wrap gap-2 min-[1024px]:w-auto min-[1024px]:justify-start">
           {live ? (
-            workspaceEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Workspace for ${title}`} to="/current-service" variant="primary" className="relative min-h-10 pl-8">Open Workspace</Button>
-              : viewerEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Viewer for ${title}`} to="/current-service/view" variant="primary" className="relative min-h-10 pl-8">Open Viewer</Button>
+            workspaceEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Workspace for ${title}`} to="/current-service" variant="primary" className="relative min-h-[44px] px-3 py-1 text-sm min-[1024px]:min-h-[32px] min-[1024px]:flex-none">Open Workspace</Button>
+              : viewerEligible ? <Button component="link" pendingNavigation pendingLabel={`Open Viewer for ${title}`} to="/current-service/view" variant="primary" className="relative min-h-[44px] px-3 py-1 text-sm min-[1024px]:min-h-[32px] min-[1024px]:flex-none">Open Viewer</Button>
                 : null
           ) : planTo ? (
-            <Button component="link" pendingNavigation pendingLabel={`Open plan for ${title}`} to={planTo} state={planState} variant="secondary" svg={ClipboardList} className="min-h-10 flex-1 justify-center">Open plan</Button>
+            <Button component="link" pendingNavigation pendingLabel={`Open plan for ${title}`} to={planTo} state={planState} variant="secondary" svg={ClipboardList} className="home-service-action flex-1 justify-center px-3 py-1 text-sm min-[1024px]:flex-none">Open plan</Button>
           ) : null}
-          {assignment ? <Button component="link" pendingNavigation pendingLabel={`My assignment for ${title}`} to="/my-schedule" state={assignmentState} variant="tertiary" svg={ClipboardCheck} className="min-h-10 flex-1 justify-center">My assignment</Button> : null}
+          {assignment ? <Button component="link" pendingNavigation pendingLabel={`My assignment for ${title}`} to="/my-schedule" state={assignmentState} variant="tertiary" svg={ClipboardCheck} className="home-service-action flex-1 justify-center px-3 py-1 text-sm min-[1024px]:flex-none">My assignment</Button> : null}
         </div>
       </div>
       {assignment && responsibilities.length ? (
@@ -252,7 +255,16 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   ]);
   const preferenceKey = getHomeShortcutPreferenceKey(identity);
   const preference = readHomeShortcutPreference(identity);
+  const navigationPreference = readHomeNavigationPreference(identity);
   const selectedIds = preference.initialized ? preference.selectedIds : recommendedIds;
+  const navigationCatalog = catalog.filter((entry) => entry.includeInPrimaryNavigation);
+  const recommendedNavigationIds = useMemo(
+    () => getRecommendedPrimaryNavigationIds(accessContext, capabilities, catalog),
+    [accessContext, capabilities, catalog],
+  );
+  const selectedNavigationIds = navigationPreference.initialized
+    ? navigationPreference.selectedIds
+    : recommendedNavigationIds;
   const catalogById = useMemo(() => new Map(catalog.map((entry) => [entry.id, entry])), [catalog]);
   const selectedShortcutSlots = selectedIds.flatMap<ShortcutSlot>((id) => {
     const entry = catalogById.get(id);
@@ -308,7 +320,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     }
     let cancelled = false;
     setAssignmentsState((current) => current?.ownerKey === dashboardOwnerKey ? current : { ownerKey: dashboardOwnerKey, status: "loading" });
-    void getMyTeamAssignments(churchId).then((response) => {
+    void getMyTeamAssignments(churchId, { upcoming: true, summary: true }).then((response) => {
       if (!cancelled) setAssignmentsState({
         ownerKey: dashboardOwnerKey,
         status: "ready",
@@ -473,14 +485,17 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const independentAssignment = upcomingMatchingAssignment ? null : scheduledAssignment;
 
   const canSaveShortcuts = Boolean(preferenceKey);
-  const saveShortcuts = (visibleSelectedIds: string[], resetUnavailable: boolean) => {
+  const saveShortcuts = (visibleSelectedIds: string[], visibleNavigationIds: string[], resetShortcuts: boolean, resetNavigation: boolean) => {
     if (!preferenceKey) return false;
-    const visibleIds = new Set(catalog.map((entry) => entry.id));
+    const visibleIds = new Set(catalog.filter((entry) => entry.includeInQuickAccess).map((entry) => entry.id));
+    const visibleNavigationCatalogIds = new Set(navigationCatalog.map((entry) => entry.id));
     const originalIds = preference.initialized ? preference.selectedIds : recommendedIds;
-    const selected = mergeShortcutSelectionPreservingHidden(originalIds, visibleSelectedIds, visibleIds, !resetUnavailable)
-      .slice(0, HOME_SHORTCUT_MAX_LIMIT);
-    if (!writeHomeShortcutPreference(identity, selected)) return false;
-    return true;
+    const originalNavigationIds = navigationPreference.initialized ? navigationPreference.selectedIds : recommendedNavigationIds;
+    const selected = mergeShortcutSelectionPreservingHidden(originalIds, visibleSelectedIds, visibleIds, !resetShortcuts, HOME_SHORTCUT_MAX_LIMIT);
+    const selectedNavigation = mergeShortcutSelectionPreservingHidden(originalNavigationIds, visibleNavigationIds, visibleNavigationCatalogIds, !resetNavigation, 3);
+    const saved = writeHomePreferences(identity, selected, selectedNavigation);
+    if (saved && typeof window !== "undefined") window.dispatchEvent(new Event(HOME_PREFERENCES_CHANGED_EVENT));
+    return saved;
   };
 
   const recoveryTasks = recoveryState?.ownerKey === recoveryOwnerKey && recoveryState.status === "ready"
@@ -525,9 +540,12 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const recoveryRequestFailed = recoveryState?.ownerKey === recoveryOwnerKey && recoveryState.status === "error";
   const visibleAttentionItems = attentionExpanded ? attentionItems : attentionItems.slice(0, 3);
   const assignmentRequestLoading = canViewSchedule && (currentAssignmentState?.status ?? "loading") === "loading";
+  const desktopShortcutColumns = selectedShortcutSlots.length <= 4
+    ? Math.max(1, selectedShortcutSlots.length)
+    : Math.min(4, Math.ceil(selectedShortcutSlots.length / 2));
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-4 px-4 pb-6 pt-3 sm:px-5">
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-0 pb-4 pt-0 sm:pb-6">
       <header className="flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold leading-tight tracking-tight text-white">{getGreeting(info?.sessionKind, info?.loginState, info?.user, info?.operatorName)}</h1>
@@ -539,14 +557,19 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
       <section aria-labelledby="home-quick-access-heading" data-testid="home-quick-access">
         <div className="mb-2 flex items-center justify-between gap-3">
           <h2 id="home-quick-access-heading" className="text-sm font-semibold text-white">Quick access</h2>
-          {canSaveShortcuts ? (
-            <Button type="button" variant="tertiary" className="min-h-9 px-2 text-xs" onClick={() => setCustomizeOpen(true)}>
-              <Pencil aria-hidden className="mr-1.5 size-3.5" />Customize
-            </Button>
-          ) : null}
+          <div className="flex items-center gap-1">
+            <PendingNavigationLink to="/more" pendingLabel="All tools" className="hidden min-h-[32px] items-center gap-1.5 rounded px-2 text-xs font-medium text-cyan-200 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 min-[1024px]:inline-flex">
+              {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="size-3.5 animate-spin" /> : <Grid2X2 aria-hidden className="size-3.5" />}All tools</>}
+            </PendingNavigationLink>
+            {canSaveShortcuts ? (
+              <Button type="button" variant="tertiary" className="min-h-[44px] px-2 text-xs min-[1024px]:min-h-[32px]" onClick={() => setCustomizeOpen(true)}>
+                <Pencil aria-hidden className="mr-1.5 size-3.5" />Customize
+              </Button>
+            ) : null}
+          </div>
         </div>
         {selectedShortcutSlots.length || controllerShortcutsLoading ? (
-          <div data-testid="home-quick-access-grid" className="grid auto-rows-fr grid-cols-2 items-stretch gap-2">
+          <div data-testid="home-quick-access-grid" style={{ "--home-shortcut-columns": desktopShortcutColumns } as React.CSSProperties} className="home-quick-access-grid grid auto-rows-fr items-stretch gap-2">
             {selectedShortcutSlots.map((slot) => "entry" in slot ? (
               <ShortcutTile key={slot.id} entry={slot.entry} />
             ) : (
@@ -578,6 +601,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
         ) : null}
       </section>
 
+      <div className="grid items-start gap-4 lg:grid-cols-2">
       {canViewServiceDirectory || canViewSchedule ? (
         <section aria-labelledby="home-happening-heading" className="space-y-2">
           <h2 id="home-happening-heading" className="text-sm font-semibold text-white">What's happening</h2>
@@ -664,13 +688,13 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
       ) : null}
 
       {attentionItems.length || recoveryRequestFailed ? (
-        <section aria-labelledby="home-attention-heading" className="rounded-xl border border-amber-300/25 bg-amber-500/5 p-3">
-          <div className="flex items-center justify-between gap-3">
-            <h2 id="home-attention-heading" className="text-sm font-semibold text-amber-100">
-              Needs attention{attentionItems.length ? ` (${attentionItems.length})` : ""}
-            </h2>
+        <section aria-labelledby="home-attention-heading" className="space-y-2">
+          <div className="flex min-h-5 items-center gap-2">
+            <h2 id="home-attention-heading" className="text-sm font-semibold text-white">Needs attention</h2>
+            {attentionItems.length ? <span className="rounded-full border border-amber-300/25 bg-amber-400/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-amber-100">{attentionItems.length}</span> : null}
             {attentionItems.length ? <span className="sr-only">{attentionItems.length} outstanding tasks.</span> : null}
           </div>
+          <div className="rounded-xl border border-amber-300/25 bg-amber-500/[0.035] p-3">
           {attentionItems.length ? (
             <ul className="mt-2 space-y-1.5">
               {visibleAttentionItems.map((task) => (
@@ -711,17 +735,23 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
             </Button>
           ) : null}
           {recoveryRequestFailed ? <p role="status" className="mt-2 text-xs text-amber-100/80">Saved song changes are temporarily unavailable.</p> : null}
+          </div>
         </section>
       ) : null}
+      </div>
 
       {customizeOpen ? (
         <HomeShortcutCustomizationDialog
           key={preferenceKey ?? "no-owner"}
           isOpen={customizeOpen}
           catalog={catalog}
+          navigationCatalog={navigationCatalog}
           selectedIds={selectedIds.filter((id) => catalogById.has(id))}
+          navigationSelectedIds={selectedNavigationIds.filter((id) => navigationCatalog.some((entry) => entry.id === id))}
           recommendedIds={recommendedIds}
+          recommendedNavigationIds={recommendedNavigationIds}
           hiddenCount={hiddenPreferenceIds.length}
+          navigationHiddenCount={selectedNavigationIds.filter((id) => !navigationCatalog.some((entry) => entry.id === id)).length}
           onClose={() => setCustomizeOpen(false)}
           onSave={saveShortcuts}
         />

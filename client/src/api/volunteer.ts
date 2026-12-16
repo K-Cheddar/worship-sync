@@ -107,9 +107,18 @@ export const openVolunteerSession = async (): Promise<VolunteerSession> => {
 export const personalScheduleAccess = (session: VolunteerSession): PersonalScheduleAccess => {
   const request = <T>(path: string, body?: unknown) => volunteerRequest<T>(path, body, session.csrfToken);
   const operations: MyScheduleOperations = {
-    load: () => request("schedule"), respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
+    load: (range, occurrenceId) => {
+      const query = new URLSearchParams();
+      if (range?.start) query.set("start", range.start);
+      if (range?.end) query.set("end", range.end);
+      if (occurrenceId) query.set("occurrenceId", occurrenceId);
+      return request<Awaited<ReturnType<MyScheduleOperations["load"]>>>(`schedule${query.size ? `?${query.toString()}` : ""}`);
+    }, respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
     saveBlockouts: (blockoutDates, expectedUpdatedAt) => request("blockouts", { blockoutDates, expectedUpdatedAt }),
-    acceptUnanswered: (afterScheduleId) => request("accept-unanswered", afterScheduleId ? { afterScheduleId } : {}),
+    acceptUnanswered: (afterScheduleId, dateRange) => request("accept-unanswered", {
+      ...(afterScheduleId ? { afterScheduleId } : {}),
+      ...(dateRange ? { dateRange } : {}),
+    }),
   };
   return { churchId: session.churchId, memberId: session.memberId, operations };
 };

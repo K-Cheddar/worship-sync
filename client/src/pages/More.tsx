@@ -1,15 +1,18 @@
-import { useContext } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import {
   Building2,
-  CalendarDays,
+  CalendarClock,
   CircleHelp,
+  ChevronDown,
+  Grid2X2,
   Presentation,
   Radio,
 } from "lucide-react";
 import AppPageShell from "../components/AppPageShell/AppPageShell";
 import Icon from "../components/Icon/Icon";
+import Toggle from "../components/Toggle/Toggle";
 import type { EntityIcon } from "../components/icons/iconTypes";
 import { GlobalInfoContext } from "../context/globalInfo";
 import { useSelector } from "../hooks";
@@ -24,14 +27,17 @@ import {
   selectDisplayOutputsLoaded,
 } from "../store/displayOutputsSlice";
 import { getEnabledDisplayOutputs, type DisplayOutput } from "../utils/displayOutputs";
+import { normalizeControllerIcon, normalizeControllerIconColor } from "../utils/controllerAppearance";
 import { isNavigationPathEligible } from "../utils/navigationEligibility";
 import { getPlatformCapabilities, type PlatformCapabilities } from "../utils/platformCapabilities";
 import { hasControllerAccess } from "../utils/accessTiers";
-import { cn } from "../utils/cnHelper";
-import { HomeNavigationIcon } from "./home/HomeNavigation";
+import { HomeNavigationLink, HomeNavigationSection } from "./home/HomeNavigation";
 import { DisplayOutputDirectory } from "./home/DisplayOutputDirectory";
-import type { ControllerProfile } from "../utils/controllerProfiles";
+import { getControllerProfilesInNavigationOrder, getControllerProfileTypeForId, type ControllerProfile } from "../utils/controllerProfiles";
+import { getControllerNavigationItem } from "../utils/controllerNavigation";
 import { getHomeShortcutCatalog, getHomeShortcutTitle } from "./home/homeShortcutCatalog";
+import { readHomeDescriptionsPreference, writeHomeDescriptionsPreference } from "./home/homeDescriptionsPreference";
+import { readHomeNavigationMetadata, writeHomeNavigationMetadata, type CachedControllerNavigation } from "./home/homeNavigationCache";
 
 type MoreLink = {
   label: string;
@@ -42,11 +48,13 @@ type MoreLink = {
   iconRef?: EntityIcon;
 };
 
-type MoreSection = {
+export type MoreSection = {
   label: string;
   icon: LucideIcon;
+  description?: string;
   links: MoreLink[];
   controllerProfilesPending?: boolean;
+  cachedControllerLinks?: MoreLink[];
   displayOutputs?: Pick<DisplayOutput, "id" | "type" | "name" | "order">[];
   displayOutputsPending?: boolean;
 };
@@ -54,8 +62,10 @@ type MoreSection = {
 type MoreNavigationConfiguration = {
   controllerProfiles?: readonly ControllerProfile[];
   controllerProfilesReady?: boolean;
+  cachedControllerProfiles?: readonly CachedControllerNavigation[];
   displayOutputs?: readonly DisplayOutput[];
   displayOutputsReady?: boolean;
+  cachedDisplayOutputs?: readonly Pick<DisplayOutput, "id" | "type" | "name" | "order">[];
 };
 
 export const getMoreSections = (
@@ -86,23 +96,39 @@ export const getMoreSections = (
     linksBySection.set(section, links);
   });
   const sections: MoreSection[] = [];
-  const presentationLinks = linksBySection.get("Presentation and live tools") ?? [];
+  const managementLinks = linksBySection.get("Management") ?? [];
+  if (managementLinks.length) sections.push({ label: "Management", icon: Building2, description: "Manage resources, access, teams, and schedules.", links: managementLinks });
+  const personalLinks = linksBySection.get("Personal and service tools") ?? [];
+  if (personalLinks.length) sections.push({ label: "Personal and service tools", icon: CalendarClock, description: "View assignments, prepare services, and follow the current plan.", links: personalLinks });
+  const presentationLinks = linksBySection.get("Controllers") ?? [];
   if (presentationLinks.length || (
     !configuration.controllerProfilesReady &&
     hasControllerAccess(controllerAccess) &&
     capabilities.presentationController
   )) {
+    const cachedControllerLinks = (configuration.cachedControllerProfiles ?? [])
+      .filter((profile) => isNavigationPathEligible(
+        profile.id === "presentation" ? "/controller" : profile.id === "overlay" ? "/overlay-controller" : `/aux-controller/${encodeURIComponent(profile.id)}`,
+        context,
+        capabilities,
+      ))
+      .map((profile) => {
+        const item = getControllerNavigationItem({
+          ...profile,
+          type: getControllerProfileTypeForId(profile.id),
+          enabled: true,
+        });
+        return { label: item.title, to: item.to, description: item.description, icon: item.icon, iconColorClass: item.iconColorClass, iconRef: item.iconRef };
+      });
     sections.push({
-      label: "Presentation and live tools",
+      label: "Controllers",
       icon: Presentation,
+      description: "Run presentations, overlays, and configured controllers.",
       links: presentationLinks,
       controllerProfilesPending: !configuration.controllerProfilesReady,
+      cachedControllerLinks,
     });
   }
-  const serviceLinks = linksBySection.get("Current service") ?? [];
-  const teamLinks = linksBySection.get("Teams and church") ?? [];
-  if (serviceLinks.length) sections.push({ label: "Current service", icon: CalendarDays, links: serviceLinks });
-  if (teamLinks.length) sections.push({ label: "Teams and church", icon: Building2, links: teamLinks });
   if (
     signedInHuman &&
     controllerAccess === "full" &&
@@ -110,18 +136,21 @@ export const getMoreSections = (
   ) {
     const outputs = configuration.displayOutputsReady
       ? getEnabledDisplayOutputs([...(configuration.displayOutputs ?? [])]).map(({ id, type, name, order }) => ({ id, type, name, order }))
-      : [];
-    sections.push({
-      label: "Display outputs",
-      icon: Radio,
-      links: [],
-      displayOutputs: outputs,
-      displayOutputsPending: !configuration.displayOutputsReady,
-    });
+      : [...(configuration.cachedDisplayOutputs ?? [])];
+    if (outputs.length || !configuration.displayOutputsReady) {
+      sections.push({
+        label: "Display outputs",
+        icon: Radio,
+        description: "Open configured room displays or copy browser-source links.",
+        links: [],
+        displayOutputs: outputs,
+        displayOutputsPending: !configuration.displayOutputsReady,
+      });
+    }
   }
 
   const helpLinks = linksBySection.get("Help and information") ?? [];
-  if (helpLinks.length) sections.push({ label: "Help and information", icon: CircleHelp, links: helpLinks });
+  if (helpLinks.length) sections.push({ label: "Help and support", icon: CircleHelp, links: helpLinks });
 
   return sections;
 };
@@ -134,52 +163,123 @@ const More = () => {
   const outputs = useSelector(selectDisplayOutputs);
   const outputsLoaded = useSelector(selectDisplayOutputsLoaded);
   const outputsChurchId = useSelector(selectDisplayOutputsChurchId);
+  const cachedNavigation = readHomeNavigationMetadata(context?.churchId);
   const capabilities = getPlatformCapabilities();
   const profilesReady = !context?.churchId || (profilesLoaded && profilesChurchId === context.churchId);
   const outputsReady = !context?.churchId || (outputsLoaded && outputsChurchId === context.churchId);
+  const controllerRegistryMatchesChurch = Boolean(context?.churchId) && profilesChurchId === context?.churchId;
+  const displayRegistryMatchesChurch = Boolean(context?.churchId) && outputsChurchId === context?.churchId;
+  const controllerProfiles = useMemo(() => getControllerProfilesInNavigationOrder(profiles), [profiles]);
+  useEffect(() => {
+    const controllersAreCurrent = capabilities.presentationController && profilesLoaded && controllerRegistryMatchesChurch;
+    const displaysAreCurrent = capabilities.displayOutputMetadata && outputsLoaded && displayRegistryMatchesChurch;
+    if (!context?.churchId || context.loginState === "guest" || (!controllersAreCurrent && !displaysAreCurrent)) return;
+    const previous = readHomeNavigationMetadata(context.churchId);
+    writeHomeNavigationMetadata({
+      churchId: context.churchId,
+      controllers: controllersAreCurrent
+        ? controllerProfiles.filter((profile) => profile.enabled).map((profile) => ({
+            id: profile.id,
+            name: profile.name,
+            icon: normalizeControllerIcon(profile.icon, profile.type),
+            iconColor: normalizeControllerIconColor(profile.iconColor, profile.type, profile.order),
+            ...(profile.description.trim() ? { description: profile.description } : {}),
+            homeIcon: profile.homeIcon,
+            order: profile.order,
+          }))
+        : (previous?.controllers ?? []),
+      displays: displaysAreCurrent
+        ? getEnabledDisplayOutputs(outputs).map(({ id, name, type, order }) => ({ id, name, type, order }))
+        : (previous?.displays ?? []),
+    });
+  }, [
+    capabilities.displayOutputMetadata,
+    capabilities.presentationController,
+    context?.churchId,
+    context?.loginState,
+    controllerProfiles,
+    controllerRegistryMatchesChurch,
+    displayRegistryMatchesChurch,
+    outputs,
+    outputsLoaded,
+    profilesLoaded,
+  ]);
   const sections = getMoreSections(context, capabilities, {
     controllerProfiles: profilesReady ? profiles : [],
     controllerProfilesReady: profilesReady,
+    cachedControllerProfiles: cachedNavigation?.controllers,
     displayOutputs: outputsReady ? outputs : [],
     displayOutputsReady: outputsReady,
+    cachedDisplayOutputs: cachedNavigation?.displays,
   });
 
+  const [showDescriptions, setShowDescriptions] = useState(readHomeDescriptionsPreference);
+  const [displayOutputsExpanded, setDisplayOutputsExpanded] = useState(false);
+  const updateShowDescriptions = (value: boolean) => {
+    setShowDescriptions(value);
+    writeHomeDescriptionsPreference(value);
+  };
+
   return (
-    <AppPageShell title="More" showAccountNavigation showPrimaryNavigation contentClassName="max-w-4xl">
-      <div className="space-y-7 px-2 pb-6 sm:px-0">
+    <AppPageShell title="All tools" showAccountNavigation showPrimaryNavigation contentClassName="max-w-6xl">
+      <div className="space-y-5 px-2 pb-6 sm:px-0">
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link to="/home" className="hidden items-center gap-1 rounded px-2 py-1 text-sm text-cyan-200 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 md:inline-flex">
+              <Icon svg={Grid2X2} size="xs" />Home
+            </Link>
+          </div>
+          <Toggle
+            label={<span>Show what each page does</span>}
+            labelClassName="text-xs font-medium text-gray-300"
+            value={showDescriptions}
+            onChange={updateShowDescriptions}
+            className="w-fit gap-2"
+          />
+        </header>
+        <div className="space-y-4">
         {sections.map((section) => (
-          <section key={section.label} aria-labelledby={`more-${section.label.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}>
-            <h2 id={`more-${section.label.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`} className="mb-3 flex items-center gap-2 text-sm font-semibold text-gray-200">
-              <Icon svg={section.icon} size="sm" className="text-cyan-300" />
-              {section.label}
-            </h2>
+          <div key={section.label}>
             {section.displayOutputs ? (
-              <div className="rounded-xl border border-gray-800 bg-gray-900/50 p-3 sm:p-4">
-                <DisplayOutputDirectory outputs={section.displayOutputs} pending={section.displayOutputsPending} isPathAvailable={(path) => isNavigationPathEligible(path, context || {}, capabilities)} />
-              </div>
+              <section data-testid="display-outputs-details" className="rounded-2xl border border-gray-700 bg-gray-900/40 p-3 sm:p-4" aria-label={section.label}>
+                <button type="button" aria-expanded={displayOutputsExpanded} aria-controls={displayOutputsExpanded ? "more-display-outputs-panel" : undefined} onClick={() => setDisplayOutputsExpanded((expanded) => !expanded)} className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
+                  <span>
+                    <span className="flex items-center gap-2 text-base font-semibold text-white"><Icon svg={section.icon} size="sm" className="text-violet-300" />{section.label}</span>
+                    {showDescriptions && section.description ? <span className="mt-1 block text-sm text-gray-400">{section.description}</span> : null}
+                  </span>
+                  <ChevronDown aria-hidden className={`size-4 shrink-0 text-gray-400 transition-transform ${displayOutputsExpanded ? "rotate-180" : ""}`} />
+                </button>
+                {displayOutputsExpanded ? <div id="more-display-outputs-panel" className="mt-3 border-t border-gray-700 pt-3">
+                  <DisplayOutputDirectory outputs={section.displayOutputs} pending={section.displayOutputsPending} showDescriptions={showDescriptions} isPathAvailable={(path) => isNavigationPathEligible(path, context || {}, capabilities)} />
+                </div> : null}
+              </section>
             ) : null}
-            {section.links.length ? (
-              <div className="divide-y divide-gray-800 rounded-xl border border-gray-800 bg-gray-900/50">
-                {section.links.map((link) => (
-                  <Link
-                    key={link.to}
-                    to={link.to}
-                    className={cn("flex min-h-16 items-center gap-3 px-3 py-3 text-left transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-gray-800/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300 sm:px-4")}
-                  >
-                    <HomeNavigationIcon icon={link.icon} iconColorClass={link.iconColorClass ?? "text-cyan-200"} iconRef={link.iconRef} className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-gray-800" size="sm" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block break-words text-sm font-semibold text-white">{link.label}</span>
-                      <span className="mt-0.5 block text-xs leading-relaxed text-gray-400">{link.description}</span>
-                    </span>
-                  </Link>
-                ))}
-              </div>
+            {section.links.length || section.cachedControllerLinks?.length || section.controllerProfilesPending ? (
+              <HomeNavigationSection
+                title={section.label}
+                description={section.description}
+                showDescriptions={showDescriptions}
+                icon={section.icon}
+                iconColorClass={section.label === "Management" ? "text-amber-300" : section.label === "Controllers" ? "text-orange-300" : "text-teal-300"}
+                busy={section.controllerProfilesPending}
+                className="space-y-3 p-3 sm:p-4"
+              >
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" role="group" aria-label={`${section.label} navigation`}>
+                  {section.links.map((link) => (
+                    <HomeNavigationLink key={link.to} title={link.label} to={link.to} icon={link.icon} iconColorClass={link.iconColorClass ?? "text-cyan-200"} iconRef={link.iconRef} description={link.description} showDescriptions={showDescriptions} />
+                  ))}
+                  {section.controllerProfilesPending ? section.cachedControllerLinks?.map((link) => (
+                    <HomeNavigationLink key={`cached-${link.to}`} title={link.label} to={link.to} icon={link.icon} iconColorClass={link.iconColorClass ?? "text-cyan-200"} iconRef={link.iconRef} description={link.description} showDescriptions={showDescriptions} pending />
+                  )) : null}
+                  {section.controllerProfilesPending && !section.cachedControllerLinks?.length ? Array.from({ length: 2 }, (_, index) => (
+                    <div key={`pending-${index}`} role={index === 0 ? "status" : undefined} aria-label={index === 0 ? "Loading controller settings" : undefined} className="flex min-h-[48px] animate-pulse items-center rounded-xl border border-gray-700 bg-gray-900 px-3 text-xs text-gray-400">{index === 0 ? "Loading controllers…" : null}</div>
+                  )) : null}
+                </div>
+              </HomeNavigationSection>
             ) : null}
-            {section.controllerProfilesPending ? (
-              <p className="rounded-xl border border-gray-800 bg-gray-900/50 p-4 text-sm text-gray-400" role="status">Loading this church&apos;s controller profiles...</p>
-            ) : null}
-          </section>
+          </div>
         ))}
+        </div>
       </div>
     </AppPageShell>
   );

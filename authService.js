@@ -1733,6 +1733,9 @@ export const queryDocs = async (
         if (operator === ">") {
           return item[filter.field] > filter.value;
         }
+        if (operator === ">=") return item[filter.field] >= filter.value;
+        if (operator === "<") return item[filter.field] < filter.value;
+        if (operator === "<=") return item[filter.field] <= filter.value;
         return false;
       }),
     )

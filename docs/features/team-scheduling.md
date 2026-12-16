@@ -1,5 +1,11 @@
 # Team Scheduling Contract
 
+## Volunteer schedule read boundaries
+
+- Member schedule reads that supply an explicit date range query schedules by church and overlapping saved period dates before occurrence, roster, and plan joins. Combined-service detail joins are discovered only from matching in-range occurrence IDs.
+- The range overlap query requires the composite `teamSchedules` index on `churchId`, `startDate`, and `endDate`; the member-indexed variant also includes `assignedMemberIds` as an array field. Home's future summary uses the `churchId`, `endDate`, and `assignedMemberIds` index. Deploy these indexes before enabling the updated clients. Assignment-index coverage fallback remains bounded by the selected schedule periods.
+- Bulk acceptance may include a date range supplied by My Schedule. The service validates and queries that range, then rechecks each occurrence's saved church-calendar date inside the existing pending-only transaction. Older callers without a date range retain the established contract.
+
 **Contract status:** Confirmed product intent
 
 **Approval source:** Product-owner request, “WorshipSync Scheduling Foundation, Phase 1,” supplied for this audit on 2026-10-12.

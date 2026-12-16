@@ -4,7 +4,7 @@
 
 ## Purpose and behavior
 
-Desktop retains direct, uncollapsed access to every authorized page, grouped under Services, Scheduling, and Teams, plus the existing icon-only sidebar option. Ordinary app pages use Home, Plans, Songs, My Schedule, and More below the desktop sidebar breakpoint. Within Teams and Services, the shared bar instead provides Home and each non-empty authorized Services, Scheduling, and Teams group; the existing section tabs remain text-only and horizontally scrollable, with the active tab kept in view. Navigation controls remain available during lazy loading, immediately select the requested destination, and retain existing unsaved-change confirmation.
+Desktop retains direct, uncollapsed access to every authorized page, grouped under Services, Scheduling, and Teams, plus the existing icon-only sidebar option. Ordinary app pages use the customizable shared bar described in the [shared responsive navigation contract](shared-responsive-navigation.md) below the desktop sidebar breakpoint. Within Teams and Services, the shared bar instead provides Home and each non-empty authorized Services, Scheduling, and Teams group; the existing section tabs remain text-only and horizontally scrollable, with the active tab kept in view. Navigation controls remain available during lazy loading, immediately select the requested destination, and retain existing unsaved-change confirmation.
 
 | Teams workspace group | Ordered pages | Default URL |
 | --- | --- | --- |

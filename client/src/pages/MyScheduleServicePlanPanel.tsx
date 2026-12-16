@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useChat } from "../chat/ChatContext";
+import Button from "../components/Button/Button";
 import Spinner from "../components/Spinner/Spinner";
 import { useSelector } from "../hooks";
 import type { MyScheduleOccurrence, MySchedulePlan } from "../api/auth";
@@ -10,6 +11,7 @@ import ServicePublicView from "./ServicePublicView";
 
 type MyScheduleServicePlanPanelProps = {
   occurrence: MyScheduleOccurrence;
+  scheduleLoadStatus: "pending" | "ready" | "failed";
   plan: MySchedulePlan | null;
   churchName?: string;
   churchLogoUrl?: string;
@@ -23,6 +25,7 @@ type MyScheduleServicePlanPanelProps = {
  */
 const MyScheduleServicePlanPanel = ({
   occurrence,
+  scheduleLoadStatus,
   plan,
   churchName = "",
   churchLogoUrl = "",
@@ -53,53 +56,50 @@ const MyScheduleServicePlanPanel = ({
     });
   }, [churchLogoUrl, churchName, churchTimeZone, occurrence, plan]);
 
-  if (!plan) {
+  if ((!plan && scheduleLoadStatus === "pending") || (shareId && loading && !snapshot)) {
     return (
-      <p className="text-sm text-gray-400">
-        No order of service is set for this date yet.
-      </p>
+      <div className="flex items-center gap-3 py-8 text-sm text-neutral-300" role="status">
+        <Spinner width="20px" borderWidth="3px" /> Loading service plan…
+      </div>
     );
-  }
-
-  if (shareId) {
-    if (loading && !snapshot) {
-      return (
-        <div className="flex items-center gap-3 py-8 text-sm text-neutral-300" aria-live="polite">
-          <Spinner width="20px" borderWidth="3px" /> Loading service plan…
-        </div>
-      );
-    }
-    if (snapshot) {
-      return (
-        <ServicePublicView
-          scrollbarWidth={scrollbarWidth}
-          snapshot={snapshot}
-          connection={connection}
-          error={error}
-          embedded
-          hideServiceIdentity
-          onRefresh={() => void refresh()}
-        />
-      );
-    }
-    // Published link failed — fall through to the static assignment plan.
   }
 
   if (!staticSnapshot) {
     return (
       <p className="text-sm text-gray-400">
-        No order of service is set for this date yet.
+        {scheduleLoadStatus === "failed"
+          ? "Could not check for a service plan. Retry My Schedule."
+          : "No order of service is set for this date yet."}
       </p>
     );
   }
 
+  const current = (shareId && snapshot) || staticSnapshot;
+  const hasItems = current.service.sections.some((section) => section.items.length);
+  if (!hasItems && !(shareId && error)) {
+    return <p className="text-sm text-gray-400">This service plan has no items yet.</p>;
+  }
+
   return (
-    <ServicePublicView
-      scrollbarWidth={scrollbarWidth}
-      snapshot={staticSnapshot}
-      embedded
-      hideServiceIdentity
-    />
+    <>
+      {shareId && error && (!snapshot || !hasItems) ? (
+        <div role="alert" className="flex items-center gap-3 text-sm text-amber-200">
+          Could not load the latest service plan.
+          <Button variant="secondary" onClick={() => void refresh(true)}>Retry</Button>
+        </div>
+      ) : null}
+      {hasItems ? (
+        <ServicePublicView
+          scrollbarWidth={scrollbarWidth}
+          snapshot={current}
+          connection={snapshot ? connection : undefined}
+          error={snapshot ? error : undefined}
+          embedded
+          hideServiceIdentity
+          onRefresh={snapshot ? () => void refresh() : undefined}
+        />
+      ) : null}
+    </>
   );
 };
 

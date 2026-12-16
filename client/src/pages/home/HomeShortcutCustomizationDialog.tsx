@@ -10,10 +10,12 @@ import { CSS } from "@dnd-kit/utilities";
 import { Grip, Plus, X } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Modal from "../../components/Modal/Modal";
+import { Tabs, TabsList, TabsTrigger } from "../../components/ui/tabs";
 import { useSensors } from "../../utils/dndUtils";
 import { cn } from "../../utils/cnHelper";
 import {
   HOME_SHORTCUT_MAX_LIMIT,
+  PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT,
   type HomeShortcutCatalogEntry,
   type HomeShortcutGroup,
   getHomeShortcutTitle,
@@ -96,42 +98,59 @@ const SortableShortcutRow = ({
 const HomeShortcutCustomizationDialog = ({
   isOpen,
   catalog,
+  navigationCatalog,
   selectedIds,
+  navigationSelectedIds,
   recommendedIds,
+  recommendedNavigationIds,
   hiddenCount = 0,
+  navigationHiddenCount = 0,
   onClose,
   onSave,
 }: {
   isOpen: boolean;
   catalog: HomeShortcutCatalogEntry[];
+  navigationCatalog: HomeShortcutCatalogEntry[];
   selectedIds: string[];
+  navigationSelectedIds: string[];
   recommendedIds: string[];
+  recommendedNavigationIds: string[];
   hiddenCount?: number;
+  navigationHiddenCount?: number;
   onClose: () => void;
-  onSave: (selectedIds: string[], resetUnavailable: boolean) => boolean;
+  onSave: (selectedIds: string[], navigationSelectedIds: string[], resetShortcuts: boolean, resetNavigation: boolean) => boolean;
 }) => {
   const [draftIds, setDraftIds] = useState(selectedIds);
-  const [resetUnavailable, setResetUnavailable] = useState(false);
+  const [draftNavigationIds, setDraftNavigationIds] = useState(navigationSelectedIds);
+  const [activeSection, setActiveSection] = useState<"quick" | "navigation">("quick");
+  const [resetShortcuts, setResetShortcuts] = useState(false);
+  const [resetNavigation, setResetNavigation] = useState(false);
   const [saveError, setSaveError] = useState("");
   const sensors = useSensors({ includeKeyboard: true });
-  const catalogById = useMemo(() => new Map(catalog.map((entry) => [entry.id, entry])), [catalog]);
-  const selectedEntries = draftIds
-    .map((id) => catalogById.get(id))
+  const isQuick = activeSection === "quick";
+  const currentIds = isQuick ? draftIds : draftNavigationIds;
+  const currentCatalog = isQuick ? catalog : navigationCatalog;
+  const currentCatalogById = useMemo(() => new Map(currentCatalog.map((entry) => [entry.id, entry])), [currentCatalog]);
+  const currentRecommendedIds = isQuick ? recommendedIds : recommendedNavigationIds;
+  const currentHiddenCount = isQuick ? hiddenCount : navigationHiddenCount;
+  const currentMax = isQuick ? HOME_SHORTCUT_MAX_LIMIT : PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT;
+  const selectedEntries = currentIds
+    .map((id) => currentCatalogById.get(id))
     .filter((entry): entry is HomeShortcutCatalogEntry => Boolean(entry));
-  const visibleCatalog = catalog.filter((entry) => entry.includeInQuickAccess);
-  const effectiveHiddenCount = resetUnavailable ? 0 : hiddenCount;
-  const remainingSlots = Math.max(0, HOME_SHORTCUT_MAX_LIMIT - draftIds.length - effectiveHiddenCount);
+  const visibleCatalog = currentCatalog.filter((entry) => isQuick ? entry.includeInQuickAccess : entry.includeInPrimaryNavigation);
+  const effectiveHiddenCount = (isQuick ? resetShortcuts : resetNavigation) ? 0 : currentHiddenCount;
+  const remainingSlots = Math.max(0, currentMax - currentIds.length - effectiveHiddenCount);
 
   const handleDragEnd = (event: DragEndEvent) => {
     if (!event.over || event.active.id === event.over.id) return;
-    setDraftIds((current) => moveHomeShortcut(current, String(event.active.id), String(event.over?.id)));
+    (isQuick ? setDraftIds : setDraftNavigationIds)((current) => moveHomeShortcut(current, String(event.active.id), String(event.over?.id)));
   };
 
   const toggleEntry = (entry: HomeShortcutCatalogEntry) => {
     setSaveError("");
-    setDraftIds((current) => current.includes(entry.id)
+    (isQuick ? setDraftIds : setDraftNavigationIds)((current) => current.includes(entry.id)
       ? current.filter((id) => id !== entry.id)
-      : current.length + hiddenCount < HOME_SHORTCUT_MAX_LIMIT
+      : current.length + currentHiddenCount < currentMax
         ? [...current, entry.id]
         : current,
     );
@@ -139,30 +158,37 @@ const HomeShortcutCustomizationDialog = ({
 
   const handleSave = () => {
     setSaveError("");
-    if (onSave(draftIds, resetUnavailable)) onClose();
-    else setSaveError("Could not save your shortcuts. Try again.");
+    if (onSave(draftIds, draftNavigationIds, resetShortcuts, resetNavigation)) onClose();
+    else setSaveError("Could not save your Home preferences. Try again.");
   };
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="Customize Quick access"
-      description="Choose and reorder the shortcuts on your Home dashboard."
+      title="Customize Home and navigation"
+      description="Choose Home shortcuts and destinations for compact bottom navigation."
       size="md"
       contentPadding="p-0"
       contentClassName="flex flex-col"
       surfaceClassName="rounded-xl border border-gray-700 bg-gray-900"
     >
       <div className="space-y-5 overflow-y-auto px-4 pb-4">
+        <Tabs value={activeSection} onValueChange={(value) => setActiveSection(value as "quick" | "navigation")}>
+          <TabsList variant="line" size="sm" aria-label="Home preferences" className="grid grid-cols-2">
+            <TabsTrigger value="quick">Quick access</TabsTrigger>
+            <TabsTrigger value="navigation">Bottom navigation</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        {!isQuick ? <p className="-mt-3 text-xs text-gray-400">Home and More stay fixed. Bottom navigation appears in compact layouts.</p> : null}
         <section aria-labelledby="home-shortcuts-selected-heading">
           <div className="mb-2 flex items-center justify-between gap-3">
-            <h3 id="home-shortcuts-selected-heading" className="text-sm font-semibold text-white">Selected shortcuts</h3>
-            <span className="text-xs text-gray-400">{draftIds.length + effectiveHiddenCount} of {HOME_SHORTCUT_MAX_LIMIT}</span>
+            <h3 id="home-shortcuts-selected-heading" className="text-sm font-semibold text-white">{isQuick ? "Selected shortcuts" : "Selected destinations"}</h3>
+            <span className="text-xs text-gray-400">{currentIds.length + effectiveHiddenCount} of {currentMax}</span>
           </div>
-          {hiddenCount > 0 && !resetUnavailable ? (
+          {currentHiddenCount > 0 && !(isQuick ? resetShortcuts : resetNavigation) ? (
             <p className="mb-2 text-xs text-gray-400">
-              {hiddenCount} saved {hiddenCount === 1 ? "shortcut is" : "shortcuts are"} unavailable right now and will stay saved.
+              {currentHiddenCount} saved {currentHiddenCount === 1 ? "destination is" : "destinations are"} unavailable right now and will stay saved.
             </p>
           ) : null}
           {selectedEntries.length ? (
@@ -174,7 +200,7 @@ const HomeShortcutCustomizationDialog = ({
                       key={entry.id}
                       entry={entry}
                       onRemove={() => toggleEntry(entry)}
-                      onKeyboardMove={(direction) => setDraftIds((current) => {
+                      onKeyboardMove={(direction) => (isQuick ? setDraftIds : setDraftNavigationIds)((current) => {
                         const index = current.indexOf(entry.id);
                         const targetId = current[index + direction];
                         return targetId ? moveHomeShortcut(current, entry.id, targetId) : current;
@@ -186,7 +212,7 @@ const HomeShortcutCustomizationDialog = ({
             </DndContext>
           ) : effectiveHiddenCount === 0 ? (
             <p className="rounded-lg border border-dashed border-gray-700 px-3 py-3 text-sm text-gray-400">
-              No shortcuts selected. Add tools below or save this empty selection.
+              {isQuick ? "No shortcuts selected. Add tools below or save this empty selection." : "No destinations selected. Add tools below or save an empty navigation selection."}
             </p>
           ) : null}
         </section>
@@ -205,7 +231,7 @@ const HomeShortcutCustomizationDialog = ({
                   <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-gray-400">{group.label}</h4>
                   <ul className="divide-y divide-gray-800 rounded-lg border border-gray-800">
                     {entries.map((entry) => {
-                      const isSelected = draftIds.includes(entry.id);
+                      const isSelected = currentIds.includes(entry.id);
                       const canAdd = isSelected || remainingSlots > 0;
                       return (
                         <li key={entry.id} className="flex min-h-12 items-center gap-2 px-2">
@@ -240,8 +266,9 @@ const HomeShortcutCustomizationDialog = ({
           variant="tertiary"
           className="min-h-10"
           onClick={() => {
-            setDraftIds(recommendedIds.slice(0, HOME_SHORTCUT_MAX_LIMIT));
-            setResetUnavailable(true);
+            (isQuick ? setDraftIds : setDraftNavigationIds)(currentRecommendedIds.slice(0, currentMax));
+            if (isQuick) setResetShortcuts(true);
+            else setResetNavigation(true);
             setSaveError("");
           }}
         >

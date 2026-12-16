@@ -12762,6 +12762,7 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
           occurrenceId,
           serviceId: "svc-a",
           serviceIds: ["svc-a", "svc-b"],
+          groupId: "grp-1",
           startsAt: "2026-07-05T10:00:00.000Z",
         },
       ],
@@ -12785,6 +12786,23 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
 
   await publishTestSchedule(context, schedule.payload.schedule.scheduleId);
 
+  const saved = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: occurrenceId },
+    body: {
+      serviceId: "svc-a",
+      serviceIds: ["svc-a", "svc-b"],
+      groupId: "grp-1",
+      date: "2026-07-05",
+      startsAt: "2026-07-05T10:00:00.000Z",
+      sections: [{ name: "Welcome", elements: [{ title: richText("Opening song") }] }],
+    },
+  });
+  assert.equal(saved.statusCode, 200);
+  const docId = `${context.churchId}::${occurrenceId}`;
+  const stored = await getDoc(COLLECTIONS.servicePlans, docId);
+  assert.equal(stored.planId, docId);
+  assert.equal(stored.published, false);
   const res = await callHandler(authHandlers.getMyTeamAssignments, { context });
   assert.equal(res.statusCode, 200);
   const entry = (res.payload.occurrences || [])[0];
@@ -12793,6 +12811,10 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
   assert.deepEqual(entry.serviceIds, ["svc-a", "svc-b"]);
   assert.equal(entry.date, "2026-07-05");
   assert.equal(entry.startsAt, "2026-07-05T10:00:00.000Z");
+  assert.deepEqual(entry.plans.map((plan) => plan.planId), [docId]);
+  assert.equal(entry.plan.sections[0].elements[0].title, "Opening song");
+  assert.equal(entry.plan.publicUrls, undefined);
+  assert.deepEqual(await getDoc(COLLECTIONS.servicePlans, docId), stored);
 });
 
 test("my assignments includes occurrence name and published plan share urls", async (t) => {
@@ -23928,8 +23950,12 @@ test("my schedule matches plans by church date across UTC midnight and combined 
     filter.value.includes(otherTeamId) &&
     filter.value.includes(originalSchedule.teamId),
   ));
-  const planQuery = scheduleQueries.find((event) => event.collectionName === COLLECTIONS.servicePlans);
-  assert.deepEqual(planQuery?.filters?.[0], {
+  const planQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.servicePlans);
+  assert.deepEqual(planQueries.map((query) => query.filters), [[{
+    field: "__name__",
+    op: "in",
+    value: [`${context.churchId}::group:fall-combined@2026-11-01`],
+  }], [{
     field: "__name__",
     op: "in",
     value: [
@@ -23938,12 +23964,7 @@ test("my schedule matches plans by church date across UTC midnight and combined 
       `${context.churchId}::combined-first@2026-11-01`,
       `${context.churchId}::combined-second@2026-11-01`,
     ],
-  });
-  assert.equal(
-    scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.servicePlans).length,
-    1,
-    "the service plan query is batched across exact church/date plan identities",
-  );
+  }]], "check group documents first, then batch only required individual plans");
   const rosterDocuments = await queryDocs(COLLECTIONS.teamRosterMembers, [
     { field: "churchId", value: context.churchId },
   ]);
@@ -23995,6 +24016,121 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   assert.doesNotMatch(JSON.stringify(result.payload), /private-roster-id|Private roster name|unpublished-token|wrong-date-token/);
 });
 
+test("My Schedule keeps grouped, moved and simultaneous assignments scoped to exact plan documents", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_plan_keys");
+  const { churchId } = context;
+  const date = "2026-12-19";
+  const original = "2026-12-12";
+  const startsAt = `${date}T15:00:00.000Z`;
+  const { scheduleId, memberId, cellKey } = await seedPublishedAssignedSchedule(context, "keys", { serviceDate: date });
+  const grouped = `group:sabbath@${date}`;
+  const occurrences = [
+    // Legacy group ID, without a separate groupId. The two services start together.
+    { occurrenceId: grouped, serviceId: "first", serviceIds: ["first", "second"] },
+    { occurrenceId: `first@${date}`, serviceId: "first" },
+    { occurrenceId: `other@${date}`, serviceId: "other" },
+    { occurrenceId: `moved@${original}`, logicalOccurrenceId: `moved@${original}`,
+      originalServiceDate: original, serviceDate: date, serviceId: "moved" },
+    { occurrenceId: `group:early@${original}`, logicalOccurrenceId: `group:early@${original}`,
+      serviceDate: date, serviceId: "early", groupId: "early", serviceIds: ["early", "late"] },
+    { occurrenceId: `absent@${date}`, serviceId: "absent" },
+    { occurrenceId: `wrong-church@${date}`, serviceId: "wrong-church" },
+    { occurrenceId: `wrong-service@${date}`, serviceId: "wrong-service" },
+    { occurrenceId: `unassigned@${date}`, serviceId: "unassigned" },
+  ].map((row) => ({ ...row, startsAt, name: "Sabbath Service & 2nd service" }));
+  await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+    ...await getDoc(COLLECTIONS.teamSchedules, scheduleId), occurrences,
+    assignments: Object.fromEntries(occurrences.map(({ occurrenceId, serviceId }) =>
+      [occurrenceId, { [cellKey]: serviceId === "unassigned" ? "another" : memberId }])),
+    occurrenceIds: occurrences.map((row) => row.occurrenceId),
+  }, { merge: false });
+  const seedPlan = async (planKey, serviceId, extra = {}) => {
+    const planId = `${churchId}::${planKey}`;
+    await setDoc(COLLECTIONS.servicePlans, planId, {
+      churchId, planId, planKey, serviceId, date, startsAt, name: planKey,
+      published: false, publicLinkToken: "PRIVATE", sections: [], ...extra,
+    });
+  };
+  await seedPlan(grouped, "first", { groupId: "sabbath", serviceIds: ["first", "second"] });
+  await seedPlan(`second@${date}`, "second");
+  await seedPlan(`first@${date}`, "first");
+  await seedPlan(`other@${date}`, "other");
+  await seedPlan(`moved@${original}`, "moved", { date: original, startsAt: `${original}T15:00:00Z` });
+  await seedPlan(`group:early@${original}`, "early", { groupId: "early", serviceIds: ["early", "late"] });
+  await seedPlan(`moved@${date}`, "moved");
+  await seedPlan(`wrong-church@${date}`, "wrong-church", { churchId: "foreign" });
+  await seedPlan(`wrong-service@${date}`, "unassigned");
+  await seedPlan(`unassigned@${date}`, "unassigned");
+  const reads = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.collectionName === COLLECTIONS.servicePlans) reads.push(event);
+  });
+  t.after(() => setAuthReadObserverForServerTests(null));
+  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  assert.equal(result.statusCode, 200);
+  const entries = new Map(result.payload.occurrences.map((row) => [row.occurrenceId, row]));
+  const names = (id) => entries.get(id).plans.map((plan) => plan.name);
+  assert.deepEqual(names(grouped), [grouped], "even an empty combined plan supersedes individual plans");
+  assert.equal(entries.get(grouped).plan.name, grouped);
+  assert.deepEqual(names(`first@${date}`), [`first@${date}`]);
+  assert.deepEqual(names(`other@${date}`), [`other@${date}`]);
+  assert.deepEqual(names(`moved@${original}`), [`moved@${original}`]);
+  assert.equal(entries.get(`moved@${original}`).date, date);
+  assert.deepEqual(names(`group:early@${original}`), [`group:early@${original}`]);
+  for (const id of ["absent", "wrong-church", "wrong-service"]) {
+    assert.deepEqual(names(`${id}@${date}`), []);
+    assert.equal(entries.get(`${id}@${date}`).plan, null);
+  }
+  assert.equal(entries.has(`unassigned@${date}`), false);
+  assert.doesNotMatch(JSON.stringify(result.payload), /PRIVATE|unassigned/);
+  assert.equal(reads.length, 2);
+  const ids = reads.flatMap(({ filters }) => {
+    assert.equal(filters[0].field, "__name__");
+    assert.equal(filters[0].op, "in");
+    return filters[0].value;
+  });
+  assert.deepEqual(ids, [
+    grouped, `group:early@${original}`, `first@${date}`, `other@${date}`, `moved@${original}`,
+    `absent@${date}`, `wrong-church@${date}`, `wrong-service@${date}`,
+  ].map((key) => `${churchId}::${key}`));
+});
+
+test("My Schedule batches group lookups and deduplicates individual fallback across assignments", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_plan_batches");
+  const { churchId } = context;
+  const { scheduleId, memberId, cellKey } = await seedPublishedAssignedSchedule(context, "batches");
+  const occurrences = Array.from({ length: 31 }, (_, index) => {
+    const serviceDate = `2026-12-${String(index + 1).padStart(2, "0")}`;
+    return {
+      occurrenceId: `group:both@${serviceDate}`, serviceDate, startsAt: `${serviceDate}T15:00:00Z`,
+      serviceId: "first", serviceIds: ["first", "second"], groupId: "both",
+    };
+  });
+  const planKey = "second@2026-12-31";
+  occurrences.push({ occurrenceId: planKey, serviceId: "second", startsAt: occurrences.at(-1).startsAt });
+  await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+    ...await getDoc(COLLECTIONS.teamSchedules, scheduleId), occurrences,
+    assignments: Object.fromEntries(occurrences.map(({ occurrenceId }) => [occurrenceId, { [cellKey]: memberId }])),
+    occurrenceIds: occurrences.map((row) => row.occurrenceId),
+  }, { merge: false });
+  await setDoc(COLLECTIONS.servicePlans, `${churchId}::${planKey}`, {
+    churchId, planKey, serviceId: "second", date: "2026-12-31", sections: [],
+  });
+  const batches = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.collectionName === COLLECTIONS.servicePlans) batches.push(event.filters[0].value);
+  });
+  t.after(() => setAuthReadObserverForServerTests(null));
+  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(batches.map((batch) => batch.length), [30, 1, 30, 30, 2]);
+  assert.equal(new Set(batches.flat()).size, 93);
+  assert.deepEqual(result.payload.occurrences.filter((row) => row.plan).map((row) => row.occurrenceId).sort(),
+    ["group:both@2026-12-31", planKey]);
+});
+
 test("My Schedule read counts stay tied to assigned records across synthetic church sizes", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const measurements = [];
@@ -24009,6 +24145,24 @@ test("My Schedule read counts stay tied to assigned records across synthetic chu
     const serviceId = schedule.occurrences[0].serviceId;
     const serviceDate = assigned.serviceDate;
     const planKey = `${serviceId}@${serviceDate}`;
+    for (let historyIndex = 1; historyIndex <= 24; historyIndex += 1) {
+      const historyDate = new Date(Date.parse(`${serviceDate}T00:00:00Z`) - historyIndex * 14 * 86400000)
+        .toISOString().slice(0, 10);
+      const historyId = `read_scale_${label}_history_${String(historyIndex).padStart(2, "0")}`;
+      const occurrenceId = `history_service_${historyIndex}@${historyDate}`;
+      await setDoc(COLLECTIONS.teamSchedules, historyId, {
+        scheduleId: historyId,
+        churchId: context.churchId,
+        teamId: assigned.media.teamId,
+        published: true,
+        startDate: historyDate,
+        endDate: historyDate,
+        assignments: { [occurrenceId]: { [assigned.cellKey]: assigned.memberId } },
+        assignedMemberIds: [assigned.memberId],
+        occurrences: [{ occurrenceId, serviceId: `history_service_${historyIndex}`, serviceIds: [`history_service_${historyIndex}`], serviceDate: historyDate, name: "Historical service", startsAt: `${historyDate}T14:00:00.000Z` }],
+        occurrenceIds: [occurrenceId],
+      });
+    }
     await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`, {
       churchId: context.churchId,
       planId: planKey,
@@ -24077,7 +24231,7 @@ test("My Schedule read counts stay tied to assigned records across synthetic chu
       setAuthReadObserverForServerTests(null);
     }
     assert.equal(result.statusCode, 200);
-    assert.equal(result.payload.occurrences.length, 1);
+    assert.equal(result.payload.occurrences.length, 25);
 
     const relevantCollections = new Set([
       COLLECTIONS.teamRosterMembers,
@@ -24111,12 +24265,44 @@ test("My Schedule read counts stay tied to assigned records across synthetic chu
       );
     }
     measurements.push({ label, beforeReadCount, afterReadCount });
+
+    const rangeReads = [];
+    setAuthReadObserverForServerTests((event) => rangeReads.push(event));
+    const rangeStartedAt = performance.now();
+    let rangedResult;
+    try {
+      rangedResult = await callHandler(authHandlers.getMyTeamAssignments, {
+        context,
+        query: { start: serviceDate, end: serviceDate },
+      });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    const rangeDurationMs = performance.now() - rangeStartedAt;
+    assert.equal(rangedResult.statusCode, 200);
+    assert.equal(rangedResult.payload.occurrences.length, 1);
+    const rangeResponseBytes = Buffer.byteLength(JSON.stringify(rangedResult.payload));
+    const fullResponseBytes = Buffer.byteLength(JSON.stringify(result.payload));
+    let rangeReadCount = rangeReads.filter((event) =>
+      event.type === "getDoc" && [COLLECTIONS.teamRosterMembers, COLLECTIONS.teamSchedules, COLLECTIONS.teamPositions, COLLECTIONS.teams, COLLECTIONS.servicePlans, COLLECTIONS.teamScheduleAssignmentIndexCoverage].includes(event.collectionName),
+    ).length;
+    for (const event of rangeReads) {
+      if (event.type === "queryDocs" && [COLLECTIONS.teamRosterMembers, COLLECTIONS.teamSchedules, COLLECTIONS.teamPositions, COLLECTIONS.teams, COLLECTIONS.servicePlans, COLLECTIONS.teamScheduleAssignmentIndexCoverage].includes(event.collectionName)) {
+        rangeReadCount += (await queryDocs(event.collectionName, event.filters, { limit: 0 })).length;
+      }
+    }
+    assert.ok(rangeResponseBytes < fullResponseBytes);
+    assert.ok(rangeReadCount < afterReadCount);
+    assert.ok(rangeDurationMs >= 0);
+    Object.assign(measurements.at(-1), { historyOccurrences: 24, fullResponseBytes, rangeResponseBytes, fullReadCount: afterReadCount, rangeReadCount, rangeDurationMs });
   }
 
-  assert.deepEqual(measurements, [
-    { label: "small", beforeReadCount: 66, afterReadCount: 9 },
-    { label: "medium", beforeReadCount: 366, afterReadCount: 9 },
-    { label: "large", beforeReadCount: 3606, afterReadCount: 9 },
+  assert.deepEqual(measurements.map(({ label, beforeReadCount, afterReadCount, historyOccurrences, fullResponseBytes, rangeResponseBytes, fullReadCount, rangeReadCount }) => ({
+    label, beforeReadCount, afterReadCount, historyOccurrences, fullResponseBytes, rangeResponseBytes, fullReadCount, rangeReadCount,
+  })), [
+    { label: "small", beforeReadCount: 90, afterReadCount: 57, historyOccurrences: 24, fullResponseBytes: 17253, rangeResponseBytes: 1852, fullReadCount: 57, rangeReadCount: 9 },
+    { label: "medium", beforeReadCount: 390, afterReadCount: 57, historyOccurrences: 24, fullResponseBytes: 17312, rangeResponseBytes: 1863, fullReadCount: 57, rangeReadCount: 9 },
+    { label: "large", beforeReadCount: 3630, afterReadCount: 57, historyOccurrences: 24, fullResponseBytes: 17253, rangeResponseBytes: 1852, fullReadCount: 57, rangeReadCount: 9 },
   ]);
 });
 

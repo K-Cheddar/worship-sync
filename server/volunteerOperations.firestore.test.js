@@ -207,16 +207,19 @@ test("Firestore portal uses isolated cookies, CSRF and safe shared projections; 
       notes: "PRIVATE-NOTE", email: "PRIVATE-EMAIL", phoneNumber: "PRIVATE-PHONE", blockoutDates: [], updatedAt: "baseline" });
     await seed(COLLECTIONS.teamRosterMembers, `${memberId}_other`, { memberId: `${memberId}_other`, churchId,
       firstName: "Teammate", lastName: "PrivateSurname", notes: "TEAMMATE-PRIVATE" });
-    const occurrenceId = "service@2099-11-01T14:00:00.000Z";
-    const schedule = { scheduleId, churchId, teamId: "team", occurrences: [{ occurrenceId, serviceId: "service", serviceIds: ["service"],
+    const occurrenceId = "group:combined@2099-11-01";
+    const schedule = { scheduleId, churchId, teamId: "team", assignedMemberIds: [memberId],
+      occurrenceIds: [occurrenceId], occurrences: [{ occurrenceId, serviceId: "service", serviceIds: ["service", "second"], groupId: "combined",
       startsAt: "2099-11-01T14:00:00.000Z", name: "Sunday" }],
       assignments: { [occurrenceId]: { own: memberId, other: `${memberId}_other` } },
       responses: { [occurrenceId]: { other: { memberId: `${memberId}_other`, response: "declined", respondedAt: "TEAMMATE-RESPONSE" } } } };
     await seed(COLLECTIONS.teamSchedules, scheduleId, schedule);
     await seed(COLLECTIONS.teamSchedules, `${scheduleId}_draft`, { ...schedule, scheduleId: `${scheduleId}_draft`, published: false });
-    await seed(COLLECTIONS.servicePlans, `${scheduleId}_plan`, { planId: `${scheduleId}_plan`, churchId, serviceId: "service",
+    const planId = `${churchId}::${occurrenceId}`;
+    await seed(COLLECTIONS.servicePlans, planId, { planId, planKey: occurrenceId, churchId, serviceId: "service",
+      serviceIds: ["service", "second"], groupId: "combined",
       date: "2099-11-01", name: "Service plan", published: true, publicLinkToken: "PRIVATE-TEAM-TOKEN",
-      sections: [{ name: "Welcome", elements: [{ title: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Welcome" }] }] }, notes: "PRIVATE-PLAN-NOTE" }] }] });
+      sections: [{ name: "Welcome", elements: [{ title: { blocks: [{ spans: [{ text: "Welcome" }] }] }, notes: "PRIVATE-PLAN-NOTE" }] }] });
     const configuredSecret = process.env.AUTH_VOLUNTEER_PORTAL_SECRET;
     const previousHumanSecret = process.env.AUTH_SESSION_SECRET;
     process.env.AUTH_SESSION_SECRET = "synthetic-shared-secret-must-be-rejected";
@@ -259,6 +262,9 @@ test("Firestore portal uses isolated cookies, CSRF and safe shared projections; 
     assert.equal(loaded.payload.member.memberId, memberId);
     assert.equal(loaded.payload.occurrences.length, 1);
     assert.equal(loaded.payload.occurrences[0].serving.length, 2);
+    assert.deepEqual(loaded.payload.occurrences[0].plans.map((plan) => plan.planId), [planId]);
+    assert.equal(loaded.payload.occurrences[0].plan.sections[0].elements[0].title, "Welcome");
+    assert.equal(loaded.payload.occurrences[0].plan.publicUrls, undefined);
     assert.doesNotMatch(JSON.stringify(loaded.payload), /PRIVATE|TEAMMATE-RESPONSE|PrivateSurname|_draft/);
     const account = res(); await authHandlers.getMyTeamAssignments(req(humanHeaders), account);
     assert.equal(account.payload.member, null);

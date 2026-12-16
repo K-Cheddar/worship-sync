@@ -150,7 +150,7 @@ try {
           date: startsAt.slice(0, 10),
           startsAt,
           plan: index === 0 || index === 1
-            ? { planId: `fixture-plan-${index + 1}`, name: "Fixture plan", sections: [] }
+            ? { planId: `fixture-plan-${index + 1}`, name: "Fixture plan", sections: [{ name: "Welcome", elements: [{ type: "free", title: "Plan item" }] }] }
             : null,
           serving,
         };

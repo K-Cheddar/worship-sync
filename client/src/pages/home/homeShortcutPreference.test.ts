@@ -1,7 +1,10 @@
 import {
   getHomeShortcutPreferenceKey,
   readHomeShortcutPreference,
+  readHomeNavigationPreference,
   writeHomeShortcutPreference,
+  writeHomeNavigationPreference,
+  writeHomePreferences,
 } from "./homeShortcutPreference";
 import { mergeShortcutSelectionPreservingHidden, moveHomeShortcut } from "./homeShortcutPreferences";
 
@@ -38,6 +41,24 @@ describe("Home shortcut preferences", () => {
     expect(readHomeShortcutPreference(human, storage)).toEqual({ initialized: false, selectedIds: [] });
     expect(writeHomeShortcutPreference(human, [], storage)).toBe(true);
     expect(readHomeShortcutPreference(human, storage)).toEqual({ initialized: true, selectedIds: [] });
+  });
+
+  it("migrates existing Quick access records without initializing bottom navigation", () => {
+    const storage = createStorage();
+    const key = getHomeShortcutPreferenceKey(human)!;
+    storage.setItem(key, JSON.stringify({ version: 1, selectedIds: ["resources", "my-schedule"] }));
+    expect(readHomeShortcutPreference(human, storage)).toEqual({ initialized: true, selectedIds: ["resources", "my-schedule"] });
+    expect(readHomeNavigationPreference(human, storage)).toEqual({ initialized: false, selectedIds: [] });
+    expect(writeHomeNavigationPreference(human, [], storage)).toBe(true);
+    expect(readHomeShortcutPreference(human, storage).selectedIds).toEqual(["resources", "my-schedule"]);
+    expect(readHomeNavigationPreference(human, storage)).toEqual({ initialized: true, selectedIds: [] });
+  });
+
+  it("stores independent, ordered navigation and Quick access selections", () => {
+    const storage = createStorage();
+    expect(writeHomePreferences(human, ["resources", "my-teams"], ["controller:overlay", "my-schedule"], storage)).toBe(true);
+    expect(readHomeShortcutPreference(human, storage).selectedIds).toEqual(["resources", "my-teams"]);
+    expect(readHomeNavigationPreference(human, storage).selectedIds).toEqual(["controller:overlay", "my-schedule"]);
   });
 
   it("keeps stable unknown entries for later when a shortcut is unavailable", () => {

@@ -84,7 +84,10 @@ import {
 } from "@/components/ui/tabs";
 import Modal from "../components/Modal/Modal";
 import { cn } from "@/utils/cnHelper";
-import { isOccurrenceToday } from "../utils/teamScheduleOccurrences";
+import { calendarDateInTimeZone, isOccurrenceToday } from "../utils/teamScheduleOccurrences";
+import RangeSelector from "./Teams/components/RangeSelector";
+import { calendarMonthRange, formatResolvedDateRange, resolveRangePreset, shiftRange, useRangeSelection } from "./Teams/rangeSelection";
+import { serverDate } from "../utils/serverTime";
 
 /**
  * A volunteer's own services: when they serve, in what capacity, who is on with
@@ -489,7 +492,7 @@ const AssignmentResponseRow = ({
   };
 
   return (
-      <div className="grid min-w-0 gap-1.5 rounded-lg border border-gray-700/60 bg-gray-950/25 p-2.5 md:grid-cols-1 md:px-3">
+      <div className="grid min-w-0 gap-1.5 rounded-lg border border-gray-700/60 bg-gray-950/25 p-2.5 md:grid-cols-[minmax(0,1fr)_auto] md:items-center md:px-3">
       <div className="min-w-0">
         {slot.teamName ? (
           <span
@@ -710,6 +713,7 @@ const OccurrenceTile = ({
 
 type OccurrenceDetailProps = {
   occurrence: MyScheduleOccurrence;
+  scheduleLoadStatus: SavedDatesLoadState["status"];
   timeZone: string;
   scheduleOccurrences: MyScheduleOccurrence[];
   jumpOptions: { value: string; label: string }[];
@@ -734,6 +738,7 @@ type OccurrenceDetailProps = {
 
 const OccurrenceDetail = ({
   occurrence,
+  scheduleLoadStatus,
   timeZone,
   scheduleOccurrences,
   jumpOptions,
@@ -907,7 +912,7 @@ const OccurrenceDetail = ({
 
       <div className="grid min-w-0 flex-1 gap-3 md:grid-cols-[minmax(15rem,0.72fr)_minmax(0,1.8fr)] lg:gap-4">
         <aside className="min-w-0 space-y-3">
-          <section className="rounded-xl border border-gray-700/80 bg-gray-900/55 p-3 sm:p-4">
+          <section className="rounded-xl border border-gray-700/80 bg-gray-900/55 p-1.5 sm:p-4">
             <h3 className="mb-3 text-sm font-semibold text-gray-100">Your assignment</h3>
             {myAssignments.length ? (
               <div className="space-y-2">
@@ -1019,6 +1024,8 @@ const OccurrenceDetail = ({
           </section>
         ) : null}
         <MyScheduleServicePlanPanel
+          key={JSON.stringify([occurrence.occurrenceId, plan?.planId, teamUrl])}
+          scheduleLoadStatus={scheduleLoadStatus}
           occurrence={occurrence}
           plan={plan}
           churchName={churchName}
@@ -1083,10 +1090,13 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const { showToast } = useToast();
   const churchId = access?.churchId || context?.churchId || "";
   const operations = useMemo<MyScheduleOperations>(() => access?.operations || ({
-    load: () => getMyTeamAssignments(churchId),
+    load: (range, occurrenceId) => getMyTeamAssignments(churchId, {
+      ...(range ? { start: range.start, end: range.end } : {}),
+      ...(occurrenceId ? { occurrenceId } : {}),
+    }),
     respond: (body) => respondToMyAssignment(churchId, body),
     saveBlockouts: (ranges, stamp) => updateMyBlockoutDates(churchId, ranges, stamp),
-    acceptUnanswered: (cursor) => acceptPendingMyAssignments(churchId, cursor),
+    acceptUnanswered: (cursor, range) => acceptPendingMyAssignments(churchId, cursor, range),
   }), [access, churchId]);
   /** Changes the unlinked message: an admin can fix this themselves. */
   const isChurchAdmin = !access && context?.role === "admin";
@@ -1094,6 +1104,27 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const churchName = access?.churchName || personalChurchName || context?.churchName || "";
   const [occurrences, setOccurrences] = useState<MyScheduleOccurrence[]>([]);
   const [serviceTimeZone, setServiceTimeZone] = useState("UTC");
+  const [rangeReferenceTime] = useState(() => serverDate());
+  const {
+    preset: rangePreset,
+    range: selectedRange,
+    selectPreset: selectRangePreset,
+    selectCustomRange: selectCustomDateRange,
+    setSelection: setRangeSelection,
+  } = useRangeSelection({
+    now: rangeReferenceTime,
+    resolveUpcomingRange: (referenceTime) => calendarMonthRange(
+      new Date(`${calendarDateInTimeZone(referenceTime, serviceTimeZone)}T12:00:00`),
+    ),
+    resolvePresetRange: (preset, referenceTime) => resolveRangePreset(
+      preset,
+      new Date(`${calendarDateInTimeZone(referenceTime, serviceTimeZone)}T12:00:00`),
+    ),
+  });
+  const requestRange = useMemo(
+    () => ({ start: selectedRange.start, end: selectedRange.end }),
+    [selectedRange.start, selectedRange.end],
+  );
   const [hasMemberRecord, setHasMemberRecord] = useState(true);
   const [blockoutDates, setBlockoutDates] = useState<TeamBlockoutDateRange[]>(
     [],
@@ -1107,6 +1138,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const [teamFilter, setTeamFilter] = useState(ALL_TEAMS);
   const [serviceFilter, setServiceFilter] = useState(ALL_SERVICES);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [deepLinkedOccurrence, setDeepLinkedOccurrence] = useState<MyScheduleOccurrence | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
@@ -1137,9 +1169,11 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     ({
       showLoading,
       reportFailure = true,
+      occurrenceId,
     }: {
       showLoading: boolean;
       reportFailure?: boolean;
+      occurrenceId?: string;
     }): Promise<MyScheduleLoadResult> => {
       if (!churchId) return Promise.resolve({ status: "failed" });
       const request = ++requestRef.current;
@@ -1162,7 +1196,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         if (showLoading) setStatus("error");
       };
 
-      return operations.load().then<MyScheduleLoadResult>((result) => {
+      return operations.load(requestRange, occurrenceId).then<MyScheduleLoadResult>((result) => {
         if (!mountedRef.current || churchIdRef.current !== churchId || request !== requestRef.current) return { status: "stale" };
         if (!result.success || (!showLoading && !result.member)) {
           applyFailure(new Error("Could not refresh saved dates. Your draft is kept. Try again."));
@@ -1174,7 +1208,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         setScheduleError("");
         if (access) setPersonalChurchName(result.churchName || "");
         const loadedOccurrences = result.occurrences || [];
-        setOccurrences(loadedOccurrences);
+        if (!occurrenceId) setOccurrences(loadedOccurrences);
         setServiceTimeZone(result.serviceTimeZone || "UTC");
         setHasMemberRecord(Boolean(member));
         // The editor retains its own draft/baseline. New saved props expose
@@ -1189,7 +1223,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         return { status: "failed" };
       });
     },
-    [access, churchId, operations],
+    [access, churchId, operations, requestRange],
   );
 
   useEffect(() => {
@@ -1301,7 +1335,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
 
     try {
       while (isCurrentOperation()) {
-        const page = await operations.acceptUnanswered(cursor);
+        const page = await operations.acceptUnanswered(cursor, requestRange);
         if (!isCurrentOperation()) return;
         totals.newlyAccepted += page.newlyAccepted;
         totals.alreadyAccepted += page.alreadyAccepted;
@@ -1369,7 +1403,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       acceptPendingOperationRef.current = null;
       setAcceptingPending(false);
     }
-  }, [access, churchId, load, operations, responseAttempts.size]);
+  }, [access, churchId, load, operations, requestRange, responseAttempts.size]);
 
   /** Answer one assignment, treating a response as confirmed only after readback or an exact success echo. */
   const respondToAssignment = useCallback(
@@ -1484,9 +1518,24 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     const requestedOccurrenceId = (location.state as { openOccurrenceId?: unknown } | null)?.openOccurrenceId;
     if (status !== "ready" || typeof requestedOccurrenceId !== "string") return;
     const isVisibleToThisUser = datedOccurrences.some((item) => item.occurrenceId === requestedOccurrenceId);
-    if (isVisibleToThisUser) setSelectedId(requestedOccurrenceId);
-    navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
-  }, [datedOccurrences, location.hash, location.pathname, location.search, location.state, navigate, status]);
+    if (isVisibleToThisUser) {
+      setDeepLinkedOccurrence(null);
+      setSelectedId(requestedOccurrenceId);
+      navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
+      return;
+    }
+    let active = true;
+    void load({ showLoading: false, reportFailure: false, occurrenceId: requestedOccurrenceId }).then((result) => {
+      if (!active || result.status !== "applied") return;
+      const occurrence = result.occurrences.find((item) => item.occurrenceId === requestedOccurrenceId);
+      if (occurrence) {
+        setDeepLinkedOccurrence(occurrence);
+        setSelectedId(requestedOccurrenceId);
+      }
+      navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
+    });
+    return () => { active = false; };
+  }, [datedOccurrences, load, location.hash, location.pathname, location.search, location.state, navigate, status]);
 
   /**
    * Services this person is on that fall inside one of their own blockouts,
@@ -1614,9 +1663,9 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     () =>
       selectedId
         ? datedOccurrences.find((item) => item.occurrenceId === selectedId) ||
-        null
+          (deepLinkedOccurrence?.occurrenceId === selectedId ? deepLinkedOccurrence : null)
         : null,
-    [datedOccurrences, selectedId],
+    [datedOccurrences, deepLinkedOccurrence, selectedId],
   );
 
   const selectedNavIndex = useMemo(() => {
@@ -1678,7 +1727,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           acceptingPending={acceptingPending}
           onRespond={respondToAssignment}
           onRetryResponse={retryResponseRefresh}
-          onOpen={() => setSelectedId(occurrence.occurrenceId)}
+          onOpen={() => { setDeepLinkedOccurrence(null); setSelectedId(occurrence.occurrenceId); }}
         />
       ))}
     </ul>
@@ -1720,6 +1769,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         {canShowTimeline && selected ? (
           <OccurrenceDetail
             occurrence={selected}
+            scheduleLoadStatus={savedDatesLoad.status}
             timeZone={serviceTimeZone}
             scheduleOccurrences={navigable}
             jumpOptions={jumpOptions}
@@ -1734,7 +1784,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                 ? () => setSelectedId(navigable[selectedNavIndex + 1].occurrenceId)
                 : undefined
             }
-            onBack={() => setSelectedId(null)}
+            onBack={() => { setSelectedId(null); setDeepLinkedOccurrence(null); }}
             onCopyLink={copyLink}
             onViewLink={viewLink}
             churchName={churchName}
@@ -1773,8 +1823,20 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
               </>
             ) : null}
 
-            {datedOccurrences.length > 0 ? (
+            {canShowTimeline ? (
               <div className="flex flex-wrap items-center gap-2">
+                <RangeSelector
+                  preset={rangePreset}
+                  range={selectedRange}
+                  onPresetChange={selectRangePreset}
+                  onCustomRangeChange={selectCustomDateRange}
+                  onNavigate={(direction) => setRangeSelection(
+                    rangePreset,
+                    shiftRange(rangePreset, selectedRange, direction),
+                  )}
+                  labelLayout="inline"
+                  className="w-full min-w-0 rounded-md border border-gray-700/80 bg-gray-900/70 px-2.5 py-1.5 lg:w-auto lg:flex-1"
+                />
                 <SearchInput
                   label="Search"
                   className="w-full min-w-0 sm:w-auto sm:min-w-[16rem] sm:flex-1"
@@ -1824,7 +1886,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                       ? hasUnverifiedResponse
                         ? "Refresh the individual response before accepting the remaining assignments."
                         : "Wait for the individual response to finish before accepting the remaining assignments."
-                      : "Accepts only assignments you haven't answered yet. You can change individual responses later."}
+                      : `Accepts unanswered assignments from ${formatResolvedDateRange(selectedRange)}, regardless of search or service filters. You can change individual responses later.`}
                   </p>
                 </div>
                 <Button

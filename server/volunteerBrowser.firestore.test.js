@@ -78,9 +78,10 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await seed(COLLECTIONS.smsConsents, smsConsentIdForChurchPhone(churchId, phone), { churchId, status: "opted_in", phoneNumber: phone });
     const teamId = `browser_team_${suffix}`;
     await seed(COLLECTIONS.teams, teamId, { churchId, teamId, name: "Media", memberIds: [memberId, expiredMemberId, emptyMemberId] });
-    const occurrenceId = "service@2099-11-01";
+    const occurrenceId = "group:combined@2099-11-01";
     const scheduleId = `browser_schedule_${suffix}`;
-    const ownSchedule = { churchId, teamId, scheduleId, occurrences: [{ occurrenceId, serviceId: "service", serviceIds: ["service"],
+    const ownSchedule = { churchId, teamId, scheduleId, occurrences: [{ occurrenceId, logicalOccurrenceId: occurrenceId,
+      groupId: "combined", serviceId: "service", serviceIds: ["service", "second"], serviceDate: "2099-11-01",
       name: "Sunday Gathering", startsAt: "2099-11-01T14:00:00.000Z" }], assignments: { [occurrenceId]: { "camera::0": memberId, "camera::1": expiredMemberId } } };
     ownSchedule.occurrences.push({ occurrenceId: "past", serviceId: "past-service", serviceIds: ["past-service"], name: "Past gathering", startsAt: "2000-01-01T14:00:00.000Z" });
     ownSchedule.assignments.past = { "camera::0": memberId };
@@ -90,9 +91,16 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await seed(COLLECTIONS.teamSchedules, `${scheduleId}_draft`, { ...ownSchedule, scheduleId: `${scheduleId}_draft`, published: false,
       occurrences: [{ occurrenceId: "secret", name: "PRIVATE-DRAFT", startsAt: "2099-11-02T14:00:00.000Z" }], assignments: { secret: { own: memberId } } });
     await seed(COLLECTIONS.teamPositions, "camera", { positionId: "camera", churchId, teamId, name: "Camera" });
-    await seed(COLLECTIONS.servicePlans, `${scheduleId}_plan`, { planId: `${scheduleId}_plan`, churchId, serviceId: "service", date: "2099-11-01",
-      name: "Service plan", published: true, publicLinkToken: "PRIVATE-BROAD-TOKEN", sections: [{ name: "Welcome", elements: [{ type: "free",
+    const planId = `${churchId}::${occurrenceId}`;
+    await seed(COLLECTIONS.servicePlans, planId, { planId, planKey: occurrenceId, churchId, serviceId: "service",
+      groupId: "combined", serviceIds: ["service", "second"], date: "2099-11-01",
+      name: "Service plan", published: false, sections: [{ name: "Welcome", elements: [{ type: "free",
         title: { blocks: [{ spans: [{ text: "Welcome everyone" }] }] }, notes: "PRIVATE-PLAN-NOTE" }] }] });
+    const individualKey = "service@2099-11-01";
+    await seed(COLLECTIONS.servicePlans, `${churchId}::${individualKey}`, {
+      churchId, planKey: individualKey, planId: `${churchId}::${individualKey}`, serviceId: "service",
+      date: "2099-11-01", name: "PRIVATE-INDIVIDUAL-PLAN", published: false, sections: [],
+    });
     const secondTeamId = `browser_second_team_${suffix}`;
     await seed(COLLECTIONS.teams, secondTeamId, { churchId, teamId: secondTeamId, name: "Worship", memberIds: [memberId] });
     await seed(COLLECTIONS.teamPositions, "vocals", { churchId, teamId: secondTeamId, positionId: "vocals", name: "Vocals" });
@@ -162,7 +170,8 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await desktopVolunteer.getByRole("button", { name: /Open Sunday Gathering/i }).click();
     await desktopVolunteer.getByRole("tab", { name: /Service plan/i }).click();
     await desktopVolunteer.getByText("Welcome everyone", { exact: true }).waitFor();
-    await desktopVolunteer.getByText("Browser Test Church", { exact: true }).waitFor();
+    assert.equal(desktopData.churchName, "Browser Test Church");
+    assert.equal(desktopData.occurrences.find((entry) => entry.occurrenceId === occurrenceId).plan.planId, planId);
     assert.equal(await desktopVolunteer.evaluate(() => document.body.scrollWidth <= window.innerWidth), true);
     if (process.env.VOLUNTEER_BROWSER_DESKTOP_SCREENSHOT) {
       await desktopVolunteer.screenshot({ path: process.env.VOLUNTEER_BROWSER_DESKTOP_SCREENSHOT, fullPage: true });
@@ -334,7 +343,11 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     assert.deepEqual(availabilitySubmission.answers, { notes: "Keep this answer" });
     const signedInPage = await adminContext.newPage();
     await signedInPage.goto(`${base}/#/my-schedule`);
-    await signedInPage.getByRole("button", { name: /Open Sunday Gathering/i }).waitFor();
+    await signedInPage.getByRole("button", { name: /Open Sunday Gathering.*service plan available/i }).click();
+    await signedInPage.getByRole("tab", { name: "Service plan" }).click();
+    await signedInPage.getByText("Welcome everyone", { exact: true }).waitFor();
+    assert.equal(await signedInPage.getByRole("combobox", { name: "Service plan" }).count(), 0);
+    await signedInPage.getByRole("button", { name: "Back to My Schedule" }).click();
     await signedInPage.getByRole("button", { name: /Change your response for Camera/ }).click();
     const declineResponsePromise = signedInPage.waitForResponse((result) =>
       /\/api\/churches\/[^/]+\/my-assignments\/respond$/.test(new URL(result.url()).pathname) &&
@@ -354,8 +367,9 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       assert.equal((await scheduleRef.get()).get(`responses.${occurrenceId}.camera::0.response`), response === "Accept" ? "accepted" : "declined");
     }
     await page.getByRole("button", { name: /Open Sunday Gathering/i }).click();
-    await page.getByRole("button", { name: "Save as PDF", exact: true }).click();
-    await page.getByRole("heading", { name: "PDF preview", exact: true }).waitFor();
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Save this service as PDF" }).click();
+    await page.getByRole("dialog", { name: "PDF preview", exact: true }).waitFor();
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download", exact: true }).click();
     assert.match((await downloaded).suggestedFilename(), /\.pdf$/);
@@ -367,7 +381,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await page.reload();
     await page.getByRole("button", { name: /Open Sunday Gathering/i }).waitFor();
     assert.ok([401, 403].includes((await context.request.get(`${base}/api/churches/${churchId}/teams/bootstrap`)).status()));
-    assert.ok([401, 403].includes((await context.request.get(`${base}/api/churches/${churchId}/service-plans/${scheduleId}_plan`)).status()));
+    assert.ok([401, 403].includes((await context.request.get(`${base}/api/churches/${churchId}/service-plans/${occurrenceId}`)).status()));
     // A later roster change removes the service from this person's scope,
     // while independent self-service remains available.
     await secondScheduleRef.update({ assignments: {} });

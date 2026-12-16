@@ -542,7 +542,10 @@ describe("MySchedule", () => {
       });
 
       expect(await screen.findAllByText("Accepted")).toHaveLength(2);
-      expect(mockAcceptPendingMyAssignments).toHaveBeenCalledWith("church-1", undefined);
+      expect(mockAcceptPendingMyAssignments).toHaveBeenCalledWith("church-1", undefined, expect.objectContaining({
+        start: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        end: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      }));
     });
 
     it("continues paging when a background refresh runs during acceptance", async () => {
@@ -603,6 +606,7 @@ describe("MySchedule", () => {
         2,
         "church-1",
         "schedule-2",
+        expect.objectContaining({ start: expect.any(String), end: expect.any(String) }),
       );
 
       await act(async () => {
@@ -660,6 +664,7 @@ describe("MySchedule", () => {
         2,
         "church-2",
         undefined,
+        expect.objectContaining({ start: expect.any(String), end: expect.any(String) }),
       );
 
       await act(async () => {
@@ -720,8 +725,8 @@ describe("MySchedule", () => {
         expect(screen.queryByText(/Accepting your pending assignments/i)).not.toBeInTheDocument(),
       );
       expect(mockAcceptPendingMyAssignments.mock.calls).toEqual([
-        ["church-1", undefined],
-        ["church-1", "schedule-2"],
+        ["church-1", undefined, expect.objectContaining({ start: expect.any(String), end: expect.any(String) })],
+        ["church-1", "schedule-2", expect.objectContaining({ start: expect.any(String), end: expect.any(String) })],
       ]);
 
       await user.click(screen.getByRole("button", { name: /Accept remaining assignments/i }));
@@ -729,6 +734,7 @@ describe("MySchedule", () => {
         3,
         "church-1",
         undefined,
+        expect.objectContaining({ start: expect.any(String), end: expect.any(String) }),
       );
       expect(await screen.findByRole("status")).toHaveTextContent(
         "Accepted 1 assignment.",
@@ -777,7 +783,10 @@ describe("MySchedule", () => {
       expect(screen.queryByRole("button", { name: /Open Sunday Gathering/i })).not.toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /Accept remaining assignments/i }));
 
-      expect(mockAcceptPendingMyAssignments).toHaveBeenCalledWith("church-1", undefined);
+      expect(mockAcceptPendingMyAssignments).toHaveBeenCalledWith("church-1", undefined, expect.objectContaining({
+        start: expect.any(String),
+        end: expect.any(String),
+      }));
       expect(await screen.findByRole("status")).toHaveTextContent(/Some assignments couldn't be processed/i);
       expect(screen.getByRole("status")).toHaveTextContent(/already accepted/i);
       expect(screen.getByRole("status")).toHaveTextContent(/declined and left unchanged/i);
@@ -949,6 +958,67 @@ describe("MySchedule", () => {
     await user.click(within(await screen.findByRole("listbox")).getByRole("option", { name: "Worship" }));
     expect(screen.getByRole("button", { name: /Worship.*1 assignment/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Media.*2 assignments/i })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [null, "No order of service is set for this date yet."],
+    [{ planId: "empty", name: "Saved", sections: [{ name: "Welcome", elements: [] }] },
+      "This service plan has no items yet."],
+  ] as const)("distinguishes missing and empty service plans (%s)", async (plan, message) => {
+    const user = userEvent.setup();
+    respond([occurrence({ plan })]);
+    renderPage();
+    await openFirstService(user);
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    expect(screen.getByText(message)).toBeInTheDocument();
+  });
+
+  it("replaces the no-plan message during schedule refresh, failure and retry", async () => {
+    const user = userEvent.setup();
+    respond([occurrence()]);
+    renderPage();
+    await openFirstService(user);
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    const pending = deferred<Awaited<ReturnType<typeof getMyTeamAssignments>>>();
+    mockGetMyTeamAssignments.mockReturnValueOnce(pending.promise);
+    const now = jest.spyOn(Date, "now").mockReturnValueOnce(Date.now() - 60_000);
+    window.dispatchEvent(new Event("offline"));
+    now.mockRestore();
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(screen.getByText(/Loading service plan/)).toBeInTheDocument();
+    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
+    await act(async () => { pending.reject(new Error("Offline")); });
+    expect(screen.getByText(/Could not check for a service plan/)).toBeInTheDocument();
+    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry My Schedule" }));
+    expect(await screen.findByText(/No order of service/)).toBeInTheDocument();
+  });
+
+  it("shows live plan loading and retries a failed request while keeping permitted content", async () => {
+    const user = userEvent.setup();
+    const refresh = jest.fn();
+    const flow = { snapshot: null, error: "", loading: true, connection: "connecting" as const, revoked: false, refresh };
+    mockUsePublicServiceFlow.mockReturnValue(flow);
+    respond([occurrence({ plan: {
+      planId: "published",
+      name: "Shared",
+      published: true,
+      publicUrls: { team: "https://example.test/services/team-token" },
+      sections: [{ name: "Songs", elements: [{ title: "Opening song" }] }],
+    } })]);
+    const view = renderPage();
+    await openFirstService(user);
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    expect(screen.getByText(/Loading service plan/)).toBeInTheDocument();
+    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
+
+    mockUsePublicServiceFlow.mockReturnValue({ ...flow, loading: false, error: "Offline" });
+    view.rerender(pageElement());
+    expect(screen.getByText(/Could not load the latest service plan/)).toBeInTheDocument();
+    expect(screen.getByText("Opening song")).toBeInTheDocument();
+    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(refresh).toHaveBeenCalledWith(true);
   });
 
   it("opens the service plan tab with the public service plan chrome", async () => {

@@ -42,9 +42,10 @@ export type HomeShortcutDefinition = {
   iconRef?: EntityIcon;
   description: string;
   group: HomeShortcutGroup;
-  moreSection?: "Presentation and live tools" | "Current service" | "Teams and church" | "Help and information";
+  moreSection?: "Management" | "Personal and service tools" | "Controllers" | "Help and information";
   includeInQuickAccess: boolean;
   includeInMore: boolean;
+  includeInPrimaryNavigation?: boolean;
 };
 
 const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
@@ -56,9 +57,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.serviceWorkspace,
     description: "Prepare and manage the service plan.",
     group: "service-preparation",
-    moreSection: "Current service",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "service-viewer",
@@ -68,9 +70,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.currentServiceViewer,
     description: "Follow the current order of service.",
     group: "service-preparation",
-    moreSection: "Current service",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "presentation-credits",
@@ -79,7 +82,7 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.creditsEditor,
     description: "Prepare and run service credits.",
     group: "presentation",
-    moreSection: "Presentation and live tools",
+    moreSection: "Controllers",
     includeInQuickAccess: true,
     includeInMore: true,
   },
@@ -90,7 +93,7 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.boardModeration,
     description: "Review and present audience posts.",
     group: "presentation",
-    moreSection: "Presentation and live tools",
+    moreSection: "Controllers",
     includeInQuickAccess: true,
     includeInMore: true,
   },
@@ -101,22 +104,23 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.resources,
     description: "Access shared files and church resources.",
     group: "teams",
-    moreSection: "Teams and church",
+    moreSection: "Management",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "administration",
     title: "Administration",
     desktopTitle: "Administration",
-    moreLabel: "Church administration",
     to: "/account",
     ...PAGE_APPEARANCES.churchAdministration,
     description: "Manage settings, devices, and access.",
     group: "administration",
-    moreSection: "Teams and church",
+    moreSection: "Management",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "teams-and-services",
@@ -125,9 +129,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.teamsAndServices,
     description: "Organize volunteers, schedules, and services.",
     group: "teams",
-    moreSection: "Teams and church",
+    moreSection: "Management",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "manage-schedules",
@@ -138,7 +143,9 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     description: "Build and update team schedules.",
     group: "teams",
     includeInQuickAccess: true,
-    includeInMore: false,
+    moreSection: "Management",
+    includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "my-teams",
@@ -148,9 +155,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.myTeams,
     description: "See your teams and responsibilities.",
     group: "teams",
-    moreSection: "Teams and church",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
     includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "song-library",
@@ -161,7 +169,9 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     description: "Browse songs. Editing depends on your access.",
     group: "music",
     includeInQuickAccess: true,
-    includeInMore: false,
+    moreSection: "Personal and service tools",
+    includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "create-song",
@@ -171,8 +181,9 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     iconColorClass: "text-cyan-300",
     description: "Add a song to the church library.",
     group: "music",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
-    includeInMore: false,
+    includeInMore: true,
   },
   {
     id: "service-plans",
@@ -183,8 +194,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     iconColorClass: "text-blue-300",
     description: "Browse plans and prepare upcoming services.",
     group: "service-preparation",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
-    includeInMore: false,
+    includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "my-schedule",
@@ -194,8 +207,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
     ...PAGE_APPEARANCES.mySchedule,
     description: "View assignments and availability.",
     group: "teams",
+    moreSection: "Personal and service tools",
     includeInQuickAccess: true,
-    includeInMore: false,
+    includeInMore: true,
+    includeInPrimaryNavigation: true,
   },
   {
     id: "home",
@@ -305,9 +320,10 @@ export const getHomeShortcutCatalog = (
           iconRef: item.iconRef,
           description: item.description,
           group: "presentation" as const,
-          moreSection: "Presentation and live tools" as const,
+          moreSection: "Controllers" as const,
           includeInQuickAccess: true,
           includeInMore: true,
+          includeInPrimaryNavigation: true,
           controllerProfileId: profile.id,
           controllerProfileType: profile.type,
         } satisfies HomeShortcutCatalogEntry;
@@ -321,6 +337,7 @@ export const getHomeShortcutCatalog = (
 export const HOME_SHORTCUT_DEFAULT_LIMIT = 6;
 export const HOME_WORKSTATION_SHORTCUT_DEFAULT_LIMIT = 4;
 export const HOME_SHORTCUT_MAX_LIMIT = 8;
+export const PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT = 3;
 
 export const getRecommendedHomeShortcutIds = (
   context: NavigationAccessContext,
@@ -338,11 +355,11 @@ export const getRecommendedHomeShortcutIds = (
     preferredIds = ["song-library", "service-viewer", "my-teams", "resources"];
   } else {
     preferredIds = [
+      "resources",
+      "administration",
+      "teams-and-services",
       "service-workspace",
       "service-viewer",
-      "resources",
-      "teams-and-services",
-      "administration",
       "my-schedule",
     ];
   }

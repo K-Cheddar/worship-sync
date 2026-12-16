@@ -1,8 +1,16 @@
-import { CalendarDays, ClipboardList, Home as HomeIcon, LoaderCircle, MoreHorizontal, Music2 } from "lucide-react";
+import { Home as HomeIcon, LoaderCircle, MoreHorizontal } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useContext, useEffect, useState } from "react";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import { getHomeShortcutCatalog } from "../../pages/home/homeShortcutCatalog";
+import { HOME_PREFERENCES_CHANGED_EVENT, readHomeNavigationPreference } from "../../pages/home/homeShortcutPreference";
+import {
+  selectControllerProfiles,
+  selectControllerProfilesChurchId,
+  selectControllerProfilesLoaded,
+} from "../../store/controllerProfilesSlice";
+import { useSelector } from "../../hooks";
 import {
   getActivePrimaryDestination,
   getPrimaryNavigationDestinations,
@@ -18,13 +26,7 @@ import {
   PendingNavigationLink,
 } from "../../hooks/usePendingRouteNavigation";
 
-const icons = {
-  home: HomeIcon,
-  plans: ClipboardList,
-  songs: Music2,
-  schedule: CalendarDays,
-  more: MoreHorizontal,
-} satisfies Record<PrimaryDestinationId, typeof HomeIcon>;
+const icons: Record<string, typeof HomeIcon> = { home: HomeIcon, more: MoreHorizontal };
 
 const matchesDestinationPath = (pathname: string, path: string) =>
   pathname === path || pathname.startsWith(`${path}/`);
@@ -38,9 +40,37 @@ const PrimaryNavigation = ({
 }) => {
   const { pathname } = useLocation();
   const context = useContext(GlobalInfoContext);
+  const capabilities = getPlatformCapabilities();
+  const profiles = useSelector(selectControllerProfiles);
+  const profilesLoaded = useSelector(selectControllerProfilesLoaded);
+  const profilesChurchId = useSelector(selectControllerProfilesChurchId);
+  const [, setPreferenceRevision] = useState(0);
+  const profileRegistryReady = !capabilities.presentationController || !context?.churchId ||
+    (profilesLoaded && profilesChurchId === context.churchId);
+  const catalog = getHomeShortcutCatalog(context || {}, capabilities, {
+    controllerProfiles: profiles,
+    controllerProfilesReady: profileRegistryReady,
+  });
+  useEffect(() => {
+    const refresh = () => setPreferenceRevision((revision) => revision + 1);
+    window.addEventListener(HOME_PREFERENCES_CHANGED_EVENT, refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      window.removeEventListener(HOME_PREFERENCES_CHANGED_EVENT, refresh);
+      window.removeEventListener("storage", refresh);
+    };
+  }, []);
+  const preference = readHomeNavigationPreference({
+    loginState: context?.loginState,
+    sessionKind: context?.sessionKind,
+    churchId: context?.churchId,
+    userId: context?.userId,
+    hostId: context?.hostId,
+  });
   const destinations = contextual?.destinations ?? getPrimaryNavigationDestinations(
-    context || {},
-    getPlatformCapabilities(),
+    context || {}, capabilities, catalog,
+    preference.initialized ? preference.selectedIds : undefined,
+    profileRegistryReady,
   );
   const [hasModalDialog, setHasModalDialog] = useState(() =>
     typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
@@ -71,7 +101,7 @@ const PrimaryNavigation = ({
           matchesDestinationPath(activePath, path),
         ),
       )?.id
-    : getActivePrimaryDestination(pathname);
+    : getActivePrimaryDestination(pathname, destinations);
 
   return (
     <nav
@@ -107,12 +137,20 @@ const PrimaryNavigation = ({
           </>
         );
         const linkClassName = "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300";
+        if (destination.pending) {
+          return (
+            <div key={destination.id} role="status" aria-label={destination.accessibleLabel} className={cn(linkClassName, "text-gray-500")}>
+              <span aria-hidden="true" className="flex size-7 animate-pulse items-center justify-center rounded-full bg-gray-800" />
+              <span data-primary-navigation-label className="text-center text-[10px]">{destination.label}</span>
+            </div>
+          );
+        }
         return (
           contextual?.onNavigate ? (
             <Link
               key={destination.id}
               to={destination.path}
-              aria-label={destination.label}
+              aria-label={destination.accessibleLabel ?? destination.label}
               aria-current={active ? "page" : undefined}
               aria-busy={pending || undefined}
               aria-disabled={pending || undefined}
@@ -131,7 +169,7 @@ const PrimaryNavigation = ({
               key={destination.id}
               to={destination.path}
               pendingLabel={destination.label}
-              aria-label={destination.label}
+              aria-label={destination.accessibleLabel ?? destination.label}
               aria-current={active ? "page" : undefined}
               className={cn(linkClassName, active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200")}
             >

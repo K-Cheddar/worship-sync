@@ -3,6 +3,17 @@ import { MemoryRouter } from "react-router-dom";
 import PrimaryNavigation from "./PrimaryNavigation";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { CalendarDays, Home as HomeIcon, Users } from "lucide-react";
+import { Provider } from "react-redux";
+import { configureStore } from "@reduxjs/toolkit";
+import { controllerProfilesSlice } from "../../store/controllerProfilesSlice";
+import { displayOutputsSlice } from "../../store/displayOutputsSlice";
+
+const createStore = () => configureStore({
+  reducer: {
+    controllerProfiles: controllerProfilesSlice.reducer,
+    displayOutputs: displayOutputsSlice.reducer,
+  },
+});
 
 jest.mock("../../utils/platformCapabilities", () => ({
   ...jest.requireActual<typeof import("../../utils/platformCapabilities")>("../../utils/platformCapabilities"),
@@ -16,11 +27,13 @@ const renderAt = (path: string, value: unknown = {
   permissions: { teams: "view", services: "view" },
   canViewServices: true,
 }) => render(
-  <GlobalInfoContext.Provider value={value as never}>
-    <MemoryRouter initialEntries={[path]}>
-      <PrimaryNavigation />
-    </MemoryRouter>
-  </GlobalInfoContext.Provider>,
+  <Provider store={createStore()}>
+    <GlobalInfoContext.Provider value={value as never}>
+      <MemoryRouter initialEntries={[path]}>
+        <PrimaryNavigation />
+      </MemoryRouter>
+    </GlobalInfoContext.Provider>
+  </Provider>,
 );
 
 describe("PrimaryNavigation", () => {
@@ -28,14 +41,14 @@ describe("PrimaryNavigation", () => {
     renderAt("/teams-and-services/plans");
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(nav).toHaveClass("lg:hidden");
-    expect(screen.getByRole("link", { name: "Services" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Service Plans" })).toHaveAttribute("aria-current", "page");
     expect(screen.getAllByRole("link")).toHaveLength(5);
     for (const link of screen.getAllByRole("link")) expect(link).toHaveClass("min-h-11");
   });
 
   it("omits Services and Schedule for a guest session", () => {
     renderAt("/home", { loginState: "guest", sessionKind: null, canViewServices: false });
-    expect(screen.getAllByRole("link").map((link) => link.getAttribute("aria-label"))).toEqual(["Home", "Songs", "More"]);
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("aria-label"))).toEqual(["Home", "Song Library", "More"]);
     expect(screen.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   });
 
@@ -69,11 +82,13 @@ describe("PrimaryNavigation", () => {
     };
 
     render(
-      <GlobalInfoContext.Provider value={{ loginState: "success", sessionKind: "human" } as never}>
-        <MemoryRouter initialEntries={["/teams-and-services/forms/availability"]}>
-          <PrimaryNavigation contextual={contextual} />
-        </MemoryRouter>
-      </GlobalInfoContext.Provider>,
+      <Provider store={createStore()}>
+        <GlobalInfoContext.Provider value={{ loginState: "success", sessionKind: "human" } as never}>
+          <MemoryRouter initialEntries={["/teams-and-services/forms/availability"]}>
+            <PrimaryNavigation contextual={contextual} />
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
     );
 
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });

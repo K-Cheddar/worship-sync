@@ -19,6 +19,7 @@ export const mergeShortcutSelectionPreservingHidden = (
   selectedVisibleIds: string[],
   visibleCatalogIds: ReadonlySet<string>,
   preserveHidden = true,
+  maxLimit = HOME_SHORTCUT_MAX_LIMIT,
 ): string[] => {
   const requestedIds = selectedVisibleIds.filter((id, index) =>
     visibleCatalogIds.has(id) && selectedVisibleIds.indexOf(id) === index,
@@ -39,5 +40,5 @@ export const mergeShortcutSelectionPreservingHidden = (
     }
   }
   result.push(...requestedIds.slice(requestedIndex));
-  return result.slice(0, HOME_SHORTCUT_MAX_LIMIT);
+  return result.slice(0, maxLimit);
 };

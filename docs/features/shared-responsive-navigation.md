@@ -8,21 +8,15 @@ Provide one predictable set of destinations for ordinary WorshipSync workflows o
 
 ## Primary destinations
 
-| Destination | Route | Availability |
-| --- | --- | --- |
-| Home | `/home` | Guest, human, and operator workstation sessions allowed to open Home |
-| Plans | `/teams-and-services/services` | Signed-in human session with service-plan capability and view permission; legacy `/plans` links continue to redirect |
-| Songs | `/song-library` | Session allowed by current route rules and song-library capability |
-| My Schedule | `/my-schedule` | Signed-in human session with scheduling capability; personal schedule stays self-scoped |
-| More | `/more` | Guest, human, and operator workstation sessions allowed to open the ordinary application |
+Home is fixed first and More is fixed last. Users can select, remove, and reorder up to three destinations between them. The recommended middle destinations remain Services (`/teams-and-services/services`), Songs (`/song-library`), and My Schedule (`/my-schedule`), filtered through the current session, platform capabilities, and existing route permissions. Users can choose other eligible workflows from the shared Home shortcut catalog, including configured controllers. The bar never grants route access.
 
-The selected primary destination follows the current pathname. Plans covers nested Service Plans routes. Song creation is a focused route and never presents the primary bar. Workstation sessions do not receive Plans or My Schedule shortcuts. Guest sessions receive Home, Songs, and More when the Song Library route allows access. Display-linked sessions keep their existing output routes and do not enter this shell.
+The selected primary destination follows the current pathname and nested routes when that destination is selected. Legacy `/teams-and-services/plans` routes remain associated with Services. A destination removed from the bar remains discoverable from More and desktop All tools. Song creation, physical display-launch commands, and other transient actions are not eligible persistent tabs. Controller routes retain their specialized workspace behavior and do not gain ordinary chrome.
 
 ## Responsive shell
 
 - The shared bar is fixed to the bottom of the viewport below the 1024 CSS-pixel desktop breakpoint. The same CSS-width rules apply to browser, PWA, and Capacitor surfaces; native-platform detection does not select the layout.
 - The bar uses readable labels, icons, selected-state styling and semantics, visible keyboard focus, at least 44px touch height, and left/right/bottom safe-area insets. Labels may wrap to a second line at narrow widths; the bar does not grow to fit one long label. Phone and tablet widths use the same destinations.
-- At desktop widths, existing toolbar menus, workspace headers, sidebars, and Home directory remain in place. No additional desktop navigation rail is introduced.
+- At desktop widths, existing toolbar menus, workspace headers, and sidebars remain in place. Home uses the same personalized dashboard at every width. Desktop All tools and mobile More open the same organized directory at `/more`; no full directory is rendered below the desktop Home dashboard and no additional desktop navigation rail is introduced.
 - Shared page shells reserve navigation clearance once and preserve page scroll ownership. Existing route tabs remain secondary navigation inside Teams and Church Administration. Plan-editor action bars remain above the shared bar.
 - Shared shell clearance is zero at desktop widths and includes the fixed bar plus the bottom safe area below the desktop breakpoint. Modal dialogs and the actual Song Library details drawer suppress the bar while active; closing either restores it. Navigation is also absent from authentication, public/accountless routes, song creation, presentation controllers, dedicated output pages, and Current Service Workspace/Viewer surfaces.
 - Browser history, deep links, native route handling, dirty-edit confirmation, and Phase 1 song draft persistence remain active.
@@ -37,13 +31,13 @@ Both modes use the same fixed bar, icon and selected-state treatment, touch targ
 
 ## More
 
-More groups only destinations supported by the current session, platform capabilities, and permissions: enabled presentation and auxiliary controller profiles from the shared registry, Credits Editor, Board moderation, Current Service Workspace, Current Service Viewer, My Teams, Teams and Services, Resources, Church Administration, display links and copyable browser-source URLs, and support/privacy/terms. Account preferences and device/integration settings remain reachable from the existing account menu and Church administration route. The two Current Service surfaces remain separate because workspace editing and following a live plan serve different tasks. Song Library, Plans, and Schedule remain primary destinations and are not repeated as More links.
+More is the shared All tools directory for desktop and mobile. It groups eligible destinations from the shared catalog into Management, Personal and service tools, Controllers, Display outputs, and Help and support. It includes configured controller identities, output-opening actions, browser-source links, and copy actions. Account preferences and device/integration settings remain reachable from the existing account menu and Church administration route. The two Current Service surfaces remain separate because workspace editing and following a live plan serve different tasks. Former default destinations stay available here even when users remove them from primary navigation.
 
-## Phone Home
+## Responsive Home
 
-Below 1024 CSS pixels, Home is a compact dashboard shared by mobile web, installed PWA, Capacitor, and narrow desktop windows. It keeps the shared application toolbar and bottom navigation. The existing Home directory remains at desktop widths. The dashboard hierarchy is a short personal greeting and church name, Quick access, What's happening, then Needs attention. It does not add an introductory explanation.
+Home is one dashboard shared by mobile web, installed PWA, Capacitor, and desktop widths. It keeps the shared application toolbar; compact layouts also show bottom navigation. The hierarchy is a short personal greeting and church name, Quick access, What's happening, then Needs attention. At desktop widths, All tools sits beside Customize in the Quick access heading and opens `/more`; mobile users reach the same directory through More in bottom navigation.
 
-Quick access stays in the same position while service, assignment, live-state, recovery, or controller-registry requests load. Optional requests never block Home. A controller shortcut selected in a saved preference keeps its slot while the current controller registry loads; shortcut identities and order remain intact when entries become eligible again. The two-column grid keeps equal-height tiles within each row, and Home recommends four to six shortcuts where the current session has enough eligible destinations, up to the existing maximum of eight.
+Quick access stays in the same position while service, assignment, live-state, recovery, or controller-registry requests load. Optional requests never block Home. A controller shortcut selected in a saved preference keeps its slot while the current controller registry loads; shortcut identities and order remain intact when entries become eligible again. The grid keeps equal-height tiles within each row, with two columns on compact widths and three or more at wider widths. Home recommends four to six shortcuts where the current session has enough eligible destinations, up to the existing maximum of eight. At desktop widths, What's happening and a non-empty Needs attention section sit side by side when their shared container has enough room.
 
 ### Service and personal schedule
 
@@ -62,11 +56,11 @@ Outstanding actions appear as compact full-row links with a count. Assignment ro
 
 ### Quick access and preferences
 
-For authenticated human users, recommended defaults follow this order and are filtered by current route eligibility and platform support: Current Service Workspace, Current Service Viewer, Resources, Teams and Services, Administration, My Schedule. Any unavailable destination is skipped; no substitute is silently added. Guest/demo sessions keep eligible sample-workflow defaults, and workstations keep enabled controllers in configured order. Users may explicitly add other eligible destinations, including the remaining primary-navigation routes.
+For authenticated human users, recommended defaults follow this order and are filtered by current route eligibility and platform support: Resources, Administration, Teams and Services, Current Service Workspace, Current Service Viewer, My Schedule. Any unavailable destination is skipped; no substitute is silently added. Guest/demo sessions keep eligible sample-workflow defaults, and workstations keep enabled controllers in configured order. Users may explicitly add other eligible destinations, including the remaining primary-navigation routes.
 
-The shared shortcut catalog reuses page appearances, controller profiles and identities, More destinations, platform capabilities, and navigation eligibility. Customization supports add/remove, sortable keyboard and pointer reordering, restore defaults, Save/Cancel, and up to eight shortcuts. Cancel leaves the saved preference untouched, and an empty saved list is distinct from an uninitialized preference. Permission- or registry-hidden IDs remain saved through ordinary edits and become visible again when eligible; explicitly restoring recommended defaults replaces those hidden IDs. Invalid IDs never bypass current authorization.
+The shared shortcut catalog reuses page appearances, controller profiles and identities, More destinations, platform capabilities, and navigation eligibility. The Home Customize dialog has independent Quick access and Bottom navigation selections. Both support add/remove, sortable keyboard and pointer reordering, restore defaults, and Save/Cancel; Quick access allows eight items and bottom navigation allows three. Home and More stay fixed in the bottom-navigation preview. Cancel leaves both saved selections untouched, and an empty saved list is distinct from an uninitialized preference. Permission- or registry-hidden IDs remain saved through ordinary edits and become visible again when eligible; explicitly restoring recommended defaults replaces hidden IDs for that selection. Invalid IDs never bypass current authorization.
 
-Preferences use a versioned, narrowly scoped `localStorage` record keyed by church plus authenticated user, workstation host, or separate demo owner. They are local to the current browser/app installation and do not synchronize across devices. This keeps existing preference and account synchronization infrastructure unchanged. Switching account, church, host, or session owner selects a separate record.
+Preferences use a versioned, narrowly scoped `localStorage` record keyed by church plus authenticated user, workstation host, or separate demo owner. Quick access records from version 1 migrate in place and remain unchanged when bottom-navigation preferences are initialized. The two ordered selections are stored independently in the same record. Preferences are local to the current browser/app installation and do not synchronize across devices. Switching account, church, host, or session owner selects a separate record.
 
 Plan, assignment, and recovery requests remain independent of initial shell/navigation rendering and are canceled or ignored after account, church, role, permission, or database ownership changes. Controller shortcuts wait for the current church's configured registry. Existing authorization remains authoritative.
 
@@ -91,6 +85,8 @@ This contract covers responsive navigation and ordinary-app entry surfaces. It d
 - **2026-12-06 — Select layout by available width.** Use the same responsive breakpoints for mobile web, PWA, and native Capacitor layouts. Preserve existing desktop navigation and immersive output layouts. **Approval source:** Mobile & Song Library UX Improvements, Phase 2 request.
 
 **2026-12-14 - Personalize responsive Home.** Lead with relevant service responsibilities and actionable tasks, then customizable permission-aware Quick access, preserving desktop Home and the established navigation shell. Shortcut preferences remain local and scoped to church plus account, workstation, or demo owner. **Approval source:** WorshipSync Personalized Home Dashboard request.
+
+**2026-12-15 - Unify responsive Home and personalize ordinary navigation.** Use one compact Home dashboard at every width and one organized All tools / More directory at `/more`. Desktop exposes All tools beside Customize; mobile keeps More in bottom navigation. Users can customize up to three ordinary bottom-navigation destinations between fixed Home and More. Recommended destinations remain Services, Songs, and My Schedule; unavailable selections stay saved, and the shared directory keeps removed destinations accessible. **Approval source:** WorshipSync — Home Dashboard and Unified Tool Directory Refinement request, refining the Unified Home Dashboard and Customizable Navigation request.
 
 ## Verification references
 

@@ -13,10 +13,10 @@ export const HOME_NAVIGATION_GRID_CLASS =
   "grid auto-rows-fr grid-cols-2 gap-2 md:grid-cols-3 md:gap-3 lg:grid-cols-4";
 
 export const HOME_TILE_CLASS =
-  "flex h-full min-h-[48px] min-w-0 w-full items-center rounded-2xl border border-gray-600 bg-gray-900 px-0 py-0 text-left text-white transition-colors duration-150 hover:border-gray-500 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 active:translate-y-px max-sm:!min-h-[48px] sm:min-h-[82px]";
+  "flex h-full min-h-[48px] min-w-0 w-full items-center rounded-2xl border border-gray-600 bg-gray-900 px-0 py-0 text-left text-white transition-colors duration-150 hover:border-gray-500 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 active:translate-y-px max-sm:!min-h-[48px] sm:min-h-[56px]";
 
 export const HOME_TILE_DESCRIPTION_SIZE_CLASS =
-  "min-h-[48px] max-sm:!min-h-[48px] sm:min-h-[82px]";
+  "min-h-[48px] max-sm:!min-h-[48px] sm:min-h-[68px]";
 
 export const HOME_TILE_CONTENT_CLASS =
   "flex w-full min-w-0 items-center px-[12px]";

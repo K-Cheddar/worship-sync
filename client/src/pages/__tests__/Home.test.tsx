@@ -7,6 +7,7 @@ import { configureStore } from "@reduxjs/toolkit";
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Home from "../Home";
+import More from "../More";
 import { PAGE_APPEARANCES } from "../pageAppearances";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -130,7 +131,7 @@ const createHomeStore = (options: HomeStoreOptions = {}) =>
     reducer: {
       controllerProfiles: controllerProfilesSlice.reducer,
       displayOutputs: displayOutputsSlice.reducer,
-      undoable: (state = { present: { serviceTimes: {
+      undoable: (state = { present: { preferences: { scrollbarWidth: 0 }, serviceTimes: {
         list: options.services ?? [],
         isInitialized: options.servicesInitialized ?? false,
       } } }) => state,
@@ -147,7 +148,7 @@ const createHomeStore = (options: HomeStoreOptions = {}) =>
         isLoaded: options.displayOutputsLoaded ?? true,
         syncedChurchId: options.displayOutputsLoaded === false ? null : "church-1",
       },
-      undoable: { present: { serviceTimes: {
+      undoable: { present: { preferences: { scrollbarWidth: 0 }, serviceTimes: {
         list: options.services ?? [],
         isInitialized: options.servicesInitialized ?? false,
       } } },
@@ -199,6 +200,19 @@ const homeWithGlobalContext = (globalInfo: unknown) => (
 const renderHomeWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
   render(homeWithGlobalContext(createMockGlobalContext(overrides)));
 
+const moreWithGlobalContext = (globalInfo: unknown) => (
+  <MemoryRouter initialEntries={["/more"]}>
+    <GlobalInfoContext.Provider value={globalInfo as any}>
+      <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+        <More />
+      </ControllerInfoContext.Provider>
+    </GlobalInfoContext.Provider>
+  </MemoryRouter>
+);
+
+const renderMoreWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
+  render(moreWithGlobalContext(createMockGlobalContext(overrides)));
+
 const openHomeHubMenu = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(screen.getByRole("button", { name: /open menu/i }));
 };
@@ -243,15 +257,26 @@ describe("Home", () => {
     Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: originalMatchMedia });
   });
 
-  it("does not request optional service cards on desktop layouts", async () => {
+  it("keeps Home focused on the dashboard and exposes the shared All tools route on desktop", () => {
+    setHomeViewport(1440);
+    renderHomeWithGlobalOverrides();
+
+    expect(screen.getByTestId("home-quick-access")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Management" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Controllers" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "All tools", hidden: true })).toHaveAttribute("href", "/more");
+    expect(screen.queryByTestId("display-outputs-details")).not.toBeInTheDocument();
+  });
+
+  it("loads the shared dashboard data once on desktop layouts", async () => {
     setHomeViewport(1440);
     const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
     const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
     try {
       renderHomeWithGlobalOverrides();
       await act(async () => { await Promise.resolve(); });
-      expect(plansRequest).not.toHaveBeenCalled();
-      expect(assignmentsRequest).not.toHaveBeenCalled();
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
     } finally {
       plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
@@ -378,7 +403,8 @@ describe("Home", () => {
     try {
       renderHomeWithGlobalOverrides({ permissions: { teams: "view", services: "view", teamScopes: {} } });
       const attention = await screen.findByRole("region", { name: /^Needs attention/ });
-      expect(within(attention).getByRole("heading", { name: "Needs attention (5)" })).toBeInTheDocument();
+      expect(within(attention).getByRole("heading", { name: "Needs attention" })).toBeInTheDocument();
+      expect(within(attention).getByText("5")).toBeInTheDocument();
       expect(within(attention).getAllByRole("link", { name: /Assignment response needed/ })).toHaveLength(3);
       const viewAll = within(attention).getByRole("button", { name: "View all 5 tasks" });
       expect(viewAll).toHaveAttribute("aria-expanded", "false");
@@ -670,10 +696,10 @@ describe("Home", () => {
     });
 
     render(
-      <MemoryRouter initialEntries={["/home"]}>
+      <MemoryRouter initialEntries={["/more"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -687,8 +713,8 @@ describe("Home", () => {
     expect(screen.queryByText("Display outputs")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
 
-    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
-    expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/services");
+    expect(screen.getAllByRole("link", { name: /^Song Library/ })[0]).toHaveAttribute("href", "/song-library");
+    expect(screen.getAllByRole("link", { name: /^Service Plans/ })[0]).toHaveAttribute("href", "/teams-and-services/services");
     expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
     expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
     expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
@@ -708,7 +734,7 @@ describe("Home", () => {
 
     renderHomeWithGlobalOverrides({ access: "music" });
 
-    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute(
+    expect(screen.getAllByRole("link", { name: /^Song Library/ })[0]).toHaveAttribute(
       "href",
       "/song-library",
     );
@@ -751,7 +777,7 @@ describe("Home", () => {
           }) as any}
         >
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -763,7 +789,7 @@ describe("Home", () => {
     expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /My schedule/ })).toHaveAttribute("href", "/my-schedule");
+    expect(screen.getAllByRole("link", { name: /My schedule/i })[0]).toHaveAttribute("href", "/my-schedule");
   });
 
   it("uses the same two, three, and four column grid across launcher sections", () => {
@@ -771,7 +797,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -780,9 +806,9 @@ describe("Home", () => {
     const grids = screen.getAllByRole("group", { name: /navigation$/i });
     expect(grids.length).toBeGreaterThanOrEqual(3);
     for (const grid of grids) {
-      expect(grid).toHaveClass("grid-cols-2", "md:grid-cols-3", "lg:grid-cols-4");
-      expect(grid.className).not.toMatch(/(?:xl|2xl):grid-cols-5/);
+      expect(grid).toHaveClass("grid-cols-1", "sm:grid-cols-2", "lg:grid-cols-3", "xl:grid-cols-4");
     }
+    expect(screen.queryByTestId("home-quick-access-grid")).not.toBeInTheDocument();
     for (const sectionName of [
       "Management",
       "Personal and service tools",
@@ -793,11 +819,11 @@ describe("Home", () => {
         "border",
         "border-gray-700",
         "bg-gray-900/40",
-        "p-4",
-        "sm:p-5",
+        "p-3",
+        "sm:p-4",
       );
     }
-    expect(screen.getByRole("link", { name: /^Administration\b/ })).toHaveAttribute("href", "/account");
+    expect(within(screen.getByRole("region", { name: "Management" })).getByRole("link", { name: /^Administration\b/ })).toHaveAttribute("href", "/account");
     expect(screen.queryByRole("heading", { name: "Church administration" })).not.toBeInTheDocument();
   });
 
@@ -807,7 +833,7 @@ describe("Home", () => {
       canViewTeams: true,
     });
     expect(
-      screen.getByRole("link", { name: /^Teams and Services\b/ }),
+      screen.getAllByRole("link", { name: /^Teams and Services\b/ })[0],
     ).toHaveAttribute("href", "/teams-and-services");
     unmount();
 
@@ -828,8 +854,8 @@ describe("Home", () => {
       ["teamsAndServices", "Teams and Services"],
       ["resources", "Resources"],
       ["mySchedule", "My schedule"],
-      ["serviceWorkspace", "Service Workspace"],
-      ["currentServiceViewer", "Current Service"],
+      ["serviceWorkspace", "Current Service Workspace"],
+      ["currentServiceViewer", "Current Service Viewer"],
       ["boardModeration", "Board moderation"],
       ["creditsEditor", "Credits Editor"],
     ];
@@ -839,9 +865,9 @@ describe("Home", () => {
     ) => {
       for (const [key, title] of visibleCases) {
         const appearance = PAGE_APPEARANCES[key];
-        const card = screen.getByRole("link", {
-          name: new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`),
-        });
+        const card = screen.getAllByRole("link", {
+          name: new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i"),
+        })[0];
         const iconContainer = within(card).getByTestId("home-navigation-icon");
         const expectedContainer = document.createElement("div");
         expectedContainer.innerHTML = renderToStaticMarkup(createElement(appearance.icon));
@@ -853,11 +879,11 @@ describe("Home", () => {
       }
     };
 
-    const view = renderHomeWithGlobalOverrides();
+    const view = renderMoreWithGlobalOverrides();
     assertAppearances(cases);
     view.unmount();
 
-    renderHomeWithGlobalOverrides({ canViewTeams: false });
+    renderMoreWithGlobalOverrides({ canViewTeams: false });
     assertAppearances([["myTeams", "My teams"]]);
   });
 
@@ -867,7 +893,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -875,18 +901,18 @@ describe("Home", () => {
 
     const toggle = screen.getByRole("switch", { name: "Show what each page does" });
     expect(toggle).toBeChecked();
-    expect(screen.getByText("Manage resources, access, teams, and services.")).toBeInTheDocument();
+    expect(screen.getByText("Manage resources, access, teams, and schedules.")).toBeInTheDocument();
     expect(screen.getByText("Access shared files and church resources.")).toBeInTheDocument();
     expect(screen.getByText(getDefaultControllerProfileDescription("presentation"))).toBeInTheDocument();
-    expect(screen.getByTestId("display-outputs-details")).not.toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: /Display outputs/ })).toHaveAttribute("aria-expanded", "false");
 
     await user.click(toggle);
 
     expect(toggle).not.toBeChecked();
-    expect(screen.queryByText("Manage resources, access, teams, and services.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Manage resources, access, teams, and schedules.")).not.toBeInTheDocument();
     expect(screen.queryByText("Access shared files and church resources.")).not.toBeInTheDocument();
     expect(screen.queryByText(getDefaultControllerProfileDescription("presentation"))).not.toBeInTheDocument();
-    expect(screen.getByTestId("display-outputs-details")).not.toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: /Display outputs/ })).toHaveAttribute("aria-expanded", "false");
     expect(
       readHomeNavigationMetadata("church-1")?.controllers.find(({ id }) => id === "presentation"),
     ).not.toHaveProperty("description");
@@ -894,13 +920,12 @@ describe("Home", () => {
     await user.click(toggle);
 
     expect(toggle).toBeChecked();
-    expect(screen.getByText("Manage resources, access, teams, and services.")).toBeInTheDocument();
-    expect(screen.getByText("View your assignments and prepare for services.")).toBeInTheDocument();
-    expect(screen.getByText("Run presentations, overlays, and remote display outputs.")).toBeInTheDocument();
+    expect(screen.getByText("Manage resources, access, teams, and schedules.")).toBeInTheDocument();
+    expect(screen.getByText("View assignments, prepare services, and follow the current plan.")).toBeInTheDocument();
+    expect(screen.getByText("Run presentations, overlays, and configured controllers.")).toBeInTheDocument();
     expect(screen.getByText("Access shared files and church resources.")).toBeInTheDocument();
     expect(screen.getByText(getDefaultControllerProfileDescription("presentation"))).toBeInTheDocument();
-    expect(screen.getByText("Links for room screens and streaming software.")).toBeInTheDocument();
-    expect(screen.getByTestId("display-outputs-details")).not.toHaveAttribute("open");
+    expect(screen.getByText("Open configured room displays or copy browser-source links.")).toBeInTheDocument();
 
     await user.click(toggle);
 
@@ -917,7 +942,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -932,7 +957,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -956,7 +981,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -985,7 +1010,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1029,7 +1054,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1066,7 +1091,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1092,7 +1117,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId: "church-2" }) as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1115,7 +1140,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId: "church-2" }) as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1147,7 +1172,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1188,7 +1213,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1226,7 +1251,7 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1275,23 +1300,24 @@ describe("Home", () => {
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
       { displayOutputs: outputs },
     );
 
-    expect(screen.getByTestId("display-outputs-details")).not.toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: /Display outputs/ })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByTestId("display-outputs-details")).toHaveClass(
       "rounded-2xl",
       "border",
       "border-gray-700",
       "bg-gray-900/40",
-      "p-4",
+      "p-3",
+      "sm:p-4",
     );
-    await user.click(screen.getByText("Display outputs"));
-    expect(screen.getByTestId("display-outputs-details")).toHaveAttribute("open", "");
+    await user.click(screen.getByRole("button", { name: /Display outputs/ }));
+    expect(screen.getByRole("button", { name: /Display outputs/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("heading", { name: "Fullscreen in the browser" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Browser sources (streaming)" })).toBeInTheDocument();
     expect(screen.getByText("Open these displays full-screen in your browser.")).toBeInTheDocument();
@@ -1322,7 +1348,7 @@ describe("Home", () => {
 
     await user.click(screen.getByRole("button", { name: "Copy Sanctuary fullscreen link" }));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("#/projector?output=out_sanctuary"));
-    expect(await screen.findByRole("status")).toHaveTextContent("Link copied for Sanctuary fullscreen.");
+    expect(await screen.findByText("Link copied for Sanctuary fullscreen.")).toHaveAttribute("role", "status");
     expect(screen.getByRole("button", { name: "Copied Sanctuary fullscreen link" })).toHaveClass("text-emerald-300");
     await user.click(screen.getByRole("button", { name: "Copy Sanctuary browser source link" }));
     expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("#/projector-full?output=out_sanctuary"));
@@ -1352,47 +1378,11 @@ describe("Home", () => {
       </MemoryRouter>,
     );
 
-    expect(
-      screen.getByRole("heading", { name: /Controllers/i }),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/Present slides and media, manage overlays/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("home-quick-access")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Quick access" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Management" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Controllers" })).not.toBeInTheDocument();
     expect(screen.queryByAltText("WorshipSync")).not.toBeInTheDocument();
-
-    expect(
-      screen.getByRole("link", { name: /^Presentation\b/i }),
-    ).toHaveAttribute("href", "/controller");
-    expect(
-      screen.getByRole("link", { name: /^Overlays\b/i }),
-    ).toHaveAttribute("href", "/overlay-controller");
-    expect(
-      screen.getByRole("link", { name: /Service Workspace/i }),
-    ).toHaveAttribute("href", "/current-service");
-    expect(
-      screen.getByRole("link", { name: /^Credits Editor\b/ }),
-    ).toHaveAttribute("href", "/credits-editor");
-    expect(
-      screen.getByRole("link", { name: /Board moderation/i }),
-    ).toHaveAttribute("href", "/boards/controller");
-    expect(
-      screen.getByRole("link", { name: /^Teams and Services\b/i }),
-    ).toHaveAttribute("href", "/teams-and-services");
-
-    expect(screen.queryByRole("link", { name: /^Support$/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Privacy Policy/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Terms of Service/i })).not.toBeInTheDocument();
-
-    expect(
-      screen.getByText(
-        /Fullscreen in the browser/,
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", {
-        name: /Browser sources \(streaming\)/i,
-        hidden: true,
-      }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Display outputs")).toBeInTheDocument();
 
     await openHomeHubMenu(user);
     fireClickInstallSubmenuItem(/Download Windows app/i);
@@ -1425,14 +1415,14 @@ describe("Home", () => {
     const workspaceShortcut = screen.getByRole("link", { name: /Current Service Workspace/i });
     expect(workspaceShortcut).toHaveAttribute("href", "/current-service");
     await user.click(screen.getByRole("button", { name: "Customize" }));
-    const dialog = screen.getByRole("dialog", { name: "Customize Quick access" });
+    const dialog = screen.getByRole("dialog", { name: "Customize Home and navigation" });
     const selectedSection = within(dialog).getByRole("region", { name: "Selected shortcuts" });
     await user.click(within(selectedSection).getByRole("button", { name: "Remove Current Service Workspace" }));
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("link", { name: /Current Service Workspace/i })).toHaveAttribute("href", "/current-service");
 
     await user.click(screen.getByRole("button", { name: "Customize" }));
-    const reopenedDialog = screen.getByRole("dialog", { name: "Customize Quick access" });
+    const reopenedDialog = screen.getByRole("dialog", { name: "Customize Home and navigation" });
     const reopenedSelection = within(reopenedDialog).getByRole("region", { name: "Selected shortcuts" });
     while (within(reopenedSelection).queryAllByRole("button", { name: /^Remove /i }).length > 0) {
       await user.click(within(reopenedSelection).getAllByRole("button", { name: /^Remove /i })[0]);
@@ -1471,13 +1461,13 @@ describe("Home", () => {
             <ControllerInfoContext.Provider
               value={createMockControllerContext() as any}
             >
-              <Home />
+              <More />
             </ControllerInfoContext.Provider>
           </GlobalInfoContext.Provider>
         </MemoryRouter>,
       );
 
-      expect(screen.getByRole("link", { name: /My teams/ })).toHaveAttribute(
+      expect(screen.getByRole("link", { name: /My teams/i })).toHaveAttribute(
         "href",
         "/teams-and-services/groups",
       );
@@ -1536,22 +1526,22 @@ describe("Home", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole("link", { name: /^Teams and Services\b/i })).toHaveAttribute(
+    expect(screen.getAllByRole("link", { name: /^Teams and Services\b/i })[0]).toHaveAttribute(
       "href",
       "/teams-and-services",
     );
     expect(screen.queryByRole("link", { name: /My teams/ })).not.toBeInTheDocument();
   });
 
-  it("shows a pending state on a home card before navigation completes", async () => {
+  it("shows a pending state on a directory card before navigation completes", async () => {
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/home"]}>
+      <MemoryRouter initialEntries={["/more"]}>
         <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1626,7 +1616,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1640,8 +1630,7 @@ describe("Home", () => {
     ).toHaveAttribute("href", "/credits-editor");
   });
 
-  it("shows an offline demo hub with locked sign-in previews for guests", async () => {
-    const user = userEvent.setup();
+  it("keeps guest Home focused on the sample workflow and labels its content", () => {
     render(
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider
@@ -1659,46 +1648,10 @@ describe("Home", () => {
     expect(
       screen.getByRole("heading", { name: /Offline demo/i }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: /^Presentation\b/i }),
-    ).toHaveAttribute("href", "/controller");
-    expect(
-      screen.getByRole("link", { name: /^Overlays\b/i }),
-    ).toHaveAttribute("href", "/overlay-controller");
-    expect(
-      screen.getByRole("heading", { name: /Available after sign in/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText(/Sign in to show display links/),
-    ).not.toBeInTheDocument();
-
-    expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeChecked();
-    expect(screen.getByText("Sign in to access these church tools.")).toBeInTheDocument();
-    expect(
-      within(screen.getByRole("region", { name: "Available after sign in" })).getByText(
-        "Organize volunteers, schedules, and services.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByText(getDefaultControllerProfileDescription("presentation"))).toBeInTheDocument();
-    expect(screen.getByText("Links for room screens and streaming software.")).toBeInTheDocument();
-
-    await user.click(
-      screen.getByRole("button", {
-        name: /^Teams and Services\. Organize volunteers/i,
-      }),
-    );
-    const signInDialog = screen.getByRole("dialog", {
-      name: /Sign in required/i,
-    });
-    expect(signInDialog).toBeInTheDocument();
-    expect(
-      within(signInDialog).getByText(
-        /Teams and Services needs a church account\. Sign in to continue\./i,
-      ),
-    ).toBeInTheDocument();
-    expect(
-      within(signInDialog).getByRole("link", { name: /^Sign in$/i }),
-    ).toHaveAttribute("href", "/login");
+    expect(screen.getByRole("heading", { name: "Quick access" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Available after sign in/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Show what each page does" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Management" })).not.toBeInTheDocument();
   });
 
   it("hides the personal schedule from shared workstations", () => {
@@ -1718,7 +1671,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1752,7 +1705,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1771,27 +1724,16 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
     );
 
     const tools = within(screen.getByRole("region", { name: "Personal and service tools" }));
-    const scheduleLink = tools.getByRole("link", { name: /My schedule/i });
-    const workspaceLink = tools.getByRole("link", {
-      name: /Service Workspace/i,
-    });
-    const controllersHeading = screen.getByRole("heading", {
-      name: /Controllers/i,
-    });
-
-    expect(scheduleLink.compareDocumentPosition(workspaceLink)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
-    expect(workspaceLink.compareDocumentPosition(controllersHeading)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
+    expect(tools.getByRole("link", { name: /My schedule/i })).toHaveAttribute("href", "/my-schedule");
+    expect(tools.getByRole("link", { name: /Current Service Workspace/i })).toHaveAttribute("href", "/current-service");
+    expect(within(screen.getByRole("region", { name: "Controllers" })).queryByRole("link", { name: /Current Service Workspace/i })).not.toBeInTheDocument();
   });
 
   it("shows configured controller names, icons, and colors on the home card", () => {
@@ -1813,7 +1755,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1844,7 +1786,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1876,7 +1818,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1911,7 +1853,7 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
@@ -1948,21 +1890,19 @@ describe("Home", () => {
           <ControllerInfoContext.Provider
             value={createMockControllerContext() as any}
           >
-            <Home />
+            <More />
           </ControllerInfoContext.Provider>
         </GlobalInfoContext.Provider>
       </MemoryRouter>,
     );
 
-    // The unauthenticated state has a short sign-in explanation, not routes.
-    expect(screen.queryByTestId("display-outputs-details")).not.toBeInTheDocument();
+    // Unavailable display actions are omitted until an authorized church session exists.
+    expect(screen.queryByRole("button", { name: /Display outputs/ })).not.toBeInTheDocument();
     const outboundLinks = screen.getAllByRole("link");
     const hrefs = outboundLinks.map((el) => el.getAttribute("href") || "");
     expect(hrefs.some((h) => h.includes("/monitor"))).toBe(false);
     expect(hrefs.some((h) => h.includes("/stream"))).toBe(false);
-    expect(
-      screen.getByText("Sign in to show display links."),
-    ).toBeInTheDocument();
+    expect(screen.queryByText("Sign in to show display links.")).not.toBeInTheDocument();
   });
 
   it("offers Mac DMG download in the popover when on macOS", async () => {

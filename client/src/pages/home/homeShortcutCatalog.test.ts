@@ -10,11 +10,11 @@ const web = resolvePlatformCapabilities("mobile-browser");
 const desktop = resolvePlatformCapabilities("desktop-browser");
 const profiles = getDefaultControllerProfiles();
 const PERSONAL_HOME_DEFAULTS = [
+  "resources",
+  "administration",
+  "teams-and-services",
   "service-workspace",
   "service-viewer",
-  "resources",
-  "teams-and-services",
-  "administration",
   "my-schedule",
 ];
 

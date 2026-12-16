@@ -2103,7 +2103,7 @@ export type MyScheduleOccurrence = {
   name: string;
   /** Every service this occurrence covers; more than one when combined. */
   serviceIds: string[];
-  /** Calendar date (YYYY-MM-DD) — how plans are keyed. */
+  /** Scheduled church date (YYYY-MM-DD). A moved service can keep its original plan key. */
   date: string;
   /** ISO start of the service; "" when the id carries no timestamp. */
   startsAt: string;
@@ -2111,10 +2111,8 @@ export type MyScheduleOccurrence = {
   serving: MyScheduleServing[];
   /**
    * Order of service for this date, or null when no plan exists yet.
-   * Not gated on the plan being "published" — that flag is a side effect of
-   * minting share links, and this reader is signed in and assigned to the
-   * service rather than an anonymous link holder. Public URLs are included
-   * only when the plan is already published.
+   * Assigned volunteers can see the projected content without public sharing.
+   * Only signed-in readers receive existing published URLs.
    */
   plan: MySchedulePlan | null;
   /** All saved plans matched to a combined occurrence; absent on older servers. */
@@ -2131,13 +2129,25 @@ export type MyScheduleOccurrence = {
  *
  * `member` is null when this account has claimed no roster record.
  */
-export const getMyTeamAssignments = async (churchId: string) =>
-  apiFetch<{
+export const getMyTeamAssignments = async (
+  churchId: string,
+  options: { start?: string; end?: string; occurrenceId?: string; summary?: boolean; upcoming?: boolean } = {},
+) => {
+  const query = new URLSearchParams();
+  if (options.start) query.set("start", options.start);
+  if (options.end) query.set("end", options.end);
+  if (options.occurrenceId) query.set("occurrenceId", options.occurrenceId);
+  if (options.summary) query.set("summary", "true");
+  if (options.upcoming) query.set("upcoming", "true");
+  const suffix = query.size ? `?${query.toString()}` : "";
+  return apiFetch<{
     success: boolean;
     serviceTimeZone?: string;
+    range?: { start: string; end: string } | null;
     member: TeamRosterMember | null;
     occurrences: MyScheduleOccurrence[];
-  }>(`api/churches/${churchId}/my-team-assignments`);
+  }>(`api/churches/${churchId}/my-team-assignments${suffix}`);
+};
 
 /**
  * Answer an assignment from an emailed link, with no session.
@@ -2281,12 +2291,16 @@ export type AcceptPendingAssignmentsResponse = {
 export const acceptPendingMyAssignments = async (
   churchId: string,
   afterScheduleId?: string | null,
+  dateRange?: { start: string; end: string },
 ) =>
   apiFetch<AcceptPendingAssignmentsResponse>(
     `api/churches/${churchId}/my-assignments/accept-pending`,
     {
       method: "POST",
-      body: JSON.stringify(afterScheduleId ? { afterScheduleId } : {}),
+      body: JSON.stringify({
+        ...(afterScheduleId ? { afterScheduleId } : {}),
+        ...(dateRange ? { dateRange } : {}),
+      }),
     },
   );
 export const acceptMyUnansweredAssignments = (churchId: string, afterScheduleId?: string) => apiFetch<VolunteerBulkResult>(

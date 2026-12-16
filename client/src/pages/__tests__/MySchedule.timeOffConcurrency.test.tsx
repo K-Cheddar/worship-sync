@@ -52,7 +52,7 @@ const page = (operations: MyScheduleOperations, mode: Mode = "personal", churchI
   jest.mocked(auth.getMyTeamAssignments).mockImplementation(() => operations.load() as ReturnType<typeof auth.getMyTeamAssignments>);
   jest.mocked(auth.updateMyBlockoutDates).mockImplementation((_church, ranges, stamp) => operations.saveBlockouts(ranges, stamp) as ReturnType<typeof auth.updateMyBlockoutDates>);
   jest.mocked(auth.acceptMyUnansweredAssignments).mockImplementation(() => operations.acceptUnanswered());
-  jest.mocked(auth.acceptPendingMyAssignments).mockImplementation((_church, cursor) => operations.acceptUnanswered(cursor || undefined));
+  jest.mocked(auth.acceptPendingMyAssignments).mockImplementation((_church, cursor, range) => operations.acceptUnanswered(cursor || undefined, range));
   return <Provider store={store}><MemoryRouter><GlobalInfoContext.Provider value={{ churchId, userId: "member", role: "member" } as ContextType<typeof GlobalInfoContext>}>
     <MySchedule access={mode === "personal" ? { churchId, memberId: "member", operations } : undefined} />
   </GlobalInfoContext.Provider></MemoryRouter></Provider>;
@@ -420,12 +420,12 @@ it.each(["human", "personal"] as const)("%s bulk follows bounded pages and retri
   render(page(f.operations, mode));
   await user.click(await screen.findByRole("button", { name: /Accept remaining assignments/ }));
   expect(await screen.findByText(/Accepted 26 assignments.*Retry to finish the rest/)).toBeInTheDocument();
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(1, undefined);
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(2, "schedule-25");
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(1, undefined, expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(2, "schedule-25", expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
   await waitFor(() => expect(screen.getByRole("button", { name: /Accept remaining assignments/ })).toBeEnabled());
   await user.click(screen.getByRole("button", { name: /Accept remaining assignments/ }));
   expect(await screen.findByText("Accepted 1 assignment.")).toBeInTheDocument();
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(3, undefined);
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(3, undefined, expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
 });
 
 it("personal authority change stops page traversal after committed partial success", async () => {

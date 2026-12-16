@@ -79,7 +79,7 @@ try {
   });
   browser = await chromium.launch({ headless: true });
 
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://127.0.0.1:3116" });
   const page = await context.newPage();
   const pageErrors = [];
@@ -135,11 +135,11 @@ try {
   await page.getByRole("link", { name: /Assignment response needed/ }).waitFor();
   const defaultShortcuts = page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a");
   assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
+    "Resources",
+    "Administration",
+    "Teams and Services",
     "Current Service Workspace",
     "Current Service Viewer",
-    "Resources",
-    "Teams and Services",
-    "Administration",
     "My Schedule",
   ], "the six recommended destinations should appear in the requested order");
 
@@ -169,10 +169,10 @@ try {
   assert.equal(new Set(shortcutVisuals.map((item) => item.tileHeight)).size, 1,
     `Quick access tiles in each grid row should share equal height: ${JSON.stringify(shortcutVisuals)}`);
 
-  const mobileWidths = [320, 360, 375, 390, 430, 768];
-  for (const width of mobileWidths) {
+  const responsiveWidths = [320, 375, 390, 768, 1024, 1280, 1440, 1920];
+  for (const width of responsiveWidths) {
     await page.setViewportSize({ width, height: 844 });
-    await page.getByTestId("home-mobile").waitFor();
+    await page.getByTestId("home-content").waitFor();
     const measurements = await page.evaluate(() => {
       const nav = document.querySelector('[data-testid="primary-navigation"]');
       const links = [...(nav?.querySelectorAll("a") ?? [])].map((link) => {
@@ -192,28 +192,51 @@ try {
         viewportWidth: window.innerWidth,
         documentWidth: document.documentElement.scrollWidth,
         navHeight: nav?.getBoundingClientRect().height ?? 0,
+        quickAccessColumns: getComputedStyle(document.querySelector("[data-testid='home-quick-access-grid']")).gridTemplateColumns.split(" ").length,
+        happening: (() => { const rect = document.querySelector("section[aria-labelledby='home-happening-heading']")?.getBoundingClientRect(); return rect ? { x: rect.x, width: rect.width } : null; })(),
+        attention: (() => { const rect = document.querySelector("section[aria-labelledby='home-attention-heading']")?.getBoundingClientRect(); return rect ? { x: rect.x, width: rect.width } : null; })(),
+        serviceActions: Array.from(document.querySelectorAll("section[aria-labelledby='home-happening-heading'] a")).filter((button) => ["Open plan", "My assignment"].includes(button.textContent.trim())).map((button) => { const rect = button.getBoundingClientRect(); return { x: rect.x, width: rect.width, height: rect.height }; }),
         active: nav?.querySelector('[aria-current="page"]')?.textContent?.trim(),
         links,
       };
     });
     assert.equal(measurements.documentWidth, width, `Home should not overflow at ${width}px`);
-    assert.equal(measurements.active, "Home", `Home should be selected at ${width}px`);
-    assert.equal(measurements.links.length, 5, `authorized mobile navigation should have five destinations at ${width}px`);
-    assert.ok(measurements.links.every((link) => link.height >= 44 && link.right <= width + 1), `navigation targets should fit and remain touch-sized at ${width}px`);
-    const scheduleLabel = measurements.links.find((link) => link.label === "My Schedule");
-    assert.equal(scheduleLabel?.visibleLabel, "My Schedule", `My Schedule should remain fully labeled at ${width}px`);
-    assert.ok(scheduleLabel && scheduleLabel.labelScrollWidth <= scheduleLabel.labelWidth, `My Schedule should not be clipped at ${width}px`);
-    assert.ok(measurements.navHeight >= 64, "the navigation bar should include comfortable controls and safe-area space");
+    if (width < 1024) {
+      assert.equal(measurements.active, "Home", `Home should be selected at ${width}px`);
+      assert.equal(measurements.links.length, 5, `authorized mobile navigation should have five destinations at ${width}px`);
+      assert.ok(measurements.links.every((link) => link.height >= 44 && link.right <= width + 1), `navigation targets should fit and remain touch-sized at ${width}px`);
+      const scheduleLabel = measurements.links.find((link) => link.label === "My Schedule");
+      assert.equal(scheduleLabel?.visibleLabel, "My Schedule", `My Schedule should remain fully labeled at ${width}px`);
+      assert.ok(scheduleLabel && scheduleLabel.labelScrollWidth <= scheduleLabel.labelWidth, `My Schedule should not be clipped at ${width}px`);
+      assert.ok(measurements.navHeight >= 64, "the navigation bar should include comfortable controls and safe-area space");
+    } else {
+      assert.equal(measurements.navHeight, 0, `desktop should not render the compact navigation at ${width}px`);
+      assert.ok(await page.getByRole("link", { name: "All tools" }).isVisible());
+      assert.ok(measurements.quickAccessColumns >= 3 && measurements.quickAccessColumns <= 4, `Quick access should use balanced desktop columns at ${width}px`);
+      assert.equal(await page.getByRole("heading", { name: "Management" }).count(), 0, "Home should not render the full tool directory");
+      assert.ok(measurements.happening && measurements.attention && measurements.attention.x > measurements.happening.x, `dashboard sections should use side-by-side columns when attention tasks exist at ${width}px`);
+      const maxServiceActionHeight = width === 1024 ? 44 : 40;
+      assert.ok(measurements.serviceActions.every((button) => button.height >= 30 && button.height <= maxServiceActionHeight && button.width < 180), `desktop service actions should remain compact at ${width}px: ${JSON.stringify(measurements.serviceActions)}`);
+    }
     if (screenshotDirectory) {
       await mkdir(screenshotDirectory, { recursive: true });
       await page.screenshot({ path: join(screenshotDirectory, `home-${width}x844.png`), animations: "disabled" });
     }
-    console.log(`[home launcher] inspected ${width}x844 with five authorized destinations`);
+    console.log(`[home launcher] inspected unified Home at ${width}x844`);
   }
+
+  await page.getByRole("link", { name: "All tools" }).click();
+  await screenlessWait(page, "All tools");
+  await page.getByRole("heading", { name: "Management" }).waitFor();
+  assert.ok(await page.getByRole("link", { name: /^Home$/ }).isVisible(), "desktop directory should provide a direct return to Home");
+  assert.equal(await page.getByRole("heading", { name: "All tools" }).count(), 1, "the directory should use its own page title");
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "all-tools-1440x844.png"), animations: "disabled" });
+  await page.getByRole("link", { name: /^Home$/ }).click();
+  await page.getByTestId("home-quick-access").waitFor();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Customize" }).click();
-  const shortcutDialog = page.getByRole("dialog", { name: "Customize Quick access" });
+  const shortcutDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
   const selectedShortcutRows = shortcutDialog.locator("section[aria-labelledby='home-shortcuts-selected-heading'] li");
   await shortcutDialog.getByRole("button", { name: "Reorder Current Service Workspace" }).focus();
   await page.keyboard.press("ArrowDown");
@@ -227,11 +250,66 @@ try {
   assert.equal(await quickAccess.getByRole("link", { name: /^Song Library/ }).count(), 1, "an explicitly selected primary destination should appear in Quick access");
   assert.equal(await quickAccess.getByRole("link", { name: /^More/ }).count(), 1, "an explicitly selected primary destination should appear in Quick access");
   assert.equal(await quickAccess.locator("div.grid a").count(), 8, "Quick access should support eight selected destinations");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const eightShortcutMetrics = await page.getByTestId("home-quick-access-grid").evaluate((grid) => {
+    const bounds = Array.from(grid.querySelectorAll(":scope > a"), (tile) => tile.getBoundingClientRect());
+    return {
+      columns: getComputedStyle(grid).gridTemplateColumns.split(" ").length,
+      heights: bounds.map((rect) => rect.height),
+      y: bounds.map((rect) => rect.y),
+    };
+  });
+  assert.equal(eightShortcutMetrics.columns, 4, "eight desktop shortcuts should form four balanced columns");
+  assert.ok(eightShortcutMetrics.heights.every((height) => height >= 40 && height <= 52), "ordinary desktop shortcut tiles should stay compact");
+  assert.ok(eightShortcutMetrics.y.slice(0, 4).every((y) => y === eightShortcutMetrics.y[0]) && eightShortcutMetrics.y.slice(4).every((y) => y === eightShortcutMetrics.y[4]), "eight shortcuts should use two balanced rows");
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  await page.getByRole("button", { name: "Customize" }).click();
+  const navigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  await navigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const selectedDestinations = navigationDialog.getByRole("region", { name: "Selected destinations" });
+  await selectedDestinations.getByRole("button", { name: "Remove Service Plans" }).click();
+  await selectedDestinations.getByRole("button", { name: "Remove My Schedule" }).click();
+  await navigationDialog.getByRole("button", { name: "Add Text Master" }).click();
+  await navigationDialog.getByRole("button", { name: "Save" }).click();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "custom navigation should allow fewer than three custom destinations");
+  assert.equal(await quickAccess.getByRole("link", { name: /^More/ }).count(), 1, "bottom navigation edits should not change Quick access");
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-custom-navigation-390x844.png"), animations: "disabled" });
+
+  await page.reload();
+  await page.getByTestId("home-content").waitFor();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "custom navigation should persist for the same local owner");
+  await page.getByRole("button", { name: "Customize" }).click();
+  const cancelNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  await cancelNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const cancelSelectedDestinations = cancelNavigationDialog.getByRole("region", { name: "Selected destinations" });
+  await cancelSelectedDestinations.getByRole("button", { name: "Remove Song Library" }).click();
+  await cancelNavigationDialog.getByRole("button", { name: "Cancel" }).click();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "cancelling navigation edits should leave the saved bar unchanged");
+
+  await page.getByRole("button", { name: "Customize" }).click();
+  const emptyNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  await emptyNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const emptySelectedDestinations = emptyNavigationDialog.getByRole("region", { name: "Selected destinations" });
+  await emptySelectedDestinations.getByRole("button", { name: "Remove Song Library" }).click();
+  await emptySelectedDestinations.getByRole("button", { name: "Remove Text Master" }).click();
+  await emptyNavigationDialog.getByRole("button", { name: "Save" }).click();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "More"], "an intentionally empty middle selection should keep the fixed destinations");
+  await page.reload();
+  await page.getByTestId("home-content").waitFor();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "More"], "an empty navigation selection should persist");
+
+  await page.getByRole("button", { name: "Customize" }).click();
+  const restoreNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  await restoreNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  await restoreNavigationDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
+  await restoreNavigationDialog.getByRole("button", { name: "Save" }).click();
+  assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Services", "Songs", "My Schedule", "More"]);
   await page.setViewportSize({ width: 390, height: 500 });
   const lastAttentionLink = page.getByRole("region", { name: /^Needs attention/ }).getByRole("link").last();
   await lastAttentionLink.scrollIntoViewIfNeeded();
   const scrollMetrics = await page.evaluate(() => {
-    const scrollArea = document.querySelector("[data-testid='home-mobile']");
+    const scrollArea = document.querySelector("[data-testid='home-content']");
     const lastTask = document.querySelector("section[aria-labelledby='home-attention-heading'] a:last-of-type");
     const navigation = document.querySelector("[data-testid='primary-navigation']");
     return {
@@ -249,11 +327,11 @@ try {
   assert.equal(scrollMetrics.pageScrollTop, 0, "compact Home should scroll inside its content region");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-shortcut-overflow-390x500.png"), animations: "disabled" });
   await page.reload();
-  await page.getByTestId("home-mobile").waitFor();
+  await page.getByTestId("home-content").waitFor();
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 1, "saved shortcuts should persist for the same local owner");
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a").count(), 8);
   await page.getByRole("button", { name: "Customize" }).click();
-  const restoreDialog = page.getByRole("dialog", { name: "Customize Quick access" });
+  const restoreDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
   await restoreDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
   await restoreDialog.getByRole("button", { name: "Save" }).click();
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 0, "restoring defaults should remove the explicit primary destination");
@@ -264,24 +342,27 @@ try {
   await page.goBack();
   await page.getByRole("heading", { name: "Sunday Worship" }).waitFor();
 
-  await page.getByRole("link", { name: "Songs" }).click();
+  await page.getByRole("link", { name: "Song Library" }).click();
   await page.getByTestId("fixture-songs").waitFor();
-  assert.equal(await page.getByRole("link", { name: "Songs" }).getAttribute("aria-current"), "page");
-  await page.getByRole("link", { name: "Schedule" }).click();
+  assert.equal(await page.getByRole("link", { name: "Song Library" }).getAttribute("aria-current"), "page");
+  await page.getByRole("link", { name: "My Schedule" }).click();
   await page.getByTestId("fixture-schedule").waitFor();
-  assert.equal(await page.getByRole("link", { name: "Schedule" }).getAttribute("aria-current"), "page");
+  assert.equal(await page.getByRole("link", { name: "My Schedule" }).getAttribute("aria-current"), "page");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("link", { name: "More" }).click();
-  await screenlessWait(page, "More");
-  await page.getByRole("heading", { name: "Presentation and live tools" }).waitFor();
+  await screenlessWait(page, "All tools");
+  await page.getByRole("heading", { name: "Controllers" }).waitFor();
+  await page.getByRole("heading", { name: "Personal and service tools" }).waitFor();
   assert.ok(await page.getByRole("link", { name: /Current Service Viewer/ }).count() === 1);
   assert.ok(await page.getByRole("link", { name: /Current Service Workspace/ }).count() === 1);
-  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams and Services", "Resources", "Church administration", "Support", "Privacy policy", "Terms of service"]) {
+  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams and Services", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
     assert.equal(await page.getByRole("link", { name: new RegExp(label, "i") }).count(), 1, `More should expose ${label} for the admin fixture`);
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844.png"), animations: "disabled" });
-  await page.getByRole("heading", { name: "Display outputs" }).scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: /Display outputs/ }).scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: /Display outputs/ }).click();
+  await page.getByRole("heading", { name: "Fullscreen in the browser" }).waitFor();
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844-bottom.png"), animations: "disabled" });
   const copyOutputLink = page.getByRole("button", { name: "Copy Sanctuary browser source link" });
   assert.equal(await copyOutputLink.count(), 1, "More should provide a copy action for an enabled output");
@@ -293,7 +374,7 @@ try {
   for (const [width, height, name] of [[844, 390, "home-landscape-844x390.png"], [390, 500, "home-short-390x500.png"]]) {
     await page.goto(`${baseUrl}#/home`);
     await page.setViewportSize({ width, height });
-    await page.getByTestId("home-mobile").waitFor();
+    await page.getByTestId("home-content").waitFor();
     assert.ok(await page.getByTestId("primary-navigation").isVisible(), `bottom navigation should remain visible at ${width}x${height}`);
     assert.ok((await page.evaluate(() => document.documentElement.scrollWidth)) <= width, `Home should not overflow at ${width}x${height}`);
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, name), animations: "disabled" });
@@ -301,7 +382,7 @@ try {
 
   await page.goto(`${baseUrl}?mode=volunteer#/home`);
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByTestId("home-mobile").waitFor();
+  await page.getByTestId("home-content").waitFor();
   const volunteerNavLabels = await page.getByTestId("primary-navigation").locator("a").allTextContents();
   assert.deepEqual(volunteerNavLabels.map((label) => label.trim()), ["Home", "My Schedule", "More"], "restricted volunteers should see only permitted primary destinations");
   assert.equal(await page.getByRole("link", { name: "Songs" }).count(), 0, "route authorization remains authoritative for Song Library visibility");
@@ -323,7 +404,7 @@ try {
   await page.goBack();
   await page.getByRole("button", { name: "Explore the demo" }).waitFor();
   await page.getByRole("button", { name: "Explore the demo" }).click();
-  await page.getByTestId("home-mobile").waitFor();
+  await page.getByTestId("home-content").waitFor();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "More"]);
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-guest-390x844.png"), animations: "disabled" });
 
@@ -331,14 +412,15 @@ try {
   for (const width of [1024, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.getByTestId("home-content").waitFor();
-    assert.ok(await page.getByRole("heading", { name: "Management" }).isVisible());
-    assert.equal(await page.getByTestId("home-mobile").count(), 0, "desktop Home should mount only the directory layout");
+    assert.ok(await page.getByRole("link", { name: "All tools" }).isVisible());
+    assert.equal(await page.getByRole("heading", { name: "Management" }).count(), 0, "desktop Home should not include the full directory");
+    assert.equal(await page.getByTestId("home-quick-access").count(), 1, "desktop Home should keep the same single personalized dashboard");
     assert.equal(await page.getByTestId("primary-navigation").isVisible(), false, "desktop navigation should remain unchanged");
     assert.ok((await page.evaluate(() => document.documentElement.scrollWidth)) <= width, `desktop Home should not overflow at ${width}px`);
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-${width}x900.png`), animations: "disabled" });
   }
 
-  const delayedContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const delayedContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const delayedPage = await delayedContext.newPage();
   const delayedPageErrors = [];
   delayedPage.on("pageerror", (error) => delayedPageErrors.push(error.message));
@@ -349,8 +431,9 @@ try {
   await delayedContext.addInitScript(() => {
     const key = `worshipsync.home-shortcuts.v1:${encodeURIComponent(JSON.stringify(["home-launcher-smoke-church", "account:fixture-admin"]))}`;
     localStorage.setItem(key, JSON.stringify({
-      version: 1,
+      version: 2,
       selectedIds: ["controller:presentation", "resources", "my-schedule"],
+      navigationIds: ["controller:presentation", "my-schedule"],
     }));
   });
   await delayedPage.route("**/api/churches/home-launcher-smoke-church/service-plans", async (route) => {
@@ -389,6 +472,7 @@ try {
   await delayedPage.getByRole("heading", { name: "Sunday Worship" }).waitFor();
   await delayedPage.getByText("Checking plan details…").waitFor();
   await delayedPage.getByRole("status", { name: "Loading assignment information" }).waitFor();
+  await delayedPage.getByRole("status", { name: "Loading saved destination" }).waitFor();
   await delayedPage.locator('[data-shortcut-id="controller:presentation"]').waitFor();
   await delayedPage.getByRole("link", { name: "Resources" }).waitFor();
 
@@ -400,10 +484,13 @@ try {
       return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
     };
     const quickRect = quickAccess?.getBoundingClientRect();
+    const navigation = document.querySelector("[data-testid='primary-navigation']");
     return {
       section: quickRect ? { x: quickRect.x, y: quickRect.y, width: quickRect.width, height: quickRect.height } : null,
       resources: bounds("resources"),
       schedule: bounds("my-schedule"),
+      navigationTracks: navigation ? getComputedStyle(navigation).gridTemplateColumns : null,
+      happening: (() => { const rect = document.querySelector("section[aria-labelledby='home-happening-heading']")?.getBoundingClientRect(); return rect ? { x: rect.x, width: rect.width } : null; })(),
     };
   });
   const beforeDashboardResponses = await measureQuickAccess();
@@ -414,10 +501,12 @@ try {
   }
 
   await delayedPage.locator('[data-shortcut-id="controller:presentation"][href]').waitFor();
+  await delayedPage.getByTestId("primary-navigation").getByRole("link", { name: "Text Master" }).waitFor();
   const afterControllerRegistry = await measureQuickAccess();
   assert.deepEqual(afterControllerRegistry.section, beforeDashboardResponses.section, "controller entries should not resize Quick access");
   assert.deepEqual(afterControllerRegistry.resources, beforeDashboardResponses.resources, "the saved Resources shortcut should not move when the controller registry loads");
   assert.deepEqual(afterControllerRegistry.schedule, beforeDashboardResponses.schedule, "the saved My Schedule shortcut should not move when the controller registry loads");
+  assert.equal(afterControllerRegistry.navigationTracks, beforeDashboardResponses.navigationTracks, "a saved controller destination should keep its navigation slot while the registry loads");
 
   delayedPlanGate.resolve();
   await delayedPage.getByRole("link", { name: "Open plan" }).waitFor();
@@ -430,12 +519,13 @@ try {
   assert.deepEqual(afterDashboardResponses.section, beforeDashboardResponses.section, "service and assignment cards should not move Quick access");
   assert.deepEqual(afterDashboardResponses.resources, beforeDashboardResponses.resources, "dashboard responses should not move the customized Resources shortcut");
   assert.deepEqual(afterDashboardResponses.schedule, beforeDashboardResponses.schedule, "dashboard responses should not move the customized My Schedule shortcut");
+  assert.deepEqual(afterDashboardResponses.happening, beforeDashboardResponses.happening, "assignment loading should not change the What's happening card width or position");
   assert.equal(await delayedPage.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment details should remain combined");
   if (screenshotDirectory) await delayedPage.screenshot({ path: join(screenshotDirectory, "home-delayed-390x844-after.png"), animations: "disabled" });
   assert.deepEqual(delayedPageErrors, [], "delayed Home data should not report browser errors");
   await delayedContext.close();
 
-  const actionContext = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const actionContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const actionPage = await actionContext.newPage();
   const actionPageErrors = [];
   actionPage.on("pageerror", (error) => actionPageErrors.push(error.message));

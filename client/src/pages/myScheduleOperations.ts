@@ -9,11 +9,12 @@ export type VolunteerAvailabilityRequest = {
   availability: Record<string, "available" | "unavailable">;
 };
 export type VolunteerBulkResult = AcceptPendingAssignmentsResponse;
+export type ScheduleDateRange = { start: string; end: string };
 export type MyScheduleOperations = {
-  load: () => Promise<{ success: boolean; serviceTimeZone?: string; churchName?: string; member: MyScheduleMember | null; occurrences: MyScheduleOccurrence[] }>;
+  load: (range?: ScheduleDateRange, occurrenceId?: string) => Promise<{ success: boolean; serviceTimeZone?: string; churchName?: string; range?: ScheduleDateRange | null; member: MyScheduleMember | null; occurrences: MyScheduleOccurrence[] }>;
   respond: (body: { scheduleId: string; occurrenceId: string; cellKey: string; response: "accepted" | "declined" }) => Promise<{ success: boolean; response: "accepted" | "declined" }>;
   saveBlockouts: (ranges: TeamRosterMember["blockoutDates"], expectedUpdatedAt: string) => Promise<{ success: boolean; member: MyScheduleMember }>;
-  acceptUnanswered: (afterScheduleId?: string) => Promise<VolunteerBulkResult>;
+  acceptUnanswered: (afterScheduleId?: string, range?: ScheduleDateRange) => Promise<VolunteerBulkResult>;
 };
 
 export type PersonalScheduleAccess = {
