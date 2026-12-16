@@ -12,6 +12,7 @@ import {
 } from "../utils/authStorage";
 import {
   getAuthenticatedSessionOwner,
+  getAuthenticatedSessionGeneration,
   isAuthenticatedSessionExpected,
   notifyAuthError,
   requestAuthRecovery,
@@ -230,12 +231,21 @@ export const authenticatedApiFetchWithRecovery = async (
   extraHeaders?: Record<string, string>,
 ): Promise<Response> => {
   const sessionOwner = getAuthenticatedSessionOwner();
+  const sessionGeneration = getAuthenticatedSessionGeneration();
   const response = await authenticatedApiFetch(path, options, extraHeaders);
-  if (response.status !== 401 || !usesHumanBearerAuthentication()) {
+  if (
+    response.status !== 401 ||
+    !usesHumanBearerAuthentication() ||
+    !isAuthenticatedSessionExpected() ||
+    getAuthenticatedSessionGeneration() !== sessionGeneration
+  ) {
     return response;
   }
-  if (!(await requestAuthRecovery(sessionOwner))) return response;
-  if (getAuthenticatedSessionOwner() !== sessionOwner) return response;
+  if (!(await requestAuthRecovery(sessionOwner, sessionGeneration))) return response;
+  if (
+    getAuthenticatedSessionOwner() !== sessionOwner ||
+    getAuthenticatedSessionGeneration() !== sessionGeneration
+  ) return response;
   return authenticatedApiFetch(path, options, extraHeaders);
 };
 
@@ -279,6 +289,7 @@ export const apiFetch = async <T>(
   config: ApiFetchConfig = {},
 ) => {
   const sessionOwner = getAuthenticatedSessionOwner();
+  const sessionGeneration = getAuthenticatedSessionGeneration();
   const authenticatedSessionExpected = isAuthenticatedSessionExpected();
   const runFetch = () => performApiRequest<T>(path, options, extraHeaders);
 
@@ -292,13 +303,15 @@ export const apiFetch = async <T>(
     !response.ok &&
     response.status === 401 &&
     config.authRecovery !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     recoveryAttempted = true;
-    recoverySucceeded = await requestAuthRecovery(sessionOwner);
+    recoverySucceeded = await requestAuthRecovery(sessionOwner, sessionGeneration);
     if (
       recoverySucceeded &&
-      getAuthenticatedSessionOwner() === sessionOwner
+      getAuthenticatedSessionOwner() === sessionOwner &&
+      getAuthenticatedSessionGeneration() === sessionGeneration
     ) {
       ({ response, data } = await runFetch());
     } else {
@@ -325,13 +338,18 @@ export const apiFetch = async <T>(
     data?.code === "AUTH_CSRF_MISMATCH" &&
     isMutatingRequest &&
     config.authRecovery !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     logAuthDiagnostic("warn", "auth_api_csrf_recovery_attempted", {
       ...csrfRecoveryContext,
     });
-    const recovered = await requestAuthRecovery(sessionOwner);
-    if (recovered && getAuthenticatedSessionOwner() === sessionOwner) {
+    const recovered = await requestAuthRecovery(sessionOwner, sessionGeneration);
+    if (
+      recovered &&
+      getAuthenticatedSessionOwner() === sessionOwner &&
+      getAuthenticatedSessionGeneration() === sessionGeneration
+    ) {
       try {
         ({ response, data } = await runFetch());
       } catch (error) {
@@ -368,7 +386,8 @@ export const apiFetch = async <T>(
     response.status === 401 &&
     config.notifyAuthError !== false &&
     authenticatedSessionExpected &&
-    getAuthenticatedSessionOwner() === sessionOwner
+    getAuthenticatedSessionOwner() === sessionOwner &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     sessionVerification = await verifyCurrentAppSession();
   }
@@ -378,6 +397,7 @@ export const apiFetch = async <T>(
       const promptConfirmed =
         isAuthenticatedSessionExpected() &&
         getAuthenticatedSessionOwner() === sessionOwner &&
+        getAuthenticatedSessionGeneration() === sessionGeneration &&
         sessionVerification === "unauthenticated";
       logAuthDiagnostic(
         promptConfirmed ? "error" : "warn",

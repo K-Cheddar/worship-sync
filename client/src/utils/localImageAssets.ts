@@ -13,7 +13,7 @@ import { isLocalImageUploadJobRunnable } from "./localImageUploadScheduling";
 import { isRecognizedImageFile } from "./mediaFileTypes";
 import { isMediaLibraryV2 } from "./mediaDocUtils";
 import { isPouchNotFoundError, loadSong, saveSong } from "./songPersistence";
-import { allDocsByRangeBatched } from "./nativeDatabaseQueries";
+import { allDocsByRangeBatched, isDatabaseSnapshotCurrent } from "./nativeDatabaseQueries";
 
 const DB_NAME = "worshipsync-local-assets";
 const DB_VERSION = 4;
@@ -1812,8 +1812,11 @@ export const cleanupOrphanedLocalImages = async ({
   }
   const [storedImages, allDocs] = await Promise.all([
     listLocalImagesForWorkspace(workspaceId),
-    allDocsByRangeBatched(db, { include_docs: true }),
+    allDocsByRangeBatched(db, { include_docs: true, update_seq: true }),
   ]);
+  if (!allDocs.scan_consistent || !(await isDatabaseSnapshotCurrent(db, allDocs))) {
+    return null;
+  }
   const referenced = new Set<string>();
   allDocs.rows.forEach((row) => {
     const v2Slide = row.doc as { docType?: string; boxes?: ItemSlideType["boxes"] } | undefined;
@@ -1834,6 +1837,7 @@ export const cleanupOrphanedLocalImages = async ({
       Number.isFinite(Date.parse(image.createdAt)) &&
       Date.parse(image.createdAt) <= cutoff,
   );
+  if (orphaned.length && !(await isDatabaseSnapshotCurrent(db, allDocs))) return null;
   await Promise.all(orphaned.map((image) => deleteLocalImage(image.id)));
   return orphaned.length;
 };
@@ -1849,17 +1853,16 @@ export const cleanupLocalImagesForDeletedItem = async ({
 }) => {
   const candidateIds = collectLocalImageAssetIds(item);
   if (candidateIds.size === 0) return 0;
-  const allDocs = await allDocsByRangeBatched(db, { include_docs: true });
+  const allDocs = await allDocsByRangeBatched(db, { include_docs: true, update_seq: true });
+  if (!allDocs.scan_consistent) return 0;
   allDocs.rows.forEach((row) => {
     if (!isPersistedItem(row.doc)) return;
     collectLocalImageAssetIds(row.doc).forEach((id) => candidateIds.delete(id));
   });
-  await Promise.all(
-    [...candidateIds].map(async (id) => {
-      await beforeDelete?.(id);
-      await deleteLocalImage(id);
-    }),
-  );
+  const orphanedIds = [...candidateIds];
+  for (const id of orphanedIds) await beforeDelete?.(id);
+  if (orphanedIds.length && !(await isDatabaseSnapshotCurrent(db, allDocs))) return 0;
+  await Promise.all(orphanedIds.map((id) => deleteLocalImage(id)));
   return candidateIds.size;
 };
 

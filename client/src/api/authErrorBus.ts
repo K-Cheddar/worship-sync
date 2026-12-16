@@ -7,12 +7,16 @@
  */
 
 type AuthErrorHandler = () => void;
-type AuthRecoveryHandler = (expectedSessionOwner: string | null) => boolean | Promise<boolean>;
+type AuthRecoveryHandler = (
+  expectedSessionOwner: string | null,
+  expectedSessionGeneration: number,
+) => boolean | Promise<boolean>;
 
 const handlers = new Set<AuthErrorHandler>();
 const recoveryHandlers = new Set<AuthRecoveryHandler>();
 let authenticatedSessionExpected = false;
 let authenticatedSessionOwner: string | null = null;
+let authenticatedSessionGeneration = 0;
 
 /**
  * Tracks whether the current UI bootstrap represents an authenticated app
@@ -23,15 +27,28 @@ export const setAuthenticatedSessionExpected = (
   expected: boolean,
   owner: string | null = null,
 ) => {
+  const nextOwner = expected ? owner : null;
+  if (
+    authenticatedSessionExpected !== expected ||
+    authenticatedSessionOwner !== nextOwner
+  ) authenticatedSessionGeneration += 1;
   authenticatedSessionExpected = expected;
-  authenticatedSessionOwner = expected ? owner : null;
+  authenticatedSessionOwner = nextOwner;
+  return authenticatedSessionGeneration;
 };
+
+/** Invalidate work already started by this session, even if its owner is unchanged. */
+export const invalidateAuthenticatedSessionGeneration = () =>
+  ++authenticatedSessionGeneration;
 
 export const isAuthenticatedSessionExpected = () =>
   authenticatedSessionExpected;
 
 /** Stable identity for binding an API recovery retry to its original account. */
 export const getAuthenticatedSessionOwner = () => authenticatedSessionOwner;
+
+/** Monotonic generation distinguishes a new login by the same account and device. */
+export const getAuthenticatedSessionGeneration = () => authenticatedSessionGeneration;
 
 /** Register a listener; returns an unsubscribe function. */
 export const registerAuthErrorHandler = (handler: AuthErrorHandler) => {
@@ -52,21 +69,19 @@ export const registerAuthRecoveryHandler = (handler: AuthRecoveryHandler) => {
 /** Called by the API layer before surfacing a 401. */
 export const requestAuthRecovery = async (
   expectedSessionOwner: string | null = authenticatedSessionOwner,
+  expectedSessionGeneration = authenticatedSessionGeneration,
 ) => {
   if (
-    expectedSessionOwner !== null &&
+    expectedSessionGeneration !== authenticatedSessionGeneration ||
     expectedSessionOwner !== authenticatedSessionOwner
   ) return false;
   for (const handler of recoveryHandlers) {
     try {
       if (
-        expectedSessionOwner !== null &&
+        expectedSessionGeneration !== authenticatedSessionGeneration ||
         expectedSessionOwner !== authenticatedSessionOwner
       ) return false;
-      if (await handler(expectedSessionOwner)) {
-        return expectedSessionOwner === null ||
-          expectedSessionOwner === authenticatedSessionOwner;
-      }
+      if (await handler(expectedSessionOwner, expectedSessionGeneration)) return true;
     } catch {
       // Recovery is best-effort; a failed handler should not mask the API error.
     }

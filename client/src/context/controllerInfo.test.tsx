@@ -61,6 +61,7 @@ jest.mock("../utils/contentDatabaseRecovery", () => ({
   retryContentDatabaseRecovery: jest.fn(),
   runContentDatabaseRecovery: jest.fn(),
   setContentDatabaseRecoveryDeferred: jest.fn(),
+  supportsContentDatabaseStructuralRecovery: (adapter: string) => adapter === "idb",
   tryAcquireContentRecoveryLock: jest.fn().mockResolvedValue(null),
 }));
 

@@ -69,6 +69,8 @@ import {
 } from "../api/auth";
 import {
   getAuthenticatedSessionOwner,
+  getAuthenticatedSessionGeneration,
+  invalidateAuthenticatedSessionGeneration,
   registerAuthRecoveryHandler,
   setAuthenticatedSessionExpected,
 } from "../api/authErrorBus";
@@ -274,6 +276,7 @@ const getBootstrapSessionOwner = (bootstrap: AuthBootstrap | null | undefined) =
     bootstrap.sessionKind,
     bootstrap.user?.uid || "",
     bootstrap.churchId || "",
+    bootstrap.database || "",
     bootstrap.device?.deviceId || "",
   ]);
 };
@@ -955,8 +958,14 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     storageListenerCleanupRef.current?.();
     storageListenerCleanupRef.current = undefined;
   }, []);
-  const refreshAuthBootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
-  const recoverAuthSessionPromiseRef = useRef<Promise<boolean> | null>(null);
+  const refreshAuthBootstrapPromiseRef = useRef<{
+    generation: number;
+    promise: Promise<boolean>;
+  } | null>(null);
+  const recoverAuthSessionPromiseRef = useRef<{
+    generation: number;
+    promise: Promise<boolean>;
+  } | null>(null);
 
   const navigate = useNavigate();
   const dispatch = useDispatch();
@@ -985,13 +994,20 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
   const applyBootstrap = useCallback((
     bootstrap?: AuthBootstrap | null,
-    options?: { clearWorkstationSessionOperator?: boolean }
-  ) => {
+    options?: {
+      clearWorkstationSessionOperator?: boolean;
+      expectedSessionGeneration?: number;
+    }
+  ): boolean => {
+    if (
+      options?.expectedSessionGeneration !== undefined &&
+      options.expectedSessionGeneration !== getAuthenticatedSessionGeneration()
+    ) return false;
     recordStartupDiagnostic("auth", "bootstrap.applied", {
       authenticated: Boolean(bootstrap?.authenticated),
       sessionKind: bootstrap?.sessionKind ?? "none",
     });
-    setAuthenticatedSessionExpected(
+    const sessionGeneration = setAuthenticatedSessionExpected(
       Boolean(bootstrap?.authenticated),
       getBootstrapSessionOwner(bootstrap),
     );
@@ -1014,7 +1030,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setOperatorNameState("");
       setDevice(null);
       clearCsrfToken();
-      void clearHumanApiToken().catch((error: unknown) => {
+      void clearHumanApiToken({
+        isCurrent: () => getAuthenticatedSessionGeneration() === sessionGeneration,
+      }).catch((error: unknown) => {
         logAuthDiagnostic("error", "human_api_credential_clear_failed", {
           ...getAuthErrorDetails(error),
           sessionInvalidated: true,
@@ -1038,7 +1056,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         serviceRuntime: false,
         serviceManagement: false,
       });
-      return;
+      return true;
     }
 
     setLoginState("success");
@@ -1128,18 +1146,19 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         });
       }
     }
+    return true;
   }, []);
 
   const recoverAuthSessionForApi = useCallback(async (
     expectedSessionOwner: string | null,
+    expectedSessionGeneration: number,
   ) => {
-    if (
-      expectedSessionOwner !== null &&
-      getAuthenticatedSessionOwner() !== expectedSessionOwner
-    ) return false;
-    if (recoverAuthSessionPromiseRef.current) {
-      return recoverAuthSessionPromiseRef.current;
-    }
+    const isCurrentRecovery = () =>
+      expectedSessionGeneration === getAuthenticatedSessionGeneration() &&
+      expectedSessionOwner === getAuthenticatedSessionOwner();
+    if (!isCurrentRecovery()) return false;
+    const pending = recoverAuthSessionPromiseRef.current;
+    if (pending?.generation === expectedSessionGeneration) return pending.promise;
 
     const promise = (async () => {
       if (sessionKind === "workstation") {
@@ -1148,12 +1167,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             workstationToken: getWorkstationToken(),
             authRecovery: false,
           });
-          if (!bootstrap.authenticated) return false;
+          if (!isCurrentRecovery() || !bootstrap.authenticated) return false;
           if (
-            expectedSessionOwner !== null &&
             getBootstrapSessionOwner(bootstrap) !== expectedSessionOwner
           ) return false;
-          applyBootstrap(bootstrap);
+          if (!applyBootstrap(bootstrap, {
+            expectedSessionGeneration,
+          })) return false;
           setAuthServerStatus("online");
           setAuthServerRetryCount(0);
           setAuthError("");
@@ -1169,7 +1189,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       }
 
       const persistedUser = await waitForHumanAuthUser();
-      if (!persistedUser) {
+      if (!isCurrentRecovery() || !persistedUser) {
         logAuthDiagnostic("error", "auth_api_recovery_no_firebase_user", {
           sessionKind,
         });
@@ -1178,6 +1198,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       try {
         const idToken = await persistedUser.getIdToken(true);
+        if (!isCurrentRecovery()) return false;
         if (userId && persistedUser.uid !== userId) return false;
         const restoredSession = await createHumanSession(
           {
@@ -1190,6 +1211,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           },
           { notifyAuthError: false },
         );
+        if (!isCurrentRecovery()) return false;
 
         if (!restoredSession.bootstrap) {
           logAuthDiagnostic("error", "auth_api_recovery_no_bootstrap", {
@@ -1201,27 +1223,21 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         if (
-          expectedSessionOwner !== null &&
           getBootstrapSessionOwner(restoredSession.bootstrap) !== expectedSessionOwner
         ) return false;
 
         if (usesHumanBearerAuthentication()) {
           if (!restoredSession.humanApiToken) {
-            applyBootstrap(null);
-            dispatch({ type: "RESET" });
-            await signOutFirebaseAuth(getHumanAuth());
             return false;
           }
-          try {
-            await setHumanApiToken(restoredSession.humanApiToken);
-          } catch (error) {
-            applyBootstrap(null);
-            dispatch({ type: "RESET" });
-            await signOutFirebaseAuth(getHumanAuth());
-            throw error;
-          }
+          await setHumanApiToken(restoredSession.humanApiToken, {
+            isCurrent: isCurrentRecovery,
+          });
+          if (!isCurrentRecovery()) return false;
         }
-        applyBootstrap(restoredSession.bootstrap);
+        if (!applyBootstrap(restoredSession.bootstrap, {
+          expectedSessionGeneration,
+        })) return false;
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
         setAuthError("");
@@ -1236,17 +1252,27 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       }
     })();
 
-    recoverAuthSessionPromiseRef.current = promise;
+    const operation = { generation: expectedSessionGeneration, promise };
+    recoverAuthSessionPromiseRef.current = operation;
     try {
       return await promise;
     } finally {
-      recoverAuthSessionPromiseRef.current = null;
+      if (recoverAuthSessionPromiseRef.current === operation) {
+        recoverAuthSessionPromiseRef.current = null;
+      }
     }
-  }, [applyBootstrap, dispatch, sessionKind, userId, waitForHumanAuthUser]);
+  }, [applyBootstrap, sessionKind, userId, waitForHumanAuthUser]);
 
   useEffect(() => {
     return registerAuthRecoveryHandler(recoverAuthSessionForApi);
   }, [recoverAuthSessionForApi]);
+
+  useEffect(() => () => {
+    // A provider owns the UI session bus. Invalidate work that outlives this
+    // instance before a later provider can establish a session in the same tab.
+    invalidateAuthenticatedSessionGeneration();
+    setAuthenticatedSessionExpected(false);
+  }, []);
 
   const finalizeHumanSignIn = useCallback(
     async ({
@@ -1266,24 +1292,34 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       setLoginState("loading");
+      invalidateAuthenticatedSessionGeneration();
       setAuthenticatedSessionExpected(false);
+      const signInGeneration = getAuthenticatedSessionGeneration();
+      const isCurrentSignIn = () =>
+        signInGeneration === getAuthenticatedSessionGeneration();
       try {
         if (usesHumanBearerAuthentication()) {
           const token = humanApiToken || "";
           if (!token) throw new Error("The sign-in credential is missing.");
-          await setHumanApiToken(token);
+          await setHumanApiToken(token, { isCurrent: isCurrentSignIn });
         } else {
-          await clearHumanApiToken();
+          await clearHumanApiToken({ isCurrent: isCurrentSignIn });
         }
+        if (!isCurrentSignIn()) return;
       } catch (error) {
-        await logoutSession(bootstrap.csrfToken ?? undefined).catch(() => undefined);
-        await clearHumanApiToken().catch(() => undefined);
-        await signOutFirebaseAuth(getHumanAuth());
-        dispatch({ type: "RESET" });
-        applyBootstrap(null);
+        if (!isCurrentSignIn()) return;
+        await clearHumanApiToken({ isCurrent: isCurrentSignIn }).catch(() => undefined);
+        setLoginState("error");
+        setAuthError(
+          error instanceof Error && error.message
+            ? error.message
+            : "WorshipSync couldn't save the sign-in session on this device. Try again.",
+        );
         throw error;
       }
-      applyBootstrap(bootstrap);
+      if (!applyBootstrap(bootstrap, {
+        expectedSessionGeneration: signInGeneration,
+      })) return;
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
       const sanitizedPostAuthPath = sanitizeAuthRedirectTo(postAuthPath);
@@ -1694,6 +1730,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
   const enterGuestMode = useCallback(
     (nextPath = "/home") => {
+      invalidateAuthenticatedSessionGeneration();
+      setAuthenticatedSessionExpected(false);
       hasRehydratedTimersRef.current = false;
       hasRehydratedServiceTimesRef.current = false;
       setPendingEmailVerificationId(null);
@@ -1739,6 +1777,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
   const exitGuestMode = useCallback(
     (nextPath = "/") => {
+      invalidateAuthenticatedSessionGeneration();
+      setAuthenticatedSessionExpected(false);
       hasRehydratedTimersRef.current = false;
       hasRehydratedServiceTimesRef.current = false;
       dispatch({ type: "RESET" });
@@ -1756,13 +1796,29 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   );
 
   const refreshAuthBootstrap = useCallback(async (options?: { requireFresh?: boolean }): Promise<boolean> => {
-    if (refreshAuthBootstrapPromiseRef.current) {
+    const sessionGeneration = getAuthenticatedSessionGeneration();
+    const currentBootstrapOperation = refreshAuthBootstrapPromiseRef.current;
+    if (currentBootstrapOperation?.generation === sessionGeneration) {
       recordStartupDiagnostic("auth", "bootstrap.coalesced");
-      const refreshed = await refreshAuthBootstrapPromiseRef.current;
+      const refreshed = await currentBootstrapOperation.promise;
       // A mutation must not reuse a request that read access before it committed.
       if (options?.requireFresh) return refreshAuthBootstrapRef.current();
       return refreshed;
     }
+    let appliedGeneration: number | null = null;
+    const isCurrentBootstrap = () => {
+      const currentGeneration = getAuthenticatedSessionGeneration();
+      return sessionGeneration === currentGeneration ||
+        appliedGeneration === currentGeneration;
+    };
+    const applyCurrentBootstrap = (
+      bootstrap: AuthBootstrap | null,
+      applyOptions?: Parameters<typeof applyBootstrap>[1],
+    ) => {
+      const applied = applyBootstrap(bootstrap, applyOptions);
+      if (applied) appliedGeneration = getAuthenticatedSessionGeneration();
+      return applied;
+    };
 
     const bootstrapStartedAt = performance.now();
     recordStartupDiagnostic("auth", "bootstrap.started");
@@ -1792,11 +1848,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
                 displayToken: getDisplayToken(),
               }),
             );
+            if (!isCurrentBootstrap()) return false;
             setAuthServerStatus("online");
             setAuthServerRetryCount(0);
             bootstrapError = null;
             break;
           } catch (error) {
+            if (!isCurrentBootstrap()) return false;
             bootstrapError = error;
             setAuthServerRetryCount(attempt + 1);
             if (attempt === MAX_INITIAL_SESSION_RETRIES) {
@@ -1807,6 +1865,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         if (!bootstrap) {
+          if (!isCurrentBootstrap()) return false;
           if (bootstrapError) {
             logAuthDiagnostic("error", "auth_bootstrap_failed", {
               attemptCount: MAX_INITIAL_SESSION_RETRIES + 1,
@@ -1820,16 +1879,21 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             return false;
           }
           setAuthServerStatus("offline");
-          applyBootstrap(null, { clearWorkstationSessionOperator: true });
+          applyCurrentBootstrap(null, {
+            clearWorkstationSessionOperator: true,
+            expectedSessionGeneration: sessionGeneration,
+          });
           return false;
         }
 
         if (bootstrap.authenticated) {
-          applyBootstrap(bootstrap);
-          return true;
+          return applyCurrentBootstrap(bootstrap, {
+            expectedSessionGeneration: sessionGeneration,
+          });
         }
 
         const persistedUser = await waitForHumanAuthUser();
+        if (!isCurrentBootstrap()) return false;
         if (!persistedUser) {
           const hasWorkstationToken = Boolean(getWorkstationToken());
           const hasDisplayToken = Boolean(getDisplayToken());
@@ -1844,12 +1908,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
               },
             );
           }
-          applyBootstrap(null, { clearWorkstationSessionOperator: true });
+          applyCurrentBootstrap(null, {
+            clearWorkstationSessionOperator: true,
+            expectedSessionGeneration: sessionGeneration,
+          });
           return false;
         }
 
         try {
           const idToken = await persistedUser.getIdToken(true);
+          if (!isCurrentBootstrap()) return false;
           const restoredSession = await createHumanSession({
             idToken,
             deviceId: getOrCreateDeviceId(),
@@ -1858,6 +1926,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             deviceLabel: getTrustedDeviceLabel(),
             requestNewCode: false,
           });
+          if (!isCurrentBootstrap()) return false;
 
           setAuthServerStatus("online");
 
@@ -1869,10 +1938,25 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
               if (!restoredSession.humanApiToken) {
                 throw new Error("The restored sign-in credential is missing.");
               }
-              await setHumanApiToken(restoredSession.humanApiToken);
+              try {
+                await setHumanApiToken(restoredSession.humanApiToken, {
+                  isCurrent: isCurrentBootstrap,
+                });
+              } catch (error) {
+                if (!isCurrentBootstrap()) return false;
+                logAuthDiagnostic("error", "auth_session_restore_credential_persist_failed", {
+                  ...getAuthErrorDetails(error),
+                });
+                setAuthError("WorshipSync couldn't save the sign-in session on this device. Try again.");
+                setAuthServerStatus("offline");
+                return false;
+              }
+              if (!isCurrentBootstrap()) return false;
             }
-            applyBootstrap(restoredSession.bootstrap);
-            return Boolean(restoredSession.bootstrap.authenticated);
+            return Boolean(restoredSession.bootstrap.authenticated) && applyCurrentBootstrap(
+              restoredSession.bootstrap,
+              { expectedSessionGeneration: sessionGeneration },
+            );
           }
 
           if (
@@ -1893,8 +1977,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           } else if (restoredSession.requiresEmailCode === false) {
             setAuthError(AUTH_SIGN_IN_AGAIN_MESSAGE);
           }
-          applyBootstrap(null, { clearWorkstationSessionOperator: true });
+          applyCurrentBootstrap(null, {
+            clearWorkstationSessionOperator: true,
+            expectedSessionGeneration: sessionGeneration,
+          });
         } catch (error) {
+          if (!isCurrentBootstrap()) return false;
           if (isReachabilityError(error)) {
             logAuthDiagnostic("error", "auth_session_restore_unreachable", {
               ...getAuthErrorDetails(error),
@@ -1908,9 +1996,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             firebaseHumanUserAvailable: true,
           });
           setAuthError(AUTH_SIGN_IN_AGAIN_MESSAGE);
-          applyBootstrap(null, { clearWorkstationSessionOperator: true });
+          applyCurrentBootstrap(null, {
+            clearWorkstationSessionOperator: true,
+            expectedSessionGeneration: sessionGeneration,
+          });
         }
       } catch (error) {
+        if (!isCurrentBootstrap()) return false;
         logAuthDiagnostic("error", "auth_bootstrap_unhandled_failure", {
           ...getAuthErrorDetails(error),
         });
@@ -1919,14 +2011,18 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           return false;
         }
         setAuthServerStatus("offline");
-        applyBootstrap(null, { clearWorkstationSessionOperator: true });
+        applyCurrentBootstrap(null, {
+          clearWorkstationSessionOperator: true,
+          expectedSessionGeneration: sessionGeneration,
+        });
       } finally {
-        setBootstrapStatus("ready");
+        if (isCurrentBootstrap()) setBootstrapStatus("ready");
       }
       return false;
     })();
 
-    refreshAuthBootstrapPromiseRef.current = promise;
+    const operation = { generation: sessionGeneration, promise };
+    refreshAuthBootstrapPromiseRef.current = operation;
     try {
       const authenticated = await promise;
       recordStartupDiagnostic("auth", "bootstrap.finished", {
@@ -1941,7 +2037,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       });
       throw error;
     } finally {
-      refreshAuthBootstrapPromiseRef.current = null;
+      if (refreshAuthBootstrapPromiseRef.current === operation) {
+        refreshAuthBootstrapPromiseRef.current = null;
+      }
     }
   }, [
     applyBootstrap,
@@ -3659,7 +3757,15 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     }
   }, [device, navigate, sessionKind]);
 
-  const clearLocalSessionState = useCallback(async (nextPath: string) => {
+  const clearLocalSessionState = useCallback(async (
+    nextPath: string,
+    expectedSessionGeneration?: number,
+  ) => {
+    if (
+      expectedSessionGeneration !== undefined &&
+      expectedSessionGeneration !== getAuthenticatedSessionGeneration()
+    ) return;
+    invalidateAuthenticatedSessionGeneration();
     setAuthenticatedSessionExpected(false);
     dispatch({ type: "RESET" });
     dispatch(ActionCreators.clearHistory());
@@ -3680,15 +3786,19 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     if (sessionKind === "display") {
       clearDisplayToken();
     }
+    const cleanupGeneration = getAuthenticatedSessionGeneration();
+    const isCurrentCleanup = () => cleanupGeneration === getAuthenticatedSessionGeneration();
     try {
-      await clearHumanApiToken();
+      await clearHumanApiToken({ isCurrent: isCurrentCleanup });
     } catch (error) {
       logAuthDiagnostic("error", "human_api_credential_clear_failed", {
         ...getAuthErrorDetails(error),
         sessionInvalidated: true,
       });
     }
+    if (!isCurrentCleanup()) return;
     await signOutFirebaseAuth(getSharedDataAuth());
+    if (!isCurrentCleanup()) return;
     setPendingEmailVerificationId(null);
     setPendingEmailVerificationEmail(null);
     setPendingEmailCodeSignInMethod(null);
@@ -3702,20 +3812,29 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     if (sessionKind !== "workstation" || !device?.deviceId) {
       return;
     }
+    invalidateAuthenticatedSessionGeneration();
+    const unlinkGeneration = getAuthenticatedSessionGeneration();
     const token = getWorkstationToken();
     await unlinkWorkstationRequest(device.deviceId, token);
+    if (unlinkGeneration !== getAuthenticatedSessionGeneration()) return;
     await signOutFirebaseAuth(getHumanAuth());
-    await clearLocalSessionState("/");
+    if (unlinkGeneration !== getAuthenticatedSessionGeneration()) return;
+    await clearLocalSessionState("/", unlinkGeneration);
   }, [clearLocalSessionState, device, sessionKind]);
 
   const logout = useCallback(async () => {
+    invalidateAuthenticatedSessionGeneration();
+    setAuthenticatedSessionExpected(false);
+    const logoutGeneration = getAuthenticatedSessionGeneration();
     try {
       await logoutSession();
     } catch (error) {
       console.error("Sign-out error:", error);
     } finally {
+      if (logoutGeneration !== getAuthenticatedSessionGeneration()) return;
       await signOutFirebaseAuth(getHumanAuth());
-      await clearLocalSessionState("/login");
+      if (logoutGeneration !== getAuthenticatedSessionGeneration()) return;
+      await clearLocalSessionState("/login", logoutGeneration);
     }
   }, [clearLocalSessionState]);
 

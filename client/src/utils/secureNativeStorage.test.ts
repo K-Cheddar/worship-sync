@@ -150,6 +150,73 @@ describe("native secure storage", () => {
     expect(storageMock.thenMethod).not.toHaveBeenCalled();
   });
 
+  it("serializes a stale credential write ahead of a newer session credential", async () => {
+    const storageMock = createSecureStorageMock();
+    const storage = await loadSecureNativeStorage(storageMock);
+    let finishWrite!: () => void;
+    let markWriteStarted!: () => void;
+    const heldWrite = new Promise<void>((resolve) => { finishWrite = resolve; });
+    const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
+    storageMock.methods.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      markWriteStarted();
+      await heldWrite;
+      storageMock.values.set(key, value);
+    });
+    let oldSessionCurrent = true;
+    const oldWrite = storage.setNativeSecureStringIfCurrent(
+      "human-token",
+      "old-token",
+      () => oldSessionCurrent,
+    );
+    await writeStarted;
+    expect(storageMock.methods.setItem).toHaveBeenCalledTimes(1);
+
+    const newWrite = storage.setNativeSecureStringIfCurrent(
+      "human-token",
+      "new-token",
+      () => true,
+    );
+    oldSessionCurrent = false;
+    finishWrite();
+
+    await expect(oldWrite).resolves.toBe(false);
+    await expect(newWrite).resolves.toBe(true);
+    await expect(storage.getNativeSecureString("human-token")).resolves.toBe("new-token");
+    expect(storageMock.values.get("human-token")).toBe("new-token");
+  });
+
+  it("does not let a queued stale clear remove a newer credential", async () => {
+    const storageMock = createSecureStorageMock();
+    const storage = await loadSecureNativeStorage(storageMock);
+    let finishWrite!: () => void;
+    let markWriteStarted!: () => void;
+    const heldWrite = new Promise<void>((resolve) => { finishWrite = resolve; });
+    const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
+    storageMock.methods.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      markWriteStarted();
+      await heldWrite;
+      storageMock.values.set(key, value);
+    });
+    const currentWrite = storage.setNativeSecureString("human-token", "current-token");
+    await writeStarted;
+    let oldSessionCurrent = true;
+    const staleClear = storage.removeNativeSecureValueIfCurrent(
+      "human-token",
+      () => oldSessionCurrent,
+    );
+    const newerWrite = storage.setNativeSecureStringIfCurrent(
+      "human-token",
+      "newer-token",
+      () => true,
+    );
+    oldSessionCurrent = false;
+    finishWrite();
+
+    await Promise.all([currentWrite, staleClear, newerWrite]);
+    await expect(storage.getNativeSecureString("human-token")).resolves.toBe("newer-token");
+    expect(storageMock.values.get("human-token")).toBe("newer-token");
+  });
+
   it("completes native auth startup and Firebase persistence through the adapter", async () => {
     const storageMock = createSecureStorageMock();
     storageMock.values.set("worshipsync_human_api_token", "native-bearer");

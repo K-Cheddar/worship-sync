@@ -49,6 +49,25 @@ jest.mock("./secureNativeStorage", () => ({
   removeNativeSecureValue: jest.fn(async (key: string) => {
     mockNativeSecureValues.delete(key);
   }),
+  setNativeSecureStringIfCurrent: jest.fn(async (key: string, value: string, isCurrent: () => boolean) => {
+    if (!isCurrent()) return false;
+    mockNativeSecureValues.set(key, value);
+    if (!isCurrent()) {
+      if (mockNativeSecureValues.get(key) === value) mockNativeSecureValues.delete(key);
+      return false;
+    }
+    return true;
+  }),
+  removeNativeSecureValueIfCurrent: jest.fn(async (key: string, isCurrent: () => boolean) => {
+    if (!isCurrent()) return false;
+    mockNativeSecureValues.delete(key);
+    return true;
+  }),
+  removeNativeSecureValueIf: jest.fn(async (key: string, expected: string) => {
+    if (mockNativeSecureValues.get(key) !== expected) return false;
+    mockNativeSecureValues.delete(key);
+    return true;
+  }),
 }));
 
 const RUNTIME_SESSION_ID_KEY = "worshipsync_runtime_session_id";
@@ -327,9 +346,9 @@ describe("authStorage human API token", () => {
     mockCapacitorNative.value = true;
     await setHumanApiToken("wsh_native_token");
     const secureStorage = jest.requireMock("./secureNativeStorage") as {
-      removeNativeSecureValue: jest.Mock;
+      removeNativeSecureValueIfCurrent: jest.Mock;
     };
-    secureStorage.removeNativeSecureValue.mockRejectedValueOnce(
+    secureStorage.removeNativeSecureValueIfCurrent.mockRejectedValueOnce(
       new Error("Keystore unavailable"),
     );
 
@@ -340,6 +359,46 @@ describe("authStorage human API token", () => {
       "wsh_native_token",
     );
     mockCapacitorNative.value = false;
+  });
+
+  it("does not let an earlier token write replace a same-account new session", async () => {
+    const { getAuthenticatedSessionGeneration, setAuthenticatedSessionExpected } =
+      await import("../api/authErrorBus");
+    mockCapacitorNative.value = true;
+    setAuthenticatedSessionExpected(true, "human:u1:church-1:main:device-1");
+    await setHumanApiToken("prior-token");
+    const secureStorage = jest.requireMock("./secureNativeStorage") as {
+      setNativeSecureStringIfCurrent: jest.Mock;
+    };
+    let finishOldWrite!: () => void;
+    let markOldWriteStarted!: () => void;
+    const oldWrite = new Promise<void>((resolve) => { finishOldWrite = resolve; });
+    const oldWriteStarted = new Promise<void>((resolve) => { markOldWriteStarted = resolve; });
+    secureStorage.setNativeSecureStringIfCurrent.mockImplementationOnce(async (
+      key: string,
+      value: string,
+      isCurrent: () => boolean,
+    ) => {
+      markOldWriteStarted();
+      await oldWrite;
+      if (!isCurrent()) return false;
+      mockNativeSecureValues.set(key, value);
+      return true;
+    });
+
+    const staleWrite = setHumanApiToken("stale-token");
+    await oldWriteStarted;
+    setAuthenticatedSessionExpected(false);
+    setAuthenticatedSessionExpected(true, "human:u1:church-1:main:device-1");
+    await setHumanApiToken("new-session-token");
+    finishOldWrite();
+    await staleWrite;
+
+    expect(getAuthenticatedSessionGeneration()).toBeGreaterThan(1);
+    expect(mockNativeSecureValues.get(HUMAN_API_TOKEN_KEY)).toBe("new-session-token");
+    expect(getHumanApiToken()).toBe("new-session-token");
+    mockCapacitorNative.value = false;
+    setAuthenticatedSessionExpected(false);
   });
 });
 

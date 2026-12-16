@@ -24,6 +24,7 @@ import PouchDB from "pouchdb-browser";
 import {
   createLocalPouchDatabase,
   destroyLocalPouchDatabase,
+  getLocalPouchAdapter,
   releaseLocalPouchDatabase,
 } from "../utils/localPouchDatabase";
 import { Cloudinary } from "@cloudinary/url-gen";
@@ -126,6 +127,7 @@ import {
   runContentDatabaseRecovery,
   requestContentDatabaseHealthInspection,
   setContentDatabaseRecoveryDeferred,
+  supportsContentDatabaseStructuralRecovery,
   tryAcquireContentRecoveryLock,
   type ContentDatabaseRecoveryRecord,
   type ContentRecoveryLockLease,
@@ -612,6 +614,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const shouldInitializeBibleDatabase =
     shouldInitializeControllerData && startupDatabasePlan.bible;
   const isSequentialStartup = startupDatabasePlan.sequential;
+  const contentStorageAdapter = getLocalPouchAdapter(isCapacitorNative());
   const activeDatabaseKey = (database || DEMO_DATABASE_KEY).toLowerCase();
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
   const broadcastDatabaseKey = isGuestSession
@@ -647,6 +650,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     shouldInitializeContentDatabase &&
     isAuthenticatedSession &&
     !isGuestSession &&
+    supportsContentDatabaseStructuralRecovery(contentStorageAdapter) &&
     startupDiagnosticMode === "off";
   const contentDatabaseScope = db
     ? JSON.stringify([databaseSessionKey, db.name])
@@ -1869,8 +1873,39 @@ const cancelInitialContentReplication = useCallback(async () => {
       `${contentDatabaseRecoverySafetyMessage} Continue?`,
     )) return false;
     if (activeContentRecovery.record) {
+      const retrySessionKey = databaseSessionKey;
+      const priorLease = contentRecoveryLeaseRef.current;
+      priorLease?.release();
+      if (contentRecoveryLeaseRef.current === priorLease) {
+        contentRecoveryLeaseRef.current = null;
+      }
       const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
-      if (!accepted) return false;
+      if (!accepted) {
+        const latest = await getPersistedContentDatabaseRecovery(
+          churchId || activeDatabaseKey,
+          activeContentRecovery.record.baseDatabaseName,
+          contentStorageAdapter,
+        ).catch(() => undefined);
+        const currentRecord = activeContentRecovery.record;
+        const stateChanged = !latest?.record ||
+          latest.record.status !== currentRecord.status ||
+          latest.record.generationId !== currentRecord.generationId ||
+          latest.record.selectedDatabaseName !== currentRecord.selectedDatabaseName ||
+          latest.record.attemptCount !== currentRecord.attemptCount;
+        const sharedLease = await acquireContentSessionLock(churchId || activeDatabaseKey);
+        if (databaseSessionRef.current !== retrySessionKey) {
+          sharedLease?.release();
+          return false;
+        }
+        contentRecoveryLeaseRef.current = sharedLease;
+        setContentRecoverySession({
+          sessionKey: retrySessionKey,
+          status: "deferred",
+          reason: stateChanged ? "recovery-state-changed" : "multiple-contexts",
+          record: stateChanged ? latest?.record : currentRecord,
+        });
+        return false;
+      }
     }
     recordStartupDiagnostic("content", "recovery.retry.requested", {
       attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
@@ -1881,6 +1916,10 @@ const cancelInitialContentReplication = useCallback(async () => {
     activeContentRecovery.status,
     activeContentRecovery.reason,
     activeContentRecovery.record,
+    databaseSessionKey,
+    churchId,
+    activeDatabaseKey,
+    contentStorageAdapter,
     isContentDatabaseRecoveryEnabled,
   ]);
 
@@ -2207,6 +2246,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           let prepared = await prepareContentDatabaseRecovery({
             tenantId: churchId || activeDatabaseKey,
             baseDatabaseName: baseDbName,
+            storageAdapter: contentStorageAdapter,
           });
           if (!isCurrentSession()) return;
           contentRecoveryInspectionPendingRef.current = false;
@@ -2228,6 +2268,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               const cleanupOutcome = await cleanupRetainedContentDatabase(
                 prepared.record,
                 canCleanup,
+                contentStorageAdapter,
               );
               recordStartupDiagnostic("content", "recovery.original-cleanup", {
                 outcome: cleanupOutcome,
@@ -2237,6 +2278,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               prepared = await prepareContentDatabaseRecovery({
                 tenantId: churchId || activeDatabaseKey,
                 baseDatabaseName: baseDbName,
+                storageAdapter: contentStorageAdapter,
               });
             }
           }
@@ -2353,6 +2395,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             prepared = await prepareContentDatabaseRecovery({
               tenantId: churchId || activeDatabaseKey,
               baseDatabaseName: baseDbName,
+              storageAdapter: contentStorageAdapter,
             });
             if (prepared.status === "optimizing") {
               if (prepared.record) {
@@ -2373,6 +2416,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               prepared = await prepareContentDatabaseRecovery({
                 tenantId: churchId || activeDatabaseKey,
                 baseDatabaseName: baseDbName,
+                storageAdapter: contentStorageAdapter,
               });
               if (prepared.status === "optimizing") {
                 if (prepared.record) {
@@ -2450,6 +2494,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             ? await getPersistedContentDatabaseRecovery(
               churchId || activeDatabaseKey,
               baseDbName,
+              contentStorageAdapter,
             )
             : undefined;
           if (!isCurrentSession()) return;
@@ -2580,6 +2625,7 @@ const cancelInitialContentReplication = useCallback(async () => {
     noteStartupActivity,
     setStartupFailure,
     isContentDatabaseRecoveryEnabled,
+    contentStorageAdapter,
     protectContentDatabase,
     hostId,
   ]);

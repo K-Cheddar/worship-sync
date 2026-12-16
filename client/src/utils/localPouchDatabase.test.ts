@@ -9,11 +9,22 @@ import {
 
 let mockIsNative = false;
 let mockInfoBehavior: (name: string) => Promise<unknown> = async () => ({ db_name: "test", doc_count: 0 });
+let mockDestroyBehavior: (name: string) => Promise<unknown> = async () => undefined;
 const mockNativeInstances: Array<any> = [];
 const mockSqlConnections = new Map<string, { open: boolean; openCount: number; closeCount: number }>();
 const mockSqlHandles: Array<any> = [];
 const mockPouchHandles = new Map<string, any>();
 const mockReplications: Array<{ cancel: jest.Mock }> = [];
+
+const deferred = <T,>() => {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+};
 
 jest.mock("pouchdb-browser", () => {
   const PouchDBMock: any = jest.fn().mockImplementation((name: string) => {
@@ -45,7 +56,7 @@ jest.mock("pouchdb-browser", () => {
         return { rows: [] };
       }),
       close: jest.fn().mockResolvedValue(undefined),
-      destroy: jest.fn().mockResolvedValue(undefined),
+      destroy: jest.fn(() => mockDestroyBehavior(name)),
     };
     instance.replicate = {
       to: jest.fn(() => {
@@ -119,6 +130,7 @@ describe("local PouchDB lifecycle", () => {
     mockPouchHandles.clear();
     mockReplications.length = 0;
     mockInfoBehavior = async () => ({ db_name: "test", doc_count: 0 });
+    mockDestroyBehavior = async () => undefined;
     setupSqlitePlugin();
   });
 
@@ -161,6 +173,101 @@ describe("local PouchDB lifecycle", () => {
     await releaseLocalPouchDatabase("board-a", reopened);
   });
 
+  it("keeps three consumers alive when they release in a different order", async () => {
+    mockIsNative = true;
+    const [first, second, third] = await Promise.all([
+      createLocalPouchDatabase("three-consumers"),
+      createLocalPouchDatabase("three-consumers"),
+      createLocalPouchDatabase("three-consumers"),
+    ]);
+    expect(first).toBe(second);
+    expect(second).toBe(third);
+
+    await releaseLocalPouchDatabase("three-consumers", second);
+    await releaseLocalPouchDatabase("three-consumers", first);
+    expect(mockNativeInstances[0].close).not.toHaveBeenCalled();
+    await releaseLocalPouchDatabase("three-consumers", third);
+
+    expect(mockNativeInstances[0].close).toHaveBeenCalledTimes(1);
+    expect(mockSqlConnections.get("three-consumers")?.open).toBe(false);
+  });
+
+  it("does not destroy a database while its initial open is still owned", async () => {
+    mockIsNative = true;
+    const infoResult = deferred<unknown>();
+    let markInfoStarted!: () => void;
+    const infoStarted = new Promise<void>((resolve) => { markInfoStarted = resolve; });
+    mockInfoBehavior = () => {
+      markInfoStarted();
+      return infoResult.promise;
+    };
+    const opening = createLocalPouchDatabase("opening-owner");
+    await infoStarted;
+
+    await expect(destroyLocalPouchDatabase("opening-owner")).rejects.toThrow("active consumer");
+    infoResult.resolve({ db_name: "opening-owner", doc_count: 0 });
+    const database = await opening;
+    await expect(database.info()).resolves.toMatchObject({ db_name: "opening-owner" });
+    await releaseLocalPouchDatabase("opening-owner", database);
+    await expect(destroyLocalPouchDatabase("opening-owner")).resolves.toBeUndefined();
+  });
+
+  it("makes opens wait for destruction to finish before creating the next generation", async () => {
+    mockIsNative = true;
+    const database = await createLocalPouchDatabase("destroying-owner");
+    await releaseLocalPouchDatabase("destroying-owner", database);
+    const destroyResult = deferred<void>();
+    mockDestroyBehavior = () => destroyResult.promise;
+
+    const destruction = destroyLocalPouchDatabase("destroying-owner");
+    while (mockNativeInstances.length < 2) await Promise.resolve();
+    const destroyInstance = mockNativeInstances.at(-1);
+    expect(destroyInstance.destroy).toHaveBeenCalledTimes(1);
+
+    let opened = false;
+    const opening = createLocalPouchDatabase("destroying-owner").then((result) => {
+      opened = true;
+      return result;
+    });
+    await Promise.resolve();
+    expect(opened).toBe(false);
+    expect(mockNativeInstances).toHaveLength(2);
+
+    destroyResult.resolve();
+    await destruction;
+    const reopened = await opening;
+    expect(reopened).not.toBe(database);
+    expect(mockNativeInstances).toHaveLength(3);
+    await releaseLocalPouchDatabase("destroying-owner", reopened);
+  });
+
+  it("makes a new open wait for the final release to finish closing the old generation", async () => {
+    mockIsNative = true;
+    const first = await createLocalPouchDatabase("closing-owner");
+    const closeResult = deferred<void>();
+    mockNativeInstances[0].close.mockReturnValue(closeResult.promise);
+
+    const release = releaseLocalPouchDatabase("closing-owner", first);
+    const staleRelease = releaseLocalPouchDatabase("closing-owner", first);
+    let opened = false;
+    const opening = createLocalPouchDatabase("closing-owner").then((result) => {
+      opened = true;
+      return result;
+    });
+    await Promise.resolve();
+    expect(opened).toBe(false);
+    expect(mockNativeInstances).toHaveLength(1);
+
+    closeResult.resolve();
+    await Promise.all([release, staleRelease]);
+    const second = await opening;
+    expect(mockNativeInstances).toHaveLength(2);
+    await releaseLocalPouchDatabase("closing-owner", first);
+    expect(mockNativeInstances[1].close).not.toHaveBeenCalled();
+    await releaseLocalPouchDatabase("closing-owner", second);
+    expect(mockNativeInstances[1].close).toHaveBeenCalledTimes(1);
+  });
+
   it("cancels one pending opener without closing a handle still owned by another consumer", async () => {
     mockIsNative = true;
     let finishInfo!: (value: unknown) => void;
@@ -201,6 +308,43 @@ describe("local PouchDB lifecycle", () => {
     const recreated = await createLocalPouchDatabase("retry-board");
     expect(recreated).not.toBe(database);
     await releaseLocalPouchDatabase("retry-board", recreated);
+  });
+
+  it("allows a failed destruction to be retried without retaining its registry owner", async () => {
+    mockIsNative = true;
+    const database = await createLocalPouchDatabase("destroy-retry");
+    await releaseLocalPouchDatabase("destroy-retry", database);
+    let destroyCount = 0;
+    mockDestroyBehavior = async () => {
+      destroyCount += 1;
+      if (destroyCount === 1) throw new Error("synthetic destroy failure");
+      return undefined;
+    };
+
+    await expect(destroyLocalPouchDatabase("destroy-retry")).rejects.toThrow("synthetic destroy failure");
+    await expect(destroyLocalPouchDatabase("destroy-retry")).resolves.toBeUndefined();
+    const reopened = await createLocalPouchDatabase("destroy-retry");
+    expect(reopened).not.toBe(database);
+    await releaseLocalPouchDatabase("destroy-retry", reopened);
+  });
+
+  it("propagates a failed shared destruction to every waiting destroy caller", async () => {
+    mockIsNative = true;
+    const database = await createLocalPouchDatabase("shared-destroy-retry");
+    await releaseLocalPouchDatabase("shared-destroy-retry", database);
+    const destroyResult = deferred<void>();
+    mockDestroyBehavior = () => destroyResult.promise;
+
+    const first = destroyLocalPouchDatabase("shared-destroy-retry");
+    while (mockNativeInstances.length < 2) await Promise.resolve();
+    const second = destroyLocalPouchDatabase("shared-destroy-retry");
+    destroyResult.reject(new Error("shared destroy failed"));
+
+    await expect(first).rejects.toThrow("shared destroy failed");
+    await expect(second).rejects.toThrow("shared destroy failed");
+
+    mockDestroyBehavior = async () => undefined;
+    await expect(destroyLocalPouchDatabase("shared-destroy-retry")).resolves.toBeUndefined();
   });
 
   it("keeps PouchDB operations alive after initialization and during repeated diagnostics", async () => {

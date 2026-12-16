@@ -16,7 +16,11 @@ import GlobalInfoProvider, {
 import Login from "../pages/Login";
 import { useTeamsLiveSync } from "../pages/Teams/hooks/useTeamsLiveSync";
 import * as authApi from "../api/auth";
-import { requestAuthRecovery } from "../api/authErrorBus";
+import {
+  getAuthenticatedSessionOwner,
+  requestAuthRecovery,
+  setAuthenticatedSessionExpected,
+} from "../api/authErrorBus";
 import * as firebaseApps from "../firebase/apps";
 import * as environmentUtils from "../utils/environment";
 import * as platformCapabilityUtils from "../utils/platformCapabilities";
@@ -2815,12 +2819,15 @@ describe("GlobalInfoProvider auth regression coverage", () => {
     });
 
     const persistedUser = {
-      uid: "user-restore",
+      uid: "u1",
       getIdToken: jest.fn(() => Promise.resolve("firebase-retry-token")),
       providerData: [{ providerId: "google.com" }],
     };
     mockHumanAuth.currentUser = persistedUser;
 
+    setAuthenticatedSessionExpected(true, JSON.stringify([
+      "human", "u1", "church-1", "main", "",
+    ]));
     let recovered = false;
     await act(async () => {
       recovered = await requestAuthRecovery();
@@ -2839,6 +2846,134 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       expect(screen.getByTestId("session-kind")).toHaveTextContent("human");
     });
     expect(screen.getByTestId("church-id")).toHaveTextContent("church-1");
+  });
+
+  it("coalesces concurrent API recovery callers for the current session", async () => {
+    const persistedUser = {
+      uid: "u1",
+      getIdToken: jest.fn().mockResolvedValue("firebase-retry-token"),
+      providerData: [{ providerId: "google.com" }],
+    };
+    mockHumanAuth.currentUser = persistedUser;
+    renderProvider(<ContextProbe />);
+    await waitFor(() => expect(screen.getByTestId("session-kind")).toHaveTextContent("human"));
+    // Startup restoration already created one server session. Count only the
+    // two concurrent API recovery requests below.
+    (authApi.createHumanSession as jest.Mock).mockClear();
+
+    let finishSession!: (value: unknown) => void;
+    let markSessionStarted!: () => void;
+    const sessionStarted = new Promise<void>((resolve) => { markSessionStarted = resolve; });
+    (authApi.createHumanSession as jest.Mock).mockImplementationOnce(() => {
+      markSessionStarted();
+      return new Promise((resolve) => { finishSession = resolve; });
+    });
+    const first = requestAuthRecovery();
+    const second = requestAuthRecovery();
+    await sessionStarted;
+    expect(authApi.createHumanSession).toHaveBeenCalledTimes(1);
+
+    finishSession({ success: true, bootstrap: loggedInHumanBootstrap });
+    await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+  });
+
+  it("ignores a delayed recovery bootstrap after sign-out", async () => {
+    const persistedUser = {
+      uid: "u1",
+      getIdToken: jest.fn().mockResolvedValue("firebase-retry-token"),
+      providerData: [{ providerId: "google.com" }],
+    };
+    mockHumanAuth.currentUser = persistedUser;
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+    renderProvider(<AuthActionsProbe />, ["/home"]);
+    await waitFor(() => expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("human"));
+
+    let finishSession!: (value: unknown) => void;
+    let markSessionStarted!: () => void;
+    const sessionStarted = new Promise<void>((resolve) => { markSessionStarted = resolve; });
+    (authApi.createHumanSession as jest.Mock).mockImplementationOnce(() => {
+      markSessionStarted();
+      return new Promise((resolve) => { finishSession = resolve; });
+    });
+    const recovery = requestAuthRecovery();
+    await sessionStarted;
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent("/login"));
+    finishSession({ success: true, bootstrap: loggedInHumanBootstrap });
+
+    await expect(recovery).resolves.toBe(false);
+    expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("none");
+    expect(screen.getByTestId("path")).toHaveTextContent("/login");
+  });
+
+  it("does not apply delayed recovery after the account and church owner changes", async () => {
+    const persistedUser = {
+      uid: "u1",
+      getIdToken: jest.fn().mockResolvedValue("firebase-retry-token"),
+      providerData: [{ providerId: "google.com" }],
+    };
+    mockHumanAuth.currentUser = persistedUser;
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+    renderProvider(<ContextProbe />);
+    await waitFor(() => expect(screen.getByTestId("session-kind")).toHaveTextContent("human"));
+    const originalOwner = getAuthenticatedSessionOwner();
+
+    let finishRecovery!: (value: unknown) => void;
+    let markRecoveryStarted!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => { markRecoveryStarted = resolve; });
+    (authApi.createHumanSession as jest.Mock).mockImplementationOnce(() => {
+      markRecoveryStarted();
+      return new Promise((resolve) => { finishRecovery = resolve; });
+    });
+    const recovery = requestAuthRecovery();
+    await recoveryStarted;
+
+    const nextChurchBootstrap = {
+      ...loggedInHumanBootstrap,
+      churchId: "church-2",
+      database: "other",
+      user: { ...loggedInHumanBootstrap.user, uid: "u2" },
+    };
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(nextChurchBootstrap);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh bootstrap" }));
+    await waitFor(() => expect(getAuthenticatedSessionOwner()).not.toBe(originalOwner));
+    await waitFor(() => expect(screen.getByTestId("church-id")).toHaveTextContent("church-2"));
+    const nextOwner = getAuthenticatedSessionOwner();
+
+    finishRecovery({ success: true, bootstrap: loggedInHumanBootstrap });
+    await expect(recovery).resolves.toBe(false);
+    expect(getAuthenticatedSessionOwner()).toBe(nextOwner);
+    expect(screen.getByTestId("church-id")).toHaveTextContent("church-2");
+  });
+
+  it("does not let a pending logout clear a newer same-account sign-in", async () => {
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+    let finishLogout!: (value: unknown) => void;
+    (authApi.logoutSession as jest.Mock).mockImplementationOnce(() =>
+      new Promise((resolve) => { finishLogout = resolve; }),
+    );
+    mockHumanAuth.currentUser = {
+      uid: "u1",
+      getIdToken: jest.fn().mockResolvedValue("firebase-new-login-token"),
+      providerData: [],
+    };
+    signInWithEmailAndPasswordMock.mockResolvedValue({
+      user: mockHumanAuth.currentUser,
+    });
+    renderProvider(<AuthActionsProbe />, ["/home"]);
+    await waitFor(() => expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("human"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(authApi.logoutSession).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Password sign in" }));
+    await waitFor(() => expect(screen.getByTestId("probe-login-state")).toHaveTextContent("success"));
+    expect(authApi.createHumanSession).toHaveBeenCalled();
+
+    finishLogout({ success: true });
+    await waitFor(() => expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("human"));
+    expect(screen.getByTestId("path")).not.toHaveTextContent("/login");
+    expect(screen.getByTestId("probe-login-state")).toHaveTextContent("success");
   });
 
   it("applies the refreshed CSRF token from a recovered workstation bootstrap", async () => {
@@ -3382,7 +3517,7 @@ describe("GlobalInfoProvider auth regression coverage", () => {
 
   it("finishes local sign-out and Firebase cleanup when native credential deletion fails", async () => {
     const removeSpy = jest
-      .spyOn(secureNativeStorage, "removeNativeSecureValue")
+      .spyOn(secureNativeStorage, "removeNativeSecureValueIfCurrent")
       .mockRejectedValue(new Error("Keystore unavailable"));
     Object.defineProperty(window, "Capacitor", {
       configurable: true,
@@ -3430,12 +3565,12 @@ describe("GlobalInfoProvider auth regression coverage", () => {
   });
 
   it("waits for native bearer persistence before publishing authenticated state", async () => {
-    let resolveCredentialWrite!: () => void;
-    const credentialWrite = new Promise<void>((resolve) => {
+    let resolveCredentialWrite!: (stored: boolean) => void;
+    const credentialWrite = new Promise<boolean>((resolve) => {
       resolveCredentialWrite = resolve;
     });
     const setSpy = jest
-      .spyOn(secureNativeStorage, "setNativeSecureString")
+      .spyOn(secureNativeStorage, "setNativeSecureStringIfCurrent")
       .mockReturnValue(credentialWrite);
     Object.defineProperty(window, "Capacitor", {
       configurable: true,
@@ -3476,6 +3611,7 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       await waitFor(() => expect(setSpy).toHaveBeenCalledWith(
         "worshipsync_human_api_token",
         "native-human-token",
+        expect.any(Function),
       ));
       expect(screen.getByTestId("probe-session-kind")).toHaveTextContent("none");
       expect(screen.getByTestId("probe-login-state")).toHaveTextContent("loading");
@@ -3484,7 +3620,7 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       );
 
       await act(async () => {
-        resolveCredentialWrite();
+        resolveCredentialWrite(true);
         await credentialWrite;
       });
       await waitFor(() =>
@@ -3492,7 +3628,7 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       );
       expect(authApi.getSharedDataToken).toHaveBeenCalled();
     } finally {
-      resolveCredentialWrite();
+      resolveCredentialWrite(true);
       setSpy.mockRestore();
       delete (window as Window & { Capacitor?: unknown }).Capacitor;
       jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);

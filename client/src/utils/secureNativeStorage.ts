@@ -10,6 +10,18 @@ type SecureStorageMethods = Pick<
 >;
 
 let secureStoragePromise: Promise<SecureStorageMethods> | null = null;
+const secureStorageMutations = new Map<string, Promise<void>>();
+
+const serializeSecureMutation = <T>(key: string, mutation: () => Promise<T>) => {
+  const previous = secureStorageMutations.get(key) ?? Promise.resolve();
+  const operation = previous.catch(() => undefined).then(mutation);
+  const settled = operation.then(() => undefined, () => undefined);
+  secureStorageMutations.set(key, settled);
+  void settled.then(() => {
+    if (secureStorageMutations.get(key) === settled) secureStorageMutations.delete(key);
+  });
+  return operation;
+};
 
 const getSecureStorage = async (): Promise<SecureStorageMethods> => {
   if (!isCapacitorNative()) {
@@ -74,6 +86,7 @@ export const initializeNativeSecureStorage = async (): Promise<void> => {
 export const getNativeSecureString = async (
   key: string,
 ): Promise<string | null> => {
+  await secureStorageMutations.get(key)?.catch(() => undefined);
   const storage = await getSecureStorage();
   return storage.getItem(key);
 };
@@ -82,11 +95,53 @@ export const setNativeSecureString = async (
   key: string,
   value: string,
 ): Promise<void> => {
-  const storage = await getSecureStorage();
-  await storage.setItem(key, value);
+  await serializeSecureMutation(key, async () => {
+    const storage = await getSecureStorage();
+    await storage.setItem(key, value);
+  });
 };
 
-export const removeNativeSecureValue = async (key: string): Promise<void> => {
+export const setNativeSecureStringIfCurrent = async (
+  key: string,
+  value: string,
+  isCurrent: () => boolean,
+): Promise<boolean> => serializeSecureMutation(key, async () => {
+  if (!isCurrent()) return false;
   const storage = await getSecureStorage();
-  await storage.remove(key);
+  if (!isCurrent()) return false;
+  await storage.setItem(key, value);
+  if (!isCurrent()) {
+    if (await storage.getItem(key) === value) await storage.remove(key);
+    return false;
+  }
+  return true;
+});
+
+export const removeNativeSecureValue = async (key: string): Promise<void> => {
+  await serializeSecureMutation(key, async () => {
+    const storage = await getSecureStorage();
+    await storage.remove(key);
+  });
 };
+
+/** Remove a value only if no newer credential has replaced it in secure storage. */
+export const removeNativeSecureValueIf = async (
+  key: string,
+  expectedValue: string,
+): Promise<boolean> => serializeSecureMutation(key, async () => {
+  const storage = await getSecureStorage();
+  if (await storage.getItem(key) !== expectedValue) return false;
+  await storage.remove(key);
+  return true;
+});
+
+export const removeNativeSecureValueIfCurrent = async (
+  key: string,
+  isCurrent: () => boolean,
+): Promise<boolean> => serializeSecureMutation(key, async () => {
+  if (!isCurrent()) return false;
+  const storage = await getSecureStorage();
+  if (!isCurrent()) return false;
+  await storage.remove(key);
+  return true;
+});

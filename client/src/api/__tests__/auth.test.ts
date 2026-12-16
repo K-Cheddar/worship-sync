@@ -125,6 +125,7 @@ describe("api/auth", () => {
   it("retries direct Capacitor API requests after the registered session recovery", async () => {
     capacitorNative.value = true;
     humanApiTokenStore.value = "expired-token";
+    setAuthenticatedSessionExpected(true, "human:u-1:church-1:main:device-1");
     global.fetch = jest
       .fn()
       .mockResolvedValueOnce({ status: 401, ok: false })
@@ -599,6 +600,46 @@ describe("api/auth", () => {
     }
 
     expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[0][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer account-a-token" }));
+  });
+
+  it("does not revive an earlier request after signing out and back into the same account", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "account-a-token";
+    const owner = "human:u-a:church-1:device-1";
+    setAuthenticatedSessionExpected(true, owner);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+    }) as jest.Mock;
+    let finishRecovery!: (value: boolean) => void;
+    let markRecoveryStarted!: () => void;
+    const recoveryResult = new Promise<boolean>((resolve) => { finishRecovery = resolve; });
+    const recoveryStarted = new Promise<void>((resolve) => { markRecoveryStarted = resolve; });
+    const recoveryHandler = jest.fn(() => {
+      markRecoveryStarted();
+      return recoveryResult;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    const request = removeChurchMember("church-1", "user-7");
+    await recoveryStarted;
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    setAuthenticatedSessionExpected(false);
+    setAuthenticatedSessionExpected(true, owner);
+    humanApiTokenStore.value = "new-session-token";
+    finishRecovery(true);
+
+    try {
+      await expect(request).rejects.toThrow("Authentication required");
+    } finally {
+      unsubscribeRecovery();
+    }
+
     expect(global.fetch).toHaveBeenCalledTimes(1);
     expect(
       ((global.fetch as jest.Mock).mock.calls[0][1] as RequestInit).headers,

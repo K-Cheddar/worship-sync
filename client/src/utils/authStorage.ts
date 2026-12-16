@@ -1,10 +1,14 @@
 import { Capacitor } from "@capacitor/core";
 import { isCapacitorNative } from "./environment";
+import { getAuthenticatedSessionGeneration } from "../api/authErrorBus";
 import {
   getNativeSecureString,
   initializeNativeSecureStorage,
   removeNativeSecureValue,
+  removeNativeSecureValueIf,
+  removeNativeSecureValueIfCurrent,
   setNativeSecureString,
+  setNativeSecureStringIfCurrent,
 } from "./secureNativeStorage";
 
 const isNativeStorageDiagnosticsEnabled =
@@ -43,15 +47,26 @@ let csrfToken = "";
 let nativeHumanApiToken: string | null = null;
 let nativeAuthStorageInitialization: Promise<void> | null = null;
 
+const captureCredentialOperationGuard = (isCurrent?: () => boolean) => {
+  const generation = getAuthenticatedSessionGeneration();
+  return () =>
+    getAuthenticatedSessionGeneration() === generation &&
+    (isCurrent?.() ?? true);
+};
+
 /** Load native bearer credentials before Firebase or API bootstrap starts. */
 export const initializeAuthStorage = async (): Promise<void> => {
   if (!isCapacitorNative()) return;
   if (!nativeAuthStorageInitialization) {
+    const generationAtStart = getAuthenticatedSessionGeneration();
     let initializationStage = "initialize secure storage";
     nativeAuthStorageInitialization = (async () => {
       await initializeNativeSecureStorage();
       initializationStage = "restore native authentication credential";
-      nativeHumanApiToken = await getNativeSecureString(HUMAN_API_TOKEN_KEY);
+      const token = await getNativeSecureString(HUMAN_API_TOKEN_KEY);
+      if (getAuthenticatedSessionGeneration() === generationAtStart) {
+        nativeHumanApiToken = token;
+      }
     })().catch((error: unknown) => {
       if (isNativeStorageDiagnosticsEnabled) {
         console.warn("[auth-storage] Native storage initialization failed", {
@@ -293,24 +308,38 @@ export const clearDisplayToken = () => writeStorage(DISPLAY_TOKEN_KEY, "");
 
 export const getHumanApiToken = () =>
   isCapacitorNative() ? nativeHumanApiToken : readStorage(HUMAN_API_TOKEN_KEY);
-export const setHumanApiToken = async (value: string): Promise<void> => {
+export const setHumanApiToken = async (
+  value: string,
+  options: { isCurrent?: () => boolean } = {},
+): Promise<void> => {
+  const isCurrent = captureCredentialOperationGuard(options.isCurrent);
+  if (!isCurrent()) return;
   if (!isCapacitorNative()) {
     writeStorage(HUMAN_API_TOKEN_KEY, value);
     return;
   }
   await initializeAuthStorage();
-  await setNativeSecureString(HUMAN_API_TOKEN_KEY, value);
-  nativeHumanApiToken = value;
+  if (!isCurrent()) return;
+  const stored = await setNativeSecureStringIfCurrent(
+    HUMAN_API_TOKEN_KEY,
+    value,
+    isCurrent,
+  );
+  if (stored && isCurrent()) nativeHumanApiToken = value;
 };
-export const clearHumanApiToken = async (): Promise<void> => {
+export const clearHumanApiToken = async (
+  options: { isCurrent?: () => boolean } = {},
+): Promise<void> => {
+  const isCurrent = captureCredentialOperationGuard(options.isCurrent);
+  if (!isCurrent()) return;
   if (!isCapacitorNative()) {
     writeStorage(HUMAN_API_TOKEN_KEY, "");
     return;
   }
   nativeHumanApiToken = null;
   await initializeAuthStorage();
-  nativeHumanApiToken = null;
-  await removeNativeSecureValue(HUMAN_API_TOKEN_KEY);
+  if (!isCurrent()) return;
+  await removeNativeSecureValueIfCurrent(HUMAN_API_TOKEN_KEY, isCurrent);
 };
 
 export const getStoredServerSessionHint = (): StoredServerSessionHint => {
@@ -537,8 +566,11 @@ export const setNativePendingDesktopAuthState = async (
     return;
   }
   if (expectedDesktopAuthId) {
-    const current = await getNativePendingDesktopAuthState();
-    if (current?.desktopAuthId !== expectedDesktopAuthId) return;
+    const currentValue = await getNativeSecureString(NATIVE_PENDING_DESKTOP_AUTH_KEY);
+    const current = parsePendingDesktopAuthState(currentValue);
+    if (current?.desktopAuthId !== expectedDesktopAuthId || !currentValue) return;
+    await removeNativeSecureValueIf(NATIVE_PENDING_DESKTOP_AUTH_KEY, currentValue);
+    return;
   }
   await removeNativeSecureValue(NATIVE_PENDING_DESKTOP_AUTH_KEY);
 };
