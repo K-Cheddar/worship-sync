@@ -15,6 +15,32 @@ const memberNotAvailable = () =>
   Object.assign(new Error("Your member record is no longer available."), { statusCode: 404 });
 
 const ACCEPT_PENDING_DISCOVERY_PAGE_SIZE = 100;
+const VOLUNTEER_RANGE_CURSOR_PREFIX = "range-v1:";
+
+const decodeVolunteerRangeCursor = (value) => {
+  if (!String(value || "").startsWith(VOLUNTEER_RANGE_CURSOR_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(String(value).slice(VOLUNTEER_RANGE_CURSOR_PREFIX.length)));
+    if (!Array.isArray(parsed) || parsed.length !== 3) return null;
+    const [startDate, endDate, scheduleId] = parsed.map((part) => String(part || ""));
+    const isDate = (part) => /^\d{4}-\d{2}-\d{2}$/.test(part) &&
+      Number.isFinite(Date.parse(`${part}T00:00:00Z`)) &&
+      new Date(`${part}T00:00:00Z`).toISOString().slice(0, 10) === part;
+    if (!isDate(startDate) || !isDate(endDate) || startDate > endDate || !scheduleId) return null;
+    return [startDate, endDate, scheduleId];
+  } catch {
+    return null;
+  }
+};
+
+const encodeVolunteerRangeCursor = (schedule) => {
+  const scheduleId = String(schedule?.documentId || schedule?.id || schedule?.scheduleId || "");
+  const startDate = String(schedule?.startDate || "");
+  const endDate = String(schedule?.endDate || "");
+  return scheduleId && startDate && endDate
+    ? `${VOLUNTEER_RANGE_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify([startDate, endDate, scheduleId]))}`
+    : scheduleId;
+};
 
 const scheduleNotAvailable = () =>
   Object.assign(new Error("That schedule is no longer available."), { statusCode: 404 });
@@ -264,6 +290,7 @@ export const createVolunteerOperations = ({
       throw new Error("Schedule listing is unavailable.");
     }
 
+    const rangeCursorValues = dateRange ? decodeVolunteerRangeCursor(afterScheduleId) : null;
     const schedules = await queryDocs(
       COLLECTIONS.teamSchedules,
       [
@@ -275,8 +302,10 @@ export const createVolunteerOperations = ({
       ],
       {
         limit: ACCEPT_PENDING_DISCOVERY_PAGE_SIZE,
+        orderByFields: dateRange ? ["startDate", "endDate"] : [],
         orderById: true,
-        startAfterId: afterScheduleId,
+        startAfterId: dateRange ? "" : afterScheduleId,
+        startAfterValues: rangeCursorValues,
         includeDocumentId: true,
       },
     );
@@ -304,7 +333,7 @@ export const createVolunteerOperations = ({
             memberId,
           ).response === "pending"),
       )
-      .map(({ scheduleId, targets }) => ({ scheduleId, targets }));
+      .map(({ scheduleId, schedule, targets }) => ({ scheduleId, schedule, targets }));
 
     const groupLimit = Math.max(1, Number(maxScheduleGroupsPerRequest) || 25);
     const pageGroups = groups.slice(0, groupLimit);
@@ -312,9 +341,9 @@ export const createVolunteerOperations = ({
     const moreSchedulesToScan = schedules.length === ACCEPT_PENDING_DISCOVERY_PAGE_SIZE;
     const hasMore = moreGroupsInScan || moreSchedulesToScan;
     const nextCursor = moreGroupsInScan
-      ? pageGroups.at(-1)?.scheduleId || null
+      ? (dateRange ? encodeVolunteerRangeCursor(pageGroups.at(-1)?.schedule) : pageGroups.at(-1)?.scheduleId) || null
       : moreSchedulesToScan
-        ? String(schedules.at(-1)?.documentId || schedules.at(-1)?.id || schedules.at(-1)?.scheduleId || "") || null
+        ? (dateRange ? encodeVolunteerRangeCursor(schedules.at(-1)) : String(schedules.at(-1)?.documentId || schedules.at(-1)?.id || schedules.at(-1)?.scheduleId || "")) || null
         : null;
     const db = requireFirestore();
     const result = {

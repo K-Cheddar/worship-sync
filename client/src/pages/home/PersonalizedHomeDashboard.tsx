@@ -170,7 +170,11 @@ const HomeServiceCard = ({
     ? "/teams-and-services/services"
     : null;
   const planState = plan && churchId ? { openServicePlan: { churchId, planKey: plan.planKey } } : undefined;
-  const assignmentState = assignment ? { openOccurrenceId: assignment.occurrenceId } : undefined;
+  const assignmentScheduleId = assignment?.serving.find((slot) => slot.isMe)?.scheduleId;
+  const assignmentState = assignment ? {
+    openOccurrenceId: assignment.occurrenceId,
+    ...(assignmentScheduleId ? { openScheduleId: assignmentScheduleId } : {}),
+  } : undefined;
 
   return (
     <section
@@ -512,7 +516,12 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
       title: "Assignment response needed",
       detail: `${positions.join(", ")} · ${scheduleLabel(occurrence, timeZone || assignmentsState?.value?.serviceTimeZone)}`,
       to: "/my-schedule",
-      state: { openOccurrenceId: occurrence.occurrenceId },
+      state: {
+        openOccurrenceId: occurrence.occurrenceId,
+        ...(occurrence.serving.find((slot) => slot.isMe)?.scheduleId
+          ? { openScheduleId: occurrence.serving.find((slot) => slot.isMe)?.scheduleId }
+          : {}),
+      },
     }];
   });
   const attentionItems = [

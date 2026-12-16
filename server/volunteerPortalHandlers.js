@@ -175,8 +175,13 @@ export const createVolunteerPortalHandlers = ({
         ...identity,
         range,
         occurrenceId: req.query?.occurrenceId,
+        scheduleId: req.query?.scheduleId,
+        verificationCellKey: req.query?.verificationCellKey,
         summaryOnly: req.query?.summary === "true",
         upcomingOnly: req.query?.upcoming === "true",
+        detailMode: req.query?.detail,
+        includePlanAvailability: req.query?.includePlanAvailability === "true",
+        searchQuery: req.query?.search,
       }));
     }),
     respondToVolunteerPersonalAssignment: handle(async (req, res) => res.json(await respond(await sessionIdentity(req, true), req.body))),

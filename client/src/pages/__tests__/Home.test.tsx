@@ -620,7 +620,9 @@ describe("Home", () => {
       expect(within(serviceCard!).getByRole("link", { name: "My assignment" })).toHaveAttribute("href", "/my-schedule");
 
       await user.click(within(serviceCard!).getByRole("link", { name: "My assignment" }));
-      await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openOccurrenceId: assignmentId })));
+      await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({
+        openOccurrenceId: assignmentId, openScheduleId: "schedule",
+      })));
       await user.click(within(serviceCard!).getByRole("link", { name: "Open plan" }));
       await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } })));
       expect(plansRequest).toHaveBeenCalledTimes(1);

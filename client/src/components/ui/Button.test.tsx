@@ -6,8 +6,8 @@ describe("UI Button mobile touch sizing", () => {
     render(<Button>Save</Button>);
 
     expect(screen.getByRole("button", { name: "Save" })).toHaveClass(
-      "h-9",
-      "max-md:min-h-[44px]",
+      "h-[32px]",
+      "max-md:h-[44px]",
     );
   });
 });

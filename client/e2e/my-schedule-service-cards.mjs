@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { build, preview } from "vite";
@@ -63,7 +64,10 @@ const server = await preview({
   preview: { host: "127.0.0.1", port: 3117, strictPort: true },
 });
 const browser = await chromium.launch({ headless: true });
+const browserMeasurements = [];
 try {
+  const rangeReviewDirectory = resolve(root, "e2e/visual-review/my-schedule-range");
+  await mkdir(rangeReviewDirectory, { recursive: true });
   for (const viewport of [
     { width: 320, height: 640, expectedColumns: 1 },
     { width: 375, height: 760, expectedColumns: 1 },
@@ -74,12 +78,14 @@ try {
     { width: 1280, height: 900, expectedColumns: 4 },
     { width: 1920, height: 1080, expectedColumns: 4 },
   ]) {
-    const page = await browser.newPage({ viewport });
+    const page = await browser.newPage({ viewport, timezoneId: "UTC" });
+    await page.clock.setFixedTime(new Date("2098-12-01T12:00:00.000Z"));
     const acceptedAssignments = new Map();
     const responseRequests = [];
+    const scheduleResponses = [];
     await page.route("**/api/churches/fixture-church/my-team-assignments**", async (route) => {
-      const occurrences = Array.from({ length: 6 }, (_, index) => {
-        const startsAt = new Date(Date.UTC(2098, 11, 19 + index * 7, 15)).toISOString();
+      const allOccurrences = Array.from({ length: 6 }, (_, index) => {
+        const startsAt = new Date(Date.UTC(2098, 11, 19 + index * 2, 15)).toISOString();
         const occurrenceId = `service-${index + 1}@${startsAt}`;
         const camera = {
           memberId: "fixture-member",
@@ -155,22 +161,70 @@ try {
           serving,
         };
       });
+      const requestUrl = new URL(route.request().url());
+      const query = requestUrl.searchParams;
+      const targetOccurrenceId = query.get("occurrenceId");
+      const detail = query.get("detail");
+      const search = (query.get("search") || "").trim().toLocaleLowerCase();
+      const occurrences = allOccurrences
+        .filter((item) => !targetOccurrenceId || item.occurrenceId === targetOccurrenceId)
+        .filter((item) => !query.get("start") || item.date >= query.get("start"))
+        .filter((item) => !query.get("end") || item.date <= query.get("end"))
+        .filter((item) => !search || [
+          item.name,
+          ...item.serving.flatMap((person) => [person.name, person.positionName]),
+          ...(item.plan?.sections || []).flatMap((section) => [
+            section.name,
+            ...(section.elements || []).map((element) => element.title),
+          ]),
+        ].some((value) => String(value || "").toLocaleLowerCase().includes(search)))
+        .map((item) => {
+          const hasPlan = Boolean(item.plan);
+          if (detail === "roster") {
+            return { ...item, hasPlan, plan: null, plans: [] };
+          }
+          if (detail === "plan") {
+            return {
+              ...item,
+              serving: item.serving.filter((person) => person.isMe),
+              hasPlan,
+              plans: item.plan ? [item.plan] : [],
+            };
+          }
+          if (query.get("summary") === "true") {
+            return {
+              ...item,
+              serving: item.serving.filter((person) => person.isMe),
+              hasPlan,
+              plan: null,
+              plans: [],
+            };
+          }
+          return item;
+        });
+      const responseBody = JSON.stringify({
+        success: true,
+        serviceTimeZone: "UTC",
+        member: {
+          memberId: "fixture-member",
+          churchId: "fixture-church",
+          firstName: "Jordan",
+          lastName: "Ray",
+          blockoutDates: [],
+          updatedAt: "2098-01-01T00:00:00.000Z",
+        },
+        occurrences,
+      });
+      scheduleResponses.push({
+        occurrenceId: targetOccurrenceId,
+        detail: detail || "list",
+        summary: query.get("summary") === "true",
+        bytes: new TextEncoder().encode(responseBody).byteLength,
+      });
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({
-          success: true,
-          serviceTimeZone: "UTC",
-          member: {
-            memberId: "fixture-member",
-            churchId: "fixture-church",
-            firstName: "Jordan",
-            lastName: "Ray",
-            blockoutDates: [],
-            updatedAt: "2098-01-01T00:00:00.000Z",
-          },
-          occurrences,
-        }),
+        body: responseBody,
       });
     });
     await page.route("**/api/churches/fixture-church/my-assignments/respond", async (route) => {
@@ -191,10 +245,13 @@ try {
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
     });
+    const browserStartedAt = Date.now();
     await page.goto("http://127.0.0.1:3117/e2e/my-schedule-service-cards-fixture.html");
     const cardLists = page.getByRole("list", { name: "My scheduled services" });
     await cardLists.first().waitFor();
     await page.getByRole("button", { name: /Open Sabbath Service/ }).waitFor();
+    await page.getByRole("button", { name: /Accept Camera - Stationary/ }).first().waitFor();
+    const usableCardsMs = Date.now() - browserStartedAt;
     const primaryNavigation = page.getByRole("navigation", { name: "Primary navigation" });
     if (viewport.width < 1024) {
       await primaryNavigation.waitFor();
@@ -242,6 +299,16 @@ try {
       "Plans should retain its green plan-ready treatment");
     assert.ok(await page.getByRole("button", { name: /Open plan preview for Easter Sunday, today/i }).count());
 
+    const previewCard = page.getByTestId("plan-card-preview");
+    if (await previewCard.count()) await previewCard.evaluate((element) => element.remove());
+    if (viewport.width === 390 || viewport.width === 1280) {
+      const label = viewport.width === 390 ? "mobile-390" : "desktop-1280";
+      await page.screenshot({
+        path: resolve(rangeReviewDirectory, `my-schedule-range-${label}.png`),
+        fullPage: false,
+      });
+    }
+
     const grid = cardLists.locator(":scope > li");
     assert.equal(await grid.count(), 6, "all assigned services should render");
 
@@ -250,7 +317,7 @@ try {
     const byService = organize.getByRole("button", { name: "By service" });
     assert.equal(await byMonth.getAttribute("aria-pressed"), "true",
       "My Schedule should start grouped by month");
-    assert.ok(await page.getByRole("heading", { name: "January 2099", exact: true }).count(),
+    assert.ok(await page.getByRole("heading", { name: "December 2098", exact: true }).count(),
       "month grouping should show the month heading");
     await byService.click();
     assert.equal(await byService.getAttribute("aria-pressed"), "true",
@@ -279,27 +346,19 @@ try {
     assert.ok(longCardBox && positionBox && positionBox.x >= longCardBox.x &&
       positionBox.x + positionBox.width <= longCardBox.x + longCardBox.width,
     `long positions should remain within their card at ${viewport.width}px`);
-    if (viewport.width < 768) {
-      assert.ok(longCardBox && positionBox && positionBox.width >= longCardBox.width - 32,
-        `mobile long positions should use the card width at ${viewport.width}px`);
-    } else {
-      const longAccept = await grid.nth(2).getByRole("button", { name: /Accept Camera/ }).boundingBox();
-      assert.ok(longAccept && positionBox && positionBox.x + positionBox.width < longAccept.x,
-        `desktop assignment information should sit beside its response at ${viewport.width}px`);
-    }
+    assert.ok(longCardBox && positionBox && positionBox.width >= longCardBox.width * 0.75,
+      `assignment positions should use the card width at ${viewport.width}px`);
+    const longAccept = await grid.nth(2).getByRole("button", { name: /Accept Camera/ }).boundingBox();
+    assert.ok(longAccept && positionBox && positionBox.y + positionBox.height <= longAccept.y,
+      `assignment responses should sit below the position at ${viewport.width}px`);
 
     const acceptedCard = grid.nth(0);
     const acceptedPosition = await acceptedCard.getByText("Camera - Stationary", { exact: true }).boundingBox();
     const acceptedStatus = await acceptedCard.getByText("Accepted", { exact: true }).boundingBox();
     const changeResponse = await acceptedCard.getByRole("button", { name: /Change your response/ }).boundingBox();
     assert.ok(acceptedPosition && acceptedStatus && changeResponse);
-    if (viewport.width < 768) {
-      assert.ok(acceptedStatus.y >= acceptedPosition.y + acceptedPosition.height - 1,
-        "mobile accepted status should appear below the position");
-    } else {
-      assert.ok(acceptedStatus.x >= acceptedPosition.x + acceptedPosition.width - 1,
-        "desktop accepted status should sit beside the position");
-    }
+    assert.ok(acceptedStatus.y >= acceptedPosition.y + acceptedPosition.height - 1,
+      "saved response status should appear below the position");
     const acceptedStatusCenter = acceptedStatus.y + acceptedStatus.height / 2;
     const changeResponseCenter = changeResponse.y + changeResponse.height / 2;
     assert.ok(Math.abs(changeResponseCenter - acceptedStatusCenter) <= 2,
@@ -314,14 +373,11 @@ try {
     assert.ok(pendingPosition && pendingAccept && pendingDecline);
     assert.ok(Math.abs(pendingAccept.y - pendingDecline.y) <= 2,
       "Accept and Decline should share the response row");
-    if (viewport.width < 768) {
-      assert.ok(pendingAccept.y >= pendingPosition.y + pendingPosition.height - 1,
-        "mobile response buttons should remain below their assignment");
-      assert.ok(Math.abs(pendingAccept.width - pendingDecline.width) <= 1,
-        "mobile Accept and Decline buttons should have equal widths");
-    } else {
-      assert.ok(pendingAccept.x >= pendingPosition.x + pendingPosition.width - 1,
-        "desktop response buttons should sit beside their assignment");
+    assert.ok(pendingAccept.y >= pendingPosition.y + pendingPosition.height - 1,
+      "response buttons should remain below their assignment");
+    assert.ok(Math.abs(pendingAccept.width - pendingDecline.width) <= 1,
+      "Accept and Decline buttons should have equal widths");
+    if (viewport.width >= 768) {
       assert.ok(pendingAccept.height <= 36,
         "desktop response buttons should remain compact");
     }
@@ -358,6 +414,7 @@ try {
       assert.notEqual(focusBorder, ordinaryBorder, "keyboard focus should visibly highlight the open action card");
     }
 
+    const rosterStartedAt = Date.now();
     await page.getByRole("button", { name: /Open Sabbath Service/ }).click();
     const serviceHeading = page.getByRole("heading", {
       name: "Sabbath Service & Second Worship Gathering with Choir",
@@ -376,6 +433,8 @@ try {
     }
     const scheduleTab = page.getByRole("tabpanel", { name: "Schedule" });
     assert.ok(await scheduleTab.getByText("Ada December 19", { exact: true }).count());
+    await scheduleTab.getByText("Ada December 19", { exact: true }).waitFor();
+    const rosterReadyMs = Date.now() - rosterStartedAt;
     assert.ok(await scheduleTab.getByText("Audio Engineer", { exact: true }).count());
     assert.ok(await scheduleTab.getByText("Stage manager", { exact: true }).count());
     assert.equal(await scheduleTab.getByText("Fixture Service 2", { exact: true }).count(), 0,
@@ -416,11 +475,13 @@ try {
     }], "accept should target only the selected service's authorized assignment");
     assert.ok(await page.getByRole("button", { name: /Change your response for Camera - Stationary · Media/ }).count(),
       "accepting one personal assignment should leave the other response unchanged");
+    const planStartedAt = Date.now();
     await page.getByRole("tab", { name: "Service plan" }).click();
     await serviceHeading.waitFor();
     const servicePlanTab = page.getByRole("tabpanel", { name: "Service plan" });
     const planReading = servicePlanTab.getByTestId("service-public-reading-width");
     await planReading.waitFor();
+    const planReadyMs = Date.now() - planStartedAt;
     const planReadingBounds = await planReading.boundingBox();
     const planTabBounds = await servicePlanTab.boundingBox();
     assert.ok(planReadingBounds && planTabBounds);
@@ -446,7 +507,7 @@ try {
       new TextDecoder("latin1").decode(await (await fetch(source)).arrayBuffer()), selectedPdfSource);
     assert.ok(selectedPdfText.includes("Sabbath Service"), "selected-service PDF should name December 19");
     assert.equal(selectedPdfText.includes("Fixture Service 2"), false,
-      "selected-service PDF should not include the December 26 service");
+      "selected-service PDF should not include the December 21 service");
     const [selectedDownload] = await Promise.all([
       page.waitForEvent("download"),
       page.getByRole("button", { name: "Download" }).click(),
@@ -492,16 +553,36 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true,
       `service detail should not overflow horizontally at ${viewport.width}px`);
 
-    await page.getByTestId("plan-card-preview").evaluate((element) => element.remove());
     await page.screenshot({
       path: resolve(tmpdir(), `worshipsync-my-schedule-${viewport.width}.png`),
       fullPage: viewport.width >= 1024,
     });
     assert.deepEqual(errors, [], `browser should be error-free at ${viewport.width}px`);
+    const summaryResponse = scheduleResponses.find((item) => item.summary);
+    const rosterResponse = scheduleResponses.find((item) => item.detail === "roster");
+    const planResponse = scheduleResponses.find((item) => item.detail === "plan");
+    assert.ok(summaryResponse && rosterResponse && planResponse,
+      "list, targeted roster, and targeted plan requests should be measured");
+    browserMeasurements.push({
+      width: viewport.width,
+      usableCardsMs: Math.round(usableCardsMs),
+      rosterReadyMs: Math.round(rosterReadyMs),
+      planReadyMs: Math.round(planReadyMs),
+      summaryBytes: summaryResponse.bytes,
+      rosterBytes: rosterResponse.bytes,
+      planBytes: planResponse.bytes,
+    });
     console.log(`PASS My Schedule cards at ${viewport.width}x${viewport.height}: ${actualColumns} columns`);
     await page.close();
   }
 } finally {
   await browser.close();
   await server.close();
+}
+for (const key of ["usableCardsMs", "rosterReadyMs", "planReadyMs", "summaryBytes", "rosterBytes", "planBytes"]) {
+  const values = browserMeasurements.map((item) => item[key]).sort((left, right) => left - right);
+  const median = values.length % 2
+    ? values[Math.floor(values.length / 2)]
+    : Math.round((values[values.length / 2 - 1] + values[values.length / 2]) / 2);
+  console.log(`MEASURE ${key}: median ${median}, range ${values[0]}-${values.at(-1)} (${values.length} viewports)`);
 }

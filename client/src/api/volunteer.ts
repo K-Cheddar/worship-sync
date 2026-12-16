@@ -107,11 +107,18 @@ export const openVolunteerSession = async (): Promise<VolunteerSession> => {
 export const personalScheduleAccess = (session: VolunteerSession): PersonalScheduleAccess => {
   const request = <T>(path: string, body?: unknown) => volunteerRequest<T>(path, body, session.csrfToken);
   const operations: MyScheduleOperations = {
-    load: (range, occurrenceId) => {
+    load: (range, occurrenceId, options) => {
       const query = new URLSearchParams();
       if (range?.start) query.set("start", range.start);
       if (range?.end) query.set("end", range.end);
       if (occurrenceId) query.set("occurrenceId", occurrenceId);
+      if (options?.scheduleId) query.set("scheduleId", options.scheduleId);
+      if (options?.verificationCellKey) query.set("verificationCellKey", options.verificationCellKey);
+      if (options?.summary) query.set("summary", "true");
+      if (options?.includePlanAvailability) query.set("includePlanAvailability", "true");
+      if (options?.upcoming) query.set("upcoming", "true");
+      if (options?.detail) query.set("detail", options.detail);
+      if (options?.search?.trim()) query.set("search", options.search.trim().slice(0, 120));
       return request<Awaited<ReturnType<MyScheduleOperations["load"]>>>(`schedule${query.size ? `?${query.toString()}` : ""}`);
     }, respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
     saveBlockouts: (blockoutDates, expectedUpdatedAt) => request("blockouts", { blockoutDates, expectedUpdatedAt }),

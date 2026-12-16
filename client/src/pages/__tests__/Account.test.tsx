@@ -96,7 +96,7 @@ describe("Account page identity", () => {
     const globalNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(within(globalNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Home",
-      "Plans",
+      "Services",
       "Songs",
       "My Schedule",
       "More",

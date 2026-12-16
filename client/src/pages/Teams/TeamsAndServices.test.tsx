@@ -635,7 +635,7 @@ const waitForScheduleGrid = async () => {
   await waitForTeamsBootstrap();
   if (screen.queryAllByRole("button", { name: /Vocal/i }).length === 0) {
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /July/i }));
   }
@@ -1414,8 +1414,8 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    expect(screen.getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Upcoming" }));
+    expect(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
     expect(await screen.findByRole("group", { name: "Team schedule identity" })).toBeInTheDocument();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
@@ -1566,7 +1566,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(screen.getByRole("button", { name: "Upcoming" }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
     const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
     await user.click(cell);
@@ -1804,7 +1804,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /Fall Revival/ }));
     expect(screen.getByText("Oct 18, 2026 – Oct 24, 2026")).toBeInTheDocument();
@@ -2085,7 +2085,7 @@ describe("Teams", () => {
     expect(excludedDates).toHaveTextContent("Worship");
     expect(excludedDates).toHaveTextContent("Study");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     const scheduleBrowser = await screen.findByRole("dialog", { name: "All schedules" });
     await user.click(within(scheduleBrowser).getByRole("button", { name: /Q4 2026/ }));
@@ -3494,7 +3494,7 @@ describe("Teams", () => {
     const user = userEvent.setup();
     renderTeams();
     await waitForTeamsBootstrap();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     const historySchedule = await screen.findByRole("button", { name: /June/i });
     expect(historySchedule).toHaveClass("cursor-pointer");
@@ -5146,7 +5146,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForScheduleGrid();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Edit schedule/i }));
 
     expect(screen.getByRole("textbox", { name: /^Name:?$/i })).toHaveValue("July");
@@ -5185,7 +5185,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Copy schedule/i }));
 
     // The copy seeds a "create" form that must already hold the copied data.
@@ -5279,7 +5279,7 @@ describe("Teams", () => {
     const globalNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(within(globalNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
       "Home",
-      "Plans",
+        "Services",
       "Songs",
       "My Schedule",
       "More",
@@ -5305,9 +5305,9 @@ describe("Teams", () => {
       screen.queryByRole("button", { name: /Create schedule/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /More schedule options/i }),
+      screen.getByRole("button", { name: /More schedule actions/i }),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Create schedule" })).not.toBeInTheDocument();
   });
@@ -5348,8 +5348,8 @@ describe("Teams", () => {
     ]);
     expect(screen.queryByRole("button", { name: /Create schedule/i })).not.toBeInTheDocument();
 
-    await screen.findByRole("button", { name: /More schedule options/i });
-    await userEvent.setup().click(screen.getByRole("button", { name: /More schedule options/i }));
+    await screen.findByRole("button", { name: /More schedule actions/i });
+    await userEvent.setup().click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.queryByRole("menuitem", { name: /Create schedule/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /Send schedule/i })).not.toBeInTheDocument();
   });
@@ -5563,7 +5563,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: "Create schedule" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /July/i }));
@@ -5573,12 +5573,12 @@ describe("Teams", () => {
     await screen.findByRole("button", { name: /Sunday Vocal/i });
     expect(screen.queryByRole("heading", { name: "Schedule messages" })).not.toBeInTheDocument();
     const identity = screen.getByRole("group", { name: "Team schedule identity" });
-    const controls = screen.getByRole("group", { name: "Team schedule controls" });
+    const controls = screen.getByRole("group", { name: "Schedule actions" });
     expect(within(identity).getByRole("heading", { name: "Team schedule" })).toBeInTheDocument();
     expect(screen.getByText("Main Team")).toBeInTheDocument();
     expect(within(identity).queryByRole("button", { name: "Members" })).not.toBeInTheDocument();
     expect(within(controls).getByRole("button", { name: "Members" })).toHaveAttribute("aria-expanded", "false");
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("No assignment messages for this schedule.")).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "Schedule messages" })).toHaveClass(
@@ -5588,7 +5588,7 @@ describe("Teams", () => {
 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByText("No assignment messages for this schedule.")).not.toBeInTheDocument());
-    expect(screen.getByRole("button", { name: /More schedule options/i })).toHaveFocus();
+    expect(screen.getByRole("button", { name: /More schedule actions/i })).toHaveFocus();
     expect(screen.getByRole("button", { name: /Sunday Vocal/i })).toBeInTheDocument();
 
     const membersToggle = within(controls).getByRole("button", { name: "Members" });
@@ -5620,7 +5620,7 @@ describe("Teams", () => {
     await waitForScheduleGrid();
 
     const identity = screen.getByRole("group", { name: "Team schedule identity" });
-    const controls = screen.getByRole("group", { name: "Team schedule controls" });
+    const controls = screen.getByRole("group", { name: "Schedule actions" });
     expect(within(identity).getByRole("heading", { name: "Team schedule" })).toBeInTheDocument();
     expect(screen.getByText("Main Team")).toBeInTheDocument();
     expect(within(identity).queryByRole("button", { name: "Members" })).not.toBeInTheDocument();
@@ -5651,7 +5651,7 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent("1 / 2");
     expect(staffingSummary).toHaveTextContent("1Position open");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "2");
-    expect(screen.getByRole("group", { name: "Team schedule controls" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Schedule actions" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     expect(screen.getByRole("menuitem", { name: "Layout" })).toBeInTheDocument();
   });
@@ -5996,7 +5996,7 @@ describe("Teams", () => {
     expect(actionRequest).not.toHaveBeenCalled();
     expect(screen.getAllByRole("combobox")[0]).toBeDisabled();
     expect(screen.getByRole("button", { name: /Range preset:/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "More schedule options" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "More schedule actions" })).toBeDisabled();
 
     await act(async () => {
       finishAssignment({ success: true, schedule: savedSchedule });
@@ -6060,11 +6060,11 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     expect(screen.getByRole("menuitem", { name: "Copy view-only link" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     const scheduleActionItems = screen.getAllByRole("menuitem").map((item) => item.textContent);
     expect(scheduleActionItems.slice(0, 2)).toEqual([
-      "Import CSV…",
-      "Export CSVAll schedules",
+      "Auto-fill",
+      "Messages",
     ]);
     expect(screen.getByRole("menuitem", { name: "Create schedule" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
@@ -6078,7 +6078,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Create schedule" }));
     expect(await screen.findByRole("heading", { name: "New schedule" })).toBeInTheDocument();
     expect(screen.getByLabelText(/Start date/)).toBeInTheDocument();
@@ -6166,7 +6166,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: /Messages 2.*1 pending · 1 delivered · 1 failed/i })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("Needs a status check 1")).toBeInTheDocument();

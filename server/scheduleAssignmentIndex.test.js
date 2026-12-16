@@ -4,6 +4,7 @@ import {
   scheduleAssignmentIndexFields,
   scheduleAssignedMemberIds,
   scheduleOccurrenceIds,
+  scheduleQueryIndexFields,
   withScheduleAssignmentIndex,
 } from "./scheduleAssignmentIndex.js";
 
@@ -56,4 +57,41 @@ test("schedule occurrence index contains unique exact occurrence ids", () => {
   assert.deepEqual(withScheduleAssignmentIndex(schedule).occurrenceIds, [
     "occurrence-a", "occurrence-b",
   ]);
+});
+
+test("query index repairs missing occurrence records from assignment keys and expands for moved dates", () => {
+  const schedule = {
+    startDate: "2026-12-01",
+    endDate: "2026-12-31",
+    assignments: {
+      "service-a@2027-01-02": { primary: "member-a" },
+      "service-b@2026-12-24": { primary: "member-b" },
+    },
+    occurrences: [{ occurrenceId: "service-b@2026-12-24", startsAt: "2026-12-25T00:30:00.000Z" }],
+  };
+  assert.deepEqual(scheduleQueryIndexFields(schedule, "America/New_York"), {
+    assignedMemberIds: ["member-a", "member-b"],
+    occurrenceIds: ["service-b@2026-12-24", "service-a@2027-01-02"],
+    startDate: "2026-12-01",
+    endDate: "2027-01-02",
+  });
+  assert.deepEqual(withScheduleAssignmentIndex(schedule, "America/New_York"), {
+    ...schedule,
+    assignedMemberIds: ["member-a", "member-b"],
+    occurrenceIds: ["service-b@2026-12-24", "service-a@2027-01-02"],
+    endDate: "2027-01-02",
+  });
+});
+
+test("query index dates use the church-local day and report unrecoverable periods", () => {
+  const schedule = {
+    occurrences: [{ occurrenceId: "legacy", startsAt: "2027-01-01T00:30:00.000Z" }],
+  };
+  assert.deepEqual(scheduleQueryIndexFields(schedule, "America/New_York"), {
+    assignedMemberIds: [],
+    occurrenceIds: ["legacy"],
+    startDate: "2026-12-31",
+    endDate: "2026-12-31",
+  });
+  assert.equal(scheduleQueryIndexFields({ assignments: { undated: { primary: "member-a" } } }), null);
 });

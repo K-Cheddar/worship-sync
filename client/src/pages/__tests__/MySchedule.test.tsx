@@ -9,6 +9,7 @@ import { PAGE_APPEARANCES } from "../pageAppearances";
 import { getLucideIconInnerMarkup } from "../../test/lucideIconTestUtils";
 import MySchedule from "../MySchedule";
 import type { MyScheduleOperations, PersonalScheduleAccess } from "../myScheduleOperations";
+import type { MyScheduleOccurrence } from "../../api/auth";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import {
   acceptPendingMyAssignments,
@@ -96,6 +97,17 @@ const occurrence = (overrides = {}) => ({
   plan: null,
   ...overrides,
 });
+
+/** Keep response-flow fixtures inside the default month so range fallback reads stay out of the way. */
+const responseOccurrence = (overrides = {}) => {
+  const startsAt = futureCalendarDate(1).toISOString();
+  return occurrence({
+    occurrenceId: `service-1@${startsAt}`,
+    date: startsAt.slice(0, 10),
+    startsAt,
+    ...overrides,
+  });
+};
 
 /** The write stamp the blockout save must echo back as its precondition. */
 const STAMP = "2099-01-01T00:00:00.000Z";
@@ -199,6 +211,11 @@ const openFirstService = async (user: ReturnType<typeof userEvent.setup>) => {
   });
   await user.click(tile);
 };
+
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+});
 
 it("retires pending bulk work when church changes with the same member and schedule IDs", async () => {
   const user = userEvent.setup();
@@ -619,6 +636,61 @@ describe("MySchedule", () => {
       jest.useRealTimers();
     });
 
+    it("keeps a completed bulk response scoped to its starting month and refreshes the new month", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const september = occurrence({
+        occurrenceId: "september-service@2099-09-06",
+        date: "2099-09-06",
+        startsAt: "2099-09-06T15:00:00.000Z",
+        name: "September Gathering",
+      });
+      const october = occurrence({
+        occurrenceId: "october-service@2099-10-06",
+        date: "2099-10-06",
+        startsAt: "2099-10-06T15:00:00.000Z",
+        name: "October Gathering",
+      });
+      const pending = deferred<Awaited<ReturnType<MyScheduleOperations["acceptUnanswered"]>>>();
+      const operations: MyScheduleOperations = {
+        load: jest.fn(async (range) => ({
+          success: true,
+          member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+          serviceTimeZone: "UTC",
+          occurrences: range?.start === "2099-10-01" ? [october] : [september],
+        })),
+        respond: jest.fn(),
+        saveBlockouts: jest.fn(),
+        acceptUnanswered: jest.fn(() => pending.promise),
+      };
+      renderPersonalPage(operations);
+
+      await screen.findByRole("button", { name: /Open September Gathering/i });
+      await user.click(screen.getByRole("button", { name: "Accept remaining assignments" }));
+      expect(operations.acceptUnanswered).toHaveBeenCalledWith(undefined, {
+        start: "2099-09-01",
+        end: "2099-09-30",
+      });
+
+      await user.click(screen.getByRole("button", { name: "Next period" }));
+      await screen.findByRole("button", { name: /Open October Gathering/i });
+      expect(screen.queryByRole("button", { name: /Open September Gathering/i })).not.toBeInTheDocument();
+
+      await act(async () => {
+        pending.resolve(result() as Awaited<ReturnType<MyScheduleOperations["acceptUnanswered"]>>);
+      });
+      await waitFor(() => expect(operations.load).toHaveBeenCalledTimes(3));
+      expect(operations.load).toHaveBeenLastCalledWith(
+        { start: "2099-10-01", end: "2099-10-31" },
+        undefined,
+        { summary: true, includePlanAvailability: true },
+      );
+      expect(screen.getByRole("button", { name: /Open October Gathering/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Open September Gathering/i })).not.toBeInTheDocument();
+      expect(screen.queryByText("Accepted 1 assignment.")).not.toBeInTheDocument();
+    });
+
     it("retires old acceptance UI on a church switch without blocking the new church", async () => {
       const user = userEvent.setup();
       const churchARequest = deferred<Awaited<ReturnType<typeof acceptPendingMyAssignments>>>();
@@ -973,25 +1045,45 @@ describe("MySchedule", () => {
     expect(screen.getByText(message)).toBeInTheDocument();
   });
 
-  it("replaces the no-plan message during schedule refresh, failure and retry", async () => {
+  it("reports a failed service plan read and retries that occurrence", async () => {
     const user = userEvent.setup();
-    respond([occurrence()]);
-    renderPage();
+    const summary = occurrence({ hasPlan: true, plan: null, plans: [], serving: [me()] });
+    const roster = occurrence({ hasPlan: true, plan: null, plans: [], serving: [me(), other()] });
+    const plan = occurrence({
+      hasPlan: true,
+      serving: [me()],
+      plan: {
+        planId: "selected-plan",
+        name: "Saved plan",
+        sections: [{ name: "Worship", elements: [{ title: "Retryable Plan Song" }] }],
+      },
+    });
+    let planReadCount = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (_range, _occurrenceId, options) => {
+        if (options?.summary) return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [summary], serviceTimeZone: "UTC" };
+        if (options?.detail === "roster") return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [roster], serviceTimeZone: "UTC" };
+        if (options?.detail === "plan") {
+          planReadCount += 1;
+          if (planReadCount === 1) throw new Error("Offline");
+          return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [plan], serviceTimeZone: "UTC" };
+        }
+        return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [summary], serviceTimeZone: "UTC" };
+      }),
+      respond: jest.fn(),
+      saveBlockouts: jest.fn(),
+      acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderPersonalPage(operations);
     await openFirstService(user);
+    await waitFor(() => expect(operations.load).toHaveBeenCalledWith(undefined, summary.occurrenceId, {
+      detail: "roster", scheduleId: "sched-1",
+    }));
     await user.click(screen.getByRole("tab", { name: "Service plan" }));
-    const pending = deferred<Awaited<ReturnType<typeof getMyTeamAssignments>>>();
-    mockGetMyTeamAssignments.mockReturnValueOnce(pending.promise);
-    const now = jest.spyOn(Date, "now").mockReturnValueOnce(Date.now() - 60_000);
-    window.dispatchEvent(new Event("offline"));
-    now.mockRestore();
-    await act(async () => { window.dispatchEvent(new Event("online")); });
-    expect(screen.getByText(/Loading service plan/)).toBeInTheDocument();
-    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
-    await act(async () => { pending.reject(new Error("Offline")); });
-    expect(screen.getByText(/Could not check for a service plan/)).toBeInTheDocument();
-    expect(screen.queryByText(/No order of service/)).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Retry My Schedule" }));
-    expect(await screen.findByText(/No order of service/)).toBeInTheDocument();
+    expect(await screen.findByText(/Could not check for a service plan/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Retryable Plan Song")).toBeInTheDocument();
+    expect(planReadCount).toBe(2);
   });
 
   it("shows live plan loading and retries a failed request while keeping permitted content", async () => {
@@ -1168,7 +1260,7 @@ describe("MySchedule", () => {
 
   it("searches across people, positions, and plan items", async () => {
     const user = userEvent.setup();
-    respond([
+    const searchable: MyScheduleOccurrence[] = [
       occurrence({
         plan: {
           planId: "plan-1",
@@ -1194,25 +1286,100 @@ describe("MySchedule", () => {
         name: "Evening Service",
         serving: [me({ positionName: "Camera - Roving" })],
       }),
-    ]);
+    ];
+    respond(searchable);
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+      const term = options?.search?.toLowerCase() || "";
+      const matches = searchable.filter((item) => [
+        item.name,
+        ...item.serving.flatMap((person) => [person.name, person.teamName, person.positionName]),
+        ...(item.plan?.sections || []).flatMap((section) => section.elements.map((element) => element.title)),
+      ].join(" ").toLowerCase().includes(term));
+      return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: options?.search
+        ? matches.map((item) => ({ ...item, serving: item.serving.filter((person) => person.isMe), plan: null, plans: [], hasPlan: Boolean(item.plan) }))
+        : searchable } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+    });
     renderPage();
 
     await screen.findByRole("button", { name: /Open Sunday Gathering/i });
-    await user.type(screen.getByLabelText(/Search/i), "amazing");
+    const search = screen.getByLabelText(/Search/i);
+    await user.type(search, "ada");
+    expect(await screen.findByRole("button", { name: /Open Sunday Gathering/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Evening Service/i })).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "camera - roving");
+    expect(await screen.findByRole("button", { name: /Open Evening Service/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Sunday Gathering/i })).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "amazing grace");
+    expect(await screen.findByRole("button", { name: /Open Sunday Gathering/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Evening Service/i })).not.toBeInTheDocument();
+  });
 
-    expect(
-      screen.getByRole("button", { name: /Open Sunday Gathering/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /Open Evening Service/i }),
-    ).not.toBeInTheDocument();
+  it("loads a light range summary, then fetches the selected roster and plan separately", async () => {
+    const user = userEvent.setup();
+    const summary = occurrence({ hasPlan: true, serving: [me()], plan: null, plans: [] });
+    const roster = occurrence({ hasPlan: true, serving: [me(), other()], plan: null, plans: [] });
+    const plan = occurrence({ hasPlan: true, serving: [me()], plan: {
+      planId: "plan-selected", name: "Selected plan", sections: [{ name: "Music", elements: [
+        { type: "song", title: "Selected plan song", startTime: "", durationSeconds: 0 },
+      ] }],
+    } });
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range, occurrenceId, options) => ({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: options?.detail === "roster" ? [roster] : options?.detail === "plan" ? [plan] : [summary],
+        ...(range ? { range } : {}),
+      })),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderPersonalPage(operations);
+
+    const tile = await screen.findByRole("button", { name: /Open Sunday Gathering/i });
+    expect(operations.load).toHaveBeenNthCalledWith(1,
+      expect.objectContaining({ start: expect.any(String), end: expect.any(String) }), undefined,
+      { summary: true, includePlanAvailability: true },
+    );
+    await user.click(tile);
+    await waitFor(() => expect(operations.load).toHaveBeenCalledWith(undefined, summary.occurrenceId, {
+      detail: "roster", scheduleId: "sched-1",
+    }));
+    expect(operations.load).not.toHaveBeenCalledWith(undefined, summary.occurrenceId, {
+      detail: "plan", scheduleId: "sched-1",
+    });
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    expect(await screen.findByText("Selected plan song")).toBeInTheDocument();
+    expect(operations.load).toHaveBeenCalledWith(undefined, summary.occurrenceId, {
+      detail: "plan", scheduleId: "sched-1",
+    });
+  });
+
+  it("resolves Upcoming to the month of the next personal assignment when this month is empty", async () => {
+    const next = occurrence({ date: FUTURE.slice(0, 10), startsAt: FUTURE });
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range, _occurrenceId, options) => {
+        const occurrences = options?.upcoming || range?.start === "2099-09-01" ? [next] : [];
+        return { success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences, serviceTimeZone: "UTC" };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderPersonalPage(operations);
+
+    expect(await screen.findByRole("button", { name: /Open Sunday Gathering/i })).toBeInTheDocument();
+    await waitFor(() => expect(operations.load).toHaveBeenCalledWith(
+      { start: "2099-09-01", end: "2099-09-30" }, undefined,
+      { summary: true, includePlanAvailability: true },
+    ));
   });
 
   it("keeps past services behind a toggle so the next one is not buried", async () => {
+    const earlierThisMonth = new Date(Date.now() - 60_000).toISOString();
     respond([
       occurrence({
-        occurrenceId: `s@${PAST}`,
-        startsAt: PAST,
+        occurrenceId: `s@${earlierThisMonth}`,
+        date: earlierThisMonth.slice(0, 10),
+        startsAt: earlierThisMonth,
         name: "Old Service",
       }),
       occurrence(),
@@ -1230,13 +1397,14 @@ describe("MySchedule", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("hides undated legacy assignments so they do not appear as upcoming", async () => {
+  it("shows legacy assignments with a valid date even when their time is missing", async () => {
+    const user = userEvent.setup();
     respond([
       occurrence({
-        occurrenceId: "legacy-service",
+        occurrenceId: "legacy-service@2099-09-08",
         serviceIds: ["legacy-service"],
-        name: "Legacy Undated Service",
-        date: "2026-06-08",
+        name: "Legacy Dated Service",
+        date: "2099-09-08",
         startsAt: "",
       }),
       occurrence(),
@@ -1244,14 +1412,30 @@ describe("MySchedule", () => {
     renderPage();
 
     expect(
-      await screen.findByRole("button", { name: /Open Sunday Gathering/i }),
+      await screen.findByRole("button", { name: /Open Legacy Dated Service/i }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Open Legacy Undated Service/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /Show .* past service/i }),
-    ).not.toBeInTheDocument();
+      screen.getByRole("button", { name: /Open Sunday Gathering/i }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Open Legacy Dated Service/i }));
+    expect(screen.getByText(/Time not available/)).toBeInTheDocument();
+  });
+
+  it("hides legacy assignments without a valid date or start time", async () => {
+    respond([
+      occurrence({
+        occurrenceId: "legacy-service",
+        serviceIds: ["legacy-service"],
+        name: "Legacy Undated Service",
+        date: "2026-02-30",
+        startsAt: "",
+      }),
+      occurrence(),
+    ]);
+    renderPage();
+
+    expect(await screen.findByRole("button", { name: /Open Sunday Gathering/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Legacy Undated Service/i })).not.toBeInTheDocument();
   });
 
   it("explains an unlinked account rather than showing an empty list", async () => {
@@ -1277,12 +1461,17 @@ describe("MySchedule", () => {
   it("distinguishes an empty search from an empty schedule", async () => {
     const user = userEvent.setup();
     respond([occurrence()]);
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => ({
+      success: true,
+      member: { memberId: "m1", updatedAt: STAMP },
+      occurrences: options?.search ? [] : [occurrence()],
+    } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>));
     renderPage();
 
     await screen.findByRole("button", { name: /Open Sunday Gathering/i });
     await user.type(screen.getByLabelText(/Search/i), "zzzz");
 
-    expect(screen.getByText("Nothing matches that search.")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing matches that search.")).toBeInTheDocument();
   });
 
   describe("time off", () => {
@@ -1841,6 +2030,54 @@ describe("MySchedule", () => {
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
     });
 
+    it("moves Upcoming to the new church-local month after a PWA crosses midnight", async () => {
+      jest.setSystemTime(new Date("2099-12-31T23:30:00.000Z"));
+      const december = occurrence({
+        occurrenceId: "december-service@2099-12-31",
+        name: "December Gathering",
+        date: "2099-12-31",
+        startsAt: "2099-12-31T23:45:00.000Z",
+      });
+      const january = occurrence({
+        occurrenceId: "january-service@2100-01-04",
+        name: "January Gathering",
+        date: "2100-01-04",
+        startsAt: "2100-01-04T17:00:00.000Z",
+      });
+      const operations: MyScheduleOperations = {
+        load: jest.fn(async (range, _occurrenceId, options) => ({
+          success: true,
+          member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+          serviceTimeZone: "America/Los_Angeles",
+          occurrences: options?.upcoming || range?.start === "2100-01-01" ? [january] : [december],
+        })),
+        respond: jest.fn(),
+        saveBlockouts: jest.fn(),
+        acceptUnanswered: jest.fn(),
+      };
+      renderPersonalPage(operations);
+
+      await screen.findByRole("button", { name: /Open December Gathering/i });
+      expect(operations.load).toHaveBeenNthCalledWith(1,
+        { start: "2099-12-01", end: "2099-12-31" },
+        undefined,
+        { summary: true, includePlanAvailability: true },
+      );
+
+      jest.setSystemTime(new Date("2100-01-01T08:30:00.000Z"));
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await screen.findByRole("button", { name: /Open January Gathering/i });
+      await waitFor(() => expect(operations.load).toHaveBeenCalledWith(
+        { start: "2100-01-01", end: "2100-01-31" },
+        undefined,
+        { summary: true, includePlanAvailability: true },
+      ));
+      expect(screen.queryByRole("button", { name: /Open December Gathering/i })).not.toBeInTheDocument();
+      jest.useRealTimers();
+    });
+
     // The editor stays mounted across a refresh. If its draft kept the old
     // snapshot it would read as edited, freeze further refreshes, and — worst —
     // save the stale dates back over the newer ones carrying the refreshed
@@ -1957,7 +2194,7 @@ describe("MySchedule", () => {
 
     it("keeps an uncertain response separate and retries only the refresh", async () => {
       const user = userEvent.setup();
-      respond([occurrence()]);
+      respond([responseOccurrence()]);
       mockRespondToMyAssignment.mockRejectedValueOnce(new Error("The acknowledgement was lost"));
       renderPage();
 
@@ -1965,13 +2202,19 @@ describe("MySchedule", () => {
       mockGetMyTeamAssignments.mockRejectedValueOnce(new Error("Schedule refresh failed"));
       await user.click(accept);
 
-      expect(await screen.findByText(/Couldn't confirm your response\. You tried to accept this assignment\./i)).toBeInTheDocument();
+      expect(await screen.findByText(/Couldn't confirm your response\. It will not be submitted again automatically\./i)).toBeInTheDocument();
       const retry = screen.getByRole("button", { name: /Retry refresh for your response/i });
       expect(screen.queryByText("Accepted")).not.toBeInTheDocument();
       expect(screen.getByText("You have 1 assignment waiting for a response.")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Accept remaining assignments/i })).toBeDisabled();
       expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
 
+      mockGetMyTeamAssignments.mockResolvedValueOnce({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [responseOccurrence()],
+        assignmentVerification: { status: "assigned", response: "pending", scheduleId: "sched-1" },
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
       await user.click(retry);
 
       expect(await screen.findByRole("button", { name: /Accept Director . Media/i })).toBeInTheDocument();
@@ -1983,7 +2226,7 @@ describe("MySchedule", () => {
 
     it("treats an unexpected success body as unconfirmed until the schedule is read", async () => {
       const user = userEvent.setup();
-      respond([occurrence()]);
+      respond([responseOccurrence()]);
       renderPage();
 
       const accept = await screen.findByRole("button", { name: /Accept Director . Media/i });
@@ -1994,22 +2237,23 @@ describe("MySchedule", () => {
       mockGetMyTeamAssignments.mockResolvedValueOnce({
         success: true,
         member: { memberId: "m1", updatedAt: STAMP },
-        occurrences: [occurrence()],
+        occurrences: [responseOccurrence()],
+        assignmentVerification: { status: "assigned", response: "pending", scheduleId: "sched-1" },
       } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
 
       await user.click(accept);
 
       expect(screen.queryByText("Accepted")).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Accept Director . Media/i })).toBeInTheDocument();
+      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to accept.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Retry refresh for your response/i })).toBeInTheDocument();
       expect(screen.getByText("You have 1 assignment waiting for a response.")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /Retry refresh/i })).not.toBeInTheDocument();
       expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
     });
 
     it("confirms a lost acknowledgement from the refreshed schedule without resubmitting", async () => {
       const user = userEvent.setup();
-      respond([occurrence()]);
+      respond([responseOccurrence()]);
       renderPage();
 
       const accept = await screen.findByRole("button", { name: /Accept Director . Media/i });
@@ -2017,7 +2261,8 @@ describe("MySchedule", () => {
       mockGetMyTeamAssignments.mockResolvedValueOnce({
         success: true,
         member: { memberId: "m1", updatedAt: STAMP },
-        occurrences: [occurrence({ serving: [me({ response: "accepted" }), other()] })],
+        occurrences: [responseOccurrence({ serving: [me({ response: "accepted" }), other()] })],
+        assignmentVerification: { status: "assigned", response: "accepted", scheduleId: "sched-1" },
       } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
       await user.click(accept);
 
@@ -2031,8 +2276,8 @@ describe("MySchedule", () => {
       const user = userEvent.setup();
       const personalOperations: MyScheduleOperations = {
         load: jest.fn()
-          .mockResolvedValueOnce({ success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [occurrence()] })
-          .mockResolvedValueOnce({ success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [occurrence({ serving: [me({ response: "declined" }), other()] })] }),
+          .mockResolvedValueOnce({ success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [responseOccurrence()] })
+          .mockResolvedValueOnce({ success: true, member: { memberId: "m1", updatedAt: STAMP }, occurrences: [responseOccurrence({ serving: [me({ response: "declined" }), other()] })], assignmentVerification: { status: "assigned", response: "declined", scheduleId: "sched-1" } }),
         respond: jest.fn().mockRejectedValueOnce(new Error("The acknowledgement was lost")),
         saveBlockouts: jest.fn(),
         acceptUnanswered: jest.fn(),
@@ -2207,28 +2452,36 @@ describe("MySchedule", () => {
 
     it("refetches when the answer is rejected rather than reverting blindly", async () => {
       const user = userEvent.setup();
-      respond([occurrence()]);
+      respond([responseOccurrence()]);
       mockRespondToMyAssignment.mockRejectedValue(
         Object.assign(new Error("That assignment changed"), { status: 409 }),
       );
       renderPage();
 
       await openFirstService(user);
+      mockGetMyTeamAssignments.mockResolvedValueOnce({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [responseOccurrence()],
+        assignmentVerification: { status: "assigned", response: "pending", scheduleId: "sched-1" },
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
       await user.click(screen.getByRole("button", { name: /Decline Director . Media/i }));
 
-      // The common failure is the slot moving to someone else, so the old
-      // value is not the truth to go back to — the server is.
-      await screen.findByRole("button", { name: /Accept Director . Media/i });
+      // The exact readback says the slot is still pending. Keep that state
+      // visible and ask for another read rather than exposing a blind retry.
+      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to decline.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Retry refresh for your response/i })).toBeInTheDocument();
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
     });
 
     it("does not offer a response on a past service", async () => {
       const user = userEvent.setup();
+      const earlierThisMonth = new Date(Date.now() - 60_000).toISOString();
       respond([
         occurrence({
-          occurrenceId: `service-1@${PAST}`,
-          date: PAST.slice(0, 10),
-          startsAt: PAST,
+          occurrenceId: `service-1@${earlierThisMonth}`,
+          date: earlierThisMonth.slice(0, 10),
+          startsAt: earlierThisMonth,
           name: "Old Service",
         serving: [me({ response: "declined" }), other()],
         }),

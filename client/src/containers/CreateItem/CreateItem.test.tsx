@@ -3,7 +3,7 @@ import type { RootState } from "../../store/store";
 import React from "react";
 import userEvent from "@testing-library/user-event";
 import { configureStore } from "@reduxjs/toolkit";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Provider } from "react-redux";
 import {
   BrowserRouter,
@@ -270,17 +270,27 @@ const renderEmbeddedSongCreate = ({
 };
 
 describe("CreateItem", () => {
-  it("keeps standalone song entry available in one form with library-specific actions", () => {
+  it("keeps the song-library start actions and validates lyrics search without a title", async () => {
+    const user = userEvent.setup();
     renderEmbeddedSongCreate();
 
     expect(screen.getByLabelText("Lyrics:")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Find lyrics online" })).toBeDisabled();
+    expect(screen.getByLabelText("Song name:")).toHaveValue("");
+    const methods = screen.getByRole("region", { name: "Song creation methods" });
+    const findLyricsButton = within(methods).getByRole("button", { name: "Find lyrics online" });
+    expect(findLyricsButton).toBeEnabled();
     expect(screen.getByText(/Enter a song name to search online/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Import TXT" })).toBeInTheDocument();
+    expect(within(methods).getByRole("button", { name: "Import TXT" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create song" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Back to Song Library" })).toBeInTheDocument();
-    expect(screen.queryByText("Start your song")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Enter or paste lyrics" })).not.toBeInTheDocument();
+    expect(within(methods).getByText("Start your song")).toBeInTheDocument();
+    expect(within(methods).getByRole("button", { name: "Enter or paste lyrics" })).toBeEnabled();
+    expect(screen.getAllByRole("button", { name: "Find lyrics online" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Import TXT" })).toHaveLength(2);
+
+    await user.click(findLyricsButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a song title before importing lyrics.");
+    expect(mockedResolveLrclibImport).not.toHaveBeenCalled();
   });
 
   it("keeps service-plan creation labels tied to the plan workflow", () => {
@@ -906,7 +916,10 @@ describe("CreateItem", () => {
 
     expect(screen.getByLabelText(/Song name/i)).toBeDisabled();
     expect(screen.getByLabelText(/^Lyrics/i)).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Find lyrics online" })).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: "Find lyrics online" })).toHaveLength(2);
+    screen.getAllByRole("button", { name: "Find lyrics online" }).forEach((button) => {
+      expect(button).toBeDisabled();
+    });
     expect(readCreateItemDraft(owner)).toMatchObject({
       name: "Protected draft",
       text: "Keep these lyrics",
@@ -1377,7 +1390,7 @@ describe("CreateItem", () => {
     expect(screen.getByLabelText("Lyrics:")).toHaveValue("Lyrics already entered");
     expect(store.getState().createItem.songArtist).toBe("My artist note");
 
-    await user.click(screen.getByRole("button", { name: "Find lyrics online" }));
+    await user.click(within(screen.getByRole("region", { name: "Song creation methods" })).getByRole("button", { name: "Find lyrics online" }));
 
     expect(await screen.findByRole("dialog", { name: "Replace song draft content?" })).toBeInTheDocument();
     expect(screen.getByLabelText("Lyrics:")).toHaveValue("Lyrics already entered");

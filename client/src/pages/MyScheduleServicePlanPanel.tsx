@@ -16,6 +16,7 @@ type MyScheduleServicePlanPanelProps = {
   churchName?: string;
   churchLogoUrl?: string;
   timeZone?: string;
+  onRetry?: () => void;
 };
 
 /**
@@ -30,6 +31,7 @@ const MyScheduleServicePlanPanel = ({
   churchName = "",
   churchLogoUrl = "",
   timeZone,
+  onRetry,
 }: MyScheduleServicePlanPanelProps) => {
   const chat = useChat();
   const churchTimeZone = timeZone || chat?.context?.timeZone || "UTC";
@@ -70,6 +72,9 @@ const MyScheduleServicePlanPanel = ({
         {scheduleLoadStatus === "failed"
           ? "Could not check for a service plan. Retry My Schedule."
           : "No order of service is set for this date yet."}
+      {scheduleLoadStatus === "failed" && onRetry ? (
+        <Button type="button" variant="textLink" className="ml-2 underline" onClick={onRetry}>Retry</Button>
+      ) : null}
       </p>
     );
   }

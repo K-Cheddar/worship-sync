@@ -23,6 +23,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
   timeout: 180_000,
 }, async () => {
+  const fixtureNow = new Date("2099-11-01T12:00:00.000Z");
   assert.ok(existsSync(resolve("client/dist/index.html")), "Build the client before running the browser integration test.");
   const application = express();
   application.use(express.json());
@@ -56,6 +57,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     const ref = db.collection(collection).doc(id); refs.push(ref); await ref.set(data); return ref;
   };
   let browser;
+  let closingVolunteerContext = false;
   let lastCode = "";
   const access = createVolunteerPersonalAccess({ db, memberCollection: COLLECTIONS.teamRosterMembers, secret });
   const recovery = createVolunteerRecovery({ db, access, secret, memberCollection: COLLECTIONS.teamRosterMembers,
@@ -80,7 +82,8 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await seed(COLLECTIONS.teams, teamId, { churchId, teamId, name: "Media", memberIds: [memberId, expiredMemberId, emptyMemberId] });
     const occurrenceId = "group:combined@2099-11-01";
     const scheduleId = `browser_schedule_${suffix}`;
-    const ownSchedule = { churchId, teamId, scheduleId, occurrences: [{ occurrenceId, logicalOccurrenceId: occurrenceId,
+    const ownSchedule = { churchId, teamId, scheduleId, startDate: "2000-01-01", endDate: "2099-11-01",
+      assignedMemberIds: [memberId, expiredMemberId], occurrenceIds: [occurrenceId, "past"], occurrences: [{ occurrenceId, logicalOccurrenceId: occurrenceId,
       groupId: "combined", serviceId: "service", serviceIds: ["service", "second"], serviceDate: "2099-11-01",
       name: "Sunday Gathering", startsAt: "2099-11-01T14:00:00.000Z" }], assignments: { [occurrenceId]: { "camera::0": memberId, "camera::1": expiredMemberId } } };
     ownSchedule.occurrences.push({ occurrenceId: "past", serviceId: "past-service", serviceIds: ["past-service"], name: "Past gathering", startsAt: "2000-01-01T14:00:00.000Z" });
@@ -106,8 +109,9 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await seed(COLLECTIONS.teamPositions, "vocals", { churchId, teamId: secondTeamId, positionId: "vocals", name: "Vocals" });
     const secondScheduleRef = await seed(COLLECTIONS.teamSchedules, `${scheduleId}_second`, {
       churchId, teamId: secondTeamId, scheduleId: `${scheduleId}_second`,
-      occurrences: [{ occurrenceId: "evening@2099-12-03", serviceId: "evening", serviceIds: ["evening"], name: "Evening Gathering", startsAt: "2099-12-03T18:00:00.000Z" }],
-      assignments: { "evening@2099-12-03": { "vocals::0": memberId } },
+      startDate: "2099-11-03", endDate: "2099-11-03", assignedMemberIds: [memberId], occurrenceIds: ["evening@2099-11-03"],
+      occurrences: [{ occurrenceId: "evening@2099-11-03", serviceId: "evening", serviceIds: ["evening"], name: "Evening Gathering", startsAt: "2099-11-03T18:00:00.000Z" }],
+      assignments: { "evening@2099-11-03": { "vocals::0": memberId } },
     });
     const formId = `browser_form_${suffix}`;
     const recipientId = `browser_recipient_${suffix}`;
@@ -135,6 +139,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     browser = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors"] });
     const adminContext = await browser.newContext({ ignoreHTTPSErrors: true, extraHTTPHeaders: headers,
       permissions: ["clipboard-read", "clipboard-write"], viewport: { width: 1440, height: 1000 } });
+    await adminContext.clock.install({ time: fixtureNow });
     await adminContext.route("**/*", (route) => route.request().url().startsWith(base) ? route.continue() : route.abort());
     const adminPage = await adminContext.newPage();
     adminPage.setDefaultTimeout(15_000);
@@ -188,6 +193,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     // The local development certificate also needs to be trusted for the
     // worker process; context.ignoreHTTPSErrors alone covers page requests.
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+    await context.clock.install({ time: fixtureNow });
     const unexpectedRequests = [];
     await context.route("**/*", (route) => {
       const url = route.request().url();
@@ -208,7 +214,13 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
         return route.fulfill({ status: 503, headers: { "Cache-Control": "no-store" },
           contentType: "application/json", body: JSON.stringify({ errorMessage: "Synthetic temporary interruption" }) });
       }
-      const response = await route.fetch();
+      let response;
+      try {
+        response = await route.fetch();
+      } catch (error) {
+        if (closingVolunteerContext) return;
+        throw error;
+      }
       const text = await response.text();
       assert.ok(!text.includes(valid.token), "Bearer must not be echoed in a volunteer response");
       assert.match(response.headers()["cache-control"], /no-store/);
@@ -245,10 +257,6 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await page.getByRole("button", { name: /Open Evening Gathering/i }).waitFor();
     await page.getByRole("combobox", { name: /^Service\b/ }).click();
     await page.getByRole("option", { name: "All services", exact: true }).click();
-    await page.getByRole("button", { name: "Show 1 past service" }).click();
-    await page.getByRole("button", { name: /Open Past gathering/i }).waitFor();
-    await page.getByRole("button", { name: "Hide past services" }).click();
-
     assert.equal(await page.evaluate(async (token) => {
       if ([JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some((value) => value.includes(token))) return true;
       for (const name of await caches.keys()) {
@@ -293,7 +301,8 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     } }));
     const acceptedResponse = page.waitForResponse((response) => response.url().endsWith("/api/volunteer/accept-unanswered"));
     await page.getByRole("button", { name: "Accept remaining assignments" }).click();
-    const partial = await (await acceptedResponse).json();
+    const partialResponse = await acceptedResponse;
+    const partial = await partialResponse.json();
     assert.equal(partial.newlyAccepted, 1);
     assert.equal(partial.failedScheduleCount, 1);
     await page.getByText(/Retry to finish the rest/).waitFor();
@@ -391,7 +400,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     assert.equal(await page.getByRole("button", { name: /Accept Camera/ }).count(), 0);
     assert.equal(await page.getByRole("button", { name: /Time off/i }).count(), 1);
     await scheduleRef.update({ assignments: ownSchedule.assignments });
-    await secondScheduleRef.update({ assignments: { "evening@2099-12-03": { "vocals::0": memberId } } });
+    await secondScheduleRef.update({ assignments: { "evening@2099-11-03": { "vocals::0": memberId } } });
     await page.reload();
     await page.getByRole("button", { name: /Open Sunday Gathering/i }).waitFor();
     const cookies = await context.cookies();
@@ -449,6 +458,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await page.getByRole("button", { name: "Verify and open My Schedule" }).click();
     assert.equal((await (await verifiedResponse).json()).success, true, "The real recovery handler must accept the delivered code.");
     await page.getByRole("button", { name: /Open Sunday Gathering/i }).waitFor();
+    await page.waitForLoadState("networkidle");
     assert.equal(unexpectedRequests.length, 0, `Unexpected external requests: ${unexpectedRequests.join(", ")}`);
     assert.ok(!consoleMessages.some((text) => text.includes(valid.token)));
     await page.goto(`${base}/s#invalid-synthetic-link`);
@@ -505,9 +515,11 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     assert.equal((await emptyContext.request.get(`${base}/api/volunteer/session`)).status(), 401);
     await emptyContext.close();
     assert.deepEqual(errors, []);
+    await context.unrouteAll({ behavior: "ignoreErrors" });
     await context.close();
     await adminContext.close();
   } finally {
+    closingVolunteerContext = true;
     setSmsConsentSenderForServerTests(null);
     await browser?.close();
     for (const name of ["volunteerPersonalAccess", "volunteerPersonalCredentials", "volunteerPersonalSessions", "volunteerContactProofs", "volunteerRecoveryChallenges"]) {

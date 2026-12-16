@@ -10,8 +10,22 @@ export type VolunteerAvailabilityRequest = {
 };
 export type VolunteerBulkResult = AcceptPendingAssignmentsResponse;
 export type ScheduleDateRange = { start: string; end: string };
+export type MyScheduleLoadOptions = {
+  summary?: boolean;
+  includePlanAvailability?: boolean;
+  upcoming?: boolean;
+  detail?: "roster" | "plan";
+  search?: string;
+  scheduleId?: string;
+  verificationCellKey?: string;
+};
+export type AssignmentVerification = {
+  status: "assigned" | "removed" | "reassigned" | "unavailable";
+  response?: "pending" | "accepted" | "declined";
+  scheduleId?: string;
+};
 export type MyScheduleOperations = {
-  load: (range?: ScheduleDateRange, occurrenceId?: string) => Promise<{ success: boolean; serviceTimeZone?: string; churchName?: string; range?: ScheduleDateRange | null; member: MyScheduleMember | null; occurrences: MyScheduleOccurrence[] }>;
+  load: (range?: ScheduleDateRange, occurrenceId?: string, options?: MyScheduleLoadOptions) => Promise<{ success: boolean; serviceTimeZone?: string; churchName?: string; range?: ScheduleDateRange | null; member: MyScheduleMember | null; occurrences: MyScheduleOccurrence[]; assignmentVerification?: AssignmentVerification }>;
   respond: (body: { scheduleId: string; occurrenceId: string; cellKey: string; response: "accepted" | "declined" }) => Promise<{ success: boolean; response: "accepted" | "declined" }>;
   saveBlockouts: (ranges: TeamRosterMember["blockoutDates"], expectedUpdatedAt: string) => Promise<{ success: boolean; member: MyScheduleMember }>;
   acceptUnanswered: (afterScheduleId?: string, range?: ScheduleDateRange) => Promise<VolunteerBulkResult>;

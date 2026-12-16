@@ -2115,6 +2115,8 @@ export type MyScheduleOccurrence = {
    * Only signed-in readers receive existing published URLs.
    */
   plan: MySchedulePlan | null;
+  /** Summary response hint, resolved without returning plan sections. */
+  hasPlan?: boolean;
   /** All saved plans matched to a combined occurrence; absent on older servers. */
   plans?: MySchedulePlan[];
 };
@@ -2131,14 +2133,21 @@ export type MyScheduleOccurrence = {
  */
 export const getMyTeamAssignments = async (
   churchId: string,
-  options: { start?: string; end?: string; occurrenceId?: string; summary?: boolean; upcoming?: boolean } = {},
+  options: { start?: string; end?: string; occurrenceId?: string; summary?: boolean; upcoming?: boolean;
+    detail?: "roster" | "plan"; includePlanAvailability?: boolean; search?: string;
+    scheduleId?: string; verificationCellKey?: string } = {},
 ) => {
   const query = new URLSearchParams();
   if (options.start) query.set("start", options.start);
   if (options.end) query.set("end", options.end);
   if (options.occurrenceId) query.set("occurrenceId", options.occurrenceId);
+  if (options.scheduleId) query.set("scheduleId", options.scheduleId);
+  if (options.verificationCellKey) query.set("verificationCellKey", options.verificationCellKey);
   if (options.summary) query.set("summary", "true");
   if (options.upcoming) query.set("upcoming", "true");
+  if (options.detail) query.set("detail", options.detail);
+  if (options.includePlanAvailability) query.set("includePlanAvailability", "true");
+  if (options.search?.trim()) query.set("search", options.search.trim().slice(0, 120));
   const suffix = query.size ? `?${query.toString()}` : "";
   return apiFetch<{
     success: boolean;
@@ -2146,6 +2155,11 @@ export const getMyTeamAssignments = async (
     range?: { start: string; end: string } | null;
     member: TeamRosterMember | null;
     occurrences: MyScheduleOccurrence[];
+    assignmentVerification?: {
+      status: "assigned" | "removed" | "reassigned" | "unavailable";
+      response?: "pending" | "accepted" | "declined";
+      scheduleId?: string;
+    };
   }>(`api/churches/${churchId}/my-team-assignments${suffix}`);
 };
 

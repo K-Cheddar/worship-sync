@@ -256,7 +256,7 @@ it("provides labeled keyboard-operable controls with mobile touch targets", asyn
   const search = screen.getByRole("textbox", { name: /Add members/i });
   const results = screen.getByRole("list", { name: "Matching members to add" });
   expect(search).toHaveAttribute("aria-controls", results.id);
-  expect(search).toHaveClass("max-md:min-h-11");
+  expect(search).toHaveClass("max-md:min-h-[44px]");
 
   await user.click(search);
   await user.keyboard("{Tab}");
@@ -265,6 +265,6 @@ it("provides labeled keyboard-operable controls with mobile touch targets", asyn
   await user.keyboard("{Tab}");
   const addButton = screen.getByRole("button", { name: "Add Amy Jones to team" });
   expect(addButton).toHaveFocus();
-  expect(addButton).toHaveClass("max-md:min-h-11");
+  expect(addButton).toHaveClass("max-md:min-h-[44px]");
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });

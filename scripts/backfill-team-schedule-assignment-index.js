@@ -3,7 +3,7 @@ import { FieldPath } from "firebase-admin/firestore";
 import { getFirebaseAdminRuntime } from "../server/firebaseAdminRuntime.js";
 import {
   TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
-  scheduleAssignmentIndexFields,
+  scheduleQueryIndexFields,
 } from "../server/scheduleAssignmentIndex.js";
 
 const args = process.argv.slice(2);
@@ -11,7 +11,7 @@ const getArg = (name) => args.find((arg) => arg.startsWith(`${name}=`))?.slice(n
 const hasFlag = (name) => args.includes(name);
 
 if (hasFlag("--help")) {
-  console.log(`Usage: node scripts/backfill-team-schedule-assignment-index.js --church-id=<id> [--limit=250] [--after-id=<id>] [--apply]\n\nPreview one page without --apply. Apply pages in order using nextAfterId. Readers use the full schedule query until the final page marks assignment and occurrence indexes ready. Each update re-reads the current schedule in a transaction and is safe to retry.`);
+  console.log(`Usage: node scripts/backfill-team-schedule-assignment-index.js --church-id=<id> [--limit=250] [--after-id=<id>] [--apply]\n\nPreview one page without --apply. Run audit-team-schedule-query-index.js first. Apply pages in order using nextAfterId. Version ${TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION} covers member, occurrence, and period-date indexes. Each update re-reads the current schedule in a transaction and is safe to retry. A schedule with no recoverable period date stops the page and must be repaired before continuing.`);
   process.exit(0);
 }
 
@@ -40,6 +40,8 @@ const coverageRef = db.collection("teamScheduleAssignmentIndexCoverage").doc(chu
 const run = async () => {
   const coverageSnapshot = await coverageRef.get();
   const coverage = coverageSnapshot.exists ? coverageSnapshot.data() : null;
+  const churchSnapshot = await db.collection("churches").doc(churchId).get();
+  const timeZone = String(churchSnapshot.data()?.serviceTimeZone || "UTC");
   if (apply) {
     if (coverage?.status === "ready" && coverage.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION) {
       throw new Error("This church's assignment index is already marked ready.");
@@ -74,16 +76,23 @@ const run = async () => {
     updated: 0,
     alreadyCurrent: 0,
     missingDuringUpdate: 0,
+    unresolvablePeriod: 0,
     failed: [],
   };
 
   for (const document of snapshot.docs) {
-    const desired = scheduleAssignmentIndexFields(document.data());
+    const desired = scheduleQueryIndexFields(document.data(), timeZone);
+    if (!desired) {
+      result.unresolvablePeriod += 1;
+      result.failed.push({ id: document.id, issue: "unresolvable_period" });
+      console.error(`Schedule ${document.id} has no recoverable period dates; repair it before continuing.`);
+      break;
+    }
     const stored = document.data();
-    const indexesAreCurrent = Object.entries(desired).every(([field, values]) =>
-      Array.isArray(stored[field]) && stored[field].length === values.length &&
-      stored[field].every((value, index) => value === values[index]),
-    );
+    const indexesAreCurrent = ["assignedMemberIds", "occurrenceIds"].every((field) =>
+      Array.isArray(stored[field]) && stored[field].length === desired[field].length &&
+      stored[field].every((value) => desired[field].includes(value))) &&
+      stored.startDate === desired.startDate && stored.endDate === desired.endDate;
     if (indexesAreCurrent) {
       result.alreadyCurrent += 1;
       continue;
@@ -94,12 +103,13 @@ const run = async () => {
       const updated = await db.runTransaction(async (transaction) => {
         const latest = await transaction.get(document.ref);
         if (!latest.exists) return "missing";
-        const current = scheduleAssignmentIndexFields(latest.data());
+        const current = scheduleQueryIndexFields(latest.data(), timeZone);
+        if (!current) throw new Error("UnresolvableSchedulePeriod");
         const currentStored = latest.data();
-        const currentIndexesAreFresh = Object.entries(current).every(([field, values]) =>
-          Array.isArray(currentStored[field]) && currentStored[field].length === values.length &&
-          currentStored[field].every((value, index) => value === values[index]),
-        );
+        const currentIndexesAreFresh = ["assignedMemberIds", "occurrenceIds"].every((field) =>
+          Array.isArray(currentStored[field]) && currentStored[field].length === current[field].length &&
+          currentStored[field].every((value) => current[field].includes(value))) &&
+          currentStored.startDate === current.startDate && currentStored.endDate === current.endDate;
         if (currentIndexesAreFresh) {
           return "current";
         }

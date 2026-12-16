@@ -1670,7 +1670,9 @@ export const queryDocs = async (
   {
     limit = 100,
     orderById = false,
+    orderByFields = [],
     startAfterId = "",
+    startAfterValues = null,
     includeDocumentId = false,
   } = {},
 ) => {
@@ -1689,9 +1691,16 @@ export const queryDocs = async (
         filter.value,
       );
     }
+    for (const field of orderByFields) {
+      query = query.orderBy(field);
+    }
     if (orderById) {
       query = query.orderBy(FieldPath.documentId());
-      if (startAfterId) query = query.startAfter(startAfterId);
+      if (Array.isArray(startAfterValues) && startAfterValues.length) {
+        query = query.startAfter(...startAfterValues);
+      } else if (startAfterId) {
+        query = query.startAfter(startAfterId);
+      }
     }
     if (limit) {
       query = query.limit(limit);
@@ -1707,6 +1716,26 @@ export const queryDocs = async (
   const store = Array.from(collectionMap[collectionName].entries()).map(
     ([id, value]) => ({ id, ...value, ...(includeDocumentId ? { documentId: id } : {}) }),
   );
+  const compareValues = (left, right) => {
+    if (left === right) return 0;
+    if (left === undefined || left === null) return -1;
+    if (right === undefined || right === null) return 1;
+    return left < right ? -1 : 1;
+  };
+  const compareIds = (left, right) => Buffer.compare(
+    Buffer.from(String(left || ""), "utf8"),
+    Buffer.from(String(right || ""), "utf8"),
+  );
+  const compareItems = (left, right) => {
+    for (const field of orderByFields) {
+      const compared = compareValues(left[field], right[field]);
+      if (compared) return compared;
+    }
+    return orderById ? compareIds(left.id, right.id) : 0;
+  };
+  const cursorValues = Array.isArray(startAfterValues) && startAfterValues.length
+    ? startAfterValues
+    : (orderById && startAfterId ? [startAfterId] : null);
   return store
     .filter((item) =>
       filters.every((filter) => {
@@ -1739,13 +1768,15 @@ export const queryDocs = async (
         return false;
       }),
     )
-    .filter((item) =>
-      !startAfterId || !orderById ||
-      Buffer.compare(Buffer.from(item.id, "utf8"), Buffer.from(startAfterId, "utf8")) > 0,
-    )
-    .sort((left, right) => orderById
-      ? Buffer.compare(Buffer.from(left.id, "utf8"), Buffer.from(right.id, "utf8"))
-      : 0)
+    .filter((item) => {
+      if (!cursorValues || !orderById) return true;
+      for (let index = 0; index < orderByFields.length; index += 1) {
+        const compared = compareValues(item[orderByFields[index]], cursorValues[index]);
+        if (compared) return compared > 0;
+      }
+      return compareIds(item.id, cursorValues[orderByFields.length] ?? cursorValues[0]) > 0;
+    })
+    .sort(compareItems)
     .slice(0, limit || undefined);
 };
 
