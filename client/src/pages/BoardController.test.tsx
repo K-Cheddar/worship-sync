@@ -852,6 +852,84 @@ describe("BoardControllerContent", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("keeps an archived selection when a start-new-session refresh finishes after the selection changes", async () => {
+    let resolvePull!: () => void;
+    const deferredPull = new Promise<void>((resolve) => { resolvePull = resolve; });
+    const pullFromRemote = jest.fn(() => deferredPull);
+    mockUseBoardSync.mockReturnValue({
+      db: mockBoardDb,
+      status: "connected",
+      pullFromRemote,
+      subscribeToChanges: (listener: (change?: unknown) => void) => {
+        const changes = mockBoardDb.changes();
+        changes.on("change", listener);
+        return () => changes.cancel();
+      },
+    } as any);
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText(/Earlier question/i)).toBeInTheDocument();
+    await openBoardToolsSheetIfMobile(user);
+    await user.click(screen.getByRole("button", { name: /Start new session/i }));
+    await waitFor(() => expect(pullFromRemote).toHaveBeenCalled());
+
+    await user.click(screen.getByLabelText(/Show posts from/i));
+    await user.click(screen.getByRole("option", { name: /Earlier session:/i }));
+    expect(await screen.findByText(/Archived session question/i)).toBeInTheDocument();
+
+    mockBoardDb.__setBoardDoc("board-new", {
+      _id: "board:board-new",
+      _rev: "1-new",
+      type: "board",
+      docType: "board",
+      id: "board-new",
+      aliasId: "sunday",
+      database: "test",
+      createdAt: 50,
+      archived: false,
+    });
+    mockBoardDb.__setPosts("board-new", [{
+      _id: "post:board-new:1",
+      _rev: "1-new-post",
+      type: "post",
+      docType: "board-post",
+      id: "1",
+      aliasId: "sunday",
+      boardId: "board-new",
+      database: "test",
+      author: "Taylor",
+      text: "Brand new session post",
+      timestamp: 55,
+      hidden: false,
+      highlighted: false,
+    }]);
+    const nextAlias = {
+      _id: "alias:sunday",
+      _rev: "2-a",
+      type: "alias",
+      docType: "board-alias",
+      aliasId: "sunday",
+      title: "Sunday Board",
+      database: "test",
+      currentBoardId: "board-new",
+      history: ["board-current", "board-old"],
+      presentationFontScale: 1.1,
+      createdAt: 1,
+      updatedAt: 3,
+    };
+    mockBoardDb.__setAliasDoc(nextAlias);
+    await act(async () => {
+      mockBoardDb.__emitChange({ id: "alias:sunday", doc: nextAlias });
+    });
+    await act(async () => { resolvePull(); });
+
+    expect(await screen.findByText(/Archived session question/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Brand new session post/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("New session started.")).not.toBeInTheDocument();
+    expect(await screen.findByText(/A new session started, but the board view changed/i)).toBeInTheDocument();
+  });
+
   it("does not let an older view load overwrite a newer alias change", async () => {
     renderPage();
     await screen.findByText(/Earlier question/i);
@@ -921,6 +999,61 @@ describe("BoardControllerContent", () => {
 
     expect(screen.getByText(/Fresh board load/i)).toBeInTheDocument();
     expect(screen.queryByText(/Earlier question/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps a newer board session when a cleanup refresh returns late", async () => {
+    let resolvePull!: () => void;
+    const deferredPull = new Promise<void>((resolve) => { resolvePull = resolve; });
+    mockUseBoardSync.mockReturnValue({
+      db: mockBoardDb,
+      status: "connected",
+      pullFromRemote: jest.fn(() => deferredPull),
+      subscribeToChanges: (listener: (change?: unknown) => void) => {
+        const changes = mockBoardDb.changes();
+        changes.on("change", listener);
+        return () => changes.cancel();
+      },
+    } as any);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText(/Visible question/i);
+    await user.click(screen.getByRole("button", { name: /Delete Sunday Board/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete discussion board/i });
+    mockDeleteBoardAlias.mockRejectedValueOnce(new Error("Network timed out"));
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    await waitFor(() => expect(mockUseBoardSync.mock.results.at(-1)?.value.pullFromRemote).toHaveBeenCalled());
+
+    const nextAlias = {
+      _id: "alias:sunday",
+      _rev: "2-a",
+      type: "alias",
+      docType: "board-alias",
+      aliasId: "sunday",
+      title: "Sunday Board",
+      database: "test",
+      currentBoardId: "board-new",
+      history: ["board-current", "board-old"],
+      presentationFontScale: 1.1,
+      createdAt: 1,
+      updatedAt: 3,
+    };
+    mockBoardDb.__setBoardDoc("board-new", {
+      _id: "board:board-new", _rev: "1-new", type: "board", docType: "board",
+      id: "board-new", aliasId: "sunday", database: "test", createdAt: 50, archived: false,
+    });
+    mockBoardDb.__setPosts("board-new", [{
+      _id: "post:board-new:1", _rev: "1-new-post", type: "post", docType: "board-post",
+      id: "1", aliasId: "sunday", boardId: "board-new", database: "test", author: "Taylor",
+      text: "Fresh session question", timestamp: 55, hidden: false, highlighted: false,
+    }]);
+    mockBoardDb.__setAliasDoc(nextAlias);
+    await act(async () => mockBoardDb.__emitChange({ id: "alias:sunday", doc: nextAlias }));
+    expect(await screen.findByText(/Fresh session question/i)).toBeInTheDocument();
+    await act(async () => { resolvePull(); });
+
+    expect(screen.getByText(/Fresh session question/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Earlier question/i)).not.toBeInTheDocument();
+    expect(await screen.findByText(/Could not confirm the board cleanup/i)).toBeInTheDocument();
   });
 
   it("offers a Restream-only reset when only Restream is stale", async () => {

@@ -18,6 +18,7 @@ jest.mock("../utils/authStorage", () => ({
 
 jest.mock("../api/authErrorBus", () => ({
   getAuthenticatedSessionOwner: () => null,
+  getAuthenticatedSessionGeneration: () => 0,
   requestAuthRecovery: (...args: unknown[]) =>
     mockRequestAuthRecovery(...args),
 }));

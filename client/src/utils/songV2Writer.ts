@@ -244,13 +244,17 @@ async function execute(
     const doc = step.document;
     try {
       if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
-      const current = await getOptionalWriteDocument(db, doc._id);
-      if (step.kind === "put") {
+      // Revision-checked puts are the normal compare-and-swap boundary. Read a
+      // document first only when a previous put may have committed without an
+      // acknowledgement, so that retry can distinguish completion from a
+      // competing edit without hydrating every document in the mutation.
+      if (step.kind === "put" && state.progress.uncertain?.includes(doc._id)) {
+        const current = await getOptionalWriteDocument(db, doc._id);
         if (current && sameSongV2DocumentAuthoredContent(current, doc)) {
           remember(state.documents, current);
           state.progress.written.push(doc._id);
           if (step.isNew) state.progress.created.push(doc._id);
-          state.progress.uncertain = state.progress.uncertain?.filter(id => id !== doc._id);
+          state.progress.uncertain = state.progress.uncertain.filter(id => id !== doc._id);
           state.steps.shift();
           continue;
         }
@@ -262,18 +266,6 @@ async function execute(
             current ? (step.isNew ? "already-exists" : "changed") : "missing",
           );
         }
-      } else if (!current) {
-        forget(state.documents, doc);
-        state.progress.deleted.push(doc._id);
-        state.steps.shift();
-        continue;
-      } else if (current._rev !== doc._rev) {
-        throw new SongV2ConcurrentEditError(
-          doc.songId,
-          doc._id,
-          getSongV2DocumentKind(doc),
-          "changed",
-        );
       }
       if (step.kind === "put") {
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
@@ -284,6 +276,8 @@ async function execute(
         if (step.isNew) state.progress.created.push(doc._id);
         state.progress.uncertain = state.progress.uncertain?.filter(id => id !== doc._id);
       } else {
+        // Child removal is cleanup after the published root no longer refers
+        // to the document. A missing document already satisfies that cleanup.
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
         await db.remove(doc._id, doc._rev!);
         mutationGuard?.onWriteCommitted?.();
@@ -404,8 +398,6 @@ export async function saveSongV2FromBaseline(
   const currentSlideDocs = [...current.slides];
   const recoveredArrangementIds = new Set<string>();
   const recoveredSlideIds = new Set<string>();
-  const adoptedArrangements: SongV2ArrangementDocument[] = [];
-  const adoptedSlides: SongV2SlideDocument[] = [];
 
   const checkDeletes = async <T extends Document>(kind: "arrangement" | "slide", deletes: T[], currentDocs: Map<string, T>, baselineDocsById: Map<string, T>) => {
     const classifications = new Map<string, "pending" | "already-applied">();
@@ -468,26 +460,24 @@ export async function saveSongV2FromBaseline(
   };
   await checkCreateIds("arrangement", intent.arrangements.create, currentArrangements, recoveredArrangementIds, doc => {
     currentArrangementDocs.push(doc);
-    adoptedArrangements.push(doc);
   });
   await checkCreateIds("slide", intent.slides.create, currentSlides, recoveredSlideIds, doc => {
     currentSlideDocs.push(doc);
-    adoptedSlides.push(doc);
   });
 
-  const rebase = <T extends Document>(changes: Changes<T>, currentDocs: Map<string, T>, deleteStatus: Map<string, "pending" | "already-applied">, adopted: T[]): Changes<T> => ({
+  const rebase = <T extends Document>(changes: Changes<T>, currentDocs: Map<string, T>, deleteStatus: Map<string, "pending" | "already-applied">): Changes<T> => ({
     create: changes.create.filter(doc => !(doc.docType === "song-v2-arrangement" ? recoveredArrangementIds : recoveredSlideIds).has(doc._id)),
-    update: [
-      ...changes.update.filter(({ next }) => (next.docType === "song-v2-arrangement" ? arrangementUpdateStatus : slideUpdateStatus).get(next._id) === "pending").map(({ next }) => ({ current: currentDocs.get(next._id)!, next })),
-      ...adopted.map(current => ({ current, next: changes.create.find(doc => doc._id === current._id)! })),
-    ],
+    // An exact existing child is already durable. Include it in the assembled
+    // snapshot, but don't write it again; the parent manifest publishes it.
+    update: changes.update.filter(({ next }) => (next.docType === "song-v2-arrangement" ? arrangementUpdateStatus : slideUpdateStatus).get(next._id) === "pending").map(({ next }) => ({ current: currentDocs.get(next._id)!, next })),
     delete: changes.delete.filter(doc => deleteStatus.get(doc._id) === "pending").map(doc => currentDocs.get(doc._id)!),
   });
   const plan: SongV2ChangePlan = {
     ...(intent.root && rootClassification === "pending" ? { root: { current: current.root, next: intent.root.next } } : {}),
-    arrangements: rebase(intent.arrangements, currentArrangements, arrangementDeleteStatus, adoptedArrangements),
-    slides: rebase(intent.slides, currentSlides, slideDeleteStatus, adoptedSlides),
+    arrangements: rebase(intent.arrangements, currentArrangements, arrangementDeleteStatus),
+    slides: rebase(intent.slides, currentSlides, slideDeleteStatus),
   };
+  const recoveredChildWrites = [...recoveredArrangementIds, ...recoveredSlideIds];
   return execute(
     db,
     {
@@ -496,7 +486,9 @@ export async function saveSongV2FromBaseline(
       // can still win after this manifest stops referencing a child, so a
       // child tombstone here could make that winning snapshot unreadable.
       steps: buildSteps(plan, false),
-      progress: emptyProgress(),
+      // Preserve truthful logical progress for exact children that were
+      // durably created by an interrupted attempt, without writing them again.
+      progress: { ...emptyProgress(), written: recoveredChildWrites },
     },
     mutationGuard,
   );

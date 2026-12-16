@@ -109,6 +109,7 @@ const Consumer = () => {
     <>
       <div data-testid="status">{sync?.status}</div>
       <div data-testid="message">{sync?.connectionStatus.message}</div>
+      <div data-testid="db">{String(Boolean(sync?.db))}</div>
     </>
   );
 };
@@ -412,6 +413,65 @@ describe("BoardSyncProvider auth gating", () => {
     await waitFor(() => expect(liveSyncs).toHaveLength(2));
     expect(mockPouchDB).toHaveBeenNthCalledWith(3, "worship-sync-boards-church-db", { adapter: "idb" });
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("does not publish a database when a cancelled initial pull completes after authorization is revoked", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock; changes: jest.Mock; sync: jest.Mock }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        const remote = {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const liveSync = createMockPouchEvent();
+          liveSyncs.push(liveSync);
+          return liveSync;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", churchId: "church-1", userId: "user-1", loginState: "success" });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+    const update = (authorizedDatabases: string[]) => mockCredentialListeners.at(-1)?.({
+      scope: { churchId: "church-1", accountId: "user-1", databaseKey: "church-db" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: true,
+    });
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
+    act(() => update(["worship-sync-church-db"]));
+
+    await waitFor(() => expect(localDbs[0].close).toHaveBeenCalledTimes(1));
+    expect(remoteDbs[0].close).toHaveBeenCalledTimes(1);
+    expect(initialPulls[0].cancel).toHaveBeenCalledTimes(1);
+    expect(liveSyncs).toHaveLength(0);
+    expect(screen.getByTestId("status")).toHaveTextContent("paused");
+    expect(screen.getByTestId("db")).toHaveTextContent("false");
+
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
+    await waitFor(() => expect(initialPulls).toHaveLength(2));
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(screen.getByTestId("db")).toHaveTextContent("true");
   });
 
   it("stops (rather than retry-loops) when the session has expired", async () => {

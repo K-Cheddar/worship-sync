@@ -245,7 +245,7 @@ const getSelectedAliasViewData = async (
 export const BoardControllerContent = () => {
   const { db, status, connectionStatus, pullFromRemote, retryNow, subscribeToChanges } =
     useBoardSync() || {};
-  const { database, loginState, churchId, userId, logout, churchIntegrations } =
+  const { database, loginState, churchId, userId, device, sessionKind, logout, churchIntegrations } =
     useContext(GlobalInfoContext) || {};
   const { showToast, removeToast } = useToast();
   const scrollbarWidth = useSelector(
@@ -308,6 +308,7 @@ export const BoardControllerContent = () => {
   const verifiedRestreamStalenessRef =
     useRef<VerifiedRestreamStaleness | null>(null);
   const loadRequestIdRef = useRef(0);
+  const mutationRefreshRequestIdRef = useRef(0);
   const activeDbRef = useRef<PouchDB.Database | undefined>(db);
   const activeDatabaseRef = useRef(database);
   const boardIdToViewRef = useRef("");
@@ -317,9 +318,19 @@ export const BoardControllerContent = () => {
   const selectedAliasRevisionRef = useRef<string | null>(null);
   const selectedAliasBoardIdsRef = useRef<Set<string>>(new Set());
   const currentBoardIdRef = useRef("");
+  const activeOwnerKey = JSON.stringify([
+    database || "",
+    churchId || "",
+    userId || "",
+    sessionKind || "",
+    device?.deviceId || "",
+    loginState || "",
+  ]);
+  const activeOwnerKeyRef = useRef(activeOwnerKey);
   activeDbRef.current = db;
   activeDatabaseRef.current = database;
   churchIdRef.current = churchId || "";
+  activeOwnerKeyRef.current = activeOwnerKey;
 
   useEffect(() => {
     const now = new Date();
@@ -434,43 +445,78 @@ export const BoardControllerContent = () => {
   }, [database, db, selectedAliasId, selectedBoardId]);
 
   const refreshBoardMutationState = useCallback(async (targetAliasId: string) => {
-    await pullFromRemote?.();
-    if (!db || !database || activeDbRef.current !== db) return null;
-    const nextAliases = await getSafeAliasDocs(db, database);
-    if (activeDbRef.current !== db) return null;
-    setAliases(nextAliases);
-    const nextSelectedAliasId = selectedAliasIdRef.current;
-    if (!nextAliases.some((alias) => alias.aliasId === nextSelectedAliasId)) {
-      setSelectedAliasId(nextAliases[0]?.aliasId || "");
-      setSelectedBoardId("");
-    }
-    const nextAlias = nextAliases.find((alias) => alias.aliasId === targetAliasId) || null;
-    const selected = nextAliases.find((alias) => alias.aliasId === nextSelectedAliasId) || null;
-    if (!selected) {
-      if (selectedAliasIdRef.current === nextSelectedAliasId) {
+    if (!db || !database) return null;
+    const requestId = ++mutationRefreshRequestIdRef.current;
+    const requestDb = db;
+    const requestDatabase = database;
+    const requestOwnerKey = activeOwnerKey;
+    const requestChurchId = churchId || "";
+    const requestSelectedAliasId = selectedAliasIdRef.current;
+    const requestSelectedBoardId = selectedBoardIdRef.current;
+    const requestSelectedAliasRevision = selectedAliasRevisionRef.current;
+    const requestLoadLifetime = loadRequestIdRef.current;
+    const requestSelectedCurrentBoardId = selectedAlias?.currentBoardId || "";
+    const isCurrentRequest = () =>
+      requestId === mutationRefreshRequestIdRef.current &&
+      loadRequestIdRef.current === requestLoadLifetime &&
+      activeDbRef.current === requestDb &&
+      activeDatabaseRef.current === requestDatabase &&
+      activeOwnerKeyRef.current === requestOwnerKey &&
+      churchIdRef.current === requestChurchId &&
+      selectedAliasIdRef.current === requestSelectedAliasId &&
+      selectedBoardIdRef.current === requestSelectedBoardId &&
+      selectedAliasRevisionRef.current === requestSelectedAliasRevision;
+
+    try {
+      await pullFromRemote?.();
+      if (!isCurrentRequest()) return null;
+      const nextAliases = await getSafeAliasDocs(requestDb, requestDatabase);
+      if (!isCurrentRequest()) return null;
+      const nextAlias = nextAliases.find((alias) => alias.aliasId === targetAliasId) || null;
+      let selected = nextAliases.find((alias) => alias.aliasId === requestSelectedAliasId) || null;
+      setAliases(nextAliases);
+      if (!selected) {
+        const fallbackAliasId = nextAliases[0]?.aliasId || "";
+        setSelectedAliasId(fallbackAliasId);
+        selectedAliasIdRef.current = fallbackAliasId;
+        setSelectedBoardId("");
+        selectedBoardIdRef.current = "";
         setSelectedAlias(null);
         setBoardsById({});
         setPosts([]);
         setHasLoadedSelectedAlias(false);
+        return { aliases: nextAliases, alias: nextAlias, posts: [] as DBBoardPost[] };
       }
-      return { aliases: nextAliases, alias: nextAlias, posts: [] as DBBoardPost[] };
+
+      const selectedBoardIdToLoad = selected.currentBoardId === requestSelectedCurrentBoardId
+        ? requestSelectedBoardId
+        : "";
+      const selectedView = await getSelectedAliasViewData(
+        requestDb,
+        selected,
+        selectedBoardIdToLoad,
+      );
+      if (!isCurrentRequest()) return null;
+      selected = nextAliases.find((alias) => alias.aliasId === requestSelectedAliasId) || null;
+      if (!selected) return null;
+      const nextSelectedBoardId = selectedView.boardIdToView === selected.currentBoardId
+        ? ""
+        : selectedView.boardIdToView;
+      setSelectedAlias(selected);
+      selectedAliasRevisionRef.current = getBoardAliasRevision(selected);
+      selectedBoardIdRef.current = nextSelectedBoardId;
+      setSelectedBoardId(nextSelectedBoardId);
+      setBoardsById(selectedView.boardsById);
+      setPosts(selectedView.posts);
+      setCurrentBoardHighlightedCount(selectedView.currentBoardHighlightedCount);
+      setHasLoadedSelectedAlias(true);
+      return { aliases: nextAliases, alias: nextAlias, posts: selectedView.posts };
+    } catch (error) {
+      if (!isCurrentRequest()) return null;
+      console.warn("Could not check the current discussion board after a board action:", error);
+      throw new Error("Could not check the current discussion board. Refresh the board list and try again.");
     }
-    const selectedView = await getSelectedAliasViewData(
-      db,
-      selected,
-      selected.currentBoardId === selectedAlias?.currentBoardId
-        ? selectedBoardIdRef.current
-        : "",
-    );
-    if (activeDbRef.current !== db) return null;
-    setSelectedAlias(selected);
-    selectedAliasRevisionRef.current = getBoardAliasRevision(selected);
-    setBoardsById(selectedView.boardsById);
-    setPosts(selectedView.posts);
-    setCurrentBoardHighlightedCount(selectedView.currentBoardHighlightedCount);
-    setHasLoadedSelectedAlias(true);
-    return { aliases: nextAliases, alias: nextAlias, posts: selectedView.posts };
-  }, [database, db, pullFromRemote, selectedAlias?.currentBoardId]);
+  }, [activeOwnerKey, churchId, database, db, pullFromRemote, selectedAlias?.currentBoardId]);
 
   useEffect(() => {
     selectedBoardIdRef.current = selectedBoardId;
@@ -1728,7 +1774,11 @@ export const BoardControllerContent = () => {
                 result = await deleteBoardAlias(aliasId, deleteAlias.currentBoardId);
               } catch (error) {
                 const refreshed = await refreshBoardMutationState(aliasId);
-                const stillListed = refreshed?.aliases.some((alias) => alias.aliasId === aliasId) ?? true;
+                if (!refreshed) {
+                  showToast("Could not confirm the board cleanup. Refresh the board list before trying again.", "error");
+                  return;
+                }
+                const stillListed = refreshed.aliases.some((alias) => alias.aliasId === aliasId);
                 const errorCode = error instanceof BoardCleanupError &&
                   error.details && typeof error.details === "object" && "code" in error.details
                   ? error.details.code
@@ -1755,7 +1805,12 @@ export const BoardControllerContent = () => {
               }
 
               const refreshed = await refreshBoardMutationState(aliasId);
-              const stillListed = refreshed?.aliases.some((alias) => alias.aliasId === aliasId) ?? true;
+              if (!refreshed) {
+                keepCleanupAvailable();
+                showToast("The board was removed, but its status couldn't be checked. Refresh the board list before continuing cleanup.", "error");
+                return;
+              }
+              const stillListed = refreshed.aliases.some((alias) => alias.aliasId === aliasId);
               if (result.data.generationChanged) {
                 setDeleteAlias(null);
                 showToast(

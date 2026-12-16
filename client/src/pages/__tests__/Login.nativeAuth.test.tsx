@@ -36,7 +36,21 @@ jest.mock("../../utils/secureNativeStorage", () => {
     initializeNativeSecureStorage: jest.fn(async () => undefined),
     getNativeSecureString: jest.fn(async (key: string) => values.get(key) ?? null),
     setNativeSecureString: jest.fn(async (key: string, value: string) => { values.set(key, value); }),
+    setNativeSecureStringIfCurrent: jest.fn(async (key: string, value: string, isCurrent: () => boolean) => {
+      if (!isCurrent()) return false;
+      values.set(key, value);
+      if (!isCurrent()) {
+        if (values.get(key) === value) values.delete(key);
+        return false;
+      }
+      return true;
+    }),
     removeNativeSecureValue: jest.fn(async (key: string) => { values.delete(key); }),
+    removeNativeSecureValueIf: jest.fn(async (key: string, expectedValue: string) => {
+      if (values.get(key) !== expectedValue) return false;
+      values.delete(key);
+      return true;
+    }),
   };
 });
 

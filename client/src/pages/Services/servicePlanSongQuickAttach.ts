@@ -342,6 +342,9 @@ export const attachSongToServicePlan = async (
         if (readError instanceof ServicePlanSongAttachmentError && readError.outcome === "owner-retired") {
           throw readError;
         }
+        if (readError instanceof ServicePlanSongAttachmentError && readError.outcome === "destination-invalidated") {
+          throw readError;
+        }
         if (!isConfirmedPreCommitFailure(saveError)) {
           throw new ServicePlanSongAttachmentError(
             saveError instanceof Error ? saveError.message : "The attachment result is still being checked.",
@@ -350,14 +353,14 @@ export const attachSongToServicePlan = async (
         }
       }
 
-      if (latest && findServicePlanSongAttachment(latest, song._id, referenceIds)) return latest;
-
       if (latest && !selectedPlanStillMatches(latest)) {
         throw new ServicePlanSongAttachmentError(
           "This service plan was replaced. Choose a current destination before attaching the song.",
           "destination-invalidated",
         );
       }
+
+      if (latest && findServicePlanSongAttachment(latest, song._id, referenceIds)) return latest;
 
       if (isRevisionConflict(saveError) && latest) {
         try {

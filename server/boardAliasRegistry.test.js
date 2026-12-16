@@ -135,3 +135,164 @@ test("migration registry backfill is idempotent and reports conflicting ownershi
   const conflict = await registry.registerExisting("youth", "worship-sync-church-b");
   assert.equal(conflict.conflict, true);
 });
+
+test("separate registry instances fence new writes after durable deletion starts", async () => {
+  const records = new Map();
+  let transactionTail = Promise.resolve();
+  const firestore = {
+    collection: (collection) => ({
+      doc: (id) => {
+        const key = `${collection}/${id}`;
+        return {
+          create: async (value) => {
+            if (records.has(key)) throw Object.assign(new Error("Already exists"), { code: 6 });
+            records.set(key, structuredClone(value));
+          },
+          key,
+        };
+      },
+      where: () => ({ get: async () => ({ docs: [] }) }),
+    }),
+    runTransaction: async (operation) => {
+      const previous = transactionTail;
+      let release;
+      transactionTail = new Promise((resolve) => { release = resolve; });
+      await previous;
+      const writes = [];
+      try {
+        const result = await operation({
+          get: async (ref) => ({ exists: records.has(ref.key), data: () => structuredClone(records.get(ref.key)) }),
+          update: (ref, value) => writes.push(() => records.set(ref.key, {
+            ...records.get(ref.key), ...structuredClone(value),
+          })),
+          delete: (ref) => writes.push(() => records.delete(ref.key)),
+        });
+        writes.forEach((write) => write());
+        return result;
+      } finally {
+        release();
+      }
+    },
+  };
+  const makeRegistry = () => createBoardAliasRegistry({
+    getFirestore: () => firestore,
+    getDoc: async (_collection, id) => records.get(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`) || null,
+    setDoc: async (_collection, id, value) => records.set(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`, structuredClone(value)),
+    deleteDoc: async (_collection, id) => records.delete(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`),
+    requireFirestore: true,
+    id: (() => { let next = 0; return () => `token-${++next}`; })(),
+  });
+  const first = makeRegistry();
+  const second = makeRegistry();
+  const claim = await first.claim("sunday", "church-a", "board-current");
+  await first.activate("sunday", claim.ownerToken);
+  const write = await first.beginMutation("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    currentBoardId: "board-current",
+    operation: "post-create",
+  });
+  assert.equal(write.acquired, true);
+
+  const deletion = await second.beginDeletion("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    expectedCurrentBoardId: "board-current",
+    boardIds: ["board-current", "board-history"],
+  });
+  assert.equal(deletion.activeMutationCount, 1);
+  assert.equal((await first.beginMutation("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    currentBoardId: "board-current",
+    operation: "post-create",
+  })).acquired, false);
+  assert.equal(await first.finishMutation("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    token: write.token,
+  }), true);
+  assert.equal(await second.getActiveMutationCount("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+  }), 0);
+  assert.equal(await first.release("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    expectedDeletionId: "another-deletion",
+  }), false);
+  assert.equal(await second.release("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    expectedDeletionId: deletion.deletionId,
+  }), true);
+});
+
+test("a retried Firestore admission reports only the lease committed by the final attempt", async () => {
+  const records = new Map();
+  let retryNextTransaction = false;
+  let targetKey = "";
+  const firestore = {
+    collection: (collection) => ({
+      doc: (id) => {
+        const key = `${collection}/${id}`;
+        return {
+          key,
+          create: async (value) => {
+            if (records.has(key)) throw Object.assign(new Error("Already exists"), { code: 6 });
+            records.set(key, structuredClone(value));
+          },
+        };
+      },
+    }),
+    runTransaction: async (operation) => {
+      const runAttempt = async () => {
+        const writes = [];
+        const result = await operation({
+          get: async (ref) => ({ exists: records.has(ref.key), data: () => structuredClone(records.get(ref.key)) }),
+          update: (ref, value) => writes.push(() => records.set(ref.key, {
+            ...records.get(ref.key), ...structuredClone(value),
+          })),
+          delete: (ref) => writes.push(() => records.delete(ref.key)),
+        });
+        return { result, writes };
+      };
+
+      if (retryNextTransaction) {
+        retryNextTransaction = false;
+        await runAttempt(); // Firestore discards this attempt after a conflict.
+        records.set(targetKey, {
+          ...records.get(targetKey),
+          state: "deleting",
+          deletion: { id: "concurrent-delete", expectedCurrentBoardId: "board-current" },
+          mutationLeases: [],
+        });
+      }
+
+      const attempt = await runAttempt();
+      attempt.writes.forEach((write) => write());
+      return attempt.result;
+    },
+  };
+  const registry = createBoardAliasRegistry({
+    getFirestore: () => firestore,
+    getDoc: async (_collection, id) => records.get(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`) || null,
+    setDoc: async (_collection, id, value) => records.set(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`, structuredClone(value)),
+    deleteDoc: async (_collection, id) => records.delete(`${BOARD_ALIAS_REGISTRY_COLLECTION}/${id}`),
+    requireFirestore: true,
+    id: (() => { let next = 0; return () => `token-${++next}`; })(),
+  });
+  const claim = await registry.claim("sunday", "church-a", "board-current");
+  await registry.activate("sunday", claim.ownerToken);
+  targetKey = [...records.keys()][0];
+  retryNextTransaction = true;
+
+  const admission = await registry.beginMutation("sunday", {
+    database: "church-a",
+    expectedReservationId: claim.ownerToken,
+    currentBoardId: "board-current",
+  });
+
+  assert.deepEqual(admission, { acquired: false });
+  assert.equal((await registry.get("sunday")).mutationLeases?.length || 0, 0);
+});

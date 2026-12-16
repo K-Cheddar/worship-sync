@@ -208,6 +208,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const authorizationRetryCountRef = useRef(0);
   const boardAuthorizationKnownRef = useRef(false);
   const boardAuthorizationBlockedRef = useRef(false);
+  const boardAuthorizationEpochRef = useRef(0);
   const credentialScopeKeyRef = useRef("");
   const changeListenersRef = useRef(new Set<BoardSyncChangeListener>());
 
@@ -293,6 +294,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       const authorized = update.authorizedDatabases.includes(getTenantBoardRemoteDbName(database || ""));
       if (!authorized) {
         if (!boardAuthorizationKnownRef.current || boardAuthorizationBlockedRef.current) return;
+        boardAuthorizationEpochRef.current += 1;
         boardAuthorizationKnownRef.current = false;
         boardAuthorizationBlockedRef.current = true;
         syncRef.current = null;
@@ -304,6 +306,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       }
       boardAuthorizationKnownRef.current = true;
       if (boardAuthorizationBlockedRef.current) {
+        boardAuthorizationEpochRef.current += 1;
         boardAuthorizationBlockedRef.current = false;
         authorizationRetryCountRef.current = 0;
         clearAuthorizationRetryTimeout();
@@ -324,7 +327,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const pullFromRemote = useCallback(async () => {
     const localDb = localDbRef.current;
     const remoteDb = remoteDbRef.current;
-    if (!localDb || !remoteDb || !database) return;
+    if (!localDb || !remoteDb || !database || !isAuthenticated ||
+      (scopedCouchDbAuthEnabled && boardAuthorizationBlockedRef.current)) return;
+    const authorizationEpoch = boardAuthorizationEpochRef.current;
+    const isCurrent = () => isAuthenticated && database &&
+      authorizationEpoch === boardAuthorizationEpochRef.current &&
+      !(scopedCouchDbAuthEnabled && boardAuthorizationBlockedRef.current) &&
+      localDbRef.current === localDb && remoteDbRef.current === remoteDb;
     const pull = trackReplication(remoteDb.replicate.to(localDb, {
       retry: false,
       ...getReplicationOptions(isCapacitorNative()).board,
@@ -333,7 +342,8 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     manualPullsRef.current.add(pull);
     void pull.settled.finally(() => manualPullsRef.current.delete(pull));
     await pull.result;
-  }, [database]);
+    if (!isCurrent()) throw new Error("Board access changed while refreshing. Reload the board and try again.");
+  }, [database, isAuthenticated, scopedCouchDbAuthEnabled]);
 
   const retryNow = useCallback(() => {
     clearRetryTimeout();
@@ -414,6 +424,17 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     let cancelled = false;
     let runtimeAuthRecovery: Promise<void> | null = null;
     let runtimeAuthRetryCount = 0;
+    let setupGeneration = 0;
+    const effectAuthorizationEpoch = boardAuthorizationEpochRef.current;
+    const isSetupCurrent = (
+      generation: number,
+      localDb?: PouchDB.Database,
+      remoteDb?: PouchDB.Database,
+    ) => !cancelled && generation === setupGeneration && isAuthenticated &&
+      effectAuthorizationEpoch === boardAuthorizationEpochRef.current &&
+      !(scopedCouchDbAuthEnabled && boardAuthorizationBlockedRef.current) &&
+      (!localDb || localDbRef.current === localDb) &&
+      (!remoteDb || remoteDbRef.current === remoteDb);
 
     const scheduleRetry = (nextRetryCount: number) => {
       if (cancelled) return;
@@ -443,11 +464,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
       failedSync: PouchDB.Replication.Sync<{}>,
+      generation: number,
     ) => {
       if (!isBoardAuthError(error) || runtimeAuthRecovery) return;
       const status = (error as { status?: number } | null)?.status;
       if (scopedCouchDbAuthEnabled && status === 403) {
         if (!boardAuthorizationBlockedRef.current) {
+          boardAuthorizationEpochRef.current += 1;
           boardAuthorizationKnownRef.current = false;
           boardAuthorizationBlockedRef.current = true;
           scheduleAuthorizationRetry();
@@ -474,7 +497,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           await getBoardSession(scopedCouchDbAuthEnabled);
 
           if (
-            cancelled ||
+            !isSetupCurrent(generation, localDb, remoteDb) ||
             localDbRef.current !== localDb ||
             remoteDbRef.current !== remoteDb ||
             syncRef.current !== failedSync
@@ -483,10 +506,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           }
 
           runtimeAuthRetryCount = 0;
-          await startLiveSync(localDb, remoteDb);
+          const restarted = await startLiveSync(localDb, remoteDb, generation);
+          if (!restarted || !isSetupCurrent(generation, localDb, remoteDb)) return;
           setConnectionStatus({ status: "connected", retryCount: 0 });
         } catch (recoveryError) {
-          if (cancelled) return;
+          if (!isSetupCurrent(generation, localDb, remoteDb)) return;
 
           if (isBoardAuthError(recoveryError)) {
             setDb(undefined);
@@ -515,12 +539,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
       failedSync: PouchDB.Replication.Sync<{}>,
+      generation: number,
     ): boolean => {
       if (!isCapacitorNative() || !isClosedNativeSqliteDatabaseError(error)) {
         return false;
       }
       if (
-        cancelled ||
+        !isSetupCurrent(generation, localDb, remoteDb) ||
         localDbRef.current !== localDb ||
         remoteDbRef.current !== remoteDb ||
         syncRef.current !== failedSync
@@ -550,11 +575,12 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     async function startLiveSync(
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
+      generation: number,
     ) {
       const previous = syncReplicationRef.current;
       previous?.handle.cancel();
       if (previous) await previous.settled;
-      if (cancelled || localDbRef.current !== localDb || remoteDbRef.current !== remoteDb) return;
+      if (!isSetupCurrent(generation, localDb, remoteDb)) return false;
       const replicationOptions = getReplicationOptions(isCapacitorNative()).boardLive;
       const liveSync = localDb.sync(remoteDb, {
         live: true,
@@ -578,7 +604,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         .on("denied", (error: unknown) => {
           if (syncRef.current !== liveSync) return;
           if (isBoardAuthError(error)) {
-            recoverLiveSyncAuth(error, localDb, remoteDb, liveSync);
+            recoverLiveSyncAuth(error, localDb, remoteDb, liveSync, generation);
             return;
           }
           setConnectionStatus({
@@ -588,11 +614,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         })
         .on("error", (error: unknown) => {
           if (syncRef.current !== liveSync) return;
-          if (recoverClosedNativeDatabase(error, localDb, remoteDb, liveSync)) {
+          if (recoverClosedNativeDatabase(error, localDb, remoteDb, liveSync, generation)) {
             return;
           }
           if (isBoardAuthError(error)) {
-            recoverLiveSyncAuth(error, localDb, remoteDb, liveSync);
+            recoverLiveSyncAuth(error, localDb, remoteDb, liveSync, generation);
             return;
           }
           setConnectionStatus({
@@ -600,10 +626,12 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
             retryCount: Math.max(retryCountRef.current, 1),
           });
         });
+      return true;
     }
 
     const openController = new AbortController();
     const setup = async () => {
+      const generation = ++setupGeneration;
       clearRetryTimeout();
       clearAuthorizationRetryTimeout();
       setConnectionStatus({
@@ -613,15 +641,16 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
       try {
         await closeConnections();
+        if (!isSetupCurrent(generation)) return;
         await getBoardSession(scopedCouchDbAuthEnabled);
 
-        if (cancelled) return;
+        if (!isSetupCurrent(generation)) return;
 
         const localDb = await createLocalPouchDatabase(
           `${BOARD_REMOTE_DB_NAME}-${database}`,
           { signal: openController.signal },
         );
-        if (cancelled) {
+        if (!isSetupCurrent(generation)) {
           await releaseLocalPouchDatabase(localDb.name, localDb);
           return;
         }
@@ -633,6 +662,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           accountId: couchDbAccountId,
           databaseKey: database,
         };
+        if (!isSetupCurrent(generation)) {
+          await releaseLocalPouchDatabase(localDb.name, localDb);
+          return;
+        }
         const remoteDb = new PouchDB(
           `${import.meta.env.VITE_COUCHDB_HOST}/${remoteDatabaseName}`,
           {
@@ -656,9 +689,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         await initialPull.result;
         if (initialPullRef.current === initialPull) initialPullRef.current = null;
 
-        if (cancelled) return;
+        if (!isSetupCurrent(generation, localDb, remoteDb)) return;
 
-        await startLiveSync(localDb, remoteDb);
+        const started = await startLiveSync(localDb, remoteDb, generation);
+        if (!started || !isSetupCurrent(generation, localDb, remoteDb)) return;
 
         setDb(localDb);
         retryCountRef.current = 0;
@@ -667,9 +701,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         clearAuthorizationRetryTimeout();
         setConnectionStatus({ status: "connected", retryCount: 0 });
       } catch (error) {
-        if (cancelled) return;
+        if (!isSetupCurrent(generation)) return;
         setDb(undefined);
         await closeConnections();
+        if (!isSetupCurrent(generation)) return;
 
         if (isBoardAuthError(error)) {
           // Session expired or the operator signed out. Retrying without a fresh
@@ -681,6 +716,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           );
           retryCountRef.current = 0;
           if (scopedCouchDbAuthEnabled) {
+            boardAuthorizationEpochRef.current += 1;
             boardAuthorizationKnownRef.current = false;
             boardAuthorizationBlockedRef.current = true;
             scheduleAuthorizationRetry();

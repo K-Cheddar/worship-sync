@@ -188,6 +188,50 @@ describe("attachSongToServicePlan", () => {
     expect(savePlan).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a deleted destination definitive after a save response is lost", async () => {
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: plan() })
+      .mockResolvedValueOnce({ success: true, servicePlan: null as unknown as ServicePlan });
+    const savePlan = jest.fn().mockRejectedValue(new Error("Connection lost after save"));
+
+    await expect(attachSongToServicePlan(
+      song,
+      makeIntent(),
+      dependencies({ loadPlan, savePlan }),
+    )).rejects.toMatchObject({ outcome: "destination-invalidated" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not accept an attachment found on a replacement plan after a lost response", async () => {
+    const intent = makeIntent();
+    const replacement = plan({
+      planInstanceId: "replacement-instance",
+      createdAt: "2026-12-02T00:00:00.000Z",
+      sections: [{
+        id: "music",
+        name: "Music",
+        phase: "main",
+        elements: [{
+          id: intent.elementId,
+          type: "song",
+          title: plainTextToRichText(song.name),
+          songRefs: [{ id: intent.referenceId, kind: "library", songId: song._id, songName: song.name }],
+        }],
+      }],
+    });
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: plan() })
+      .mockResolvedValueOnce({ success: true, servicePlan: replacement });
+    const savePlan = jest.fn().mockRejectedValue(new Error("Connection lost after save"));
+
+    await expect(attachSongToServicePlan(
+      song,
+      intent,
+      dependencies({ loadPlan, savePlan }),
+    )).rejects.toMatchObject({ outcome: "destination-invalidated" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a stale attachment intent from targeting a replacement plan at the same key", async () => {
     const original = plan();
     const replacement = plan({ planInstanceId: "replacement-instance", createdAt: "2026-12-02T00:00:00.000Z" });

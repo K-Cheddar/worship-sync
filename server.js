@@ -528,6 +528,55 @@ const boardAliasRegistry = createBoardAliasRegistry({
   deleteDoc,
   requireFirestore: couchDbAuthMode === "scoped",
 });
+const durableBoardAliasRegistryEnabled = couchDbAuthMode === "scoped" || (() => {
+  try { return Boolean(getServerFirestore()); }
+  catch { return false; }
+})();
+
+const beginBoardAliasMutation = async (aliasDoc, operation, boardId = aliasDoc?.currentBoardId) => {
+  if (!durableBoardAliasRegistryEnabled) return { token: null, reservationId: null, finish: async () => true };
+  if (!aliasDoc?.aliasId || !aliasDoc.database || !boardId) return null;
+  let reservation = await boardAliasRegistry.get(aliasDoc.aliasId);
+  if (!reservation) {
+    const registered = await boardAliasRegistry.registerExisting(aliasDoc.aliasId, aliasDoc.database, boardId);
+    if (registered.conflict) return null;
+    reservation = await boardAliasRegistry.get(aliasDoc.aliasId);
+  }
+  if (reservation?.state !== "active" || reservation.database !== aliasDoc.database ||
+    reservation.currentBoardId !== boardId || !reservation.reservationId) return null;
+  const lease = await boardAliasRegistry.beginMutation(aliasDoc.aliasId, {
+    database: aliasDoc.database,
+    expectedReservationId: reservation.reservationId,
+    currentBoardId: boardId,
+    operation,
+  });
+  if (!lease.acquired) return null;
+  let renewal = Promise.resolve();
+  const heartbeat = setInterval(() => {
+    renewal = renewal.then(() => boardAliasRegistry.renewMutation(aliasDoc.aliasId, {
+      database: aliasDoc.database,
+      expectedReservationId: reservation.reservationId,
+      token: lease.token,
+    })).catch((error) => console.error("Could not renew a discussion board write lease:", error));
+  }, 30_000);
+  heartbeat.unref?.();
+  let finished = false;
+  return {
+    token: lease.token,
+    reservationId: reservation.reservationId,
+    finish: async () => {
+      if (finished) return false;
+      finished = true;
+      clearInterval(heartbeat);
+      await renewal;
+      return boardAliasRegistry.finishMutation(aliasDoc.aliasId, {
+        database: aliasDoc.database,
+        expectedReservationId: reservation.reservationId,
+        token: lease.token,
+      });
+    },
+  };
+};
 
 const getBoardDatabaseName = (databaseKey) =>
   getBoardDatabaseNameForMode(couchDbAuthMode, databaseKey);
@@ -3109,7 +3158,22 @@ app.get(
 
 app.get("/api/boards/admin/bootstrap", async (req, res) => {
   try {
-    await ensureBoardDbExists(req.appSession.database);
+    const database = req.appSession.database;
+    await ensureBoardDbExists(database);
+    if (durableBoardAliasRegistryEnabled) {
+      try {
+        const recoveryResults = await boardCleanupHandlers.recoverPendingDeletions(database);
+        const incomplete = recoveryResults.filter((result) => result.status >= 300);
+        if (incomplete.length) {
+          console.info("Discussion board cleanup will continue when its active writes finish.", {
+            count: incomplete.length,
+          });
+          schedulePendingBoardDeletionRecovery(database);
+        }
+      } catch (error) {
+        console.warn("Could not check pending discussion board cleanup:", error);
+      }
+    }
     res.json({ success: true });
   } catch (error) {
     console.error("Error bootstrapping board database:", error);
@@ -3163,6 +3227,30 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
       return res
         .status(409)
         .json({ error: "That link name is already in use." });
+    }
+
+    if (couchDbAuthMode !== "scoped" && durableBoardAliasRegistryEnabled) {
+      const staleReservation = await boardAliasRegistry.get(aliasId);
+      if (staleReservation) {
+        if (staleReservation.database !== database ||
+          !["active", "deleting"].includes(staleReservation.state)) {
+          return res.status(409).json({ error: "That link name is still in use. Refresh the board list before trying again." });
+        }
+        const recoveryResponse = {
+          statusCode: 200,
+          payload: null,
+          status(code) { this.statusCode = code; return this; },
+          json(payload) { this.payload = payload; return this; },
+        };
+        await boardCleanupHandlers.deleteAlias({
+          params: { aliasId },
+          body: { expectedCurrentBoardId: staleReservation.deletion?.expectedCurrentBoardId || staleReservation.currentBoardId },
+          appSession: { database },
+        }, recoveryResponse);
+        if (recoveryResponse.statusCode >= 300) {
+          return res.status(409).json({ error: "The previous board is still being removed. Try creating this link again shortly." });
+        }
+      }
     }
 
     const boardDoc = createBoardDoc({ aliasId, database });
@@ -3240,6 +3328,12 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
     }
 
     emitBoardEvent(aliasId, "alias-created");
+    if (couchDbAuthMode !== "scoped" && durableBoardAliasRegistryEnabled) {
+      const registered = await boardAliasRegistry.registerExisting(aliasId, database, boardDoc.id);
+      if (registered.conflict) {
+        console.error("The board alias was created while its durable reservation was unavailable.", { aliasId });
+      }
+    }
     invalidateBoardAliasIdsByDatabaseCache();
 
     res.status(201).json({
@@ -3254,6 +3348,7 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
 
 const boardCleanupHandlers = createBoardCleanupHandlers({
   authMode: couchDbAuthMode,
+  useDurableAliasRegistry: durableBoardAliasRegistryEnabled,
   normalizeAliasId,
   getAliasDocId,
   getBoardAliasDoc,
@@ -3268,6 +3363,25 @@ const boardCleanupHandlers = createBoardCleanupHandlers({
   closeBoardSseClients,
   onError: (message, error) => console.error(message, error),
 });
+
+const pendingBoardDeletionRecoveryTimers = new Map();
+const schedulePendingBoardDeletionRecovery = (database) => {
+  if (pendingBoardDeletionRecoveryTimers.has(database)) return;
+  const timer = setTimeout(async () => {
+    pendingBoardDeletionRecoveryTimers.delete(database);
+    try {
+      const results = await boardCleanupHandlers.recoverPendingDeletions(database);
+      if (results.some((result) => result.status >= 300)) {
+        schedulePendingBoardDeletionRecovery(database);
+      }
+    } catch (error) {
+      console.warn("Could not resume pending discussion board cleanup:", error);
+      schedulePendingBoardDeletionRecovery(database);
+    }
+  }, 30_000);
+  timer.unref?.();
+  pendingBoardDeletionRecoveryTimers.set(database, timer);
+};
 
 app.post("/api/boards/admin/aliases/:aliasId/soft-reset", boardCleanupHandlers.softReset);
 
@@ -3291,6 +3405,15 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
       });
     }
 
+    const mutation = await beginBoardAliasMutation(aliasDoc, "session-rotation");
+    if (!mutation) {
+      return res.status(409).json({
+        code: "BOARD_CLEANUP_IN_PROGRESS",
+        error: "This board is being removed. Refresh the board list before starting a new session.",
+      });
+    }
+    try {
+
     const currentBoardDoc = await getBoardDoc(
       `board:${aliasDoc.currentBoardId}`,
       aliasDoc.database,
@@ -3309,6 +3432,21 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
       await putBoardDoc(archiveBoardDoc(currentBoardDoc));
     }
     await putBoardDoc(nextAliasDoc);
+    if (mutation.reservationId) {
+      const updated = await boardAliasRegistry.setCurrentBoardId(aliasId, {
+        database: aliasDoc.database,
+        expectedReservationId: mutation.reservationId,
+        currentBoardId: nextBoardDoc.id,
+        mutationToken: mutation.token,
+      });
+      if (!updated) {
+        return res.status(207).json({
+          success: false,
+          error: "The new session started, but the board list needs to be refreshed before another change.",
+          cleanupPending: true,
+        });
+      }
+    }
 
     emitBoardEvent(aliasId, "board-hard-reset");
 
@@ -3316,6 +3454,9 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
       alias: serializeBoardAlias(nextAliasDoc),
       board: serializeBoardDoc(nextBoardDoc),
     });
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board session rotation:", error));
+    }
   } catch (error) {
     console.error("Error rotating board:", error);
     res.status(500).json({ error: "Could not start a new session." });
@@ -3330,9 +3471,12 @@ app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
       return res.status(404).json({ error: "Discussion board not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
+    const mutation = await beginBoardAliasMutation(aliasDoc, "alias-title");
+    if (!mutation) return res.status(409).json({ code: "BOARD_CLEANUP_IN_PROGRESS", error: "This board is being removed. Refresh the board list before renaming it." });
 
     const title = normalizeBoardTitle(req.body?.title);
     if (!title) {
+      await mutation.finish();
       return res.status(400).json({ error: "Title is required." });
     }
 
@@ -3342,12 +3486,16 @@ app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
       updatedAt: Date.now(),
     };
 
-    await putBoardDoc(nextAliasDoc);
-    emitBoardEvent(aliasId, "alias-updated");
+    try {
+      await putBoardDoc(nextAliasDoc);
+      emitBoardEvent(aliasId, "alias-updated");
 
-    res.json({
-      alias: serializeBoardAlias(nextAliasDoc),
-    });
+      res.json({
+        alias: serializeBoardAlias(nextAliasDoc),
+      });
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board title update:", error));
+    }
   } catch (error) {
     console.error("Error renaming board alias:", error);
     res.status(500).json({ error: "Could not rename discussion board." });
@@ -3367,19 +3515,26 @@ app.post(
       }
       if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
 
+      const mutation = await beginBoardAliasMutation(aliasDoc, "presentation-settings");
+      if (!mutation) return res.status(409).json({ code: "BOARD_CLEANUP_IN_PROGRESS", error: "This board is being removed. Refresh the board list before changing presentation settings." });
+
       const nextAliasDoc = updateAliasPresentationFontScale({
         aliasDoc,
         presentationFontScale: Number(req.body?.value),
       });
 
-      await putBoardDoc(nextAliasDoc);
-      emitBoardEvent(aliasId, "board-presentation-updated", {
-        presentationFontScale: nextAliasDoc.presentationFontScale,
-      });
+      try {
+        await putBoardDoc(nextAliasDoc);
+        emitBoardEvent(aliasId, "board-presentation-updated", {
+          presentationFontScale: nextAliasDoc.presentationFontScale,
+        });
 
-      res.json({
-        alias: serializeBoardAlias(nextAliasDoc),
-      });
+        res.json({
+          alias: serializeBoardAlias(nextAliasDoc),
+        });
+      } finally {
+        await mutation.finish().catch((error) => console.error("Could not finish board presentation settings:", error));
+      }
     } catch (error) {
       console.error("Error updating board presentation font scale:", error);
       res
@@ -3397,6 +3552,10 @@ app.post("/api/boards/admin/posts/:postId/hidden", async (req, res) => {
       return res.status(404).json({ error: "Post not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, postDoc.database)) return;
+    const aliasDoc = await getBoardAliasDoc(postDoc.aliasId);
+    if (!aliasDoc || aliasDoc.database !== postDoc.database) return res.status(404).json({ error: "Post not found." });
+    const mutation = await beginBoardAliasMutation(aliasDoc, "post-moderation");
+    if (!mutation) return res.status(409).json({ code: "BOARD_CLEANUP_IN_PROGRESS", error: "This board is being removed. Refresh the board list before updating posts." });
 
     const nextHidden =
       typeof req.body?.value === "boolean" ? req.body.value : !postDoc.hidden;
@@ -3406,12 +3565,16 @@ app.post("/api/boards/admin/posts/:postId/hidden", async (req, res) => {
       highlighted: nextHidden ? false : Boolean(postDoc.highlighted),
     };
 
-    const response = await putBoardDoc(nextPost);
-    nextPost._rev = response.rev;
+    try {
+      const response = await putBoardDoc(nextPost);
+      nextPost._rev = response.rev;
 
-    emitBoardEvent(postDoc.aliasId, "post-updated");
+      emitBoardEvent(postDoc.aliasId, "post-updated");
 
-    res.json({ post: serializeBoardPost(nextPost) });
+      res.json({ post: serializeBoardPost(nextPost) });
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board moderation update:", error));
+    }
   } catch (error) {
     console.error("Error updating board post hidden state:", error);
     res.status(500).json({ error: "Could not update post." });
@@ -3426,6 +3589,10 @@ app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
       return res.status(404).json({ error: "Post not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, postDoc.database)) return;
+    const aliasDoc = await getBoardAliasDoc(postDoc.aliasId);
+    if (!aliasDoc || aliasDoc.database !== postDoc.database) return res.status(404).json({ error: "Post not found." });
+    const mutation = await beginBoardAliasMutation(aliasDoc, "post-moderation");
+    if (!mutation) return res.status(409).json({ code: "BOARD_CLEANUP_IN_PROGRESS", error: "This board is being removed. Refresh the board list before updating posts." });
 
     const nextHighlighted =
       typeof req.body?.value === "boolean"
@@ -3436,12 +3603,16 @@ app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
       highlighted: postDoc.hidden ? false : nextHighlighted,
     };
 
-    const response = await putBoardDoc(nextPost);
-    nextPost._rev = response.rev;
+    try {
+      const response = await putBoardDoc(nextPost);
+      nextPost._rev = response.rev;
 
-    emitBoardEvent(postDoc.aliasId, "post-updated");
+      emitBoardEvent(postDoc.aliasId, "post-updated");
 
-    res.json({ post: serializeBoardPost(nextPost) });
+      res.json({ post: serializeBoardPost(nextPost) });
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board moderation update:", error));
+    }
   } catch (error) {
     console.error("Error updating board post highlight state:", error);
     res.status(500).json({ error: "Could not update post." });
@@ -3591,7 +3762,17 @@ app.post("/api/boards/:aliasId/posts", async (req, res) => {
 
     const boardId = aliasDoc.currentBoardId;
 
-    const outcome = await runExclusiveBoardPostCreate(boardId, async () => {
+    const mutation = await beginBoardAliasMutation(aliasDoc, "post-create", boardId);
+    if (!mutation) {
+      return res.status(409).json({
+        code: "BOARD_CLEANUP_IN_PROGRESS",
+        error: "This discussion board is being removed. Refresh the board and try again.",
+      });
+    }
+
+    let outcome;
+    try {
+      outcome = await runExclusiveBoardPostCreate(boardId, async () => {
       const existingRows = await getBoardDocsByRange(
         { ...getBoardPostRange(boardId), databaseKey: aliasDoc.database },
       );
@@ -3618,7 +3799,10 @@ app.post("/api/boards/:aliasId/posts", async (req, res) => {
       emitBoardEvent(aliasId, "post-created");
 
       return { kind: "created", post: serializeBoardPost(postDoc) };
-    });
+      });
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board post write:", error));
+    }
 
     if (outcome.kind === "conflict") {
       return res.status(409).json({
@@ -3659,6 +3843,14 @@ app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
       return res.status(400).json({ error: validation.error });
     }
 
+    const mutation = await beginBoardAliasMutation(aliasDoc, "post-update", postDoc.boardId);
+    if (!mutation) {
+      return res.status(409).json({
+        code: "BOARD_CLEANUP_IN_PROGRESS",
+        error: "This discussion board is being removed. Refresh the board and try again.",
+      });
+    }
+
     const nextPost = {
       ...postDoc,
       text: validation.value.text,
@@ -3675,6 +3867,8 @@ app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
         });
       }
       throw error;
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board post edit:", error));
     }
 
     emitBoardEvent(aliasId, "post-updated");
@@ -3723,6 +3917,14 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
       return res.status(authz.status).json({ error: authz.error });
     }
 
+    const mutation = await beginBoardAliasMutation(aliasDoc, "post-delete", postDoc.boardId);
+    if (!mutation) {
+      return res.status(409).json({
+        code: "BOARD_CLEANUP_IN_PROGRESS",
+        error: "This discussion board is being removed. Refresh the board and try again.",
+      });
+    }
+
     const nextPost = {
       ...postDoc,
       deleted: true,
@@ -3740,6 +3942,8 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
         });
       }
       throw error;
+    } finally {
+      await mutation.finish().catch((error) => console.error("Could not finish a board post withdrawal:", error));
     }
 
     emitBoardEvent(aliasId, "post-updated");
@@ -3963,7 +4167,7 @@ app.get("/bible", async (req, res) => {
 app.use(
   "/db",
   (_req, res, next) => {
-    if (couchDbAuthMode === "scoped") {
+    if (durableBoardAliasRegistryEnabled) {
       return res.status(410).json({ error: "Legacy CouchDB access is disabled." });
     }
     return next();

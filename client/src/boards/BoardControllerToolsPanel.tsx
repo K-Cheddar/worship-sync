@@ -213,9 +213,13 @@ export const BoardToolsPanelBody = ({
                     result = await softResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
                   } catch (error) {
                     const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                    if (!refreshed) {
+                      showToast("Could not confirm whether posts were cleared. Refresh the board before trying again.", "error");
+                      return;
+                    }
                     if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
                       showToast(
-                        refreshed?.alias && refreshed.posts.length
+                        refreshed.alias && refreshed.posts.length
                           ? "Some posts remain. Try clearing them again."
                           : "The board has been refreshed. Check the current session before trying again.",
                         "error",
@@ -225,12 +229,21 @@ export const BoardToolsPanelBody = ({
                     }
                     return;
                   }
-                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
                   if (result.outcome === "partial" && result.data.sessionChanged) {
                     showToast("The board session changed while posts were being cleared. Review the current session, then clear it again if needed.", "error");
                     return;
                   }
-                  if (refreshed?.alias && refreshed.posts.length) {
+                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                  if (!refreshed) {
+                    showToast(
+                      result.outcome === "partial"
+                        ? "Some posts may remain, and the board view changed. Refresh the board before trying again."
+                        : "Posts were cleared, but the board view changed before it could refresh. Refresh the board to review it.",
+                      "error",
+                    );
+                    return;
+                  }
+                  if (refreshed.alias && refreshed.posts.length) {
                     showToast("Some posts remain. Try clearing them again.", "error");
                     return;
                   }
@@ -261,8 +274,11 @@ export const BoardToolsPanelBody = ({
               onClick={() =>
                 runAction(async () => {
                   await hardResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
-                  await refreshBoardState(selectedAlias.aliasId);
-                  setSelectedBoardId("");
+                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                  if (!refreshed) {
+                    showToast("A new session started, but the board view changed before it could update. Refresh the board to review the current session.", "error");
+                    return;
+                  }
                   showToast("New session started.", "success");
                 })
               }

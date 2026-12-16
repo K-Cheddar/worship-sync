@@ -4,10 +4,12 @@ import type { ToastData } from "../../../components/Toast/ToastContainer";
 import LyricsEditor from "../LyricsEditor";
 import { ToastContext } from "../../../context/toastContext";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
+import { GlobalInfoContext } from "../../../context/globalInfo";
 import ServicePlanSongDetailsPanel from "../../../pages/Services/ServicePlanSongDetailsPanel";
 import type { DBItem } from "../../../types";
 import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
 import * as songLibraryEditRecovery from "../../../utils/songLibraryEditRecovery";
+import { createMockGlobalContext } from "../../../test/mocks";
 
 type ShowToastArg = string | Omit<ToastData, "id">;
 
@@ -321,10 +323,20 @@ describe("LyricsEditor", () => {
         return { rev: "2-written" };
       }),
     };
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, db as never);
+    const globalContext = createMockGlobalContext({ churchId: "church-test", access: "full" });
     const panel = (song: DBItem) => (
-      <ControllerInfoContext.Provider value={{ db } as never}>
-        <ServicePlanSongDetailsPanel song={song} canEdit />
-      </ControllerInfoContext.Provider>
+      <GlobalInfoContext.Provider value={globalContext as never}>
+        <ControllerInfoContext.Provider value={{ db } as never}>
+          <ServicePlanSongDetailsPanel song={song} canEdit />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
     );
     const { rerender } = render(panel(a));
     fireEvent.click(screen.getByRole("button", { name: "Edit lyrics" }));
@@ -359,10 +371,13 @@ describe("LyricsEditor", () => {
       churchId: "church-test",
       accountId: "account-test",
     }, db as never);
+    const globalContext = createMockGlobalContext({ churchId: "church-test", access: "full" });
     render(
-      <ControllerInfoContext.Provider value={{ db } as never}>
-        <ServicePlanSongDetailsPanel song={a} canEdit />
-      </ControllerInfoContext.Provider>,
+      <GlobalInfoContext.Provider value={globalContext as never}>
+        <ControllerInfoContext.Provider value={{ db } as never}>
+          <ServicePlanSongDetailsPanel song={a} canEdit />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Edit lyrics" }));
     await waitForLyricsEditorPanelReady();

@@ -50,6 +50,7 @@ jest.mock("../utils/startupDiagnostics", () => {
 });
 
 jest.mock("../utils/contentDatabaseRecovery", () => ({
+  ...jest.requireActual("../utils/contentDatabaseRecovery"),
   acquireContentSessionLock: jest.fn().mockResolvedValue(null),
   cleanupRetainedContentDatabase: jest.fn().mockResolvedValue("not-due"),
   getPersistedContentDatabaseRecovery: jest.fn().mockResolvedValue(undefined),

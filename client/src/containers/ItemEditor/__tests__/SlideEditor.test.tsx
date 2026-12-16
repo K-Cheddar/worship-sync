@@ -612,6 +612,7 @@ describe("SlideEditor", () => {
       }),
       put: jest.fn().mockResolvedValue({ rev: "2-audio" }),
     });
+    const dbAPut = dbA.put as unknown as jest.Mock;
     const dbB = createMockPouchDB();
     setActiveContentDatabase(ownerA, dbA as never);
     let resolveUpload!: (value: Awaited<ReturnType<typeof authApi.uploadSongAudio>>) => void;
@@ -645,12 +646,18 @@ describe("SlideEditor", () => {
       resolveUpload({ id: "audio", key: "churches/church-a/songs/song-A/audio.mp3", contentType: "audio/mpeg", fileName: "reference.mp3", sizeBytes: 3, uploadedAt: "2026-10-14T00:00:00Z" });
     });
     expect(dbA.get).toHaveBeenCalledWith("song-A");
-    if (transition === "church") {
-      expect(dbA.put).not.toHaveBeenCalled();
-      expect(authApi.deleteSongAudioWithRetry).toHaveBeenCalledWith(expect.objectContaining({ churchId: "church-a", songId: "song-A" }));
-    } else {
-      expect(dbA.put).toHaveBeenCalledWith(expect.objectContaining({ _id: "song-A", name: original.name, _rev: "1-original" }));
-    }
+    expect(dbAPut).toHaveBeenCalledTimes(transition === "church" ? 0 : 1);
+    expect(dbAPut.mock.calls[0]?.[0]).toEqual(
+      transition === "church"
+        ? undefined
+        : expect.objectContaining({ _id: "song-A", name: original.name, _rev: "1-original" }),
+    );
+    expect(cleanupMock).toHaveBeenCalledTimes(transition === "church" ? 1 : 0);
+    expect(cleanupMock.mock.calls[0]?.[0]).toEqual(
+      transition === "church"
+        ? expect.objectContaining({ churchId: "church-a", songId: "song-A" })
+        : undefined,
+    );
     expect(dbB.get).not.toHaveBeenCalled();
     expect(dbB.put).not.toHaveBeenCalled();
     expect(mockDispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "item/applyPersistedSongAudio" }));

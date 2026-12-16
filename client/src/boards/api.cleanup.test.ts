@@ -1,10 +1,10 @@
+import { BoardCleanupError, deleteBoardAlias, softResetBoardAlias } from "./api";
+
 const mockAuthenticatedFetch = jest.fn();
 
 jest.mock("../api/auth", () => ({
   authenticatedApiFetchWithRecovery: (...args: unknown[]) => mockAuthenticatedFetch(...args),
 }));
-
-import { BoardCleanupError, deleteBoardAlias, softResetBoardAlias } from "./api";
 
 const response = (status: number, data: unknown) => ({
   ok: status >= 200 && status < 300,

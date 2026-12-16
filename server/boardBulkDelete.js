@@ -12,6 +12,20 @@ export const filterBoardDocumentsForGeneration = (documents = [], boardId) => {
   });
 };
 
+export const filterBoardDocumentsForGenerations = (documents = [], boardIds = []) => {
+  const authorizedBoardIds = new Set(boardIds.filter(Boolean));
+  if (!authorizedBoardIds.size) return [];
+  return documents.filter((document) => {
+    if (document?.type === "board" || document?.docType === "board") {
+      return authorizedBoardIds.has(document.id);
+    }
+    if (document?.type === "post" || document?.docType === "board-post") {
+      return authorizedBoardIds.has(document.boardId);
+    }
+    return false;
+  });
+};
+
 export const inspectBoardBulkDeleteResults = (documents = [], results) => {
   const byId = new Map();
   if (Array.isArray(results)) {
