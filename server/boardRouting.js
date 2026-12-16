@@ -9,6 +9,10 @@ export const getBoardDatabaseNameForMode = (authMode, databaseKey) =>
 export const hasBoardDatabaseSessionAccess = (appSession, databaseKey) =>
   Boolean(databaseKey && appSession?.database === databaseKey);
 
+export const isBoardAliasReservationForGeneration = (reservation, databaseKey, currentBoardId) =>
+  Boolean(reservation?.state === "active" && reservation.database === databaseKey &&
+    currentBoardId && reservation.currentBoardId === currentBoardId);
+
 /** Resolve public aliases through the server-only index while preserving URLs. */
 export const resolveBoardAliasDocument = async ({
   authMode,
@@ -28,9 +32,20 @@ export const resolveBoardAliasDocument = async ({
     const pendingDoc = await getBoardDoc(documentId, pending.database);
     if (
       pendingDoc?.database !== pending.database ||
-      normalizeAliasId(pendingDoc.aliasId || "") !== aliasId
+      normalizeAliasId(pendingDoc.aliasId || "") !== aliasId ||
+      (pending.currentBoardId && pending.currentBoardId !== pendingDoc.currentBoardId)
     ) return null;
-    await registry.recoverPending(aliasId, pending.database);
+    const recovered = await registry.recoverPending(
+      aliasId,
+      pending.database,
+      pendingDoc.currentBoardId,
+      pending.reservationId,
+    );
+    if (recovered) return pendingDoc;
+    const currentOwner = await registry.resolve(aliasId);
+    if (currentOwner?.database !== pending.database ||
+      currentOwner.reservationId !== pending.reservationId ||
+      currentOwner.currentBoardId !== pendingDoc.currentBoardId) return null;
     return pendingDoc;
   }
 

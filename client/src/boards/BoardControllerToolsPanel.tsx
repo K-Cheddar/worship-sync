@@ -4,6 +4,7 @@ import Button from "../components/Button/Button";
 import DeleteModal from "../components/Modal/DeleteModal";
 import Select from "../components/Select/Select";
 import {
+  BoardCleanupError,
   hardResetBoardAlias,
   resetRestreamSession,
   softResetBoardAlias,
@@ -11,7 +12,7 @@ import {
 import BoardPresentationFontScaleControl from "./BoardPresentationFontScaleControl";
 import { BoardShareLinkGroup } from "./BoardShareLinkGroup";
 import { getBoardLabel } from "./boardUtils";
-import type { DBBoard, DBBoardAlias, Option } from "../types";
+import type { DBBoard, DBBoardAlias, DBBoardPost, Option } from "../types";
 import type { UseRestreamSessionResult } from "./useRestreamSession";
 
 export type BoardToolsPanelBodyProps = {
@@ -33,6 +34,11 @@ export type BoardToolsPanelBodyProps = {
   runAction: (action: () => Promise<void>) => Promise<void>;
   isActing: boolean;
   showToast: (message: string, variant: "success" | "error") => void;
+  refreshBoardState: (aliasId: string) => Promise<{
+    aliases: DBBoardAlias[];
+    alias: DBBoardAlias | null;
+    posts: DBBoardPost[];
+  } | null>;
 };
 
 export const BoardToolsPanelBody = ({
@@ -54,6 +60,7 @@ export const BoardToolsPanelBody = ({
   runAction,
   isActing,
   showToast,
+  refreshBoardState,
 }: BoardToolsPanelBodyProps) => {
   const [restreamResetOpen, setRestreamResetOpen] = useState(false);
   const [isConfirmingRestreamReset, setIsConfirmingRestreamReset] =
@@ -201,7 +208,36 @@ export const BoardToolsPanelBody = ({
               aria-describedby="board-session-clear-hint"
               onClick={() =>
                 runAction(async () => {
-                  await softResetBoardAlias(selectedAlias.aliasId);
+                  let result: Awaited<ReturnType<typeof softResetBoardAlias>>;
+                  try {
+                    result = await softResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
+                  } catch (error) {
+                    const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                    if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
+                      showToast(
+                        refreshed?.alias && refreshed.posts.length
+                          ? "Some posts remain. Try clearing them again."
+                          : "The board has been refreshed. Check the current session before trying again.",
+                        "error",
+                      );
+                    } else {
+                      showToast(error instanceof Error ? error.message : "Could not clear posts. Refresh the board and try again.", "error");
+                    }
+                    return;
+                  }
+                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                  if (result.outcome === "partial" && result.data.sessionChanged) {
+                    showToast("The board session changed while posts were being cleared. Review the current session, then clear it again if needed.", "error");
+                    return;
+                  }
+                  if (refreshed?.alias && refreshed.posts.length) {
+                    showToast("Some posts remain. Try clearing them again.", "error");
+                    return;
+                  }
+                  if (result.outcome === "partial") {
+                    showToast("The current session is clear, but the board changed during cleanup. Review the board before continuing.", "error");
+                    return;
+                  }
                   showToast("All posts removed.", "success");
                 })
               }
@@ -224,7 +260,8 @@ export const BoardToolsPanelBody = ({
               aria-describedby="board-session-new-hint"
               onClick={() =>
                 runAction(async () => {
-                  await hardResetBoardAlias(selectedAlias.aliasId);
+                  await hardResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
+                  await refreshBoardState(selectedAlias.aliasId);
                   setSelectedBoardId("");
                   showToast("New session started.", "success");
                 })

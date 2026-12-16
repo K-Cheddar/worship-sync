@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createBoardAliasRegistry, BOARD_ALIAS_REGISTRY_COLLECTION } from "./boardAliasRegistry.js";
+import { filterBoardDocumentsForGeneration } from "./boardBulkDelete.js";
+import { isBoardAliasReservationForGeneration } from "./boardRouting.js";
 
 const memoryStore = () => {
   const records = new Map();
@@ -65,6 +67,65 @@ test("interrupted alias deletion releases only the exact active reservation befo
   }), true);
   const recovered = await registry.claim("sunday", "worship-sync-church-b");
   assert.equal(recovered.claimed, true);
+});
+
+test("alias reservation keeps its board generation current before deletion recovery", async () => {
+  const { registry } = memoryStore();
+  const original = await registry.claim("sunday", "worship-sync-church-a", "board-original");
+  await registry.activate("sunday", original.ownerToken);
+
+  assert.equal(await registry.setCurrentBoardId("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: "stale-reservation",
+    currentBoardId: "board-replacement",
+  }), false);
+  assert.equal((await registry.get("sunday")).currentBoardId, "board-original");
+
+  assert.equal(await registry.setCurrentBoardId("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: original.ownerToken,
+    currentBoardId: "board-replacement",
+  }), true);
+  assert.equal((await registry.get("sunday")).currentBoardId, "board-replacement");
+
+  assert.equal(await registry.release("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: "stale-reservation",
+  }), false);
+  assert.equal((await registry.get("sunday")).reservationId, original.ownerToken);
+});
+
+test("a delayed cleanup cannot delete or release a recreated alias generation", async () => {
+  const { registry } = memoryStore();
+  const original = await registry.claim("sunday", "worship-sync-church-a", "board-original");
+  await registry.activate("sunday", original.ownerToken);
+  assert.equal(await registry.release("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: original.ownerToken,
+  }), true);
+
+  const replacement = await registry.claim("sunday", "worship-sync-church-b", "board-replacement");
+  await registry.activate("sunday", replacement.ownerToken);
+  const persistedBoardDocs = [
+    { _id: "board:replacement", type: "board", id: "board-replacement" },
+    { _id: "post:replacement:1", type: "post", boardId: "board-replacement" },
+  ];
+
+  assert.equal(isBoardAliasReservationForGeneration(
+    await registry.get("sunday"),
+    "worship-sync-church-b",
+    "board-original",
+  ), false);
+  assert.deepEqual(
+    filterBoardDocumentsForGeneration(persistedBoardDocs, "board-original"),
+    [],
+  );
+  assert.equal(await registry.release("sunday", {
+    database: "worship-sync-church-b",
+    expectedReservationId: original.ownerToken,
+  }), false);
+  assert.equal((await registry.get("sunday")).reservationId, replacement.ownerToken);
+  assert.equal((await registry.get("sunday")).currentBoardId, "board-replacement");
 });
 
 test("migration registry backfill is idempotent and reports conflicting ownership", async () => {

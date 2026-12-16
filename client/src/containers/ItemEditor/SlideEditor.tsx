@@ -52,6 +52,7 @@ import {
   scheduleOwnedItemMutation,
   type PendingItemMutationHandle,
   type ItemMutationOwner,
+  getActiveContentDatabaseOwner,
 } from "../../store/deferredItemMutations";
 import BibleItemActions from "./BibleItemActions";
 import { setName, updateBoxes } from "../../store/itemSlice";
@@ -125,6 +126,7 @@ import { getFreeSectionNumber } from "../../utils/freeSectionNames";
 import type { OwnedItemContentMutation } from "../../utils/ownedItemContentMutation";
 import { getActiveItemSlides } from "../../utils/activeItemSlides";
 import { canEditSongContent } from "../../utils/accessTiers";
+import { createSongLibraryEditMutationGuard } from "../../utils/songLibraryEditSave";
 
 /** Match slide name to lyric name so "Bridge 11" does not match lyric "Bridge 1". */
 const slideNameMatchesLyric = (slideName: string, lyricName: string) =>
@@ -215,6 +217,15 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     (type === "song" && canEditSongContent(access)) ||
     (access === "music" && type === "free")
   );
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  const songAuthorizationRef = useRef({ allowed: canEdit, generation: 0 });
+  if (songAuthorizationRef.current.allowed !== canEdit) {
+    songAuthorizationRef.current = {
+      allowed: canEdit,
+      generation: songAuthorizationRef.current.generation + 1,
+    };
+  }
 
   const { shouldShowItemEditor } = useSelector(
     (state: RootState) => state.undoable.present.preferences
@@ -269,6 +280,27 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
   const churchId = globalInfo?.churchId || "";
   const audioScopeRef = useRef({ churchId, db, itemId: _id });
   audioScopeRef.current = { churchId, db, itemId: _id };
+  const createSongAudioMutationGuard = useCallback(() => {
+    if (!db) throw new Error("The song library is not available. Try again.");
+    const ownerAtStart = getActiveContentDatabaseOwner();
+    const itemOwnerAtStart = itemOwnerRef.current;
+    if (!ownerAtStart || !itemOwnerAtStart ||
+      itemOwnerAtStart.scopeId !== ownerAtStart.scopeId ||
+      itemOwnerAtStart.databaseKey !== ownerAtStart.databaseKey ||
+      itemOwnerAtStart.churchId !== ownerAtStart.churchId ||
+      itemOwnerAtStart.accountId !== ownerAtStart.accountId) {
+      throw new Error("The song library changed while this song was open. Reopen the song before saving.");
+    }
+    const authorizationGeneration = songAuthorizationRef.current.generation;
+    return createSongLibraryEditMutationGuard({
+      db,
+      owner: ownerAtStart,
+      isAuthorized: () => canEditRef.current && audioScopeRef.current.db === db &&
+        audioScopeRef.current.churchId === churchId,
+      authorizationGeneration,
+      getAuthorizationGeneration: () => songAuthorizationRef.current.generation,
+    });
+  }, [churchId, db]);
   const toastContext = useContext(ToastContext);
   const showToast = toastContext?.showToast;
   const removeToast = toastContext?.removeToast;
@@ -530,9 +562,12 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
       if (!churchId || !db) {
         throw new Error("Sign in to attach an MP3.");
       }
+      const mutationGuard = createSongAudioMutationGuard();
+      if (!mutationGuard()) throw new Error("Your song editing access changed. Your local changes are still here.");
       const owner = itemOwnerRef.current;
       const loadedSong = baseItem?.docType === "song-v2-root" ? baseItem : await loadSong(db, _id);
       const baselineSong = loadedSong.docType === "song-v2-root" ? loadedSong : undefined;
+      if (!mutationGuard()) throw new Error("Your song library changed. Reopen the song before attaching its MP3.");
       const previousAudio = baselineSong?.songAudio ?? songAudio;
       const audio = await uploadSongAudio({
         churchId,
@@ -547,6 +582,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
           songId: _id,
           audio,
           baselineSong,
+          mutationGuard,
         });
       } catch (error) {
         // A replacement overwrites the existing final key. Deleting it here
@@ -563,7 +599,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
 
       const currentScope = audioScopeRef.current;
       const isCurrentScope = isEditorMountedRef.current &&
-        currentScope.churchId === churchId && currentScope.db === db;
+        currentScope.churchId === churchId && currentScope.db === db && mutationGuard();
       if (isCurrentScope) {
         if (currentScope.itemId === _id) {
           dispatch(applyPersistedSongAudio({ songAudio: audio, persistedDoc: saved, owner }));
@@ -588,7 +624,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
         showToast?.({ message: "MP3 attached.", variant: "success" });
       }
     },
-    [_id, baseItem, churchId, db, dispatch, showToast, songAudio],
+    [_id, baseItem, churchId, createSongAudioMutationGuard, db, dispatch, showToast, songAudio],
   );
 
   const resolveSongAudioUrl = useCallback(
@@ -609,26 +645,32 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
 
   const removeSongAudio = useCallback(async () => {
     if (!churchId || !db || !songAudio) return;
+    const mutationGuard = createSongAudioMutationGuard();
+    if (!mutationGuard()) throw new Error("Your song editing access changed. Your local changes are still here.");
     const owner = itemOwnerRef.current;
     const baselineSong = baseItem ?? await loadSong(db, _id);
+    if (!mutationGuard()) throw new Error("Your song library changed. Reopen the song before removing its MP3.");
     const audioToRemove = baselineSong.docType === "song-v2-root"
       ? baselineSong.songAudio ?? songAudio
       : songAudio;
     if (baselineSong.docType === "song-v2-root") {
-      const saved = await persistSongAudioAttachment({ db, songId: _id, audio: null, baselineSong });
+      const saved = await persistSongAudioAttachment({ db, songId: _id, audio: null, baselineSong, mutationGuard });
       const currentScope = audioScopeRef.current;
-      if (!isEditorMountedRef.current || currentScope.churchId !== churchId || currentScope.db !== db) return;
-      if (currentScope.itemId === _id) {
-        dispatch(applyPersistedSongAudio({ songAudio: undefined, persistedDoc: saved, owner }));
+      const isCurrentLibrary = isEditorMountedRef.current && currentScope.churchId === churchId &&
+        currentScope.db === db && mutationGuard();
+      if (isCurrentLibrary) {
+        if (currentScope.itemId === _id) {
+          dispatch(applyPersistedSongAudio({ songAudio: undefined, persistedDoc: saved, owner }));
+        }
+        dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
+        broadcastItemUpdate(saved);
       }
-      dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
-      broadcastItemUpdate(saved);
       try {
         await deleteSongAudioWithRetry({ churchId, songId: _id, audio: audioToRemove });
       } catch (error) {
         console.error("Error cleaning removed song audio:", error);
       }
-      if (currentScope.itemId === _id) {
+      if (isCurrentLibrary && currentScope.itemId === _id) {
         showToast?.({ message: "MP3 removed.", variant: "success" });
       }
       return;
@@ -642,10 +684,11 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
           songId: _id,
           audio: null,
           baselineSong: baselineSong.docType === "song-v2-root" ? baselineSong : undefined,
+          mutationGuard,
         }),
     });
     const currentScope = audioScopeRef.current;
-    if (!isEditorMountedRef.current || currentScope.churchId !== churchId || currentScope.db !== db) return;
+    if (!isEditorMountedRef.current || currentScope.churchId !== churchId || currentScope.db !== db || !mutationGuard()) return;
     if (currentScope.itemId === _id) {
       dispatch(applyPersistedSongAudio({ songAudio: undefined, persistedDoc: saved, owner }));
     }
@@ -654,7 +697,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     if (currentScope.itemId === _id) {
       showToast?.({ message: "MP3 removed.", variant: "success" });
     }
-  }, [_id, baseItem, churchId, db, dispatch, showToast, songAudio]);
+  }, [_id, baseItem, churchId, createSongAudioMutationGuard, db, dispatch, showToast, songAudio]);
 
   const onNameEditButtonClick = () => {
     if (!canEdit) return;

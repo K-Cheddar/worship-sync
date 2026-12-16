@@ -67,6 +67,10 @@ jest.mock("../hooks/useAboutChangelogMenu", () => ({
 }));
 
 jest.mock("../boards/api", () => ({
+  BoardCleanupError: class BoardCleanupError extends Error {
+    outcome: string;
+    constructor(message: string, outcome: string) { super(message); this.outcome = outcome; }
+  },
   createBoardAlias: jest.fn(),
   createBoardPost: jest.fn(),
   disconnectRestream: jest.fn(),
@@ -404,8 +408,12 @@ describe("BoardControllerContent", () => {
         currentBoardId: "board-new",
       },
     } as any);
-    mockDeleteBoardAlias.mockResolvedValue({ deletedAliasId: "sunday" } as any);
-    mockSoftResetBoardAlias.mockResolvedValue({ deletedCount: 1 });
+    mockDeleteBoardAlias.mockResolvedValue({
+      outcome: "complete", status: 200, data: { deletedAliasId: "sunday" },
+    } as any);
+    mockSoftResetBoardAlias.mockResolvedValue({
+      outcome: "complete", status: 200, data: { success: true, deletedCount: 1 },
+    } as any);
     mockUpdateBoardAliasTitle.mockResolvedValue({
       alias: { aliasId: "sunday", title: "Renamed Board" },
     } as any);
@@ -518,7 +526,7 @@ describe("BoardControllerContent", () => {
       await user.click(
         await screen.findByRole("button", { name: /Clear all posts/i }),
       );
-      expect(mockSoftResetBoardAlias).toHaveBeenCalledWith("sunday");
+      expect(mockSoftResetBoardAlias).toHaveBeenCalledWith("sunday", "board-current");
 
       await user.keyboard("{Escape}");
 
@@ -684,7 +692,7 @@ describe("BoardControllerContent", () => {
     expect(screen.getByText("sunday")).toBeInTheDocument();
   });
 
-  it("deletes a discussion board from the list", async () => {
+  it("keeps a partially deleted board listed and finishes cleanup on retry", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -692,10 +700,77 @@ describe("BoardControllerContent", () => {
     const dialog = await screen.findByRole("dialog", {
       name: /Delete discussion board/i,
     });
+    mockDeleteBoardAlias
+      .mockResolvedValueOnce({
+        outcome: "partial",
+        status: 207,
+        data: { failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      })
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setAliasDoc(null);
+        mockBoardDb.__setPosts("board-current", []);
+        return { outcome: "complete", status: 200, data: { deletedAliasId: "sunday" } };
+      });
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    expect(mockDeleteBoardAlias).toHaveBeenCalledWith("sunday", "board-current");
+    expect(await within(dialog).findByText(/Some posts or sessions remain/i)).toBeInTheDocument();
+    expect(await screen.findAllByText("Sunday Board")).toHaveLength(2);
+    expect(screen.getByText("Visible question")).toBeInTheDocument();
+
     await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
 
-    expect(mockDeleteBoardAlias).toHaveBeenCalledWith("sunday");
+    expect(mockDeleteBoardAlias).toHaveBeenCalledTimes(2);
     await screen.findByText(/No discussion boards yet/i);
+  });
+
+  it("keeps a retry action when the board is gone but its public link is still reserved", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /Delete Sunday Board/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete discussion board/i });
+    mockDeleteBoardAlias
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setAliasDoc(null);
+        mockBoardDb.__setPosts("board-current", []);
+        return {
+          outcome: "partial", status: 207,
+          data: { deletedCount: 3, failedCount: 0, registryReleasePending: true },
+        };
+      })
+      .mockResolvedValueOnce({ outcome: "complete", status: 200, data: { deletedAliasId: "sunday", alreadyDeleted: true } });
+
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    expect(await screen.findByRole("dialog", { name: /Finish link cleanup/i })).toBeInTheDocument();
+    expect(screen.getByText(/link name can't be reused until cleanup finishes/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Delete Sunday Board/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Continue cleanup/i }));
+    expect(await screen.findByText("The board link is ready to reuse.")).toBeInTheDocument();
+    expect(mockDeleteBoardAlias).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps remaining posts visible after a partial clear and confirms a verified retry", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await findBoardToolsPanel();
+    mockSoftResetBoardAlias
+      .mockResolvedValueOnce({
+        outcome: "partial", status: 207,
+        data: { deletedCount: 1, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      })
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setPosts("board-current", []);
+        return { outcome: "complete", status: 200, data: { success: true, deletedCount: 2 } };
+      });
+
+    const clearButton = await screen.findByRole("button", { name: /Clear all posts/i });
+    await user.click(clearButton);
+    expect(await screen.findByText(/Some posts remain\. Try clearing them again/i)).toBeInTheDocument();
+    expect(screen.getByText("Visible question")).toBeInTheDocument();
+
+    await user.click(clearButton);
+    expect(await screen.findByText("All posts removed.")).toBeInTheDocument();
+    expect(screen.queryByText("Visible question")).not.toBeInTheDocument();
   });
 
   it("keeps following the new current session after start new session", async () => {

@@ -28,12 +28,37 @@ import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
 import {
   createScopedCouchDbFetch,
+  getCouchDbAccountId,
   isScopedCouchDbAuthEnabled,
   subscribeToCouchDbCredentialUpdates,
 } from "../utils/couchDbCredentials";
 
 const BOARD_SESSION_TIMEOUT_MS = 15000;
 const getRetryDelay = (attempt: number) => Math.min(30000, 5000 * 2 ** attempt);
+
+type TrackedReplication = {
+  handle: any;
+  result: Promise<void>;
+  settled: Promise<void>;
+};
+
+const trackReplication = (handle: any): TrackedReplication => {
+  let settle!: (error?: unknown) => void;
+  const terminal = new Promise<{ error?: unknown }>((resolve) => {
+    settle = (error) => resolve({ error });
+  });
+  handle.on("complete", () => settle());
+  handle.on("error", (error: unknown) => settle(error));
+  const result = terminal.then(({ error }) => {
+    if (error) throw error;
+  });
+  void result.catch(() => undefined);
+  return {
+    handle,
+    result,
+    settled: terminal.then(() => undefined),
+  };
+};
 
 /** Pull a human-readable line out of the varied shapes PouchDB/fetch throw
  * (PouchDB errors serialize to `{}` through console, hiding the real cause). */
@@ -94,7 +119,7 @@ type BoardSyncContextType = {
   status: BoardSyncStatus;
   connectionStatus: BoardSyncConnectionStatus;
   subscribeToChanges: (listener: BoardSyncChangeListener) => () => void;
-  pullFromRemote: () => void;
+  pullFromRemote: () => Promise<void>;
   retryNow: () => void;
 };
 
@@ -154,8 +179,13 @@ const getBoardSession = async (scoped: boolean) => {
 };
 
 const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
-  const { database, churchId, userId, loginState } = useContext(GlobalInfoContext) || {};
+  const { database, churchId, userId, device, sessionKind, loginState } = useContext(GlobalInfoContext) || {};
   const isAuthenticated = loginState === "success";
+  const couchDbAccountId = getCouchDbAccountId({
+    sessionKind,
+    userId,
+    deviceId: device?.deviceId,
+  });
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
   const [changesReadyDb, setChangesReadyDb] = useState<PouchDB.Database | undefined>(undefined);
@@ -166,6 +196,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       retryCount: 0,
     });
   const syncRef = useRef<PouchDB.Replication.Sync<{}> | null>(null);
+  const syncReplicationRef = useRef<TrackedReplication | null>(null);
+  const initialPullRef = useRef<TrackedReplication | null>(null);
+  const manualPullsRef = useRef(new Set<TrackedReplication>());
+  const closePromiseRef = useRef<Promise<void> | null>(null);
   const remoteDbRef = useRef<PouchDB.Database | null>(null);
   const localDbRef = useRef<PouchDB.Database | null>(null);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -203,16 +237,32 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   }, [clearAuthorizationRetryTimeout, isAuthenticated, scopedCouchDbAuthEnabled]);
 
   const closeConnections = useCallback(async () => {
-    syncRef.current?.cancel();
+    if (closePromiseRef.current) return closePromiseRef.current;
+    const sync = syncReplicationRef.current;
+    const initialPull = initialPullRef.current;
+    const manualPulls = [...manualPullsRef.current];
+    sync?.handle.cancel();
+    initialPull?.handle.cancel();
+    manualPulls.forEach((pull) => pull.handle.cancel());
     syncRef.current = null;
+    syncReplicationRef.current = null;
+    initialPullRef.current = null;
+    manualPullsRef.current.clear();
 
     const remoteDb = remoteDbRef.current;
     const localDb = localDbRef.current;
     remoteDbRef.current = null;
     localDbRef.current = null;
-    await Promise.resolve(remoteDb?.close?.()).catch(() => undefined);
-    if (localDb) {
-      await releaseLocalPouchDatabase(localDb.name, localDb);
+    const closePromise = (async () => {
+      await Promise.all([sync?.settled, initialPull?.settled, ...manualPulls.map((pull) => pull.settled)]);
+      await Promise.resolve(remoteDb?.close?.()).catch(() => undefined);
+      if (localDb) await releaseLocalPouchDatabase(localDb.name, localDb);
+    })();
+    closePromiseRef.current = closePromise;
+    try {
+      await closePromise;
+    } finally {
+      if (closePromiseRef.current === closePromise) closePromiseRef.current = null;
     }
   }, []);
 
@@ -224,7 +274,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     }
     const scopeKey = JSON.stringify([
       churchId || "",
-      userId || "",
+      couchDbAccountId,
       String(database || "").toLowerCase(),
     ]);
     if (credentialScopeKeyRef.current !== scopeKey) {
@@ -237,7 +287,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     return subscribeToCouchDbCredentialUpdates((update) => {
       if (!update.includeBoardDatabase) return;
       const sameScope = update.scope.churchId === (churchId || "") &&
-        update.scope.accountId === (userId || "") &&
+        update.scope.accountId === couchDbAccountId &&
         String(update.scope.databaseKey || "").toLowerCase() === String(database || "").toLowerCase();
       if (!sameScope) return;
       const authorized = update.authorizedDatabases.includes(getTenantBoardRemoteDbName(database || ""));
@@ -245,7 +295,6 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         if (!boardAuthorizationKnownRef.current || boardAuthorizationBlockedRef.current) return;
         boardAuthorizationKnownRef.current = false;
         boardAuthorizationBlockedRef.current = true;
-        syncRef.current?.cancel();
         syncRef.current = null;
         setDb(undefined);
         setConnectionStatus({ status: "paused", retryCount: 0 });
@@ -265,22 +314,25 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     scopedCouchDbAuthEnabled,
     isAuthenticated,
     churchId,
-    userId,
+    couchDbAccountId,
     database,
     closeConnections,
     scheduleAuthorizationRetry,
     clearAuthorizationRetryTimeout,
   ]);
 
-  const pullFromRemote = useCallback(() => {
+  const pullFromRemote = useCallback(async () => {
     const localDb = localDbRef.current;
     const remoteDb = remoteDbRef.current;
     if (!localDb || !remoteDb || !database) return;
-    remoteDb.replicate.to(localDb, {
+    const pull = trackReplication(remoteDb.replicate.to(localDb, {
       retry: false,
       ...getReplicationOptions(isCapacitorNative()).board,
       selector: { database },
-    });
+    }));
+    manualPullsRef.current.add(pull);
+    void pull.settled.finally(() => manualPullsRef.current.delete(pull));
+    await pull.result;
   }, [database]);
 
   const retryNow = useCallback(() => {
@@ -400,7 +452,6 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           boardAuthorizationBlockedRef.current = true;
           scheduleAuthorizationRetry();
         }
-        syncRef.current?.cancel();
         syncRef.current = null;
         setDb(undefined);
         setConnectionStatus({ status: "paused", retryCount: 0 });
@@ -432,7 +483,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           }
 
           runtimeAuthRetryCount = 0;
-          startLiveSync(localDb, remoteDb);
+          await startLiveSync(localDb, remoteDb);
           setConnectionStatus({ status: "connected", retryCount: 0 });
         } catch (recoveryError) {
           if (cancelled) return;
@@ -477,7 +528,6 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         return true;
       }
 
-      failedSync.cancel();
       syncRef.current = null;
       setDb(undefined);
       const nextRetryCount = retryCountRef.current + 1;
@@ -497,11 +547,14 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       return true;
     };
 
-    function startLiveSync(
+    async function startLiveSync(
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
     ) {
-      syncRef.current?.cancel();
+      const previous = syncReplicationRef.current;
+      previous?.handle.cancel();
+      if (previous) await previous.settled;
+      if (cancelled || localDbRef.current !== localDb || remoteDbRef.current !== remoteDb) return;
       const replicationOptions = getReplicationOptions(isCapacitorNative()).boardLive;
       const liveSync = localDb.sync(remoteDb, {
         live: true,
@@ -510,6 +563,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         selector: { database },
       });
       syncRef.current = liveSync;
+      syncReplicationRef.current = trackReplication(liveSync);
       liveSync
         .on("paused", () => {
           if (syncRef.current === liveSync) {
@@ -576,7 +630,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           : BOARD_REMOTE_DB_NAME;
         const credentialScope = {
           churchId: churchId || "",
-          accountId: userId || "",
+          accountId: couchDbAccountId,
           databaseKey: database,
         };
         const remoteDb = new PouchDB(
@@ -593,20 +647,18 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         remoteDbRef.current = remoteDb;
 
         const initialReplicationOptions = getReplicationOptions(isCapacitorNative()).board;
-        await new Promise<void>((resolve, reject) => {
-          remoteDb
-            .replicate.to(localDb, {
-              retry: false,
-              ...initialReplicationOptions,
-              selector: { database },
-            })
-            .on("complete", () => resolve())
-            .on("error", reject);
-        });
+        const initialPull = trackReplication(remoteDb.replicate.to(localDb, {
+          retry: false,
+          ...initialReplicationOptions,
+          selector: { database },
+        }));
+        initialPullRef.current = initialPull;
+        await initialPull.result;
+        if (initialPullRef.current === initialPull) initialPullRef.current = null;
 
         if (cancelled) return;
 
-        startLiveSync(localDb, remoteDb);
+        await startLiveSync(localDb, remoteDb);
 
         setDb(localDb);
         retryCountRef.current = 0;
@@ -655,7 +707,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       void closeConnections();
       setDb(undefined);
     };
-  }, [database, churchId, userId, isAuthenticated, retryNonce, clearRetryTimeout, clearAuthorizationRetryTimeout, closeConnections, scheduleAuthorizationRetry, scopedCouchDbAuthEnabled]);
+  }, [database, churchId, couchDbAccountId, isAuthenticated, retryNonce, clearRetryTimeout, clearAuthorizationRetryTimeout, closeConnections, scheduleAuthorizationRetry, scopedCouchDbAuthEnabled]);
 
   const value = useMemo(
     () => ({

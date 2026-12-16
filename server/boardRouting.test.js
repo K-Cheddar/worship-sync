@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   getBoardDatabaseNameForMode,
   hasBoardDatabaseSessionAccess,
+  isBoardAliasReservationForGeneration,
   resolveBoardAliasDocument,
 } from "./boardRouting.js";
+import { createBoardAliasRegistry, BOARD_ALIAS_REGISTRY_COLLECTION } from "./boardAliasRegistry.js";
 
 const aliasDoc = (aliasId, database) => ({
   _id: `alias:${aliasId}`,
@@ -57,6 +59,97 @@ test("pending alias reservation is repaired only after its document matches the 
   assert.equal(mismatched.wasRecovered(), false);
 });
 
+test("pending alias recovery records the current board generation", async () => {
+  const document = { ...aliasDoc("sunday", "church-a"), currentBoardId: "board-pending" };
+  const recoveryArgs = [];
+  const registry = {
+    resolve: async () => null,
+    get: async () => ({ state: "pending", database: "church-a" }),
+    recoverPending: async (...args) => { recoveryArgs.push(args); return true; },
+  };
+  await resolveBoardAliasDocument({
+    authMode: "scoped",
+    aliasId: "sunday",
+    registry,
+    getBoardDoc: async () => document,
+    getAliasDocId: (aliasId) => `alias:${aliasId}`,
+    normalizeAliasId: (aliasId) => String(aliasId).trim().toLowerCase(),
+  });
+
+  assert.deepEqual(recoveryArgs, [["sunday", "church-a", "board-pending", undefined]]);
+});
+
+test("interrupted creation repairs only the exact persisted board generation", async () => {
+  const registryDocuments = new Map();
+  const registry = createBoardAliasRegistry({
+    getDoc: async (collection, id) => {
+      assert.equal(collection, BOARD_ALIAS_REGISTRY_COLLECTION);
+      const record = registryDocuments.get(id);
+      return record ? { ...record } : null;
+    },
+    setDoc: async (_collection, id, record) => registryDocuments.set(id, { ...record }),
+    deleteDoc: async (_collection, id) => registryDocuments.delete(id),
+    id: () => "reservation-original",
+  });
+  const reservation = await registry.claim("sunday", "church-a", "board-original");
+  const alias = { ...aliasDoc("sunday", "church-a"), currentBoardId: "board-replacement" };
+  const resolve = () => resolveBoardAliasDocument({
+    authMode: "scoped",
+    aliasId: "sunday",
+    registry,
+    getBoardDoc: async () => alias,
+    getAliasDocId: (aliasId) => `alias:${aliasId}`,
+    normalizeAliasId: (aliasId) => String(aliasId).trim().toLowerCase(),
+  });
+
+  assert.equal(await resolve(), null);
+  assert.equal((await registry.get("sunday")).state, "pending");
+
+  alias.currentBoardId = "board-original";
+  assert.deepEqual(await resolve(), alias);
+  const recovered = await registry.get("sunday");
+  assert.equal(recovered.state, "active");
+  assert.equal(recovered.currentBoardId, "board-original");
+  assert.equal(recovered.reservationId, reservation.ownerToken);
+  assert.equal(recovered.ownerToken, "");
+});
+
+test("pending read repair does not expose an alias after its reservation changes", async () => {
+  const pending = {
+    state: "pending",
+    database: "church-a",
+    currentBoardId: "board-original",
+    reservationId: "reservation-original",
+  };
+  let currentOwner = null;
+  const registry = {
+    resolve: async () => currentOwner,
+    get: async () => pending,
+    recoverPending: async (_aliasId, _database, _boardId, reservationId) => {
+      assert.equal(reservationId, "reservation-original");
+      currentOwner = {
+        state: "active",
+        database: "church-a",
+        currentBoardId: "board-replacement",
+        reservationId: "reservation-replacement",
+      };
+      return false;
+    },
+  };
+
+  const resolved = await resolveBoardAliasDocument({
+    authMode: "scoped",
+    aliasId: "sunday",
+    registry,
+    getBoardDoc: async () => ({ ...aliasDoc("sunday", "church-a"), currentBoardId: "board-original" }),
+    getAliasDocId: (aliasId) => `alias:${aliasId}`,
+    normalizeAliasId: (aliasId) => String(aliasId).trim().toLowerCase(),
+  });
+
+  assert.equal(resolved, null);
+  assert.equal(currentOwner.reservationId, "reservation-replacement");
+});
+
 test("spoofed or malformed alias ownership is rejected", async () => {
   const wrongDatabase = makeResolver({ document: aliasDoc("sunday", "church-b") });
   assert.equal(await resolve(wrongDatabase), null);
@@ -81,4 +174,18 @@ test("admin route authorization binds the resolved board to the validated app se
   assert.equal(hasBoardDatabaseSessionAccess({ database: "church-a" }, "church-b"), false);
   assert.equal(hasBoardDatabaseSessionAccess({ database: "church-a" }, undefined), false);
   assert.equal(hasBoardDatabaseSessionAccess(null, "church-a"), false);
+});
+
+test("stale deletion can only resume against the reserved board generation", () => {
+  const reservation = {
+    state: "active",
+    database: "church-a",
+    currentBoardId: "board-original",
+    reservationId: "reservation-original",
+  };
+
+  assert.equal(isBoardAliasReservationForGeneration(reservation, "church-a", "board-original"), true);
+  assert.equal(isBoardAliasReservationForGeneration(reservation, "church-b", "board-original"), false);
+  assert.equal(isBoardAliasReservationForGeneration(reservation, "church-a", "board-replacement"), false);
+  assert.equal(isBoardAliasReservationForGeneration({ ...reservation, currentBoardId: undefined }, "church-a", "board-original"), false);
 });

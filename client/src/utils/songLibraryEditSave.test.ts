@@ -44,6 +44,7 @@ const resumeRecord = {
 
 describe("saveSongLibraryEdit", () => {
   const db = {} as PouchDB.Database;
+  const mutationGuard = () => true;
 
   afterEach(() => jest.restoreAllMocks());
 
@@ -61,9 +62,9 @@ describe("saveSongLibraryEdit", () => {
     const saveSpy = jest.spyOn(songPersistence, "saveSong").mockResolvedValue(saved);
     const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write");
 
-    await expect(saveSongLibraryEdit({ db, baseline, desired })).resolves.toBe(saved);
+    await expect(saveSongLibraryEdit({ db, baseline, desired, mutationGuard })).resolves.toBe(saved);
 
-    expect(saveSpy).toHaveBeenCalledWith(db, desired, baseline);
+    expect(saveSpy).toHaveBeenCalledWith(db, desired, baseline, undefined, undefined, mutationGuard);
     expect(resumeSpy).not.toHaveBeenCalled();
   });
 
@@ -87,9 +88,9 @@ describe("saveSongLibraryEdit", () => {
       editBaselineSignature: getSongLibraryBaselineSignature(baseline),
     };
 
-    await expect(saveSongLibraryEdit({ db, baseline, desired, recoveryRetry: boundResumeRecord })).resolves.toBe(saved);
+    await expect(saveSongLibraryEdit({ db, baseline, desired, mutationGuard, recoveryRetry: boundResumeRecord })).resolves.toBe(saved);
 
-    expect(resumeSpy).toHaveBeenCalledWith(db, expect.any(songV2Writer.SongV2WriteError));
+    expect(resumeSpy).toHaveBeenCalledWith(db, expect.any(songV2Writer.SongV2WriteError), mutationGuard);
     expect(saveSpy).not.toHaveBeenCalled();
   });
 
@@ -103,6 +104,7 @@ describe("saveSongLibraryEdit", () => {
       db,
       baseline,
       desired,
+      mutationGuard,
       recoveryRetry: {
         ...resumeRecord,
         editIntentSignature: "different-draft",
@@ -137,11 +139,13 @@ describe("saveSongLibraryEdit", () => {
         songMetadata: desired.songMetadata,
       }),
       baselineSignature: getSongLibraryBaselineSignature(baseline),
+      ownerIdentity: null,
+      database: db,
     };
 
-    await expect(saveSongLibraryEdit({ db, baseline, desired, inMemoryRetry })).resolves.toBe(saved);
+    await expect(saveSongLibraryEdit({ db, baseline, desired, mutationGuard, ownerIdentity: null, inMemoryRetry })).resolves.toBe(saved);
 
-    expect(resumeSpy).toHaveBeenCalledWith(db, error);
+    expect(resumeSpy).toHaveBeenCalledWith(db, error, mutationGuard);
     expect(saveSpy).not.toHaveBeenCalled();
   });
 
@@ -172,10 +176,14 @@ describe("saveSongLibraryEdit", () => {
       db,
       baseline,
       desired,
+      mutationGuard,
+      ownerIdentity: null,
       inMemoryRetry: {
         error,
         intentSignature: originalIntent,
         baselineSignature: getSongLibraryBaselineSignature(baseline),
+        ownerIdentity: null,
+        database: db,
       },
     })).rejects.toBe(error);
 

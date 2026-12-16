@@ -21,7 +21,9 @@ import { loadSong, saveSong, songToLibraryProjection } from "../../utils/songPer
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
 import {
   getSongLibraryBaselineSignature,
+  getSongLibraryEditOwnerIdentity,
   getSongLibraryEditIntentSignature,
+  createSongLibraryEditMutationGuard,
   hasSongV2PartialEditProgress,
   saveSongLibraryEdit,
   type PendingSongV2EditRetry,
@@ -90,6 +92,18 @@ const ViewSongSectionsDrawer = ({
   persistenceScopeRef.current = { db, churchId };
   const mountedRef = useRef(false);
   const partialLyricsWriteRef = useRef<PendingSongV2EditRetry | null>(null);
+  const ownerBindingRef = useRef<{
+    songId: string;
+    db: PouchDB.Database;
+    churchId: string;
+    owner: NonNullable<ReturnType<typeof getActiveContentDatabaseOwner>>;
+  } | null>(null);
+  if (!isOpen) {
+    ownerBindingRef.current = null;
+  } else if ((!ownerBindingRef.current || ownerBindingRef.current.songId !== song?._id) && db && song) {
+    const owner = getActiveContentDatabaseOwner();
+    if (owner) ownerBindingRef.current = { songId: song._id, db, churchId: churchId || "", owner };
+  }
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -102,6 +116,13 @@ const ViewSongSectionsDrawer = ({
   const canEdit = allowEditing && Boolean(db && (access === "full" || access === "music"));
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
+  const authorizationStateRef = useRef({ allowed: canEdit, generation: 0 });
+  if (authorizationStateRef.current.allowed !== canEdit) {
+    authorizationStateRef.current = {
+      allowed: canEdit,
+      generation: authorizationStateRef.current.generation + 1,
+    };
+  }
 
   useEffect(() => {
     if (!song) {
@@ -137,6 +158,23 @@ const ViewSongSectionsDrawer = ({
       if (!db || !song) {
         throw new Error("The song library is not available. Try again.");
       }
+      const ownerAtStart = getActiveContentDatabaseOwner();
+      const binding = ownerBindingRef.current;
+      if (!ownerAtStart || !binding || binding.songId !== song._id || binding.db !== db ||
+        binding.churchId !== (churchId || "") || binding.owner.scopeId !== ownerAtStart.scopeId ||
+        binding.owner.databaseKey !== ownerAtStart.databaseKey || binding.owner.churchId !== ownerAtStart.churchId ||
+        binding.owner.accountId !== ownerAtStart.accountId) {
+        throw new Error("The song library changed while this song was open. Reopen the song before saving.");
+      }
+      const authorizationGeneration = authorizationStateRef.current.generation;
+      const mutationGuard = createSongLibraryEditMutationGuard({
+        db,
+        owner: ownerAtStart,
+        isAuthorized: () => canEditRef.current && persistenceScopeRef.current.db === db &&
+          persistenceScopeRef.current.churchId === churchId,
+        authorizationGeneration,
+        getAuthorizationGeneration: () => authorizationStateRef.current.generation,
+      });
       const existing = baselineSong ?? await loadSong(db, song._id);
       const next: DBItem = { ...existing };
       if (patch.name !== undefined) next.name = patch.name;
@@ -159,9 +197,9 @@ const ViewSongSectionsDrawer = ({
         }
       }
 
-      const saved = await saveSong(db, next, existing);
+      const saved = await saveSong(db, next, existing, undefined, undefined, mutationGuard);
       if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-        persistenceScopeRef.current.churchId !== churchId) return;
+        persistenceScopeRef.current.churchId !== churchId || !mutationGuard()) return;
       dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
       broadcastItemUpdate(saved);
     },
@@ -189,6 +227,23 @@ const ViewSongSectionsDrawer = ({
         throw new Error("The song library is not available. Try again.");
       }
       const ownerAtStart = getActiveContentDatabaseOwner();
+      const binding = ownerBindingRef.current;
+      if (!ownerAtStart || !binding || binding.songId !== song._id || binding.db !== db ||
+        binding.churchId !== (churchId || "") || binding.owner.scopeId !== ownerAtStart.scopeId ||
+        binding.owner.databaseKey !== ownerAtStart.databaseKey || binding.owner.churchId !== ownerAtStart.churchId ||
+        binding.owner.accountId !== ownerAtStart.accountId) {
+        throw new Error("The song library changed while this editor was open. Keep the draft and reopen the song.");
+      }
+      const authorizationGeneration = authorizationStateRef.current.generation;
+      const ownerIdentity = getSongLibraryEditOwnerIdentity(ownerAtStart);
+      const mutationGuard = createSongLibraryEditMutationGuard({
+        db,
+        owner: ownerAtStart,
+        isAuthorized: () => canEditRef.current && persistenceScopeRef.current.db === db &&
+          persistenceScopeRef.current.churchId === churchId,
+        authorizationGeneration,
+        getAuthorizationGeneration: () => authorizationStateRef.current.generation,
+      });
 
       const next: DBItem = {
         ...baselineSong,
@@ -212,13 +267,21 @@ const ViewSongSectionsDrawer = ({
           db,
           desired: next,
           baseline: baselineSong,
+          mutationGuard,
+          ownerIdentity,
           inMemoryRetry: partialLyricsWriteRef.current,
           recoveryRetry: pendingSongV2Write,
         });
         partialLyricsWriteRef.current = null;
       } catch (error) {
         if (hasSongV2PartialEditProgress(error)) {
-          partialLyricsWriteRef.current = { error, intentSignature, baselineSignature };
+          partialLyricsWriteRef.current = {
+            error,
+            intentSignature,
+            baselineSignature,
+            ownerIdentity,
+            database: db,
+          };
         }
         throw error;
       }
@@ -230,7 +293,7 @@ const ViewSongSectionsDrawer = ({
           activeOwner.churchId === ownerAtStart.churchId &&
           activeOwner.accountId === ownerAtStart.accountId);
       if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-        persistenceScopeRef.current.churchId !== churchId || !sameOwner) return null;
+        persistenceScopeRef.current.churchId !== churchId || !sameOwner || !mutationGuard()) return null;
       dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
       broadcastItemUpdate(saved);
       return saved;

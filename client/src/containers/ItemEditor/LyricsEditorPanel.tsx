@@ -53,6 +53,7 @@ import {
 } from "../../utils/songV2Writer";
 import {
   getSongLibraryBaselineSignature,
+  getSongLibraryEditOwnerIdentity,
   getSongLibraryEditIntentSignature,
 } from "../../utils/songLibraryEditSave";
 import { ControllerInfoContext } from "../../context/controllerInfo";
@@ -1605,10 +1606,11 @@ const LyricsEditorPanel = ({
         const isConflict = errorStatus === 409 || errorCode === "LEGACY_SONG_CONCURRENT_EDIT" ||
           errorCode === "SONG_V2_VERSION_TRANSITION" || errorCode === "SONG_V2_RECOVERY_INTENT_MISMATCH";
         const progress = typeof error === "object" && error !== null && "progress" in error
-          ? (error as { progress?: { written?: unknown[]; created?: unknown[]; deleted?: unknown[] } }).progress
+          ? (error as { progress?: { written?: unknown[]; created?: unknown[]; deleted?: unknown[]; uncertain?: unknown[] } }).progress
           : undefined;
         const partiallyWritten = Boolean(progress && (
-          (progress.written?.length ?? 0) + (progress.created?.length ?? 0) + (progress.deleted?.length ?? 0) > 0
+          (progress.written?.length ?? 0) + (progress.created?.length ?? 0) +
+          (progress.deleted?.length ?? 0) + (progress.uncertain?.length ?? 0) > 0
         ));
         if (isConflict) {
           setPartialWritePending(Boolean(pendingSongV2Write));
@@ -1617,7 +1619,7 @@ const LyricsEditorPanel = ({
           setSaveErrorMessage("Another edit changed this song. Your changes are still here. Review the current saved version before choosing what to do.");
         } else if (partiallyWritten) {
           setPartialWritePending(true);
-          setSaveErrorMessage("Some song documents were written on this device, but the save did not finish. Your draft is still protected. Review the saved song before retrying.");
+          setSaveErrorMessage("Some song changes may have been saved on this device, but the save did not finish. Your draft is still protected. Review the saved song before retrying.");
           if (error instanceof SongV2WriteError && error.status !== 409) {
             const resumeRecord = {
               ...serializeSongV2WriteError(error),
@@ -1627,12 +1629,13 @@ const LyricsEditorPanel = ({
                 songMetadata: localSongMetadata,
               }),
               editBaselineSignature: getSongLibraryBaselineSignature(baselineSong!),
+              ownerIdentity: getSongLibraryEditOwnerIdentity(recoveryOwner),
             };
             setPendingSongV2Write(resumeRecord);
             const recoverySaved = await saveRecoveryDraft(resumeRecord);
             if (!recoverySaved) {
               setRecoveryFeedback("error");
-              setSaveErrorMessage("Some song documents were written locally. Keep this editor open and retry; the interrupted write could not be added to the recovery copy.");
+              setSaveErrorMessage("The interrupted save could not be added to the recovery copy. Keep this editor open and try again.");
             }
           }
         } else {

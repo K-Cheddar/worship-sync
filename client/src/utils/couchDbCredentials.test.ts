@@ -3,6 +3,7 @@ import {
   clearCouchDbCredentialScope,
   createScopedCouchDbFetch,
   ensureScopedCouchDbCredential,
+  getCouchDbAccountId,
   resetCouchDbCredentialManager,
   setCouchDbCredentialScope,
 } from "./couchDbCredentials";
@@ -46,6 +47,71 @@ describe("scoped CouchDB credential manager", () => {
     resetCouchDbCredentialManager();
     global.fetch = originalFetch;
     jest.useRealTimers();
+  });
+
+  it("uses human IDs and device-specific workstation IDs as the same credential owner", () => {
+    expect(getCouchDbAccountId({ sessionKind: "human", userId: "human-1", deviceId: "device-a" }))
+      .toBe("human-1");
+    expect(getCouchDbAccountId({ sessionKind: "workstation", userId: "", deviceId: "device-a" }))
+      .toBe("workstation:device-a");
+    expect(getCouchDbAccountId({ sessionKind: "workstation", userId: "", deviceId: "device-b" }))
+      .toBe("workstation:device-b");
+    expect(getCouchDbAccountId({ sessionKind: "workstation", userId: "operator-1", deviceId: "device-a" }))
+      .toBe("workstation:device-a");
+  });
+
+  it("acquires and renews the board credential under the workstation identity", async () => {
+    jest.useFakeTimers();
+    const accountId = getCouchDbAccountId({ sessionKind: "workstation", userId: "", deviceId: "booth-device-7" });
+    const scope = { churchId: "church-1", accountId, databaseKey: "church-db" };
+    const acquisitions = jest.fn(async (_scope: typeof scope, options: { includeBoardDatabase: boolean }) => ({
+      ...credentialPayload("workstation-token", 60_000, "worship-sync-church-db"),
+      authorizedDatabases: options.includeBoardDatabase
+        ? ["worship-sync-church-db", "worship-sync-bibles", "worship-sync-$boards-church-db"]
+        : ["worship-sync-church-db", "worship-sync-bibles"],
+    }));
+    const transport = createScopedCouchDbCredentialTransport({
+      acquireCredential: acquisitions,
+      fetchImpl: jest.fn().mockResolvedValue(new FetchResponse("ok", { status: 200 })) as typeof fetch,
+    });
+    const updates: Array<{ scope: { accountId: string }; includeBoardDatabase: boolean }> = [];
+    transport.subscribe((update) => updates.push(update));
+    transport.setScope(scope);
+    const scopedFetch = transport.createFetch(scope, "https://couch.example.test");
+
+    await scopedFetch("https://couch.example.test/worship-sync-$boards-church-db/_all_docs");
+    expect(acquisitions).toHaveBeenCalledWith(scope, expect.objectContaining({ includeBoardDatabase: true }));
+    expect(updates[0]).toMatchObject({ scope: { accountId: "workstation:booth-device-7" }, includeBoardDatabase: true });
+
+    await jest.advanceTimersByTimeAsync(15_000);
+    expect(acquisitions).toHaveBeenCalledTimes(2);
+    expect(acquisitions.mock.calls[1][0]).toEqual(scope);
+    expect(acquisitions.mock.calls[1][1].includeBoardDatabase).toBe(true);
+    expect(updates.at(-1)).toMatchObject({ scope: { accountId: "workstation:booth-device-7" }, includeBoardDatabase: true });
+    transport.clearScope();
+  });
+
+  it("keeps rejecting an account-scope mismatch before credential acquisition", async () => {
+    const acquisitions = jest.fn(async () => credentialPayload("should-not-be-requested"));
+    const couchFetch = jest.fn().mockResolvedValue(new FetchResponse("ok", { status: 200 })) as typeof fetch;
+    const transport = createScopedCouchDbCredentialTransport({
+      acquireCredential: acquisitions,
+      fetchImpl: couchFetch,
+    });
+    const contentScope = { churchId: "church-1", accountId: "anonymous", databaseKey: "church-db" };
+    const boardScope = {
+      churchId: "church-1",
+      accountId: getCouchDbAccountId({ sessionKind: "workstation", userId: "", deviceId: "booth-device-7" }),
+      databaseKey: "church-db",
+    };
+    transport.setScope(contentScope);
+
+    await expect(transport.createFetch(boardScope, "https://couch.example.test")(
+      "https://couch.example.test/worship-sync-$boards-church-db/_all_docs",
+    )).rejects.toMatchObject({ name: "CouchDbCredentialScopeChangedError" });
+    expect(acquisitions).not.toHaveBeenCalled();
+    expect(couchFetch).not.toHaveBeenCalled();
+    transport.clearScope();
   });
 
   it("deduplicates concurrent acquisition and keeps the token out of persistent browser storage", async () => {

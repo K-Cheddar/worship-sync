@@ -400,11 +400,18 @@ const AddSongToServicePlanDialog = ({
         recoveryRecordRef.current = recovery;
         attachmentIntentRef.current = recovery.intent;
         setAttachmentIntent(recovery.intent);
-        const found = findServicePlanSongAttachment(
-          plan,
-          song._id,
-          [recovery.intent.referenceId, ...recovery.priorReferenceIds],
-        );
+        const recoveryPlanMatches =
+          Object.prototype.hasOwnProperty.call(recovery.intent, "expectedPlanInstanceId") &&
+          Object.prototype.hasOwnProperty.call(recovery.intent, "expectedPlanCreatedAt") &&
+          (recovery.intent.expectedPlanInstanceId ?? null) === (plan.planInstanceId ?? null) &&
+          (recovery.intent.expectedPlanCreatedAt ?? null) === (plan.createdAt ?? null);
+        const found = recoveryPlanMatches
+          ? findServicePlanSongAttachment(
+              plan,
+              song._id,
+              [recovery.intent.referenceId, ...recovery.priorReferenceIds],
+            )
+          : null;
         if (found) {
           await completeConfirmedAttachment(plan, recovery, requestedSessionId, requestedStateKey);
         }
@@ -420,8 +427,17 @@ const AddSongToServicePlanDialog = ({
       let destinationInvalidated = Boolean(
         recovery && (recovery.status === "destination-invalidated" || recovery.status === "confirmed"),
       );
+      const recoveryPlanReplaced = Boolean(recovery && (
+        !Object.prototype.hasOwnProperty.call(recovery.intent, "expectedPlanInstanceId") ||
+        !Object.prototype.hasOwnProperty.call(recovery.intent, "expectedPlanCreatedAt") ||
+        (recovery.intent.expectedPlanInstanceId ?? null) !== (plan.planInstanceId ?? null) ||
+        (recovery.intent.expectedPlanCreatedAt ?? null) !== (plan.createdAt ?? null)
+      ));
+      if (recoveryPlanReplaced) destinationInvalidated = true;
       let error = destinationInvalidated
-        ? "The previous destination changed. Choose a current section before attaching the song."
+        ? recoveryPlanReplaced
+          ? "This service plan was replaced. Choose a current destination before attaching the song."
+          : "The previous destination changed. Choose a current section before attaching the song."
         : "";
 
       if (savedDestination?.kind === "initially-empty-plan") {
@@ -444,7 +460,9 @@ const AddSongToServicePlanDialog = ({
           destinationInvalidated = true;
           destinationKind = "existing-section";
           sectionId = "";
-          error = "The selected section was removed. Choose a current section before attaching the song.";
+          error = recoveryPlanReplaced
+            ? "This service plan was replaced. Choose a current destination before attaching the song."
+            : "The selected section was removed. Choose a current section before attaching the song.";
         }
       } else if (plan.sections.length === 0) {
         destinationKind = "initially-empty-plan";
@@ -645,16 +663,21 @@ const AddSongToServicePlanDialog = ({
 
     const existingRecord = recoveryRecordRef.current;
     const existingIntent = attachmentIntentRef.current ?? existingRecord?.intent;
-    const reuseExistingIntent = Boolean(existingIntent && destinationsMatch(existingIntent.destination, destination) &&
+    const samePlanInstance = Boolean(existingIntent &&
+      (existingIntent.expectedPlanInstanceId ?? null) === (plan.planInstanceId ?? null) &&
+      (existingIntent.expectedPlanCreatedAt ?? null) === (plan.createdAt ?? null));
+    const reuseExistingIntent = Boolean(existingIntent && samePlanInstance && destinationsMatch(existingIntent.destination, destination) &&
       existingIntent.ownerKey === ownerKey && existingIntent.churchId === churchId &&
       existingIntent.planKey === plan.planKey && existingIntent.songId === song._id);
     const intent = reuseExistingIntent && existingIntent
       ? existingIntent
-      : createServicePlanSongAttachmentIntent(ownerKey, churchId, plan.planKey, song._id, destination, createId);
-    const priorReferenceIds = Array.from(new Set([
-      ...(existingRecord?.priorReferenceIds ?? []),
-      ...(!reuseExistingIntent && existingRecord?.everAttempted ? [existingRecord.intent.referenceId] : []),
-    ]));
+      : createServicePlanSongAttachmentIntent(ownerKey, churchId, plan.planKey, song._id, destination, createId, {
+          planInstanceId: plan.planInstanceId,
+          createdAt: plan.createdAt,
+        });
+    const priorReferenceIds = reuseExistingIntent
+      ? Array.from(new Set(existingRecord?.priorReferenceIds ?? []))
+      : [];
     let recovery: ServicePlanSongAttachmentRecovery = {
       version: 1,
       ownerKey,

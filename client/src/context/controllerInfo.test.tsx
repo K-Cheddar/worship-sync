@@ -721,6 +721,46 @@ describe("ControllerInfoProvider", () => {
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
   });
 
+  it("uses the stable workstation device identity for content and Bible credentials", async () => {
+    completeInitialPullAutomatically = false;
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    const ensureCredential = jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    const createFetch = jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch")
+      .mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "test", couchDbAuthMode: "scoped" }),
+    });
+
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          database: "booth-church",
+          churchId: "church-1",
+          userId: "",
+          sessionKind: "workstation",
+          device: { deviceId: "booth-device-7" },
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(ensureCredential).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: "workstation:booth-device-7",
+      churchId: "church-1",
+      databaseKey: "booth-church",
+    })));
+    expect(createFetch).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: "workstation:booth-device-7",
+      churchId: "church-1",
+      databaseKey: "booth-church",
+    }));
+    expect(getActiveContentDatabaseOwner()).toMatchObject({ accountId: "workstation:booth-device-7" });
+  });
+
   it("keeps church status healthy and blocks Bible access after scoped authorization fails", async () => {
     completeInitialPullAutomatically = false;
     jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);

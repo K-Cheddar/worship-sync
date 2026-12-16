@@ -3365,6 +3365,50 @@ export const createTeamsAuthHandlers = ({
     }
   };
 
+  const getExpectedServicePlanIdentity = (body) => {
+    const hasInstanceId = Object.prototype.hasOwnProperty.call(
+      body || {},
+      "expectedPlanInstanceId",
+    );
+    const hasCreatedAt = Object.prototype.hasOwnProperty.call(
+      body || {},
+      "expectedPlanCreatedAt",
+    );
+    if (!hasInstanceId && !hasCreatedAt) return null;
+    if (!hasInstanceId || !hasCreatedAt) {
+      throw httpError(400, "The selected service plan identity is incomplete.");
+    }
+    const rawInstanceId = body.expectedPlanInstanceId;
+    const rawCreatedAt = body.expectedPlanCreatedAt;
+    const instanceId = rawInstanceId == null
+      ? null
+      : normalizeShortText(rawInstanceId, { max: 160 });
+    const createdAt = rawCreatedAt == null
+      ? null
+      : normalizeShortText(rawCreatedAt, { max: 100 });
+    if ((rawInstanceId != null && !instanceId) || (rawCreatedAt != null && !createdAt)) {
+      throw httpError(400, "The selected service plan identity is invalid.");
+    }
+    return { instanceId, createdAt };
+  };
+
+  const assertServicePlanDestinationIdentity = (existing, expectedIdentity) => {
+    if (!expectedIdentity) return;
+    if (!existing) {
+      const error = httpError(404, "The selected service plan was deleted.");
+      error.code = "SERVICE_PLAN_DESTINATION_INVALIDATED";
+      error.servicePlanDestinationInvalidated = true;
+      throw error;
+    }
+    if ((existing.planInstanceId || null) !== expectedIdentity.instanceId ||
+      (existing.createdAt || null) !== expectedIdentity.createdAt) {
+      const error = httpError(409, "The selected service plan was replaced.");
+      error.code = "SERVICE_PLAN_DESTINATION_INVALIDATED";
+      error.servicePlanDestinationInvalidated = true;
+      throw error;
+    }
+  };
+
   const buildServicePlanSaveDocument = ({
     existing,
     payload,
@@ -3386,6 +3430,13 @@ export const createTeamsAuthHandlers = ({
     return {
       ...contentPayload,
       planId: docId,
+      // A legacy plan without an instance ID keeps that legacy identity for
+      // its whole lifetime. Assigning a fresh ID on its first edit makes a
+      // persisted quick-attachment retry look like a replacement after an
+      // acknowledgement is lost. New plan creation still gets a unique ID.
+      planInstanceId: existing
+        ? existing.planInstanceId || null
+        : createId("servicePlanInstance"),
       pushedToOutlineAt: existing?.pushedToOutlineAt || null,
       published: Boolean(existing?.published),
       ...(existing
@@ -22598,6 +22649,7 @@ export const createTeamsAuthHandlers = ({
           planKey,
         });
         const baseRevision = getServicePlanBaseRevision(req.body?.baseRevision);
+        const expectedPlanIdentity = getExpectedServicePlanIdentity(req.body);
         const now = nowIso();
         const db = requireFirestore();
         let servicePlan;
@@ -22608,6 +22660,7 @@ export const createTeamsAuthHandlers = ({
             const current = snapshot.exists
               ? { planId: snapshot.id, ...snapshot.data() }
               : null;
+            assertServicePlanDestinationIdentity(current, expectedPlanIdentity);
             assertServicePlanRevision(current, baseRevision);
             const nextPlan = buildServicePlanSaveDocument({
               existing: current,
@@ -22620,6 +22673,7 @@ export const createTeamsAuthHandlers = ({
             return { ...current, ...nextPlan };
           });
         } else {
+          assertServicePlanDestinationIdentity(existing, expectedPlanIdentity);
           assertServicePlanRevision(existing, baseRevision);
           const nextPlan = buildServicePlanSaveDocument({
             existing,
@@ -22646,6 +22700,13 @@ export const createTeamsAuthHandlers = ({
           servicePlan: withoutServicePlanSecrets(servicePlan),
         });
       } catch (error) {
+        if (error?.servicePlanDestinationInvalidated) {
+          return res.status(error.statusCode || 409).json({
+            success: false,
+            code: "SERVICE_PLAN_DESTINATION_INVALIDATED",
+            errorMessage: error.message,
+          });
+        }
         if (error?.servicePlanConflict) {
           return res.status(409).json({
             success: false,

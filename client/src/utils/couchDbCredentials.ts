@@ -11,6 +11,20 @@ export type CouchDbCredentialScope = {
   databaseKey: string;
 };
 
+/** Identity used by scoped CouchDB credentials and content ownership. */
+export const getCouchDbAccountId = (session: {
+  sessionKind?: "human" | "workstation" | "display" | null;
+  userId?: string | null;
+  deviceId?: string | null;
+  isGuestSession?: boolean;
+}) => {
+  if (session.sessionKind === "workstation" && session.deviceId?.trim()) {
+    return `workstation:${session.deviceId.trim()}`;
+  }
+  if (session.userId?.trim()) return session.userId.trim();
+  return session.isGuestSession ? "guest" : "anonymous";
+};
+
 export { CouchDbCredentialScopeChangedError };
 export { BIBLE_DATABASE_NAME };
 

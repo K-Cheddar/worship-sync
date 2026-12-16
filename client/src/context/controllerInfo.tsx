@@ -89,6 +89,7 @@ import {
   clearCouchDbCredentialScope,
   createScopedCouchDbFetch,
   ensureScopedCouchDbCredential,
+  getCouchDbAccountId,
   isScopedCouchDbAuthEnabled,
   setCouchDbCredentialScope,
   subscribeToCouchDbCredentialUpdates,
@@ -588,6 +589,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     database,
     churchId,
     userId,
+    sessionKind,
     device,
     hostId,
     loginState,
@@ -617,12 +619,19 @@ const ControllerInfoProvider = ({ children }: any) => {
   const contentStorageAdapter = getLocalPouchAdapter(isCapacitorNative());
   const activeDatabaseKey = (database || DEMO_DATABASE_KEY).toLowerCase();
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
+  const contentAccountId = getCouchDbAccountId({
+    sessionKind,
+    userId,
+    deviceId: device?.deviceId,
+    isGuestSession,
+  });
   const broadcastDatabaseKey = isGuestSession
     ? `${DEMO_DATABASE_KEY}-guest`
     : activeDatabaseKey;
   const databaseSessionKey = JSON.stringify([
     churchId || "",
-    userId || "",
+    sessionKind || "",
+    contentAccountId,
     broadcastDatabaseKey,
   ]);
   const [contentRecoverySession, setContentRecoverySession] = useState<{
@@ -706,7 +715,6 @@ const ControllerInfoProvider = ({ children }: any) => {
   const lastPublishedStartupActivityAtRef = useRef(
     initialStartupMetadata.startedAt,
   );
-  const contentAccountId = userId || (isGuestSession ? "guest" : "anonymous");
   const databaseSessionRef = useRef(databaseSessionKey);
   databaseSessionRef.current = databaseSessionKey;
   const dbSessionRef = useRef<string | null>(null);

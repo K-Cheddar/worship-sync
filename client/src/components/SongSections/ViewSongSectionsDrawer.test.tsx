@@ -14,6 +14,11 @@ import {
   createMockPouchDB,
 } from "../../test/mocks";
 import type { DBItem } from "../../types";
+import {
+  getActiveContentDatabaseOwner,
+  getContentDatabaseForOwner,
+  setActiveContentDatabase,
+} from "../../store/deferredItemMutations";
 import { deleteSongAudioWithRetry, uploadSongAudio } from "../../api/auth";
 import * as songPersistence from "../../utils/songPersistence";
 import * as appStore from "../../store/store";
@@ -42,6 +47,7 @@ jest.mock("../../containers/ItemEditor/LyricsEditor", () => ({
           arrangements: song.arrangements,
           selectedArrangement: song.selectedArrangement ?? 0,
           songMetadata: song.songMetadata,
+          contentOwner: getActiveContentDatabaseOwner(),
         })}>
           Save lyrics
         </button>
@@ -54,6 +60,17 @@ jest.mock("../../containers/ItemEditor/LyricsEditor", () => ({
 
 const mockDeleteSongAudio = jest.mocked(deleteSongAudioWithRetry);
 const mockUploadSongAudio = jest.mocked(uploadSongAudio);
+
+const activateContentDatabase = (
+  db: ReturnType<typeof createMockPouchDB>,
+  churchId = "church-1",
+  accountId = "test-user-id",
+) => setActiveContentDatabase({
+  scopeId: JSON.stringify([churchId, accountId, "test", db.name]),
+  databaseKey: "test",
+  churchId,
+  accountId,
+}, db);
 
 const StoreBackedDrawer = ({
   song,
@@ -141,6 +158,11 @@ const renderDrawer = ({
   standaloneLibrary?: boolean;
   onAddToServicePlan?: (song: DBItem) => void;
 } = {}) => {
+  activateContentDatabase(db);
+  const activeOwner = getActiveContentDatabaseOwner();
+  if (!activeOwner || getContentDatabaseForOwner(activeOwner) !== db) {
+    throw new Error("The drawer test did not activate its content database owner.");
+  }
   const store = configureStore({
     reducer: {
       allDocs: allDocsReducer,
@@ -179,6 +201,10 @@ describe("ViewSongSectionsDrawer", () => {
     mockDeleteSongAudio.mockResolvedValue({ success: true });
   });
 
+  afterEach(() => {
+    setActiveContentDatabase(null);
+  });
+
   it.each(["drawer", "service plan"].flatMap((entry) =>
     ["lyrics", "details"].flatMap((operation) =>
       ["unchanged", "church", "database", "church and database", "unmount"].map((transition) => [entry, operation, transition]),
@@ -211,12 +237,24 @@ describe("ViewSongSectionsDrawer", () => {
         </Provider>
       );
       try {
+        activateContentDatabase(db);
+        expect(getActiveContentDatabaseOwner()).not.toBeNull();
+        expect(getContentDatabaseForOwner(getActiveContentDatabaseOwner()!)).toBe(db);
         const view = render(scopedDrawer(db, "church-1"));
         await user.click(screen.getByRole("button", { name: `Edit ${operation}` }));
         if (operation === "details") await user.type(screen.getByLabelText(/Artist/i), " and team");
+        activateContentDatabase(db);
+        expect(getActiveContentDatabaseOwner()).not.toBeNull();
         await user.click(screen.getByRole("button", { name: operation === "lyrics" ? "Save lyrics" : "Save" }));
         expect(save).toHaveBeenCalledTimes(1);
-        expect(save).toHaveBeenCalledWith(db, expect.objectContaining({ _id: song._id, name: song.name }), song);
+        expect(save).toHaveBeenCalledWith(
+          db,
+          expect.objectContaining({ _id: song._id, name: song.name }),
+          song,
+          undefined,
+          undefined,
+          expect.any(Function),
+        );
         expect(store.getState().allDocs.allSongDocs).toEqual([]);
         expect(broadcast).not.toHaveBeenCalled();
 
@@ -224,7 +262,10 @@ describe("ViewSongSectionsDrawer", () => {
         const activeSong = transition === "unchanged" ? song : { ...song, name: "Church B song" };
         act(() => { store.dispatch(applyItemDocumentChange({ id: song._id, doc: activeSong })); });
         if (transition === "unmount") view.unmount();
-        else view.rerender(scopedDrawer(nextDb, nextChurchId, activeSong));
+        else {
+          activateContentDatabase(nextDb, nextChurchId);
+          view.rerender(scopedDrawer(nextDb, nextChurchId, activeSong));
+        }
         const activeDocs = store.getState().allDocs.allSongDocs;
 
         const saved = { ...song, _rev: "2-lyrics" };
@@ -331,6 +372,7 @@ describe("ViewSongSectionsDrawer", () => {
     fireEvent.change(screen.getByLabelText(/Key/i), {
       target: { value: "G" },
     });
+    activateContentDatabase(db);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
@@ -532,8 +574,10 @@ describe("ViewSongSectionsDrawer", () => {
       operations.push("delete");
       return { success: true };
     });
-    renderDrawer({ drawerSong: song });
+    const db = createMockPouchDB();
+    renderDrawer({ db, drawerSong: song });
     fireEvent.click(screen.getByRole("button", { name: "Edit details" }));
+    activateContentDatabase(db);
     fireEvent.change(screen.getByLabelText("Choose MP3"), {
       target: { files: [new File([new Uint8Array([1])], "replacement.mp3", { type: "audio/mpeg" })] },
     });
@@ -541,9 +585,10 @@ describe("ViewSongSectionsDrawer", () => {
     expect(songPersistence.saveSong).toHaveBeenNthCalledWith(1, expect.anything(), expect.objectContaining({
       name: "Fresh name from another device",
       songAudio: replacementAudio,
-    }), baseline);
+    }), baseline, undefined, undefined, expect.any(Function));
     expect(mockUploadSongAudio).toHaveBeenCalledTimes(1);
     expect(operations).toEqual(["persist", "delete"]);
+    activateContentDatabase(db);
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove MP3" }));
     await waitFor(() => expect(songPersistence.saveSong).toHaveBeenCalledTimes(2));

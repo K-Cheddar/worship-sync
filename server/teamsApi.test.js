@@ -69,6 +69,7 @@ import { createAppSessionGuards } from "./appSessionGuards.js";
 import {
   runPostCommitSideEffect,
   setTeamSchedulePublicationEventDeliveryForServerTests,
+  createTeamsAuthHandlers,
 } from "./teamsAuthHandlers.js";
 import {
   createFakeSmsProvider,
@@ -25519,4 +25520,179 @@ test("service plan import contract retains source types, ownership and review de
       assert.equal(updated.payload.servicePlan.sourceImport.planningCenterPlanId, "plan-1");
     }
   }
+});
+
+test("quick attachment cannot recreate a deleted or replacement service plan, and still accepts legacy revision zero", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("quick_attach_plan_destination");
+  const planKey = "quick-attach-destination@2026-12-20";
+  const planBody = {
+    serviceId: "svc1",
+    date: "2026-12-20",
+    name: "Quick attach destination",
+    sections: [{ id: "music", name: "Music", elements: [] }],
+  };
+  const created = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: { ...planBody, baseRevision: 0 },
+  });
+  assert.equal(created.statusCode, 200, JSON.stringify(created.payload));
+  assert.equal(created.payload.servicePlan.revision, 1);
+  const original = created.payload.servicePlan;
+  assert.ok(original.planInstanceId);
+
+  const deleted = await callHandler(authHandlers.deleteServicePlan, {
+    context,
+    params: { planKey },
+  });
+  assert.equal(deleted.statusCode, 200);
+  const staleAfterDelete = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: {
+      ...planBody,
+      baseRevision: 1,
+      expectedPlanInstanceId: original.planInstanceId,
+      expectedPlanCreatedAt: original.createdAt,
+      saveOperationId: "attach-deleted-plan-0001",
+    },
+  });
+  assert.equal(staleAfterDelete.statusCode, 404);
+  assert.equal(staleAfterDelete.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(await getDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`), null);
+
+  const replacementCreated = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: { ...planBody, name: "Replacement plan", baseRevision: 0 },
+  });
+  assert.equal(replacementCreated.statusCode, 200);
+  const replacement = replacementCreated.payload.servicePlan;
+  assert.notEqual(replacement.planInstanceId, original.planInstanceId);
+  const staleAfterReplacement = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: {
+      ...planBody,
+      name: "Stale attachment",
+      baseRevision: 1,
+      expectedPlanInstanceId: original.planInstanceId,
+      expectedPlanCreatedAt: original.createdAt,
+      saveOperationId: "attach-replaced-plan-0001",
+    },
+  });
+  assert.equal(staleAfterReplacement.statusCode, 409);
+  assert.equal(staleAfterReplacement.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  const preservedReplacement = await getDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`);
+  assert.equal(preservedReplacement.name, "Replacement plan");
+  assert.equal(preservedReplacement.revision, 1);
+
+  const legacyKey = "quick-attach-legacy@2026-12-20";
+  const legacyCreated = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: legacyKey },
+    body: { ...planBody, baseRevision: 0 },
+  });
+  assert.equal(legacyCreated.statusCode, 200);
+  const legacy = legacyCreated.payload.servicePlan;
+  await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${legacyKey}`, {
+    planInstanceId: null,
+    revision: 0,
+  }, { merge: true });
+  const legacyAttach = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: legacyKey },
+    body: {
+      ...planBody,
+      baseRevision: 0,
+      expectedPlanInstanceId: null,
+      expectedPlanCreatedAt: legacy.createdAt,
+      saveOperationId: "attach-legacy-plan-0001",
+    },
+  });
+  assert.equal(legacyAttach.statusCode, 200, JSON.stringify(legacyAttach.payload));
+  assert.equal(legacyAttach.payload.servicePlan.revision, 1);
+  assert.equal(legacyAttach.payload.servicePlan.planInstanceId, null);
+});
+
+test("quick attachment rechecks deletion and same-key replacement inside the Firestore transaction", async () => {
+  const churchId = "quick_attach_transaction_church";
+  const planKey = "quick-attach-transaction@2026-12-20";
+  const docId = `${churchId}::${planKey}`;
+  const original = {
+    churchId,
+    planKey,
+    planId: docId,
+    serviceId: "svc1",
+    date: "2026-12-20",
+    name: "Selected plan",
+    sections: [{ id: "music", name: "Music", elements: [] }],
+    revision: 1,
+    planInstanceId: "instance-original",
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+  const requestBody = {
+    serviceId: original.serviceId,
+    date: original.date,
+    name: original.name,
+    sections: [{ id: "music", name: "Music", elements: [{ id: "song-item", type: "song", title: "Saved song" }] }],
+    baseRevision: 1,
+    expectedPlanInstanceId: original.planInstanceId,
+    expectedPlanCreatedAt: original.createdAt,
+    saveOperationId: "tx-attach-operation-0001",
+  };
+
+  const runScenario = async (commitSnapshot) => {
+    const records = new Map([[docId, structuredClone(original)]]);
+    let transactionWrites = 0;
+    const fakeFirestore = {
+      collection: (collectionName) => ({ doc: (id) => ({ collectionName, id }) }),
+      runTransaction: async (operation) => operation({
+        get: async (ref) => {
+          commitSnapshot(records, ref.id);
+          const value = records.get(ref.id);
+          return { exists: Boolean(value), id: ref.id, data: () => value && structuredClone(value) };
+        },
+        set: (ref, value, options) => {
+          transactionWrites += 1;
+          records.set(ref.id, options?.merge ? { ...records.get(ref.id), ...structuredClone(value) } : structuredClone(value));
+        },
+      }),
+    };
+    const handlers = createTeamsAuthHandlers({
+      COLLECTIONS,
+      assertCsrf: async () => {},
+      requireServicesEditSession: async () => ({ user: { uid: "admin" } }),
+      getDoc: async (_collection, id) => records.has(id) ? structuredClone(records.get(id)) : null,
+      setDoc: async () => { throw new Error("The transactional path must not use the fallback writer."); },
+      requireFirestore: () => fakeFirestore,
+      nowIso: () => "2026-12-16T12:00:00.000Z",
+      httpError: (statusCode, message) => Object.assign(new Error(message), { statusCode }),
+    });
+    const response = await callHandler(handlers.saveServicePlan, {
+      context: { churchId, headers: {}, session: {} },
+      params: { planKey },
+      body: requestBody,
+    });
+    return { response, records, transactionWrites };
+  };
+
+  const deleted = await runScenario((records, id) => records.delete(id));
+  assert.equal(deleted.response.statusCode, 404);
+  assert.equal(deleted.response.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(deleted.records.has(docId), false);
+  assert.equal(deleted.transactionWrites, 0);
+
+  const replacement = {
+    ...original,
+    name: "Replacement plan",
+    planInstanceId: "instance-replacement",
+    createdAt: "2026-12-02T00:00:00.000Z",
+  };
+  const replaced = await runScenario((records, id) => records.set(id, structuredClone(replacement)));
+  assert.equal(replaced.response.statusCode, 409);
+  assert.equal(replaced.response.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(replaced.records.get(docId).name, "Replacement plan");
+  assert.equal(replaced.transactionWrites, 0);
 });

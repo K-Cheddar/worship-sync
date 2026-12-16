@@ -34,6 +34,9 @@ export type ServicePlanSongAttachmentIntent = {
   elementId: string;
   referenceId: string;
   operationId: string;
+  /** Identity of the saved plan selected when this durable intent was created. */
+  expectedPlanInstanceId?: string | null;
+  expectedPlanCreatedAt?: string | null;
 };
 
 export const createServicePlanSongAttachmentIntent = (
@@ -43,6 +46,7 @@ export const createServicePlanSongAttachmentIntent = (
   songId: string,
   destination: ServicePlanSongAttachmentDestination,
   createId: () => string,
+  planIdentity?: { planInstanceId?: string | null; createdAt?: string },
 ): ServicePlanSongAttachmentIntent => {
   const sectionId = destination.kind === "initially-empty-plan"
     ? `section-${createId()}`
@@ -57,6 +61,8 @@ export const createServicePlanSongAttachmentIntent = (
     elementId: `song-item-${createId()}`,
     referenceId: `song-ref-${createId()}`,
     operationId: `song-attach-${createId()}`,
+    expectedPlanInstanceId: planIdentity?.planInstanceId ?? null,
+    expectedPlanCreatedAt: planIdentity?.createdAt ?? null,
   };
 };
 
@@ -133,7 +139,11 @@ const getPlan = async (
   } catch (error) {
     throw new ServicePlanSongAttachmentError(
       error instanceof Error ? error.message : "This service plan could not be loaded.",
-      dependencies.isOwnerCurrent(intent) ? failureOutcome : "owner-retired",
+      !dependencies.isOwnerCurrent(intent)
+        ? "owner-retired"
+        : error instanceof AuthApiError && error.status === 404
+          ? "destination-invalidated"
+          : failureOutcome,
     );
   }
 
@@ -148,7 +158,7 @@ const getPlan = async (
   if (!plan || plan.planKey !== intent.planKey || plan.churchId !== intent.churchId) {
     throw new ServicePlanSongAttachmentError(
       "This service plan is no longer available. Choose another plan.",
-      afterWriteAttempt ? "uncertain" : "not-attempted",
+      "destination-invalidated",
     );
   }
   return plan;
@@ -156,6 +166,9 @@ const getPlan = async (
 
 const isRevisionConflict = (error: unknown) =>
   Boolean(error && typeof error === "object" && "status" in error && error.status === 409);
+
+const isDestinationInvalidatedError = (error: unknown) =>
+  error instanceof AuthApiError && error.code === "SERVICE_PLAN_DESTINATION_INVALIDATED";
 
 const isConfirmedPreCommitFailure = (error: unknown) =>
   error instanceof AuthApiError && [400, 401, 403, 404, 409, 422].includes(error.status ?? 0);
@@ -251,6 +264,22 @@ export const attachSongToServicePlan = async (
 
   const referenceIds = [intent.referenceId, ...(options.priorReferenceIds ?? [])];
   let plan = await getPlan(intent, dependencies, false);
+  if (!Object.prototype.hasOwnProperty.call(intent, "expectedPlanInstanceId") ||
+    !Object.prototype.hasOwnProperty.call(intent, "expectedPlanCreatedAt")) {
+    throw new ServicePlanSongAttachmentError(
+      "This saved attachment needs review. Choose a current plan before attaching the song again.",
+      "destination-invalidated",
+    );
+  }
+  const selectedPlanStillMatches = (candidate: ServicePlan) =>
+    (candidate.planInstanceId ?? null) === intent.expectedPlanInstanceId &&
+    (candidate.createdAt ?? null) === intent.expectedPlanCreatedAt;
+  if (!selectedPlanStillMatches(plan)) {
+    throw new ServicePlanSongAttachmentError(
+      "This service plan was replaced. Choose a current destination before attaching the song.",
+      "destination-invalidated",
+    );
+  }
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (findServicePlanSongAttachment(plan, song._id, referenceIds)) return plan;
@@ -294,10 +323,18 @@ export const attachSongToServicePlan = async (
         {
           ...toPayload(plan, appendSongToSection(plan, intent, song)),
           baseRevision,
+          expectedPlanInstanceId: intent.expectedPlanInstanceId,
+          expectedPlanCreatedAt: intent.expectedPlanCreatedAt,
           saveOperationId: intent.operationId,
         },
       );
     } catch (saveError) {
+      if (isDestinationInvalidatedError(saveError)) {
+        throw new ServicePlanSongAttachmentError(
+          "This service plan changed or was deleted. Choose a current plan before attaching the song.",
+          "destination-invalidated",
+        );
+      }
       let latest: ServicePlan | null = null;
       try {
         latest = await getPlan(intent, dependencies, true);
@@ -314,6 +351,13 @@ export const attachSongToServicePlan = async (
       }
 
       if (latest && findServicePlanSongAttachment(latest, song._id, referenceIds)) return latest;
+
+      if (latest && !selectedPlanStillMatches(latest)) {
+        throw new ServicePlanSongAttachmentError(
+          "This service plan was replaced. Choose a current destination before attaching the song.",
+          "destination-invalidated",
+        );
+      }
 
       if (isRevisionConflict(saveError) && latest) {
         try {

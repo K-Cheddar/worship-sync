@@ -22,18 +22,22 @@ jest.mock("../utils/environment", () => ({
   isPackagedElectronRenderer: () => false,
 }));
 
-jest.mock("../utils/couchDbCredentials", () => ({
-  isScopedCouchDbAuthEnabled: () =>
-    (globalThis as any).__worshipSyncScopedCouchDbAuth === true,
-  createScopedCouchDbFetch: jest.fn(() => global.fetch),
-  subscribeToCouchDbCredentialUpdates: jest.fn((listener: (update: any) => void) => {
-    mockCredentialListeners.push(listener);
-    return () => {
-      const index = mockCredentialListeners.indexOf(listener);
-      if (index >= 0) mockCredentialListeners.splice(index, 1);
-    };
-  }),
-}));
+jest.mock("../utils/couchDbCredentials", () => {
+  const actual = jest.requireActual<typeof import("../utils/couchDbCredentials")>("../utils/couchDbCredentials");
+  return {
+    getCouchDbAccountId: actual.getCouchDbAccountId,
+    isScopedCouchDbAuthEnabled: () =>
+      (globalThis as any).__worshipSyncScopedCouchDbAuth === true,
+    createScopedCouchDbFetch: jest.fn(() => global.fetch),
+    subscribeToCouchDbCredentialUpdates: jest.fn((listener: (update: any) => void) => {
+      mockCredentialListeners.push(listener);
+      return () => {
+        const index = mockCredentialListeners.indexOf(listener);
+        if (index >= 0) mockCredentialListeners.splice(index, 1);
+      };
+    }),
+  };
+});
 
 jest.mock("./api", () => ({
   createBoardRequestHeaders: () => ({}),
@@ -93,6 +97,7 @@ const createMockPouchEvent = (): MockPouchEvent => {
       return event;
     },
   );
+  event.cancel.mockImplementation(() => event.emit("complete"));
   return event;
 };
 
@@ -215,9 +220,140 @@ describe("BoardSyncProvider auth gating", () => {
     await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
     expect(mockPouchDB).toHaveBeenNthCalledWith(1, "worship-sync-boards-church-db", expect.anything());
     expect(mockPouchDB).toHaveBeenNthCalledWith(2, expect.stringMatching(/worship-sync-\$boards-church-db$/), expect.objectContaining({ fetch: expect.any(Function) }));
+    expect(jest.requireMock("../utils/couchDbCredentials").createScopedCouchDbFetch)
+      .toHaveBeenCalledWith(expect.objectContaining({ accountId: "user-1", churchId: "church-1" }));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await act(async () => initialReplication.emit("complete"));
     await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("connected"));
+  });
+
+  it("uses the workstation device identity for board credentials and authorization updates", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialReplication = createMockPouchEvent();
+    const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
+      close: jest.fn().mockResolvedValue(undefined),
+      changes: jest.fn(() => createMockPouchEvent()),
+      sync: jest.fn(() => createMockPouchEvent()),
+    };
+    const remoteDb = {
+      close: jest.fn().mockResolvedValue(undefined),
+      replicate: { to: jest.fn(() => initialReplication) },
+    };
+    mockPouchDB.mockImplementationOnce(() => localDb).mockImplementationOnce(() => remoteDb);
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "",
+      sessionKind: "workstation",
+      device: { deviceId: "booth-device-7" },
+      loginState: "success",
+    });
+
+    await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
+    expect(jest.requireMock("../utils/couchDbCredentials").createScopedCouchDbFetch)
+      .toHaveBeenCalledWith(expect.objectContaining({
+        accountId: "workstation:booth-device-7",
+        churchId: "church-1",
+        databaseKey: "church-db",
+      }));
+    await act(async () => initialReplication.emit("complete"));
+    const workstationUpdate = (authorizedDatabases: string[]) => mockCredentialListeners[0]?.({
+      scope: { churchId: "church-1", accountId: "workstation:booth-device-7", databaseKey: "church-db" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: true,
+    });
+    act(() => workstationUpdate(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    act(() => workstationUpdate(["worship-sync-church-db"]));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("paused"));
+  });
+
+  it("retires one workstation's board session before opening another device in the same church", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock; changes: jest.Mock; sync: jest.Mock }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        const remote = { close: jest.fn().mockResolvedValue(undefined), replicate: { to: jest.fn(() => initialPull) } };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const live = createMockPouchEvent();
+          liveSyncs.push(live);
+          return live;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const contextFor = (deviceId: string) => ({
+      database: "church-db", churchId: "church-1", userId: "", sessionKind: "workstation",
+      device: { deviceId }, loginState: "success",
+    });
+    const view = renderProvider(contextFor("booth-a"));
+    await waitFor(() => expect(remoteDbs).toHaveLength(1));
+    await act(async () => initialPulls[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+
+    view.rerender(
+      <GlobalInfoContext.Provider value={contextFor("booth-b") as never}>
+        <BoardSyncProvider><Consumer /></BoardSyncProvider>
+      </GlobalInfoContext.Provider>,
+    );
+    await waitFor(() => expect(remoteDbs).toHaveLength(2));
+    expect(jest.requireMock("../utils/couchDbCredentials").createScopedCouchDbFetch)
+      .toHaveBeenLastCalledWith(expect.objectContaining({ accountId: "workstation:booth-b", churchId: "church-1" }));
+    await waitFor(() => expect(liveSyncs[0].cancel).toHaveBeenCalled());
+    await waitFor(() => expect(localDbs[0].close).toHaveBeenCalled());
+    await waitFor(() => expect(remoteDbs[0].close).toHaveBeenCalled());
+    expect(localDbs.map(({ name }) => name)).toEqual(["worship-sync-boards-church-db", "worship-sync-boards-church-db"]);
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("waits for the initial pull to stop before closing the board database", async () => {
+    const initialReplication = createMockPouchEvent();
+    initialReplication.cancel.mockImplementation(() => undefined);
+    const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
+      close: jest.fn().mockResolvedValue(undefined),
+      changes: jest.fn(() => createMockPouchEvent()),
+      sync: jest.fn(() => createMockPouchEvent()),
+    };
+    const remoteDb = {
+      close: jest.fn().mockResolvedValue(undefined),
+      replicate: { to: jest.fn(() => initialReplication) },
+    };
+    mockPouchDB.mockImplementationOnce(() => localDb).mockImplementationOnce(() => remoteDb);
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({ database: "church-db", loginState: "success" });
+    await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
+    view.unmount();
+
+    expect(initialReplication.cancel).toHaveBeenCalledTimes(1);
+    expect(remoteDb.close).not.toHaveBeenCalled();
+    expect(localDb.close).not.toHaveBeenCalled();
+    await act(async () => initialReplication.emit("complete"));
+    await waitFor(() => expect(remoteDb.close).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(localDb.close).toHaveBeenCalledTimes(1));
   });
 
   it("pauses board replication when scoped board authorization is removed and resumes when restored", async () => {

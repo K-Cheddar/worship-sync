@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inspectBoardBulkDeleteResults } from "./boardBulkDelete.js";
+import {
+  filterBoardDocumentsForGeneration,
+  inspectBoardBulkDeleteResults,
+} from "./boardBulkDelete.js";
+
+test("stale board cleanup selects only the board generation named by the request", () => {
+  const documents = [
+    { _id: "board:old", type: "board", id: "old" },
+    { _id: "post:old:1", type: "post", boardId: "old" },
+    { _id: "board:new", type: "board", id: "new" },
+    { _id: "post:new:1", type: "post", boardId: "new" },
+  ];
+
+  assert.deepEqual(
+    filterBoardDocumentsForGeneration(documents, "old"),
+    documents.slice(0, 2),
+  );
+  assert.deepEqual(filterBoardDocumentsForGeneration(documents, ""), []);
+});
 
 test("bulk board deletion reports confirmed rows and partial failures by document", () => {
   const result = inspectBoardBulkDeleteResults(

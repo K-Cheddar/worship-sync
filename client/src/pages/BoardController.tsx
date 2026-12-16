@@ -59,6 +59,7 @@ import {
   BOARD_PANEL_HEADER,
 } from "../boards/boardPanelTheme";
 import {
+  BoardCleanupError,
   deleteBoardAlias,
   hardResetBoardAlias,
   keepCurrentRestreamSession,
@@ -281,7 +282,7 @@ export const BoardControllerContent = () => {
   const [isActing, setIsActing] = useState(false);
   const [actingPostIds, setActingPostIds] = useState<Set<string>>(new Set());
   const [renameAliasId, setRenameAliasId] = useState("");
-  const [deleteAlias, setDeleteAlias] = useState<DBBoardAlias | null>(null);
+  const [deleteAlias, setDeleteAlias] = useState<(DBBoardAlias & { cleanupPending?: boolean; cleanupMessage?: string }) | null>(null);
   const [manageBoardsOpen, setManageBoardsOpen] = useState(false);
   const [boardToolsOpen, setBoardToolsOpen] = useState(false);
   const [restreamResetConfirmOpen, setRestreamResetConfirmOpen] =
@@ -352,7 +353,7 @@ export const BoardControllerContent = () => {
   }, []);
 
   const loadAliases = useCallback(async () => {
-    if (!db || !database) return;
+    if (!db || !database) return null;
     const nextAliases = await getSafeAliasDocs(db, database);
     setAliases(nextAliases);
     setSelectedAliasId((currentAliasId) => {
@@ -361,6 +362,7 @@ export const BoardControllerContent = () => {
       }
       return nextAliases[0]?.aliasId || "";
     });
+    return nextAliases;
   }, [db, database]);
 
   const loadSelectedAlias = useCallback(async () => {
@@ -430,6 +432,45 @@ export const BoardControllerContent = () => {
       }
     }
   }, [database, db, selectedAliasId, selectedBoardId]);
+
+  const refreshBoardMutationState = useCallback(async (targetAliasId: string) => {
+    await pullFromRemote?.();
+    if (!db || !database || activeDbRef.current !== db) return null;
+    const nextAliases = await getSafeAliasDocs(db, database);
+    if (activeDbRef.current !== db) return null;
+    setAliases(nextAliases);
+    const nextSelectedAliasId = selectedAliasIdRef.current;
+    if (!nextAliases.some((alias) => alias.aliasId === nextSelectedAliasId)) {
+      setSelectedAliasId(nextAliases[0]?.aliasId || "");
+      setSelectedBoardId("");
+    }
+    const nextAlias = nextAliases.find((alias) => alias.aliasId === targetAliasId) || null;
+    const selected = nextAliases.find((alias) => alias.aliasId === nextSelectedAliasId) || null;
+    if (!selected) {
+      if (selectedAliasIdRef.current === nextSelectedAliasId) {
+        setSelectedAlias(null);
+        setBoardsById({});
+        setPosts([]);
+        setHasLoadedSelectedAlias(false);
+      }
+      return { aliases: nextAliases, alias: nextAlias, posts: [] as DBBoardPost[] };
+    }
+    const selectedView = await getSelectedAliasViewData(
+      db,
+      selected,
+      selected.currentBoardId === selectedAlias?.currentBoardId
+        ? selectedBoardIdRef.current
+        : "",
+    );
+    if (activeDbRef.current !== db) return null;
+    setSelectedAlias(selected);
+    selectedAliasRevisionRef.current = getBoardAliasRevision(selected);
+    setBoardsById(selectedView.boardsById);
+    setPosts(selectedView.posts);
+    setCurrentBoardHighlightedCount(selectedView.currentBoardHighlightedCount);
+    setHasLoadedSelectedAlias(true);
+    return { aliases: nextAliases, alias: nextAlias, posts: selectedView.posts };
+  }, [database, db, pullFromRemote, selectedAlias?.currentBoardId]);
 
   useEffect(() => {
     selectedBoardIdRef.current = selectedBoardId;
@@ -1662,26 +1703,108 @@ export const BoardControllerContent = () => {
           }}
           onConfirm={() =>
             void runAction(async () => {
-              await deleteBoardAlias(deleteAlias.aliasId);
-              setAliases((current) =>
-                current.filter((alias) => alias.aliasId !== deleteAlias.aliasId),
-              );
-              if (selectedAliasId === deleteAlias.aliasId) {
-                setSelectedAliasId("");
-                setSelectedBoardId("");
-                setSelectedAlias(null);
-                setBoardsById({});
-                setPosts([]);
+              const aliasId = deleteAlias.aliasId;
+              const isReservationRetry = deleteAlias.cleanupPending === true;
+              const clearRemovedBoardSelection = () => {
+                if (selectedAliasIdRef.current === aliasId) {
+                  setSelectedBoardId("");
+                  setSelectedAlias(null);
+                  setBoardsById({});
+                  setPosts([]);
+                }
+              };
+              const finishRemovedBoard = () => {
+                clearRemovedBoardSelection();
+                setDeleteAlias(null);
+              };
+              const keepCleanupAvailable = () => {
+                clearRemovedBoardSelection();
+                setDeleteAlias((current) => current?.aliasId === aliasId
+                  ? { ...current, cleanupPending: true }
+                  : current);
+              };
+              let result: Awaited<ReturnType<typeof deleteBoardAlias>>;
+              try {
+                result = await deleteBoardAlias(aliasId, deleteAlias.currentBoardId);
+              } catch (error) {
+                const refreshed = await refreshBoardMutationState(aliasId);
+                const stillListed = refreshed?.aliases.some((alias) => alias.aliasId === aliasId) ?? true;
+                const errorCode = error instanceof BoardCleanupError &&
+                  error.details && typeof error.details === "object" && "code" in error.details
+                  ? error.details.code
+                  : undefined;
+                if (errorCode === "BOARD_ALIAS_GENERATION_CHANGED") {
+                  setDeleteAlias(null);
+                  showToast(
+                    refreshed?.alias
+                      ? "This board has a new session. Review it before deleting again."
+                      : "The board link changed while cleanup was pending. Refresh the board list before continuing.",
+                    "error",
+                  );
+                  return;
+                }
+                if (!stillListed) {
+                  keepCleanupAvailable();
+                  showToast("The board is no longer listed. Continue cleanup to confirm its link can be reused.", "error");
+                } else if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
+                  showToast("Could not confirm deletion. The board is still listed. Try deleting it again.", "error");
+                } else {
+                  showToast(error instanceof Error ? error.message : "Could not delete the discussion board.", "error");
+                }
+                return;
               }
-              setDeleteAlias(null);
-              showToast("Discussion board deleted.", "success");
+
+              const refreshed = await refreshBoardMutationState(aliasId);
+              const stillListed = refreshed?.aliases.some((alias) => alias.aliasId === aliasId) ?? true;
+              if (result.data.generationChanged) {
+                setDeleteAlias(null);
+                showToast(
+                  refreshed?.alias
+                    ? "This board has a new session. Review it before deleting again."
+                    : "The board link changed while cleanup was pending. Refresh the board list before continuing.",
+                  "error",
+                );
+                return;
+              }
+              if (result.data.registryReleasePending) {
+                if (stillListed) {
+                  showToast("The board is still syncing. Refresh the board list before trying again.", "error");
+                  return;
+                }
+                keepCleanupAvailable();
+                showToast("The board and posts are deleted, but the link name can't be reused yet. Continue cleanup to finish.", "error");
+                return;
+              }
+              if (result.outcome === "partial") {
+                if (stillListed) {
+                  setDeleteAlias((current) => current?.aliasId === aliasId
+                    ? { ...current, cleanupMessage: "Some posts or sessions remain. Delete the board again to continue cleanup." }
+                    : current);
+                  showToast("Some posts or sessions remain. Delete the board again to continue cleanup.", "error");
+                } else {
+                  keepCleanupAvailable();
+                  showToast("Some cleanup remains. Continue cleanup to finish before reusing this link.", "error");
+                }
+                return;
+              }
+              if (stillListed) {
+                showToast("The board is still listed. Refresh the board and try deleting it again.", "error");
+                return;
+              }
+              finishRemovedBoard();
+              showToast(isReservationRetry ? "The board link is ready to reuse." : "Discussion board deleted.", "success");
             })
           }
           itemName={deleteAlias.title}
-          title="Delete discussion board"
-          message="Are you sure you want to delete"
-          warningMessage="This removes the board, its sessions, and all posts."
-          confirmText="Delete board"
+          title={deleteAlias.cleanupPending ? "Finish link cleanup" : "Delete discussion board"}
+          message={deleteAlias.cleanupPending
+            ? "The board and posts are already deleted. Continue cleanup for"
+            : "Are you sure you want to delete"}
+          warningMessage={deleteAlias.cleanupPending
+            ? "The link name can't be reused until cleanup finishes."
+            : deleteAlias.cleanupMessage || "This removes the board, its sessions, and all posts."}
+          confirmText={deleteAlias.cleanupPending ? "Continue cleanup" : "Delete board"}
+          confirmingLabel={deleteAlias.cleanupPending ? "Continuing cleanup..." : undefined}
           isConfirming={isActing}
         />
       )}
@@ -1817,6 +1940,7 @@ export const BoardControllerContent = () => {
                 runAction={runAction}
                 isActing={isActing}
                 showToast={showToast}
+                refreshBoardState={refreshBoardMutationState}
               />
             </div>
           </SheetContent>
@@ -2002,6 +2126,7 @@ export const BoardControllerContent = () => {
                   runAction={runAction}
                   isActing={isActing}
                   showToast={showToast}
+                  refreshBoardState={refreshBoardMutationState}
                 />
               </div>
             </div>

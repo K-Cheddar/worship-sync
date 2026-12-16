@@ -70,11 +70,16 @@ import {
   setNoStoreHeaders,
 } from "./server/couchDbCredentialApi.js";
 import { createBoardAliasRegistry } from "./server/boardAliasRegistry.js";
-import { inspectBoardBulkDeleteResults } from "./server/boardBulkDelete.js";
+import { createBoardCleanupHandlers } from "./server/boardCleanupHandlers.js";
+import {
+  filterBoardDocumentsForGeneration,
+  inspectBoardBulkDeleteResults,
+} from "./server/boardBulkDelete.js";
 import { buildBoardServerHeaders } from "./server/couchBoardServerAuth.js";
 import {
   getBoardDatabaseNameForMode,
   hasBoardDatabaseSessionAccess,
+  isBoardAliasReservationForGeneration,
   resolveBoardAliasDocument,
 } from "./server/boardRouting.js";
 import {
@@ -3160,8 +3165,10 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
         .json({ error: "That link name is already in use." });
     }
 
+    const boardDoc = createBoardDoc({ aliasId, database });
+
     let reservation = couchDbAuthMode === "scoped"
-      ? await boardAliasRegistry.claim(aliasId, database)
+      ? await boardAliasRegistry.claim(aliasId, database, boardDoc.id)
       : null;
     if (
       reservation && !reservation.claimed && reservation.owner?.state === "active" &&
@@ -3169,19 +3176,25 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
     ) {
       // Recover a prior successful delete whose registry cleanup was interrupted.
       const staleAlias = await getBoardDoc(getAliasDocId(aliasId), database);
-      if (!staleAlias) {
-        await boardAliasRegistry.release(aliasId, {
-          database,
-          expectedReservationId: reservation.owner.reservationId,
-        });
-        reservation = await boardAliasRegistry.claim(aliasId, database);
+      const reservedBoardId = reservation.owner.currentBoardId;
+      if (!staleAlias && reservedBoardId) {
+        const staleDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
+        const generationDocs = filterBoardDocumentsForGeneration(staleDocs, reservedBoardId);
+        const deletion = await bulkDeleteBoardDocs(generationDocs, database);
+        const remainingDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
+        if (!deletion.failedCount && remainingDocs.length === 0) {
+          const released = await boardAliasRegistry.release(aliasId, {
+            database,
+            expectedReservationId: reservation.owner.reservationId,
+          });
+          if (released) reservation = await boardAliasRegistry.claim(aliasId, database, boardDoc.id);
+        }
       }
     }
     if (reservation && !reservation.claimed) {
       return res.status(409).json({ error: "That link name is already in use." });
     }
 
-    const boardDoc = createBoardDoc({ aliasId, database });
     const aliasDoc = createAliasDoc({
       aliasId,
       title,
@@ -3239,31 +3252,24 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
   }
 });
 
-app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardAliasDoc(aliasId);
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-    if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
-
-    const range = getBoardPostRange(aliasDoc.currentBoardId);
-    const rows = await getBoardDocsByRange({ ...range, databaseKey: aliasDoc.database });
-    const docs = rows.flatMap((row) => (row.doc ? [row.doc] : []));
-
-    const deletion = await bulkDeleteBoardDocs(docs, aliasDoc.database);
-    if (deletion.deletedCount) emitBoardEvent(aliasId, "board-soft-reset");
-    if (deletion.failedCount) {
-      return respondBoardDeletePartial(res, deletion, "Some discussion posts could not be cleared.");
-    }
-
-    res.json({ deletedCount: deletion.deletedCount });
-  } catch (error) {
-    console.error("Error soft resetting board:", error);
-    res.status(500).json({ error: "Could not clear posts." });
-  }
+const boardCleanupHandlers = createBoardCleanupHandlers({
+  authMode: couchDbAuthMode,
+  normalizeAliasId,
+  getAliasDocId,
+  getBoardAliasDoc,
+  getBoardDoc,
+  getBoardDocsByRange,
+  bulkDeleteBoardDocs,
+  requireBoardDatabaseAccess,
+  registry: boardAliasRegistry,
+  isBoardAliasReservationForGeneration,
+  emitBoardEvent,
+  invalidateBoardAliasIdsByDatabaseCache,
+  closeBoardSseClients,
+  onError: (message, error) => console.error(message, error),
 });
+
+app.post("/api/boards/admin/aliases/:aliasId/soft-reset", boardCleanupHandlers.softReset);
 
 app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
   try {
@@ -3348,138 +3354,7 @@ app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
   }
 });
 
-app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardAliasDoc(aliasId);
-    if (!aliasDoc) {
-      if (couchDbAuthMode === "scoped") {
-        const reservation = await boardAliasRegistry.get(aliasId);
-        const database = reservation?.database;
-        if (reservation?.state === "active" && database && reservation.reservationId) {
-          if (!requireBoardDatabaseAccess(req, res, database)) return;
-          // A previous request may have removed the alias document and lost its
-          // response before releasing the global reservation. Finish cleanup
-          // only for this reservation and only after its tenant's live docs
-          // have been confirmed deleted.
-          const staleDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
-          const deletion = await bulkDeleteBoardDocs(staleDocs, database);
-          if (deletion.failedCount) {
-            return respondBoardDeletePartial(res, deletion, "Some discussion board data could not be cleared.");
-          }
-          const remainingDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
-          if (remainingDocs.length) {
-            const remaining = inspectBoardBulkDeleteResults(remainingDocs, []);
-            return respondBoardDeletePartial(
-              res,
-              remaining,
-              "Some discussion board data could not be confirmed deleted.",
-              { deletedCount: deletion.deletedCount },
-            );
-          }
-          const released = await boardAliasRegistry.release(aliasId, {
-            database,
-            expectedReservationId: reservation.reservationId,
-          });
-          if (!released) {
-            return res.status(207).json({
-              success: false,
-              error: "The public link was deleted, but its reservation still needs recovery.",
-              deletedCount: deletion.deletedCount,
-              failedCount: 0,
-              registryReleasePending: true,
-            });
-          }
-          emitBoardEvent(aliasId, "alias-deleted");
-          invalidateBoardAliasIdsByDatabaseCache();
-          closeBoardSseClients(aliasId);
-          return res.json({ deletedAliasId: aliasId, deletedCount: deletion.deletedCount });
-        }
-      }
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-    if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
-    const aliasReservation = couchDbAuthMode === "scoped"
-      ? await boardAliasRegistry.get(aliasId)
-      : null;
-    if (couchDbAuthMode === "scoped" && (
-      aliasReservation?.state !== "active" ||
-      aliasReservation.database !== aliasDoc.database ||
-      !aliasReservation.reservationId
-    )) {
-      return res.status(409).json({ error: "The public link reservation changed. Reload the board before deleting it." });
-    }
-
-    const boardIds = Array.from(
-      new Set([aliasDoc.currentBoardId, ...(aliasDoc.history || [])]),
-    );
-
-    const boardRows = await getBoardDocsByRange({
-      keys: boardIds.map((boardId) => `board:${boardId}`),
-      databaseKey: aliasDoc.database,
-    });
-    const boardDocs = boardRows.flatMap((row) => (row.doc ? [row.doc] : []));
-
-    const postRowsByBoard = await Promise.all(
-      boardIds.map((boardId) =>
-        getBoardDocsByRange({ ...getBoardPostRange(boardId), databaseKey: aliasDoc.database }),
-      ),
-    );
-    const postDocs = postRowsByBoard.flatMap((rows) =>
-      rows.flatMap((row) => (row.doc ? [row.doc] : [])),
-    );
-
-    let deletedCount = 0;
-    const postDeletion = await bulkDeleteBoardDocs(postDocs, aliasDoc.database);
-    deletedCount += postDeletion.deletedCount;
-    if (postDeletion.failedCount) {
-      if (postDeletion.deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
-      return respondBoardDeletePartial(res, postDeletion, "Some discussion posts could not be deleted.");
-    }
-
-    const boardDeletion = await bulkDeleteBoardDocs(boardDocs, aliasDoc.database);
-    deletedCount += boardDeletion.deletedCount;
-    if (boardDeletion.failedCount) {
-      if (deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
-      return respondBoardDeletePartial(res, boardDeletion, "Some discussion board sessions could not be deleted.", { deletedCount });
-    }
-
-    const aliasDeletion = await bulkDeleteBoardDocs([aliasDoc], aliasDoc.database);
-    deletedCount += aliasDeletion.deletedCount;
-    const persistedAlias = await getBoardDoc(getAliasDocId(aliasId), aliasDoc.database);
-    if (persistedAlias) {
-      const aliasFailure = aliasDeletion.failedCount
-        ? aliasDeletion
-        : inspectBoardBulkDeleteResults([aliasDoc], []);
-      if (deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
-      return respondBoardDeletePartial(res, aliasFailure, "The public link could not be deleted.", { deletedCount });
-    }
-
-    if (couchDbAuthMode === "scoped") {
-      const released = await boardAliasRegistry.release(aliasId, {
-        database: aliasDoc.database,
-        expectedReservationId: aliasReservation?.reservationId,
-      });
-      if (!released) {
-        return res.status(207).json({
-          success: false,
-          error: "The public link was deleted, but its reservation still needs recovery.",
-          deletedCount,
-          failedCount: 0,
-          registryReleasePending: true,
-        });
-      }
-    }
-    emitBoardEvent(aliasId, "alias-deleted");
-    invalidateBoardAliasIdsByDatabaseCache();
-    closeBoardSseClients(aliasId);
-
-    res.json({ deletedAliasId: aliasId, deletedCount });
-  } catch (error) {
-    console.error("Error deleting board alias:", error);
-    res.status(500).json({ error: "Could not delete discussion board." });
-  }
-});
+app.delete("/api/boards/admin/aliases/:aliasId", boardCleanupHandlers.deleteAlias);
 
 app.post(
   "/api/boards/admin/aliases/:aliasId/presentation-font-scale",

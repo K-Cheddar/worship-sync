@@ -20,6 +20,28 @@ type JsonRequestInit = Omit<RequestInit, "body"> & {
 
 const BOARD_REQUEST_TIMEOUT_MS = 15000;
 
+export type BoardCleanupErrorOutcome = "definitive-failure" | "uncertain";
+
+export class BoardCleanupError extends Error {
+  outcome: BoardCleanupErrorOutcome;
+  status?: number;
+  details?: unknown;
+
+  constructor(message: string, outcome: BoardCleanupErrorOutcome, status?: number, details?: unknown) {
+    super(message);
+    this.name = "BoardCleanupError";
+    this.outcome = outcome;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+export type BoardCleanupResult<T> = {
+  outcome: "complete" | "partial";
+  status: number;
+  data: T;
+};
+
 export const createBoardRequestHeaders = (initHeaders?: HeadersInit) => {
   const headers = new Headers(initHeaders ?? {});
   const workstationToken = getWorkstationToken();
@@ -85,10 +107,10 @@ export const buildRestreamConnectUrl = (
     churchId,
   )}/restream/connect?returnTo=${encodeURIComponent(returnTo)}`);
 
-const fetchJson = async <T>(
+const fetchResponseJson = async <T>(
   path: string,
   init?: JsonRequestInit,
-): Promise<T> => {
+): Promise<{ response: Response; data: T }> => {
   const headers = createBoardRequestHeaders(init?.headers);
   let body = init?.body as BodyInit | undefined;
   const controller = new AbortController();
@@ -130,13 +152,50 @@ const fetchJson = async <T>(
     [key: string]: unknown;
   };
 
+  return { response, data: data as T };
+};
+
+const fetchJson = async <T>(path: string, init?: JsonRequestInit): Promise<T> => {
+  const { response, data } = await fetchResponseJson<T>(path, init);
+  const detail = data as { error?: unknown } | null;
   if (!response.ok) {
     throw new Error(
-      typeof data.error === "string" ? data.error : "Request failed.",
+      typeof detail?.error === "string" ? detail.error : "Request failed.",
     );
   }
+  return data;
+};
 
-  return data as T;
+const fetchBoardCleanup = async <T>(path: string, init: JsonRequestInit): Promise<BoardCleanupResult<T>> => {
+  let response: Response;
+  let data: T;
+  try {
+    ({ response, data } = await fetchResponseJson<T>(path, init));
+  } catch (error) {
+    throw new BoardCleanupError(
+      error instanceof Error ? error.message : "Could not confirm the board cleanup result. Refresh the board and try again.",
+      "uncertain",
+    );
+  }
+  if (!response.ok) {
+    const detail = data as { error?: unknown; errorMessage?: unknown } | null;
+    const message = typeof detail?.errorMessage === "string"
+      ? detail.errorMessage
+      : typeof detail?.error === "string"
+        ? detail.error
+        : "Could not complete the board cleanup.";
+    throw new BoardCleanupError(
+      message,
+      response.status >= 500 ? "uncertain" : "definitive-failure",
+      response.status,
+      data,
+    );
+  }
+  return {
+    outcome: response.status === 207 ? "partial" : "complete",
+    status: response.status,
+    data,
+  };
 };
 
 export type BoardAliasesResponse = {
@@ -222,10 +281,19 @@ export const createBoardAlias = (payload: {
     body: payload,
   });
 
-export const softResetBoardAlias = (aliasId: string) =>
-  fetchJson<{ deletedCount: number }>(
+export const softResetBoardAlias = (aliasId: string, expectedCurrentBoardId?: string) =>
+  fetchBoardCleanup<{
+    success?: boolean;
+    deletedCount: number;
+    failedCount?: number;
+    failedDocumentIds?: string[];
+    sessionChanged?: boolean;
+  }>(
     `api/boards/admin/aliases/${encodeURIComponent(aliasId)}/soft-reset`,
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(expectedCurrentBoardId ? { body: { expectedCurrentBoardId } } : {}),
+    },
   );
 
 export const hardResetBoardAlias = (aliasId: string, expectedCurrentBoardId?: string) =>
@@ -246,11 +314,20 @@ export const updateBoardAliasTitle = (aliasId: string, title: string) =>
     },
   );
 
-export const deleteBoardAlias = (aliasId: string) =>
-  fetchJson<{ deletedAliasId: string }>(
+export const deleteBoardAlias = (aliasId: string, expectedCurrentBoardId?: string) =>
+  fetchBoardCleanup<{
+    deletedAliasId?: string;
+    deletedCount?: number;
+    failedCount?: number;
+    failedDocumentIds?: string[];
+    registryReleasePending?: boolean;
+    sessionChanged?: boolean;
+    generationChanged?: boolean;
+  }>(
     `api/boards/admin/aliases/${encodeURIComponent(aliasId)}`,
     {
       method: "DELETE",
+      ...(expectedCurrentBoardId ? { body: { expectedCurrentBoardId } } : {}),
     },
   );
 

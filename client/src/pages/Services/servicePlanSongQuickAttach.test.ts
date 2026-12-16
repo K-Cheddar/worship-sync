@@ -26,6 +26,8 @@ const plan = (overrides: Partial<ServicePlan> = {}): ServicePlan => ({
   date: "2026-12-20",
   name: "Sunday Worship",
   revision: 3,
+  planInstanceId: "plan-instance-1",
+  createdAt: "2026-12-01T00:00:00.000Z",
   sections: [{ id: "music", name: "Music", phase: "main", elements: [] }],
   ...overrides,
 });
@@ -40,6 +42,7 @@ const makeIntent = (
   song._id,
   destination,
   () => `stable-id-${++idSequence}`,
+  { planInstanceId: plan().planInstanceId, createdAt: plan().createdAt },
 );
 
 const dependencies = (
@@ -93,6 +96,8 @@ describe("attachSongToServicePlan", () => {
 
     expect(api.savePlan).toHaveBeenCalledWith("church-1", "plan-1", expect.objectContaining({
       baseRevision: 3,
+      expectedPlanInstanceId: "plan-instance-1",
+      expectedPlanCreatedAt: "2026-12-01T00:00:00.000Z",
       saveOperationId: intent.operationId,
       serviceId: "service-1",
       serviceIds: ["service-1", "service-2"],
@@ -181,6 +186,66 @@ describe("attachSongToServicePlan", () => {
     await expect(attachSongToServicePlan(song, intent, dependencies({ loadPlan, savePlan })))
       .resolves.toEqual(committed);
     expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a stale attachment intent from targeting a replacement plan at the same key", async () => {
+    const original = plan();
+    const replacement = plan({ planInstanceId: "replacement-instance", createdAt: "2026-12-02T00:00:00.000Z" });
+    const savePlan = jest.fn().mockRejectedValue(new AuthApiError("The selected service plan was replaced.", {
+      status: 409,
+      code: "SERVICE_PLAN_DESTINATION_INVALIDATED",
+    }));
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: original })
+      .mockResolvedValueOnce({ success: true, servicePlan: replacement });
+    const intent = makeIntent();
+
+    await expect(attachSongToServicePlan(song, intent, dependencies({ loadPlan, savePlan })))
+      .rejects.toMatchObject({ outcome: "destination-invalidated" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+    expect(savePlan.mock.calls[0][2]).toMatchObject({
+      expectedPlanInstanceId: "plan-instance-1",
+      expectedPlanCreatedAt: "2026-12-01T00:00:00.000Z",
+    });
+  });
+
+  it("keeps a legacy plan identity stable when a committed attachment acknowledgement is lost", async () => {
+    const legacy = plan({ planInstanceId: null, revision: 0 });
+    const intent = createServicePlanSongAttachmentIntent(
+      "owner-1", "church-1", "plan-1", song._id,
+      { kind: "existing-section", sectionId: "music" },
+      () => `legacy-${++idSequence}`,
+      { createdAt: legacy.createdAt },
+    );
+    let persisted = legacy;
+    const loadPlan = jest.fn(async () => ({ success: true, servicePlan: persisted }));
+    const savePlan = jest.fn(async (_churchId: string, _planKey: string, payload: ServicePlanPayload & { saveOperationId?: string }) => {
+      persisted = plan({
+        ...legacy,
+        sections: payload.sections,
+        revision: 1,
+        planInstanceId: null,
+      });
+      throw new Error("Connection lost after the plan was saved");
+    });
+
+    const recovered = await attachSongToServicePlan(song, intent, dependencies({ loadPlan, savePlan }));
+    const restarted = await attachSongToServicePlan(song, intent, dependencies({
+      loadPlan: jest.fn(async () => ({ success: true, servicePlan: persisted })),
+      savePlan,
+    }), { priorReferenceIds: [] });
+
+    expect(recovered.planInstanceId).toBeNull();
+    expect(restarted.planInstanceId).toBeNull();
+    expect(findServicePlanSongAttachment(restarted, song._id, [intent.referenceId])).not.toBeNull();
+    expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes a deleted destination even when it disappeared before the first save", async () => {
+    const intent = makeIntent();
+    await expect(attachSongToServicePlan(song, intent, dependencies({
+      loadPlan: jest.fn(async () => ({ success: true, servicePlan: null as unknown as ServicePlan })),
+    }))).rejects.toMatchObject({ outcome: "destination-invalidated" });
   });
 
   it("keeps all occurrence IDs after a definite pre-commit failure and retry", async () => {

@@ -97,6 +97,8 @@ export type SongV2WriteProgress = {
   written: string[];
   created: string[];
   deleted: string[];
+  /** A local write was attempted but its durable result was not acknowledged. */
+  uncertain?: string[];
   cleanupErrors: { documentId: string; revision?: string; cause: unknown }[];
 };
 export type SongV2WriteResult = SongV2WriteProgress & {
@@ -134,6 +136,8 @@ export type SongV2WriteResumeRecord = {
   /** Existing-song editor binding; required before a persisted edit can resume. */
   editIntentSignature?: string;
   editBaselineSignature?: string;
+  /** Logical content owner of the interrupted edit. Old recovery rows rely on their outer owner. */
+  ownerIdentity?: string | null;
 };
 
 export const serializeSongV2WriteError = (error: SongV2WriteError): SongV2WriteResumeRecord => {
@@ -232,12 +236,45 @@ async function execute(
     progress: {
       written: [...initial.progress.written], created: [...initial.progress.created],
       deleted: [...initial.progress.deleted], cleanupErrors: [...initial.progress.cleanupErrors],
+      ...(initial.progress.uncertain?.length ? { uncertain: [...initial.progress.uncertain] } : {}),
     },
   };
   while (state.steps.length) {
     const step = state.steps[0];
     const doc = step.document;
     try {
+      if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
+      const current = await getOptionalWriteDocument(db, doc._id);
+      if (step.kind === "put") {
+        if (current && sameSongV2DocumentAuthoredContent(current, doc)) {
+          remember(state.documents, current);
+          state.progress.written.push(doc._id);
+          if (step.isNew) state.progress.created.push(doc._id);
+          state.progress.uncertain = state.progress.uncertain?.filter(id => id !== doc._id);
+          state.steps.shift();
+          continue;
+        }
+        if (step.isNew ? Boolean(current) : !current || current._rev !== doc._rev) {
+          throw new SongV2ConcurrentEditError(
+            doc.songId,
+            doc._id,
+            getSongV2DocumentKind(doc),
+            current ? (step.isNew ? "already-exists" : "changed") : "missing",
+          );
+        }
+      } else if (!current) {
+        forget(state.documents, doc);
+        state.progress.deleted.push(doc._id);
+        state.steps.shift();
+        continue;
+      } else if (current._rev !== doc._rev) {
+        throw new SongV2ConcurrentEditError(
+          doc.songId,
+          doc._id,
+          getSongV2DocumentKind(doc),
+          "changed",
+        );
+      }
       if (step.kind === "put") {
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
         const response = await db.put(doc);
@@ -245,6 +282,7 @@ async function execute(
         remember(state.documents, { ...doc, _rev: response.rev });
         state.progress.written.push(doc._id);
         if (step.isNew) state.progress.created.push(doc._id);
+        state.progress.uncertain = state.progress.uncertain?.filter(id => id !== doc._id);
       } else {
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
         await db.remove(doc._id, doc._rev!);
@@ -254,19 +292,19 @@ async function execute(
       }
     } catch (cause) {
       if (cause instanceof SongV2MutationNotAuthorizedError) {
-        if (state.progress.written.length || state.progress.deleted.length) {
-          throw new SongV2MutationNotAuthorizedError({
-            progress: {
-              written: [...state.progress.written],
-              created: [...state.progress.created],
-              deleted: [...state.progress.deleted],
-              cleanupErrors: [...state.progress.cleanupErrors],
-            },
-          });
+        if (state.progress.written.length || state.progress.deleted.length || state.progress.uncertain?.length) {
+          // Preserve the exact remaining steps and acknowledged progress so the
+          // authorized owner can resume this original draft after permission is restored.
+          throw new SongV2WriteError(doc._id, cause, state);
         }
         throw cause;
       }
-      if (step.kind === "put") throw new SongV2WriteError(doc._id, cause, state);
+      if (step.kind === "put") {
+        if ((cause as { status?: number } | null)?.status !== 409) {
+          state.progress.uncertain = [...new Set([...(state.progress.uncertain ?? []), doc._id])];
+        }
+        throw new SongV2WriteError(doc._id, cause, state);
+      }
       // All references have already been removed; cleanup is not logical failure.
       state.progress.cleanupErrors.push({ documentId: doc._id, revision: doc._rev, cause });
     }
@@ -275,6 +313,22 @@ async function execute(
   const snapshot = snapshotFromDocuments(state.documents);
   return { ...state.progress, snapshot, song: snapshot.hydrated };
 }
+
+const getOptionalWriteDocument = async (db: PouchDB.Database, id: string): Promise<Document | undefined> => {
+  try {
+    return await db.get<Document>(id);
+  } catch (error) {
+    if ((error as { status?: number })?.status === 404) return undefined;
+    throw error;
+  }
+};
+
+const getSongV2DocumentKind = (document: Document): "root" | "arrangement" | "slide" =>
+  document.docType === "song-v2-root"
+    ? "root"
+    : document.docType === "song-v2-arrangement"
+      ? "arrangement"
+      : "slide";
 
 function buildSteps(plan: SongV2ChangePlan, removeUnreferencedChildren = true): WriteStep[] {
   return [
@@ -472,8 +526,12 @@ export async function createSongV2(db: PouchDB.Database, song: DBItem): Promise<
  * A 409 requires caller resolution; this never reloads/merges to bypass it.
  * A lost acknowledgement has unknown outcome and may conflict on retry.
  */
-export async function resumeSongV2Write(db: PouchDB.Database, error: SongV2WriteError): Promise<SongV2WriteResult> {
-  return execute(db, error.state);
+export async function resumeSongV2Write(
+  db: PouchDB.Database,
+  error: SongV2WriteError,
+  mutationGuard?: SongV2MutationGuard,
+): Promise<SongV2WriteResult> {
+  return execute(db, error.state, mutationGuard);
 }
 
 /** Retries only known cleanup failures after confirming the current manifests still orphan them. */

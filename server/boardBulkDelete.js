@@ -1,4 +1,17 @@
 /** Match CouchDB's per-document _bulk_docs response to the requested deletes. */
+export const filterBoardDocumentsForGeneration = (documents = [], boardId) => {
+  if (!boardId) return [];
+  return documents.filter((document) => {
+    if (document?.type === "board" || document?.docType === "board") {
+      return document.id === boardId;
+    }
+    if (document?.type === "post" || document?.docType === "board-post") {
+      return document.boardId === boardId;
+    }
+    return false;
+  });
+};
+
 export const inspectBoardBulkDeleteResults = (documents = [], results) => {
   const byId = new Map();
   if (Array.isArray(results)) {
