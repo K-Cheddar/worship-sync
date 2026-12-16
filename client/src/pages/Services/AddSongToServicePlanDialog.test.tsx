@@ -733,6 +733,7 @@ describe("AddSongToServicePlanDialog", () => {
     await screen.findByRole("combobox", { name: "Add to section:" });
     await user.click(screen.getByRole("button", { name: "Add to plan" }));
     await screen.findByRole("button", { name: /Adding song/ });
+    await waitFor(() => expect(mockedSaveServicePlan).toHaveBeenCalledTimes(1));
     const payload = mockedSaveServicePlan.mock.calls[0][2];
     expect(mockedSaveServicePlan).toHaveBeenCalledWith("church-1", "plan-1", expect.any(Object));
 
