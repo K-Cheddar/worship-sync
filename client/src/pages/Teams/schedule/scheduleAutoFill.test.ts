@@ -5,7 +5,7 @@ import type {
   TeamScheduleAssignments,
 } from "../../../api/authTypes";
 import { buildScheduleColumns } from "./scheduleRequirements";
-import { buildAutoFillPlan, buildReplacementCandidateRecommendations } from "./scheduleAutoFill";
+import { buildAutoFillPlan, buildReplacementCandidateRecommendations, buildReplacementCandidateReview } from "./scheduleAutoFill";
 
 const duplicateFirstNames = new Set<string>();
 
@@ -591,5 +591,66 @@ describe("replacement candidate recommendations", () => {
       getCrossTeamConflictWarning: noWarning,
       getLastServedDate: () => undefined,
     })).toEqual([]);
+  });
+
+  it("keeps assignment eligibility, availability, and advisory qualification status separate", () => {
+    const positions = [position("camera", { qualificationAreaId: "camera-training" })];
+    const members = [
+      member("in-training", ["camera"], {
+        qualifications: [{ qualificationId: "qualification-1", areaId: "camera-training", status: "in_training" }],
+      }),
+      member("unavailable", ["camera"]),
+      member("conflict", ["camera"]),
+      member("hard-block", ["camera"]),
+    ];
+    const occurrence = { occurrenceId: "vacancy", startsAt: "2026-12-13T15:00:00.000Z" };
+    const columns = buildScheduleColumns({
+      occurrences: [occurrence],
+      requirementsByOccurrence: new Map([["vacancy", [{ positionId: "camera", count: 1 }]]]),
+      positions,
+      teamPositionIds: ["camera"],
+    });
+    const review = buildReplacementCandidateReview({
+      occurrence,
+      column: columns[0],
+      columns,
+      requirements: [{ positionId: "camera", count: 1 }],
+      assignments: {},
+      occurrences: [occurrence],
+      members,
+      positions,
+      qualificationLevels: [],
+      duplicateFirstNames,
+      originalMemberId: "decliner",
+      getAssignmentIssue: (memberId) => memberId === "hard-block" ? "Already assigned in this service" : "",
+      getServiceAvailabilityWarning: (memberId) => memberId === "unavailable" ? "Marked unavailable for this service" : "",
+      getAvailabilityAnswer: (memberId) => memberId === "unavailable" ? "unavailable" : undefined,
+      getCrossTeamConflictWarning: (memberId) => memberId === "conflict" ? "Overlapping service" : "",
+      getLastServedDate: () => undefined,
+    });
+
+    expect(review.recommended.map((row) => row.member.memberId)).toEqual(["in-training"]);
+    expect(review.recommended[0]).toMatchObject({
+      recommendationEligible: true,
+      manualAssignmentAllowed: true,
+      qualificationStatus: "In training",
+      availabilityAnswer: undefined,
+    });
+    expect(review.reviewOnly.map((row) => row.member.memberId)).toEqual(expect.arrayContaining(["unavailable", "conflict", "hard-block"]));
+    expect(review.reviewOnly.find((row) => row.member.memberId === "unavailable")).toMatchObject({
+      recommendationEligible: false,
+      manualAssignmentAllowed: true,
+      availabilityAnswer: "unavailable",
+    });
+    expect(review.reviewOnly.find((row) => row.member.memberId === "conflict")).toMatchObject({
+      recommendationEligible: false,
+      manualAssignmentAllowed: true,
+      issue: "Cross-team conflict",
+    });
+    expect(review.reviewOnly.find((row) => row.member.memberId === "hard-block")).toMatchObject({
+      recommendationEligible: false,
+      manualAssignmentAllowed: false,
+      issue: "Already assigned in this service",
+    });
   });
 });

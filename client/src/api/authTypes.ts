@@ -970,6 +970,23 @@ export type SmsMemberEligibility = {
   phoneNumber?: string;
 };
 
+export type ReplacementChannelEligibility = {
+  status:
+    | "available"
+    | "missing_contact"
+    | "missing_consent"
+    | "consent_withdrawn"
+    | "channel_unavailable"
+    | "provider_unavailable"
+    | "unknown";
+  reason: string;
+};
+
+export type ReplacementCandidateCommunicationEligibility = {
+  email: ReplacementChannelEligibility;
+  sms: ReplacementChannelEligibility;
+};
+
 export type SmsDeliveryAttemptStatus =
   | "pending"
   | "accepted"

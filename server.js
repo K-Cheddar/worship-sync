@@ -1475,6 +1475,10 @@ app.post(
   authHandlers.prepareReplacementInvitation,
 );
 app.post(
+  "/api/churches/:churchId/notification-intents/replacement-candidate-eligibility",
+  authHandlers.getReplacementCandidateCommunicationEligibility,
+);
+app.post(
   "/api/churches/:churchId/notification-intents/:intentId/replacement-email-preview",
   authHandlers.getReplacementInvitationEmailPreview,
 );

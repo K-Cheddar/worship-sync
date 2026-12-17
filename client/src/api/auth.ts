@@ -49,6 +49,7 @@ import type {
   EmailCodeChallengeFields,
   MemberNotifications,
   NotificationIntent,
+  ReplacementCandidateCommunicationEligibility,
   NotificationIntentType,
   NotificationIntentStatus,
   SmsDeliveryAttemptStatus,
@@ -1632,6 +1633,18 @@ export const prepareReplacementNotificationIntent = async (
     `api/churches/${churchId}/notification-intents/replacement-invitation`,
     { method: "POST", body: JSON.stringify(body) },
   );
+
+export const getReplacementCandidateCommunicationEligibility = async (
+  churchId: string,
+  body: { scheduleId: string; occurrenceId: string; cellKey: string; memberIds: string[] },
+) => apiFetch<{
+  success: boolean;
+  checkedAt: string;
+  invitationsByMemberId: Record<string, ReplacementCandidateCommunicationEligibility>;
+}>(
+  `api/churches/${churchId}/notification-intents/replacement-candidate-eligibility`,
+  { method: "POST", body: JSON.stringify(body) },
+);
 
 export type ReplacementInvitationEmailPreview = {
   intentId: string;

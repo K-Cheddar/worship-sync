@@ -106,11 +106,13 @@ The repository already labels the replacement implementation Phase 6A/6B; the mi
 
 ## Product decisions for owner review
 
+**Phase 4C resolution (current product-owner request supplied 2026-12-17):** Leaders may see separate email and SMS channel readiness with concise missing-contact, consent, channel-configuration, provider-configuration, unknown, and not-yet-checked states before preparing an invitation. The bounded candidate review keeps assignment eligibility separate from channel eligibility, leaves unknown availability unknown, and preserves manual assignment when channel options are unavailable. The current request authorizes a small review-only candidate group and a server-side projection for at most five candidates. See the [Phase 4C implementation record](testing/phase-4c-replacement-candidate-selection-and-invitation-preparation.md).
+
 These choices affect the user-visible workflow and are not settled by current code:
 
 1. **Readiness language:** Should “ready” mean every required position has an assignee, every assignment has accepted, or a staffing state that allows pending responses? Recommendation: keep the established distinction—staffed/open counts exclude declines, pending remains staffed, and accepted is separately visible. Avoid a binary Ready label until its meaning is approved.
 2. **Grid filter scope:** Should “Needs attention” include only empty/declined positions, or also pending responses and availability conflicts? Recommendation: open/declined by default, with response/conflict filters separate so “attention” does not imply a pending volunteer has failed to respond.
-3. **Candidate channel details:** Which channel-specific contact/consent information should leaders see before they prepare an invitation, and should ineligible candidates remain visible with an explanation? Recommendation: show explicit reasons for the chosen channel but keep eligibility checks in the existing server preparation and dispatch path.
+3. **Candidate channel details — resolved for Phase 4C:** The current request authorizes concise email/SMS eligibility reasons and a bounded review-only group for scheduling constraints. Raw contact values remain private; final checks stay in the existing server preparation and dispatch path.
 4. **Phase 4D depth:** Is a direct link to existing invitation history sufficient, or do leaders need a compact current-response summary in the grid? Recommendation: start with a contextual link and observe use before duplicating statuses.
 
 ## Production release verification item
@@ -119,4 +121,4 @@ These choices affect the user-visible workflow and are not settled by current co
 
 ## Recommendation
 
-Approve **Phase 4B** first: a clearer open-position breakdown and one focused grid filter, with no new data model or parallel dashboard. Reuse existing declined/pending/empty derivations and preserve all current publishing, notification, invitation, and assignment transaction safeguards. Resolve the four product decisions above before committing to later scope.
+The earlier recommendation to begin with **Phase 4B** predates the current Phase 4C request. Phase 4C is implemented and documented in the linked review record. The next product-owner review is Phase 4D: confirm the candidate grouping and invitation-readiness wording, then decide the invitation resolution and leader follow-up scope before implementation.

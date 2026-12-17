@@ -15569,6 +15569,160 @@ test("Phase 6A replacement preparation rechecks vacancy, eligibility, conflicts,
   assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).assignments[assigned.occurrenceId][assigned.cellKey].primaryMemberId, assigned.memberId);
 });
 
+test("Phase 4C replacement channel projection is authorized, private, bounded, and refreshed by preparation", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("phase4c_candidate_projection");
+  const assigned = await seedPublishedAssignedSchedule(context, "phase4c_candidate_projection", { link: false });
+  await seedActiveChurchServiceForSchedule(context, assigned);
+  const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    responses: {
+      ...schedule.responses,
+      [assigned.occurrenceId]: {
+        ...schedule.responses?.[assigned.occurrenceId],
+        [assigned.cellKey]: { memberId: assigned.memberId, response: "declined", respondedAt: new Date().toISOString() },
+      },
+    },
+  }, { merge: true });
+
+  const specs = [
+    { key: "ready", email: "ready@example.com", phone: "+19545552101", consent: "opted_in" },
+    { key: "email_only", email: "email-only@example.com", phone: "+19545552102" },
+    { key: "sms_only", phone: "+19545552103", consent: "opted_in" },
+    { key: "withdrawn", email: "withdrawn@example.com", phone: "+19545552104", consent: "opted_out" },
+    { key: "no_contact" },
+  ];
+  const candidateIds = {};
+  for (const spec of specs) {
+    const created = await callHandler(authHandlers.createTeamRosterMember, {
+      context,
+      body: { firstName: spec.key, lastName: "Candidate", email: spec.email || "", positionIds: [assigned.media.positionIds.Camera], blockoutDates: [] },
+    });
+    assert.equal(created.statusCode, 200, JSON.stringify(created.payload));
+    const memberId = created.payload.member.memberId;
+    candidateIds[spec.key] = memberId;
+    await setDoc(COLLECTIONS.teamRosterMembers, memberId, {
+      ...(spec.phone ? { phoneNumber: spec.phone } : {}),
+    }, { merge: true });
+    if (spec.consent) await seedSmsConsentForServerTests({ churchId: context.churchId, phoneNumber: spec.phone, status: spec.consent });
+  }
+  const currentTeam = await getDoc(COLLECTIONS.teams, assigned.media.teamId);
+  await setDoc(COLLECTIONS.teams, assigned.media.teamId, {
+    memberIds: [...new Set([...(currentTeam.memberIds || []), ...Object.values(candidateIds)])],
+  }, { merge: true });
+  const readySmsConfig = createReadyChurchMessagingConfig({ churchId: context.churchId });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, readySmsConfig);
+  setSendEmailForServerTests(async () => ({ id: "phase4c-email-review-only" }));
+  setSmsProviderForServerTests(createFakeSmsProvider({ response: { providerMessageId: "SM_phase4c", status: "accepted" } }));
+  t.after(() => { setSendEmailForServerTests(null); setSmsProviderForServerTests(null); });
+
+  const body = {
+    scheduleId: assigned.scheduleId,
+    occurrenceId: assigned.occurrenceId,
+    cellKey: assigned.cellKey,
+    memberIds: Object.values(candidateIds),
+  };
+  const reads = [];
+  setAuthReadObserverForServerTests((read) => reads.push(read));
+  let projected;
+  try {
+    projected = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, { context, body });
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
+  assert.equal(projected.statusCode, 200, JSON.stringify(projected.payload));
+  const eligibility = projected.payload.invitationsByMemberId;
+  assert.equal(eligibility[candidateIds.ready].email.status, "available");
+  assert.equal(eligibility[candidateIds.ready].sms.status, "available");
+  assert.equal(eligibility[candidateIds.email_only].email.status, "available");
+  assert.equal(eligibility[candidateIds.email_only].sms.status, "missing_consent");
+  assert.equal(eligibility[candidateIds.sms_only].email.status, "missing_contact");
+  assert.equal(eligibility[candidateIds.sms_only].sms.status, "available");
+  assert.equal(eligibility[candidateIds.withdrawn].sms.status, "consent_withdrawn");
+  assert.equal(eligibility[candidateIds.no_contact].email.status, "missing_contact");
+  assert.equal(eligibility[candidateIds.no_contact].sms.status, "missing_contact");
+  const projectedJson = JSON.stringify(projected.payload);
+  for (const spec of specs) {
+    if (spec.email) assert.equal(projectedJson.includes(spec.email), false, "email addresses are never returned");
+    if (spec.phone) assert.equal(projectedJson.includes(spec.phone), false, "phone numbers are never returned");
+  }
+  assert.equal(reads.filter((read) => read.type === "getDoc" && read.collectionName === COLLECTIONS.teamRosterMembers).length, 5);
+  assert.equal(reads.some((read) => read.collectionName === COLLECTIONS.teamRosterMembers && read.type !== "getDoc"), false,
+    "the projection uses only the five candidate point reads and never queries the roster");
+
+  const unknownCandidate = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context,
+    body: { ...body, memberIds: ["not-a-current-team-candidate"] },
+  });
+  assert.equal(unknownCandidate.statusCode, 200);
+  assert.equal(unknownCandidate.payload.invitationsByMemberId["not-a-current-team-candidate"].email.status, "unknown");
+  assert.equal(unknownCandidate.payload.invitationsByMemberId["not-a-current-team-candidate"].sms.status, "unknown");
+
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, { ...readySmsConfig, manualSmsEnabled: false }, { merge: true });
+  const disabledSms = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context,
+    body: { ...body, memberIds: [candidateIds.ready] },
+  });
+  assert.equal(disabledSms.payload.invitationsByMemberId[candidateIds.ready].sms.status, "channel_unavailable");
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, {
+    ...readySmsConfig,
+    providerVerification: { ...readySmsConfig.providerVerification, status: "needs_attention" },
+  }, { merge: true });
+  const unavailableSmsProvider = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context,
+    body: { ...body, memberIds: [candidateIds.ready] },
+  });
+  assert.equal(unavailableSmsProvider.payload.invitationsByMemberId[candidateIds.ready].sms.status, "provider_unavailable");
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, readySmsConfig, { merge: true });
+  setSendEmailForServerTests(null);
+  const unavailableEmailProvider = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context,
+    body: { ...body, memberIds: [candidateIds.ready] },
+  });
+  assert.equal(unavailableEmailProvider.payload.invitationsByMemberId[candidateIds.ready].email.status, "provider_unavailable");
+  setSendEmailForServerTests(async () => ({ id: "phase4c-email-review-only" }));
+
+  const readLimited = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context,
+    body: { ...body, memberIds: [...body.memberIds, "candidate_6"] },
+  });
+  assert.equal(readLimited.statusCode, 400);
+
+  const viewer = await createHumanContext("phase4c_candidate_projection_viewer", {
+    userId: "phase4c_candidate_projection_viewer",
+    churchId: context.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "view" },
+  });
+  const deniedViewer = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, { context: viewer, body });
+  assert.equal(deniedViewer.statusCode, 403);
+  const noCsrf = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, {
+    context: { ...context, headers: { authorization: context.headers.authorization } },
+    body,
+  });
+  assert.equal(noCsrf.statusCode, 403);
+
+  await seedSmsConsentForServerTests({ churchId: context.churchId, phoneNumber: "+19545552101", status: "opted_out" });
+  const prepareAfterConsentChange = await callHandler(authHandlers.prepareReplacementInvitation, {
+    context,
+    body: { scheduleId: assigned.scheduleId, occurrenceId: assigned.occurrenceId, cellKey: assigned.cellKey, memberId: candidateIds.ready, channel: "sms" },
+  });
+  assert.equal(prepareAfterConsentChange.statusCode, 200, JSON.stringify(prepareAfterConsentChange.payload));
+  assert.equal(prepareAfterConsentChange.payload.intent.previewEligible, false,
+    "the existing preparation review rechecks consent after the eligibility projection");
+
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    responses: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { memberId: assigned.memberId, response: "accepted", respondedAt: new Date().toISOString() },
+      },
+    },
+  }, { merge: true });
+  const staleVacancy = await callHandler(authHandlers.getReplacementCandidateCommunicationEligibility, { context, body });
+  assert.equal(staleVacancy.statusCode, 409);
+});
+
 test("Phase 6B replacement email invitations are leader-approved, accountless, idempotent, and reminder-eligible", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for replacement claims and durable email delivery."); return; }

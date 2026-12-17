@@ -24489,6 +24489,122 @@ export const createTeamsAuthHandlers = ({
       }
     },
 
+    async getReplacementCandidateCommunicationEligibility(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = String(req.params.churchId || "").trim();
+        const scheduleId = String(req.body?.scheduleId || "").trim();
+        const occurrenceId = String(req.body?.occurrenceId || "").trim();
+        const cellKey = String(req.body?.cellKey || "").trim();
+        const requestedMemberIds = Array.isArray(req.body?.memberIds)
+          ? req.body.memberIds.map((memberId) => String(memberId || "").trim()).filter(Boolean)
+          : [];
+        const memberIds = [...new Set(requestedMemberIds)];
+        if (!churchId || !scheduleId || !occurrenceId || !cellKey || memberIds.length === 0 ||
+            memberIds.length > 5 || memberIds.length !== requestedMemberIds.length) {
+          throw httpError(400, "Choose a current replacement vacancy and up to five candidates.");
+        }
+
+        const schedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+        if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false) {
+          throw httpError(409, "This schedule is no longer available for replacement invitations.");
+        }
+        await requireTeamScheduleNotificationEdit(req, churchId, schedule, cellKey);
+        const occurrence = (schedule.occurrences || []).find((row) => row?.occurrenceId === occurrenceId);
+        if (!occurrence || !Number.isFinite(Date.parse(occurrence.startsAt || "")) || Date.parse(occurrence.startsAt) <= Date.now()) {
+          throw httpError(409, "This service is no longer available for replacement invitations.");
+        }
+        const holderId = readAssignmentCellHolderId(schedule.assignments?.[occurrenceId]?.[cellKey]);
+        const response = readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], holderId);
+        if (!holderId || response.response !== "declined") {
+          throw httpError(409, "This declined assignment changed. Refresh the schedule before checking invitation options.");
+        }
+
+        const positionId = cellKey.split("::")[0];
+        const [team, position, rawMessagingConfig] = await Promise.all([
+          getDoc(COLLECTIONS.teams, schedule.teamId),
+          getDoc(COLLECTIONS.teamPositions, positionId),
+          getDoc(COLLECTIONS.churchMessagingConfigs, churchId),
+        ]);
+        if (!team || team.churchId !== churchId || team.archivedAt ||
+            !position || position.churchId !== churchId || position.teamId !== schedule.teamId) {
+          throw httpError(409, "This replacement position is no longer available. Refresh the schedule.");
+        }
+
+        const smsConfig = normalizeChurchMessagingConfig(rawMessagingConfig, churchId);
+        const smsChannelEnabled = smsConfig?.manualSmsEnabled === true;
+        const smsProviderReady = Boolean(smsConfig && isChurchMessagingReady(smsConfig, { requireManualEnabled: false }) &&
+          smsServerReadiness(smsConfig)?.ready === true);
+        const emailProviderReady = isEmailDeliveryConfigured();
+        const memberRecords = await mapWithConcurrency(memberIds, 5, async (memberId) => ({
+          memberId,
+          member: memberId === holderId ? null : await getDoc(COLLECTIONS.teamRosterMembers, memberId),
+        }));
+        const checkedAt = nowIso();
+        const invitationsByMemberId = Object.fromEntries(await mapWithConcurrency(memberRecords, 5, async ({ memberId, member }) => {
+          const currentTeamMember = Boolean(member && member.churchId === churchId && !member.archivedAt &&
+            team.memberIds?.includes(memberId) && !["inactive", "archived"].includes(member.status || "") &&
+            (member.teamMemberships?.[schedule.teamId]?.active !== false) &&
+            member.teamMemberships?.[schedule.teamId]?.status !== "inactive" &&
+            (member.positionIds || []).includes(positionId));
+          if (!currentTeamMember) {
+            const unknown = { status: "unknown", reason: "Refresh the candidate list before checking invitation options." };
+            return [memberId, { email: unknown, sms: unknown }];
+          }
+
+          const [user, membership] = member.userId
+            ? await Promise.all([
+                getUserByUid(member.userId),
+                getMembershipForUser(member.userId, churchId),
+              ])
+            : [null, null];
+          let email;
+          if (!emailProviderReady) {
+            email = { status: "provider_unavailable", reason: "Delivery is not available right now." };
+          } else {
+            const address = resolveMemberAddress(member, () => ({
+              email: user?.primaryEmail || user?.email || "",
+            }));
+            const normalizedEmail = normalizeEmail(address.email || "");
+            if (!address.reachable || !normalizedEmail || normalizedEmail.length > 320 ||
+                !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+              email = { status: "missing_contact", reason: "No valid email address is available." };
+            } else if (member.userId && membership?.notifications && !isNotificationEnabled(
+              "scheduleAssignments", normalizeNotificationPreferences(membership.notifications).scheduleAssignments,
+            )) {
+              email = { status: "channel_unavailable", reason: "Notifications are turned off in this volunteer's preferences." };
+            } else {
+              email = { status: "available", reason: "Email is available now. Delivery is checked again before sending." };
+            }
+          }
+
+          let sms;
+          if (!smsChannelEnabled) {
+            sms = { status: "channel_unavailable", reason: "Not enabled for this church." };
+          } else if (!smsProviderReady) {
+            sms = { status: "provider_unavailable", reason: "Church messaging setup needs attention right now." };
+          } else {
+            const preliminary = resolveSmsMemberEligibility({ member, churchId, consent: null });
+            const consent = preliminary.phoneNumber
+              ? await getSmsConsentForChurchPhone(churchId, preliminary.phoneNumber)
+              : null;
+            const eligibility = resolveSmsMemberEligibility({ member, churchId, consent });
+            sms = eligibility.status === "no_mobile"
+              ? { status: "missing_contact", reason: "No valid mobile number is available." }
+              : eligibility.status === "consent_needed"
+                ? { status: "missing_consent", reason: "Consent is not recorded for this number." }
+                : eligibility.status === "opted_out"
+                  ? { status: "consent_withdrawn", reason: "Consent was withdrawn for this number." }
+                  : { status: "available", reason: "Text messaging is available now. Consent and delivery are checked again before sending." };
+          }
+          return [memberId, { email, sms }];
+        }));
+        return res.json({ success: true, checkedAt, invitationsByMemberId });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not check replacement invitation options.");
+      }
+    },
+
     async getReplacementInvitationEmailPreview(req, res) {
       try {
         await assertCsrf(req);

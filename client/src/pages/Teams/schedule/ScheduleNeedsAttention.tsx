@@ -1,16 +1,26 @@
-import { useState } from "react";
-import type { TeamRosterMember } from "../../../api/authTypes";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ReplacementCandidateCommunicationEligibility,
+  ReplacementChannelEligibility,
+  TeamRosterMember,
+} from "../../../api/authTypes";
 import Button from "../../../components/Button/Button";
 import { formatOccurrenceRowLabel } from "../../../utils/teamScheduleOccurrences";
 import { scheduleMemberName } from "../teamsUtils";
-import type { ReplacementCandidateRecommendation } from "./scheduleAutoFill";
+import type { ReplacementCandidateReviewOption } from "./scheduleAutoFill";
 import type { ScheduleDeclinedSlot } from "./scheduleDeclines";
 import { isReplacementInvitationResolved, replacementInvitationStatusLabel } from "./scheduleDeclines";
 
 export type ScheduleNeedsAttentionItem = ScheduleDeclinedSlot & {
-  candidates: ReplacementCandidateRecommendation[];
+  candidates: ReplacementCandidateReviewOption[];
+  reviewOnlyCandidates: ReplacementCandidateReviewOption[];
   candidatesLoading: boolean;
   candidateError: string;
+  communicationEligibilityState: "idle" | "loading" | "loaded" | "error";
+  communicationEligibilityScopeKey: string;
+  communicationEligibilityByMemberId: Record<string, ReplacementCandidateCommunicationEligibility>;
+  communicationEligibilityError: string;
+  preparingReplacementAction: string;
 };
 
 const vacancyKey = (item: ScheduleDeclinedSlot) => JSON.stringify([
@@ -42,6 +52,40 @@ const lastServedExplanation = (date: string | undefined, today: string) => {
     : `Last served ${Math.floor(days / 30)} months ago`;
 };
 
+const availabilityLabel = (availability: "available" | "unavailable" | undefined) => {
+  if (availability === "available") return "Available for this service";
+  if (availability === "unavailable") return "Marked unavailable for this service";
+  return "Availability not provided";
+};
+
+const channelStatusLabel = (name: "Email" | "Text", eligibility: ReplacementChannelEligibility | undefined) => {
+  if (!eligibility) return `${name} not checked`;
+  if (eligibility.status === "available") return `${name} available`;
+  return `${name}: ${eligibility.reason}`;
+};
+
+const canPrepareInvitation = (
+  eligibility: ReplacementChannelEligibility | undefined,
+  item: ScheduleNeedsAttentionItem,
+  invitationStatusLoaded: boolean,
+) => Boolean(
+  eligibility?.status === "available" && invitationStatusLoaded &&
+  (!item.replacementInvitation || isReplacementInvitationResolved(item.replacementInvitation)),
+);
+
+const invitationActionTitle = (
+  eligibility: ReplacementChannelEligibility | undefined,
+  item: ScheduleNeedsAttentionItem,
+  invitationStatusLoaded: boolean,
+) => {
+  if (!invitationStatusLoaded) return "Replacement invitation status is unavailable. Retry from Schedule messages.";
+  if (item.replacementInvitation && !isReplacementInvitationResolved(item.replacementInvitation)) {
+    return "Review or close the existing invitation before preparing another.";
+  }
+  if (eligibility?.status !== "available") return eligibility?.reason || "Check invitation eligibility before preparing.";
+  return undefined;
+};
+
 const ScheduleNeedsAttention = ({
   items,
   teamName,
@@ -52,6 +96,7 @@ const ScheduleNeedsAttention = ({
   onReviewCandidates,
   onAssignCandidate,
   onPrepareInvitation,
+  onCheckCommunicationEligibility,
 }: {
   items: ScheduleNeedsAttentionItem[];
   teamName: string;
@@ -61,11 +106,29 @@ const ScheduleNeedsAttention = ({
   invitationStatusLoaded: boolean;
   onReviewCandidates: (item: ScheduleNeedsAttentionItem) => void;
   onAssignCandidate: (item: ScheduleNeedsAttentionItem, memberId: string, anchor: HTMLButtonElement) => void;
-  onPrepareInvitation: (item: ScheduleNeedsAttentionItem, memberId: string) => void;
+  onPrepareInvitation: (item: ScheduleNeedsAttentionItem, memberId: string, channel: "sms" | "email") => void;
+  onCheckCommunicationEligibility: (item: ScheduleNeedsAttentionItem, memberIds: string[]) => void;
 }) => {
   const [expandedKey, setExpandedKey] = useState("");
-  if (!items.length) return null;
+  const [expandedReviewVersion, setExpandedReviewVersion] = useState(0);
+  const checkedReviewVersionRef = useRef("");
   const today = localToday(serviceTimeZone);
+  const expandedItem = items.find((item) => vacancyKey(item) === expandedKey);
+  const expandedCandidateIds = useMemo(
+    () => expandedItem?.candidates.map((candidate) => candidate.member.memberId) || [],
+    [expandedItem?.candidates],
+  );
+  const expandedCandidateSignature = expandedCandidateIds.join("|");
+
+  useEffect(() => {
+    if (!expandedItem || expandedItem.candidatesLoading || expandedItem.candidateError || !expandedCandidateIds.length) return;
+    const reviewVersion = JSON.stringify([expandedReviewVersion, expandedKey, expandedItem.communicationEligibilityScopeKey, expandedCandidateSignature]);
+    if (checkedReviewVersionRef.current === reviewVersion) return;
+    checkedReviewVersionRef.current = reviewVersion;
+    onCheckCommunicationEligibility(expandedItem, expandedCandidateIds);
+  }, [expandedCandidateIds, expandedCandidateSignature, expandedItem, expandedKey, expandedReviewVersion, onCheckCommunicationEligibility]);
+
+  if (!items.length) return null;
 
   return (
     <section aria-label="Needs attention" className="mb-3 rounded-md border border-amber-500/40 bg-amber-950/20 p-3">
@@ -98,7 +161,7 @@ const ScheduleNeedsAttention = ({
                   <p className="text-xs text-amber-100">
                     Declined assignment needs replacement · {invitationStatusLoaded
                       ? item.replacementInvitation
-                      ? replacementInvitationStatusLabel(item.replacementInvitation, serviceTimeZone)
+                        ? replacementInvitationStatusLabel(item.replacementInvitation, serviceTimeZone)
                         : replacementInvitationStatusLabel(null)
                       : "Replacement invitation status could not be confirmed"}
                   </p>
@@ -110,7 +173,11 @@ const ScheduleNeedsAttention = ({
                   aria-expanded={expanded}
                   onClick={() => {
                     setExpandedKey(expanded ? "" : key);
-                    if (!expanded) onReviewCandidates(item);
+                    if (!expanded) {
+                      setExpandedReviewVersion((version) => version + 1);
+                      checkedReviewVersionRef.current = "";
+                      onReviewCandidates(item);
+                    }
                   }}
                 >
                   {expanded ? "Hide candidates" : "Review candidates"}
@@ -122,40 +189,87 @@ const ScheduleNeedsAttention = ({
                     <p role="status" className="text-sm text-gray-400">Checking schedules for overlapping assignments…</p>
                   ) : item.candidateError ? (
                     <p role="alert" className="text-sm text-amber-200">{item.candidateError}</p>
-                  ) : item.candidates.length ? (
-                    <ol className="space-y-2" aria-label={`Ranked replacement candidates for ${item.occurrence.name}`}>
-                      {item.candidates.map((candidate, index) => (
-                        <li key={candidate.member.memberId} className="flex min-w-0 flex-col gap-2 rounded border border-gray-700/80 p-2 sm:flex-row sm:items-center sm:justify-between">
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-gray-100">{index + 1}. {scheduleMemberName(candidate.member, duplicateFirstNames)}</p>
-                            <p className="text-xs text-gray-400">Qualified for {item.column.label} · {candidate.availabilityAnswer === "available" ? "Marked available for this service" : "Availability not specified"}</p>
-                            <p className="text-xs text-gray-400">
-                              {lastServedExplanation(candidate.lastServedDate, today)} · {candidate.assignmentCount} assignment{candidate.assignmentCount === 1 ? "" : "s"} in this schedule{candidate.desiresPosition ? " · Preferred position" : ""}{candidate.servingFrequencyTargetReached ? " · Serving cadence target reached" : ""}
-                            </p>
-                          </div>
-                          <div className="flex shrink-0 flex-wrap gap-2">
-                            <Button type="button" variant="tertiary" onClick={(event) => {
-                              if (event.currentTarget instanceof HTMLButtonElement) {
-                                onAssignCandidate(item, candidate.member.memberId, event.currentTarget);
-                              }
-                            }}>Choose for assignment</Button>
-                            <Button
-                              type="button"
-                              variant="tertiary"
-                              disabled={!invitationStatusLoaded || Boolean(item.replacementInvitation && !isReplacementInvitationResolved(item.replacementInvitation))}
-                              title={!invitationStatusLoaded
-                                ? "Replacement invitation status is unavailable. Open Schedule messages and retry first."
-                                : item.replacementInvitation && !isReplacementInvitationResolved(item.replacementInvitation)
-                                  ? "Review or close the existing invitation before preparing another."
-                                  : undefined}
-                              onClick={() => onPrepareInvitation(item, candidate.member.memberId)}
-                            >
-                              {isReplacementInvitationResolved(item.replacementInvitation) ? "Invite another" : "Prepare invitation"}
-                            </Button>
-                          </div>
-                        </li>
-                      ))}
-                    </ol>
+                  ) : item.candidates.length || item.reviewOnlyCandidates.length ? (
+                    <div className="space-y-3">
+                      {item.candidates.length ? (
+                        <ol className="space-y-2" aria-label={`Recommended replacement candidates for ${item.occurrence.name}`}>
+                          {item.candidates.map((candidate, index) => {
+                            const eligibility = item.communicationEligibilityByMemberId[candidate.member.memberId];
+                            return (
+                              <li key={candidate.member.memberId} className="flex min-w-0 flex-col gap-2 rounded border border-gray-700/80 p-2 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="min-w-0">
+                                  <p className="text-sm font-medium text-gray-100">{index + 1}. {scheduleMemberName(candidate.member, duplicateFirstNames)}</p>
+                                  <p className="text-xs text-gray-300">
+                                    {candidate.qualificationStatus || `Qualified for ${item.column.label}`} · {availabilityLabel(candidate.availabilityAnswer)}
+                                  </p>
+                                  <p className="text-xs text-gray-400">
+                                    {lastServedExplanation(candidate.lastServedDate, today)} · {candidate.assignmentCount} assignment{candidate.assignmentCount === 1 ? "" : "s"}{candidate.desiresPosition ? " · Prefers this position" : ""}{candidate.servingFrequencyTargetReached ? " · Serving target reached" : ""}
+                                  </p>
+                                  <p className="text-xs text-emerald-200">Eligible for assignment</p>
+                                  <p className="mt-1 text-xs text-gray-300">
+                                    Invitation options: {item.communicationEligibilityState === "loading"
+                                      ? "Checking email and text…"
+                                      : item.communicationEligibilityState === "error"
+                                        ? "Could not check yet"
+                                        : `${channelStatusLabel("Email", eligibility?.email)} · ${channelStatusLabel("Text", eligibility?.sms)}`}
+                                  </p>
+                                </div>
+                                <div className="flex shrink-0 flex-wrap gap-2 sm:max-w-[23rem] sm:justify-end">
+                                  <Button type="button" variant="tertiary" onClick={(event) => {
+                                    if (event.currentTarget instanceof HTMLButtonElement) {
+                                      onAssignCandidate(item, candidate.member.memberId, event.currentTarget);
+                                    }
+                                  }}>Choose for assignment</Button>
+                                  <Button
+                                    type="button"
+                                    variant="tertiary"
+                                    disabled={!canPrepareInvitation(eligibility?.sms, item, invitationStatusLoaded) || item.communicationEligibilityState !== "loaded" || item.preparingReplacementAction === `${item.occurrence.occurrenceId}:${item.column.columnKey}:${candidate.member.memberId}:sms`}
+                                    title={invitationActionTitle(eligibility?.sms, item, invitationStatusLoaded)}
+                                    onClick={() => onPrepareInvitation(item, candidate.member.memberId, "sms")}
+                                  >{item.preparingReplacementAction === `${item.occurrence.occurrenceId}:${item.column.columnKey}:${candidate.member.memberId}:sms` ? "Preparing text…" : "Prepare text invitation"}</Button>
+                                  <Button
+                                    type="button"
+                                    variant="tertiary"
+                                    disabled={!canPrepareInvitation(eligibility?.email, item, invitationStatusLoaded) || item.communicationEligibilityState !== "loaded" || item.preparingReplacementAction === `${item.occurrence.occurrenceId}:${item.column.columnKey}:${candidate.member.memberId}:email`}
+                                    title={invitationActionTitle(eligibility?.email, item, invitationStatusLoaded)}
+                                    onClick={() => onPrepareInvitation(item, candidate.member.memberId, "email")}
+                                  >{item.preparingReplacementAction === `${item.occurrence.occurrenceId}:${item.column.columnKey}:${candidate.member.memberId}:email` ? "Preparing email…" : "Prepare email invitation"}</Button>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      ) : null}
+                      {item.reviewOnlyCandidates.length ? (
+                        <div>
+                          <h3 className="mb-1 text-xs font-semibold text-gray-300">Needs review before assignment</h3>
+                          <ul className="space-y-1" aria-label={`Candidates with scheduling constraints for ${item.occurrence.name}`}>
+                            {item.reviewOnlyCandidates.map((candidate) => (
+                              <li key={candidate.member.memberId} className="flex flex-wrap items-center justify-between gap-2 rounded border border-gray-700/60 px-2 py-1.5">
+                                <div>
+                                  <p className="text-sm text-gray-200">{scheduleMemberName(candidate.member, duplicateFirstNames)}</p>
+                                  <p className="text-xs text-gray-400">{availabilityLabel(candidate.availabilityAnswer)}{candidate.qualificationStatus ? ` · ${candidate.qualificationStatus}` : ""}{candidate.desiresPosition ? " · Prefers this position" : ""}</p>
+                                  {candidate.issue && candidate.issue !== "Marked unavailable for this service" ? (
+                                    <p className="text-xs text-amber-200">{candidate.issue}</p>
+                                  ) : null}
+                                </div>
+                                <Button type="button" variant="tertiary" disabled={!candidate.manualAssignmentAllowed} title={!candidate.manualAssignmentAllowed ? candidate.issue : "Use the existing assignment picker and confirm any availability warning."} onClick={(event) => {
+                                  if (event.currentTarget instanceof HTMLButtonElement) onAssignCandidate(item, candidate.member.memberId, event.currentTarget);
+                                }}>Review assignment</Button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                      {item.communicationEligibilityState === "error" ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p role="alert" className="text-sm text-amber-200">{item.communicationEligibilityError || "Could not check invitation options."}</p>
+                          <Button type="button" variant="secondary" onClick={() => {
+                            onCheckCommunicationEligibility(item, expandedCandidateIds);
+                          }}>Retry invitation options</Button>
+                        </div>
+                      ) : null}
+                    </div>
                   ) : (
                     <p className="text-sm text-gray-300">No eligible replacement candidates are available for this service. Review the roster and availability before using the existing manual resolution options.</p>
                   )}

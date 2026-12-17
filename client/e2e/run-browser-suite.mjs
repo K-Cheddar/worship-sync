@@ -20,6 +20,7 @@ const allowedSuites = new Set([
   "team-availability-intake.mjs",
   "schedule-publication-review.mjs",
   "schedule-communication-center.mjs",
+  "schedule-replacement-candidates.mjs",
   "schedule-staffing-filters.mjs",
   "schedule-change-review.mjs",
   "schedule-send-workflow.mjs",
