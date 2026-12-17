@@ -78,6 +78,7 @@ import {
   type SchedulePeriodPreset,
 } from "./schedulePeriodUtils";
 import { useScheduleWorkspacePeriod } from "./useScheduleWorkspacePeriod";
+import useScheduleAssignmentFilter from "./useScheduleAssignmentFilter";
 import ScheduleStaffingSummary from "./ScheduleStaffingSummary";
 import SchedulingAutomationPanel from "../components/SchedulingAutomationPanel";
 import ScheduleWorkspaceToolbar, {
@@ -229,10 +230,14 @@ import { useTeamsNavigationGuard } from "../TeamsNavigationGuardContext";
 import TeamsReturnBackButton from "../components/TeamsReturnBackButton";
 import type { TeamsReturnTo } from "../teamsReturnNavigation";
 import {
+  aggregateOccurrenceFill,
   buildScheduleColumns,
   computeOccurrenceFill,
+  getPrimaryAssignmentStatus,
   getRequiredCount,
   isOccurrenceStaffingSlot,
+  isRequiredOccurrenceSlot,
+  matchesScheduleAssignmentFilter,
   makeSlotKey,
   parseSlotKey,
   resolveOccurrenceRequirements,
@@ -2104,6 +2109,7 @@ const ScheduleTab = ({
   } | null>(null);
   const quickMemberContextScope = JSON.stringify([churchId, workspaceTeamId, periodSelectionScope,
     viewingSavedSchedule ? selectedScheduleRecord?.scheduleId : operatorSelectedPeriodScheduleId]);
+  const [assignmentFilter, changeAssignmentFilter] = useScheduleAssignmentFilter(quickMemberContextScope);
   const quickMemberScope = JSON.stringify([quickMemberContextScope, activeSlot?.occurrenceId, activeSlot?.columnKey]);
   const quickMemberOwnerRef = useRef({ scope: quickMemberScope });
   useLayoutEffect(() => {
@@ -6269,9 +6275,9 @@ const ScheduleTab = ({
     [occurrencesByService],
   );
 
-  // Filled/required per occurrence, shared by every layout's fill badge so the
-  // board and both grids read from one computation. Includes occurrence-added
-  // additionalPositionSlots in the staffing target for that date only.
+  // Required primary staffing and its response breakdown share one calculation
+  // across the summary and every layout. Optional positions remain assignable
+  // but do not change the required staffing denominator.
   const fillByOccurrence = useMemo(() => {
     const map = new Map<string, OccurrenceFill>();
     scheduleOccurrences.forEach((occurrence) => {
@@ -6282,7 +6288,6 @@ const ScheduleTab = ({
           requirementsByOccurrence.get(occurrence.occurrenceId),
           selectedSchedule?.assignments?.[occurrence.occurrenceId],
           selectedSchedule?.responses?.[occurrence.occurrenceId],
-          selectedSchedule?.additionalPositionSlots?.[occurrence.occurrenceId],
         ),
       );
     });
@@ -6292,18 +6297,50 @@ const ScheduleTab = ({
     requirementsByOccurrence,
     scheduleOccurrences,
     selectedSchedule?.assignments,
-    selectedSchedule?.additionalPositionSlots,
     // Without this the badge would not move when an accept or decline arrives
     // over SSE — the count would only catch up on a full reload.
     selectedSchedule?.responses,
   ]);
   const staffingProgress = useMemo(
-    () => [...fillByOccurrence.values()].reduce(
-      (total, fill) => ({ required: total.required + fill.required, filled: total.filled + fill.filled }),
-      { required: 0, filled: 0 },
-    ),
+    () => aggregateOccurrenceFill(fillByOccurrence.values()),
     [fillByOccurrence],
   );
+  const assignmentFilterMatches = useMemo(() => {
+    const matchingCellKeys = new Set<string>();
+    if (assignmentFilter === "all") {
+      return { matchingCellKeys, matchingAssignmentCount: 0 };
+    }
+    let matchingAssignmentCount = 0;
+    scheduleOccurrences.forEach((occurrence) => {
+      const requirements = requirementsByOccurrence.get(occurrence.occurrenceId);
+      const additionalSlotKeys = selectedSchedule?.additionalPositionSlots?.[occurrence.occurrenceId];
+      const assignments = selectedSchedule?.assignments?.[occurrence.occurrenceId];
+      const responses = selectedSchedule?.responses?.[occurrence.occurrenceId];
+      scheduleColumns.forEach((column) => {
+        if (!isOccurrenceStaffingSlot(column, requirements, additionalSlotKeys)) return;
+        const status = getPrimaryAssignmentStatus(
+          assignments?.[column.columnKey],
+          responses?.[column.columnKey],
+        );
+        if (!matchesScheduleAssignmentFilter(
+          assignmentFilter,
+          status,
+          isRequiredOccurrenceSlot(column, requirements),
+        )) return;
+        matchingCellKeys.add(scheduleGridCellKey(occurrence.occurrenceId, column.columnKey));
+        matchingAssignmentCount += 1;
+      });
+    });
+    return { matchingCellKeys, matchingAssignmentCount };
+  }, [
+    assignmentFilter,
+    requirementsByOccurrence,
+    scheduleColumns,
+    scheduleOccurrences,
+    selectedSchedule?.additionalPositionSlots,
+    selectedSchedule?.assignments,
+    selectedSchedule?.responses,
+  ]);
 
   // The soonest service from today onward, highlighted in every layout.
   const nextUpcomingOccurrenceId = useMemo(
@@ -6974,6 +7011,9 @@ const ScheduleTab = ({
         requirements,
         additionalSlotKeys,
       );
+      const isFilterMatch = assignmentFilter === "all"
+        ? undefined
+        : assignmentFilterMatches.matchingCellKeys.has(cellKey);
 
       return {
         occurrenceId: occurrence.occurrenceId,
@@ -6990,6 +7030,7 @@ const ScheduleTab = ({
         requiredCount,
         isSlotEnabled,
         isAdditionalPosition,
+        isFilterMatch,
         axisHighlightClassName: cellAxisHighlightMap.get(cellKey) ?? "",
         assignmentCell,
         assignmentResponse:
@@ -7036,6 +7077,8 @@ const ScheduleTab = ({
     },
     [
       activeSlot,
+      assignmentFilter,
+      assignmentFilterMatches.matchingCellKeys,
       canEdit,
       cellAxisHighlightMap,
       scheduleDisplayMembers,
@@ -7497,7 +7540,13 @@ const ScheduleTab = ({
                       serviceCount={scheduleOccurrences.length}
                       filled={staffingProgress.filled}
                       required={staffingProgress.required}
+                      unassigned={staffingProgress.unassigned}
+                      declined={staffingProgress.declined}
+                      awaitingResponse={staffingProgress.awaitingResponse}
+                      accepted={staffingProgress.accepted}
                       staffingStarted={!selectedSchedule.scheduleId.startsWith("virtual:")}
+                      assignmentFilter={assignmentFilter}
+                      onAssignmentFilterChange={changeAssignmentFilter}
                     />
                   ) : null}
                   membersControl={selectedSchedule && shouldOverlayMembers ? (
@@ -7570,6 +7619,8 @@ const ScheduleTab = ({
                   scheduleLayout={scheduleLayout}
                   scheduleLayoutOptions={scheduleLayoutOptions}
                   onScheduleLayoutChange={changeScheduleLayout}
+                  assignmentFilter={assignmentFilter}
+                  onAssignmentFilterChange={changeAssignmentFilter}
                   moreMenuItems={scheduleWorkspaceMoreMenuItems}
                 />
                 {selectedSchedule && canEdit && schedulePublicationStatus === "published" &&
@@ -7701,6 +7752,11 @@ const ScheduleTab = ({
                 <div className={scheduleWorkspaceBodyRowClassName}>
                   <div className={scheduleWorkspaceMainColumnClassName}>
                     <div className="flex min-w-0 flex-col outline-none max-lg:flex-none lg:min-h-0 lg:flex-1">
+                      {scheduleLayout !== "board" && assignmentFilter !== "all" && assignmentFilterMatches.matchingAssignmentCount === 0 ? (
+                        <p role="status" className="mb-2 rounded-md border border-gray-700 px-3 py-2 text-sm text-gray-300">
+                          No assignments match this filter. Select All assignments to clear it.
+                        </p>
+                      ) : null}
                       {scheduleLayout === "board" ? (
                         <div className={scheduleGridScrollClassName}>
                           <ScheduleBoardView
@@ -7711,6 +7767,7 @@ const ScheduleTab = ({
                             canEdit={canEdit}
                             nextUpcomingOccurrenceId={nextUpcomingOccurrenceId}
                             fillByOccurrence={fillByOccurrence}
+                            assignmentFilter={assignmentFilter}
                             isExpanded={isBoardCardExpanded}
                             onToggleExpanded={toggleBoardCard}
                             serviceArchivedById={(serviceId) =>

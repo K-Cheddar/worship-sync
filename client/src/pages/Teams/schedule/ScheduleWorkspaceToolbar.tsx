@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import {
   CalendarDays,
   LayoutGrid,
+  ListFilter,
   MoreHorizontal,
   Redo2,
   Undo2,
@@ -16,6 +17,7 @@ import {
 } from "../occurrenceOrganizeMode";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
 import type { TeamScheduleAdminLayout } from "../teamScheduleAdminLayout";
+import type { ScheduleAssignmentFilter } from "./scheduleRequirements";
 
 type ScheduleLayoutOption = {
   value: TeamScheduleAdminLayout;
@@ -23,6 +25,15 @@ type ScheduleLayoutOption = {
 };
 
 type ScheduleLifecycleStatus = "virtual" | "draft" | "published";
+
+const ASSIGNMENT_FILTER_OPTIONS: { value: ScheduleAssignmentFilter; label: string }[] = [
+  { value: "all", label: "All assignments" },
+  { value: "open", label: "Open positions" },
+  { value: "unassigned", label: "Unassigned" },
+  { value: "declined", label: "Declined" },
+  { value: "awaiting-response", label: "Awaiting response" },
+  { value: "accepted", label: "Accepted" },
+];
 
 const LIFECYCLE_BANNER_CONTENT: Record<
   ScheduleLifecycleStatus,
@@ -87,6 +98,8 @@ type ScheduleWorkspaceToolbarProps = {
   scheduleLayout: TeamScheduleAdminLayout;
   scheduleLayoutOptions: ScheduleLayoutOption[];
   onScheduleLayoutChange: (layout: TeamScheduleAdminLayout) => void;
+  assignmentFilter: ScheduleAssignmentFilter;
+  onAssignmentFilterChange: (filter: ScheduleAssignmentFilter) => void;
   moreMenuItems: MenuItemType[];
 };
 
@@ -119,6 +132,8 @@ const ScheduleWorkspaceToolbar = ({
   scheduleLayout,
   scheduleLayoutOptions,
   onScheduleLayoutChange,
+  assignmentFilter,
+  onAssignmentFilterChange,
   moreMenuItems,
 }: ScheduleWorkspaceToolbarProps) => {
   const isDraft = lifecycleStatus === "draft";
@@ -130,6 +145,9 @@ const ScheduleWorkspaceToolbar = ({
   const lifecycleBanner = lifecycleStatus
     ? LIFECYCLE_BANNER_CONTENT[lifecycleStatus]
     : null;
+  const assignmentFilterLabel = ASSIGNMENT_FILTER_OPTIONS.find(
+    (option) => option.value === assignmentFilter,
+  )?.label || "All assignments";
 
   const schedulePreferenceItems: MenuItemType[] = [
     ...(showOrganizeOptions
@@ -219,6 +237,27 @@ const ScheduleWorkspaceToolbar = ({
           className="flex min-w-0 flex-wrap items-center justify-start gap-x-2 gap-y-2 lg:justify-end"
         >
           {membersControl}
+          <Menu
+            align="end"
+            contentClassName="min-w-48"
+            menuItems={ASSIGNMENT_FILTER_OPTIONS.map((option) => ({
+              text: `${assignmentFilter === option.value ? "✓ " : ""}${option.label}`,
+              onClick: () => onAssignmentFilterChange(option.value),
+            }))}
+            TriggeringButton={
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={ListFilter}
+                iconSize="sm"
+                aria-label={`Assignment filter: ${assignmentFilterLabel}`}
+                title="Filter schedule assignments"
+                className="!h-8 !min-h-8 gap-1.5 px-2 text-xs max-lg:!h-auto max-lg:!min-h-[44px]"
+              >
+                <span>Filter: {assignmentFilterLabel}</span>
+              </Button>
+            }
+          />
           {canEdit ? (
             <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Schedule editing history">
               <Button

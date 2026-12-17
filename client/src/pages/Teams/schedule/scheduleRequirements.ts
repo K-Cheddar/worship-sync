@@ -118,16 +118,60 @@ export type ScheduleSlotColumn = {
 
 export type OccurrenceFill = {
   filled: number;
-  /**
-   * Staffing target for this occurrence: baseline/core position requirements
-   * plus any occurrence-added `additionalPositionSlots`. Does not mutate the
-   * service's permanent defaults.
-   */
+  /** Baseline required primary slots for this occurrence. */
   required: number;
   /** Filled slots whose holder has accepted. Subset of `filled`. */
   accepted: number;
-  /** Slots whose holder declined — assigned, but not covered. */
+  /** Slots with a primary holder who has not responded. Subset of `filled`. */
+  awaitingResponse: number;
+  /** Required slots without a primary holder. */
+  unassigned: number;
+  /** Required slots whose primary holder declined — assigned, but not covered. */
   declined: number;
+};
+
+export type SchedulePrimaryAssignmentStatus =
+  | "unassigned"
+  | "declined"
+  | "awaiting-response"
+  | "accepted";
+
+export type ScheduleAssignmentFilter =
+  | "all"
+  | "open"
+  | SchedulePrimaryAssignmentStatus;
+
+/** Status always belongs to the current primary holder; shadows do not staff a slot. */
+export const getPrimaryAssignmentStatus = (
+  assignment: TeamScheduleCellAssignment | string | undefined,
+  responseRecord: TeamScheduleAssignmentResponse | undefined,
+): SchedulePrimaryAssignmentStatus => {
+  const memberId = readCellPrimaryMemberId(assignment);
+  if (!memberId) return "unassigned";
+  const response = readAssignmentResponse(responseRecord, memberId);
+  if (response === "accepted") return "accepted";
+  if (response === "declined") return "declined";
+  return "awaiting-response";
+};
+
+/** Core requirements exclude optional slots enabled for an individual date. */
+export const isRequiredOccurrenceSlot = (
+  column: Pick<ScheduleSlotColumn, "positionId" | "slot">,
+  requirements: PositionRequirement[] | undefined,
+): boolean => column.slot < getRequiredCount(requirements, column.positionId);
+
+/** Shared status-filter semantics for the toolbar, grid, and service board. */
+export const matchesScheduleAssignmentFilter = (
+  filter: ScheduleAssignmentFilter,
+  status: SchedulePrimaryAssignmentStatus,
+  isRequired: boolean,
+): boolean => {
+  if (filter === "all") return true;
+  if (!isRequired) return false;
+  if (filter === "open") {
+    return status === "unassigned" || status === "declined";
+  }
+  return status === filter;
 };
 
 const additionalSlotKeySet = (
@@ -177,40 +221,61 @@ export const computeOccurrenceFill = (
     | Record<string, TeamScheduleCellAssignment>
     | undefined,
   responsesForOccurrence?: Record<string, TeamScheduleAssignmentResponse>,
-  additionalSlotKeys?: ReadonlySet<string> | readonly string[],
 ): OccurrenceFill => {
   let filled = 0;
   let required = 0;
   let accepted = 0;
+  let awaitingResponse = 0;
+  let unassigned = 0;
   let declined = 0;
-  const additionalKeys = additionalSlotKeySet(additionalSlotKeys);
   columns.forEach((column) => {
-    if (
-      !isOccurrenceStaffingSlot(
-        column,
-        requirements,
-        additionalKeys || undefined,
-      )
-    ) {
-      return;
-    }
+    if (!isRequiredOccurrenceSlot(column, requirements)) return;
     required += 1;
-    const memberId = readCellPrimaryMemberId(
+    const status = getPrimaryAssignmentStatus(
       assignmentsForOccurrence?.[column.columnKey],
-    );
-    if (!memberId) return;
-    const response = readAssignmentResponse(
       responsesForOccurrence?.[column.columnKey],
-      memberId,
     );
-    if (response === "declined") {
-      declined += 1;
-      return;
+    switch (status) {
+      case "unassigned":
+        unassigned += 1;
+        return;
+      case "declined":
+        declined += 1;
+        return;
+      case "accepted":
+        accepted += 1;
+        filled += 1;
+        return;
+      case "awaiting-response":
+        awaitingResponse += 1;
+        filled += 1;
+        return;
     }
-    filled += 1;
-    if (response === "accepted") accepted += 1;
   });
-  return { filled, required, accepted, declined };
+  return { filled, required, accepted, awaitingResponse, unassigned, declined };
+};
+
+/** Sum occurrence-level fill data without changing grouped-service identity. */
+export const aggregateOccurrenceFill = (
+  occurrences: Iterable<OccurrenceFill>,
+): OccurrenceFill => {
+  const total: OccurrenceFill = {
+    filled: 0,
+    required: 0,
+    accepted: 0,
+    awaitingResponse: 0,
+    unassigned: 0,
+    declined: 0,
+  };
+  for (const fill of occurrences) {
+    total.filled += fill.filled;
+    total.required += fill.required;
+    total.accepted += fill.accepted;
+    total.awaitingResponse += fill.awaitingResponse;
+    total.unassigned += fill.unassigned;
+    total.declined += fill.declined;
+  }
+  return total;
 };
 
 /**

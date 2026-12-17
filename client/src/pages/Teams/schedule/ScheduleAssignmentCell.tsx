@@ -14,6 +14,8 @@ type ScheduleAssignmentCellProps = {
   /** Briefly true right after auto-fill places someone here, for a fade-in pulse. */
   justFilled?: boolean;
   axisHighlightClassName?: string;
+  /** undefined means no status filter; false keeps context visible but muted. */
+  assignmentFilterMatch?: boolean;
 };
 
 const ScheduleAssignmentCell = memo(({
@@ -22,6 +24,7 @@ const ScheduleAssignmentCell = memo(({
   highlighted = false,
   justFilled = false,
   axisHighlightClassName,
+  assignmentFilterMatch,
 }: ScheduleAssignmentCellProps) => {
   return (
     <td
@@ -35,7 +38,10 @@ const ScheduleAssignmentCell = memo(({
         axisHighlightClassName,
         highlighted && "bg-amber-400/15 outline outline-amber-300/50",
         justFilled && "bg-cyan-400/15 outline outline-cyan-300/40",
+        assignmentFilterMatch === true && "bg-cyan-300/10 ring-2 ring-inset ring-cyan-300/80",
+        assignmentFilterMatch === false && "opacity-60",
       )}
+      data-assignment-filter-match={assignmentFilterMatch === undefined ? undefined : String(assignmentFilterMatch)}
     >
       {children}
     </td>

@@ -37,6 +37,8 @@ const makeProps = (overrides: Partial<ToolbarProps> = {}): ToolbarProps => ({
     { value: "grid", label: "Grid" },
   ],
   onScheduleLayoutChange: jest.fn(),
+  assignmentFilter: "all",
+  onAssignmentFilterChange: jest.fn(),
   moreMenuItems: [
     { text: "Save as PDF", onClick: jest.fn() },
     { text: "Copy view-only link", onClick: jest.fn() },
@@ -45,6 +47,23 @@ const makeProps = (overrides: Partial<ToolbarProps> = {}): ToolbarProps => ({
 });
 
 describe("ScheduleWorkspaceToolbar", () => {
+  it("keeps the selected filter visible and offers an explicit All assignments option", async () => {
+    const user = userEvent.setup();
+    const onAssignmentFilterChange = jest.fn();
+    render(
+      <ScheduleWorkspaceToolbar
+        {...makeProps({ assignmentFilter: "declined", onAssignmentFilterChange })}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Assignment filter: Declined" });
+    expect(trigger).toHaveTextContent("Filter: Declined");
+    await user.click(trigger);
+    await user.click(screen.getByRole("menuitem", { name: /All assignments/ }));
+
+    expect(onAssignmentFilterChange).toHaveBeenCalledWith("all");
+  });
+
   it.each([
     ["an explicit Draft", { scheduleId: "schedule-1", published: false }, "draft"],
     ["an explicit Published schedule", { scheduleId: "schedule-1", published: true }, "published"],

@@ -13,7 +13,11 @@ import {
   isOccurrenceToday,
   type SharedOccurrenceTiming,
 } from "@/utils/teamScheduleOccurrences";
-import type { OccurrenceFill, ScheduleSlotColumn } from "./scheduleRequirements";
+import type {
+  OccurrenceFill,
+  ScheduleAssignmentFilter,
+  ScheduleSlotColumn,
+} from "./scheduleRequirements";
 import ScheduleBoardCell from "./ScheduleBoardCell";
 import type { TeamScheduleAssignmentResponse } from "./scheduleResponseState";
 import type { ServicePlanMicrophone } from "../../../types/servicePlan";
@@ -55,6 +59,7 @@ type BoardCellData = {
   isMemberHighlighted: boolean;
   isActiveSlot: boolean;
   justFilled?: boolean;
+  isFilterMatch?: boolean;
   allMembers: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   canEdit: boolean;
@@ -89,6 +94,7 @@ type ScheduleBoardViewProps = {
   canEdit: boolean;
   nextUpcomingOccurrenceId: string | null;
   fillByOccurrence: Map<string, OccurrenceFill>;
+  assignmentFilter: ScheduleAssignmentFilter;
   /** Whether this card's positions are shown, including its individual toggle. */
   isExpanded: (occurrenceId: string) => boolean;
   onToggleExpanded: (occurrenceId: string) => void;
@@ -129,6 +135,7 @@ const ScheduleBoardView = ({
   canEdit,
   nextUpcomingOccurrenceId,
   fillByOccurrence,
+  assignmentFilter,
   isExpanded,
   onToggleExpanded,
   serviceArchivedById,
@@ -139,9 +146,20 @@ const ScheduleBoardView = ({
   const handlersRef = useContext(ScheduleAssignmentContext);
   const boardRef = useRef<HTMLDivElement>(null);
   const [boardWidth, setBoardWidth] = useState(0);
+  const filterActive = assignmentFilter !== "all";
   const occurrences = groups.flatMap((group) =>
-    group.occurrences.map((occurrence) => ({ occurrence, group })),
-  );
+    group.occurrences.map((occurrence) => {
+      const allRows = columns.flatMap((column) => {
+        const cellProps = buildCellProps(occurrence, column, "");
+        if (!cellProps.isSlotEnabled) return [];
+        return [{ column, cellProps }];
+      });
+      const rows = filterActive
+        ? allRows.filter(({ cellProps }) => cellProps.isFilterMatch)
+        : allRows;
+      return { occurrence, group, rows };
+    }),
+  ).filter((item) => !filterActive || item.rows.length > 0);
   const columnCount = getBoardColumnCount(boardWidth, occurrences.length);
   const boardColumnWidthClassName =
     columnCount === 1 ? "w-full md:w-fit" : "w-fit";
@@ -159,12 +177,7 @@ const ScheduleBoardView = ({
     return () => observer.disconnect();
   }, []);
 
-  const renderCard = ({ occurrence, group }: (typeof occurrences)[number]) => {
-    const rows = columns.flatMap((column) => {
-      const cellProps = buildCellProps(occurrence, column, "");
-      if (!cellProps.isSlotEnabled) return [];
-      return [{ column, cellProps }];
-    });
+  const renderCard = ({ occurrence, group, rows }: (typeof occurrences)[number]) => {
     const additionalPositionOptions = getAdditionalPositionOptions(occurrence.occurrenceId);
     const serviceArchived = serviceArchivedById(group.serviceId);
     const occurrenceTiming = formatOccurrenceTiming(occurrence, timeZone);
@@ -202,28 +215,26 @@ const ScheduleBoardView = ({
               label={occurrenceTiming}
               ariaLabel={`View and copy assignments for ${group.serviceName} on ${occurrenceTiming}`}
               className={cn(
-                // Override the shared button's w-full so it shares this row
-                // with the expand control instead of pushing it onto a new line.
                 "min-w-0 w-auto flex-1",
               )}
               onClick={() => onOpenServiceSummary(occurrence.occurrenceId)}
             />
-            <Button
-              type="button"
-              variant="tertiary"
-              svg={ChevronDown}
-              iconSize="lg"
-              padding="p-1"
-              aria-expanded={expanded}
-              aria-label={`${expanded ? "Collapse" : "Expand"} ${group.serviceName} on ${occurrenceTiming}`}
-              onClick={() => onToggleExpanded(occurrence.occurrenceId)}
-              className={cn(
-                // Keep the chevron modest while the shared button provides its
-                // mobile tap target. Rotate it for expand/collapse.
-                "shrink-0 text-gray-300 [&_svg]:transition-transform motion-reduce:[&_svg]:transition-none",
-                expanded && "[&_svg]:rotate-180",
-              )}
-            />
+            {!filterActive ? (
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={ChevronDown}
+                iconSize="lg"
+                padding="p-1"
+                aria-expanded={expanded}
+                aria-label={`${expanded ? "Collapse" : "Expand"} ${group.serviceName} on ${occurrenceTiming}`}
+                onClick={() => onToggleExpanded(occurrence.occurrenceId)}
+                className={cn(
+                  "shrink-0 text-gray-300 [&_svg]:transition-transform motion-reduce:[&_svg]:transition-none",
+                  expanded && "[&_svg]:rotate-180",
+                )}
+              />
+            ) : null}
           </div>
           <p className="flex items-center gap-1.5 truncate text-xs text-gray-400">
             <span className="truncate">{group.serviceName}</span>
@@ -242,9 +253,14 @@ const ScheduleBoardView = ({
                 className="ml-auto"
               />
             ) : null}
+            {filterActive ? (
+              <span className="ml-auto shrink-0 text-xs font-normal normal-case tracking-normal text-cyan-100">
+                {rows.length} {rows.length === 1 ? "match" : "matches"}
+              </span>
+            ) : null}
           </div>
         </div>
-        <div className={cn(expanded ? "block" : "hidden")}>
+        <div className={cn(expanded || filterActive ? "block" : "hidden")}>
           <div className="flex flex-col divide-y divide-gray-800/60 border-t border-gray-800/60 px-3 py-2">
             {rows.length > 0 ? (
               rows.map(({ column, cellProps }) => (
@@ -264,6 +280,7 @@ const ScheduleBoardView = ({
                   isActiveSlot={cellProps.isActiveSlot}
                   isAdditionalPosition={cellProps.isAdditionalPosition}
                   justFilled={cellProps.justFilled}
+                  isAssignmentFilterMatch={filterActive && cellProps.isFilterMatch}
                   allMembers={cellProps.allMembers}
                   duplicateFirstNames={cellProps.duplicateFirstNames}
                   canEdit={cellProps.canEdit}
@@ -316,6 +333,14 @@ const ScheduleBoardView = ({
 
   // Deal cards round-robin so each row stays chronological left-to-right while
   // columns stack independently instead of inheriting a taller card's row height.
+  if (filterActive && occurrences.length === 0) {
+    return (
+      <p role="status" className="mt-3 rounded-md border border-gray-700 px-3 py-2 text-sm text-gray-300">
+        No assignments match this filter. Select All assignments to clear it.
+      </p>
+    );
+  }
+
   const cardColumns = Array.from({ length: columnCount }, () =>
     [] as (typeof occurrences)[number][],
   );

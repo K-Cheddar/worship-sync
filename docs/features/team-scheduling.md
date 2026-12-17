@@ -4,7 +4,7 @@
 
 **Approval source:** Product-owner request, “WorshipSync Scheduling Foundation, Phase 1,” supplied for this audit on 2026-10-12.
 
-**Last reviewed:** 2026-12-04
+**Last reviewed:** 2026-12-17
 
 **Phase 1 audit:** [Scheduling foundation audit](../team-scheduling-foundation-phase-1.md)
 
@@ -46,6 +46,16 @@ A schedule follows **Virtual → Draft ↔ Published**.
 **Approval source:** Current product-owner request, 2026-11-18 (unified schedule lifecycle status banner); Scheduling & Notifications UX refinement, 2026-12-04.
 
 The publication review shows the team, schedule, service dates, staffing, effective church/team channel and current server readiness before a new publication. It does not estimate eligible recipients before background checks. The publication request is revision-checked against the reviewed schedule and settings; stale details are refreshed and require another confirmation. The server action persists independently of the page or dialog, while the status UI distinguishes queued work, provider acceptance and delivery evidence. Manual Send remains separate, and its accepted count means provider acceptance rather than inbox delivery. Unpublishing requires confirmation: volunteers lose public visibility, queued work may be canceled, an in-progress provider request may finish, receipts and schedule history remain, and assignments/responses are preserved. Per-publication channel overrides remain deferred; channel selection continues to come from church/team settings.
+
+### Staffing readiness and assignment filters
+
+The workspace staffing summary reports filled required positions, open required positions, and primary assignment counts for unassigned, declined, awaiting response, and accepted. An assigned primary with no response or a pending response is staffed; an accepted primary is staffed; a declined primary remains assigned to its original volunteer and is open until an existing assignment or replacement action changes it. Shadow and reverse-shadow helpers do not satisfy primary staffing requirements. The schedule cell model has no separate training-assignment kind: a recorded primary remains a primary assignment even when the volunteer's qualification status is **In training**. Optional positions enabled for a service date do not increase required or open totals. When staffing has not started, or no staffing requirements exist, the existing lifecycle and no-requirements presentation is retained.
+
+The toolbar filter defaults to **All assignments** and offers **Open positions**, **Unassigned**, **Declined**, **Awaiting response**, and **Accepted**. Open positions includes required unassigned and declined slots; each individual status filter also matches required positions only so its results stay aligned with the summary breakdown. Optional positions remain visible under All assignments but do not enter required staffing status totals. In the standard and transposed grids, matching cells are highlighted while other cell content and schedule context remain visible. The service board omits service cards without matches and shows an empty state when nothing matches. Filter state is local to the selected team, period, and saved schedule context; it survives layout changes, resets when that context changes, and is never written to Firestore.
+
+The existing decline-specific **Needs attention** section remains responsible for replacement recommendations and invitation status. It is separate from the Open positions filter, and the original declined holder remains visible until an existing authorized assignment or replacement action resolves the position. See the [Phase 4B implementation record](../phase-4b-staffing-readiness-and-grid-filters.md) for layout decisions, verification, and screenshots.
+
+**Approval source:** Current product-owner request, “WorshipSync — Phase 4B: Staffing Readiness and Schedule Grid Filters,” supplied 2026-12-17.
 
 ### Shared manual and automated Auto-fill
 
