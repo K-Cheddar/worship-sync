@@ -115,7 +115,7 @@ const createMemoryBoardServer = ({
     getAliasDoc: async (id) => getBoardDoc(getAliasDocId(id)),
     putAliasDoc: async (doc) => {
       const current = documents.get(doc._id);
-      if (!current || current._rev !== doc._rev) {
+      if ((!current && doc._rev) || (current && current._rev !== doc._rev)) {
         const error = new Error("revision conflict");
         error.status = 409;
         throw error;
@@ -294,7 +294,8 @@ test("delete reports pending for failed legacy cleanup and retry removes histori
   const retry = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
   assert.equal(retry.statusCode, 200);
   assert.equal(retry.payload.outcome, "complete");
-  assert.equal(server.documents.size, 0);
+  assert.equal(server.documents.size, 1);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).lifecycleState, "retired");
   assert.equal(await server.registry.get(server.aliasId), null);
 });
 
@@ -320,7 +321,8 @@ test("a pending deletion without Firestore survives restart and blocks writes an
   const recovered = await server.handlers.recoverPendingDeletions();
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0].outcome, "complete");
-  assert.equal(server.documents.size, 0);
+  assert.equal(server.documents.size, 1);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).lifecycleState, "retired");
 });
 
 test("deletion fences a delayed writer across independent store instances", async () => {
@@ -340,7 +342,7 @@ test("deletion fences a delayed writer across independent store instances", asyn
   assert.equal(deletion.payload.outcome, "complete");
   resume.resolve();
   assert.equal(await delayedWriter, null);
-  assert.equal(server.documents.has(getAliasDocId(server.aliasId)), false);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).lifecycleState, "retired");
   assert.equal([...server.documents.keys()].some((id) => id.startsWith("post:")), false);
 });
 
@@ -432,13 +434,14 @@ test("server recovery finishes historical cleanup after alias deletion and relea
     expectedCurrentBoardId: "board-a",
     boardIds: ["board-a", "board-old"],
   });
-  server.documents.delete(getAliasDocId(server.aliasId)); // crash after alias tombstone
+  server.documents.delete(getAliasDocId(server.aliasId)); // Simulate process loss after a prior physical deletion.
 
   const outcomes = await server.handlers.recoverPendingDeletions(server.database);
   assert.equal(outcomes.length, 1);
   assert.equal(outcomes[0].outcome, "complete");
   assert.equal(outcomes[0].retryable, false);
-  assert.equal(server.documents.size, 0);
+  assert.equal(server.documents.size, 1);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).lifecycleState, "retired");
   assert.equal(await server.registry.get(server.aliasId), null);
   assert.ok(deletion.deletionId);
 });

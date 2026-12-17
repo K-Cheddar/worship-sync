@@ -69,6 +69,7 @@ const BoardPage = () => {
     loadBoard,
     loadPosts,
     retryNow,
+    clearBoard,
   } = useBoardData(aliasId, { viewerAuthorId: participantId });
   const [author, setAuthor] = useState("");
   const [nameLocked, setNameLocked] = useState(false);
@@ -88,6 +89,11 @@ const BoardPage = () => {
 
   useBoardEventStream(aliasId, (event) => {
     if (event.type === "connected") return;
+
+    if (event.type === "alias-deleted") {
+      clearBoard();
+      return;
+    }
 
     if (
       event.type === "post-created" ||

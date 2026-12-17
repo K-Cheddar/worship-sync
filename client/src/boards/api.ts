@@ -20,6 +20,16 @@ type JsonRequestInit = Omit<RequestInit, "body"> & {
 
 const BOARD_REQUEST_TIMEOUT_MS = 15000;
 
+export class BoardRequestError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "BoardRequestError";
+    this.status = status;
+  }
+}
+
 export type BoardCleanupErrorOutcome = "definitive-failure" | "pending" | "uncertain";
 
 export class BoardCleanupError extends Error {
@@ -182,8 +192,9 @@ const fetchJson = async <T>(path: string, init?: JsonRequestInit): Promise<T> =>
     );
   }
   if (!response.ok) {
-    throw new Error(
+    throw new BoardRequestError(
       typeof detail?.error === "string" ? detail.error : "Request failed.",
+      response.status,
     );
   }
   return data;

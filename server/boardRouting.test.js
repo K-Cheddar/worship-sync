@@ -76,7 +76,7 @@ test("pending alias recovery records the current board generation", async () => 
     normalizeAliasId: (aliasId) => String(aliasId).trim().toLowerCase(),
   });
 
-  assert.deepEqual(recoveryArgs, [["sunday", "church-a", "board-pending", undefined]]);
+  assert.deepEqual(recoveryArgs, [["sunday", "church-a", "board-pending", undefined, { lifecycleRevision: undefined }]]);
 });
 
 test("interrupted creation repairs only the exact persisted board generation", async () => {

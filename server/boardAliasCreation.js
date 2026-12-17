@@ -1,4 +1,10 @@
-import { getBoardAliasIncarnationId } from "./boardService.js";
+import { randomUUID } from "node:crypto";
+import {
+  createPendingBoardAliasLifecycleDoc,
+  getBoardAliasIncarnationId,
+  isActiveBoardAliasDoc,
+  isBoardAliasLifecycleDoc,
+} from "./boardService.js";
 
 const isConflict = (error) => error?.response?.status === 409 || error?.status === 409;
 
@@ -9,15 +15,52 @@ const includesBoardLifetime = (aliasDoc, boardId) => Boolean(boardId && (
   aliasDoc.sessions?.some?.((session) => session.id === boardId)
 ));
 
-/** Complete a pending reservation using only the CouchDB revision captured by that reservation. */
+const isPendingMarkerFor = (document, reservation, database, aliasId) =>
+  isBoardAliasLifecycleDoc(document) && document.lifecycleState === "creating" &&
+  document.database === database && document._id === `alias:${aliasId}` &&
+  document.boardId === reservation?.creation?.boardId &&
+  document.reservationId === reservation?.reservationId;
+
+const isAliasForCreation = (document, reservation, database, aliasId) => {
+  const creation = reservation?.creation;
+  if (!isActiveBoardAliasDoc(document) || document.database !== database ||
+    document.aliasId !== aliasId || !includesBoardLifetime(document, creation?.boardId) ||
+    getBoardAliasIncarnationId(document) !== creation?.boardId) return false;
+  if (!creation?.lifecycleRevision) return true;
+  return document.creationReservationId === reservation.reservationId &&
+    document.creationLifecycleRevision === creation.lifecycleRevision;
+};
+
+const creationReservationFromMarker = (marker) => ({
+  aliasId: marker._id.slice("alias:".length),
+  database: marker.database,
+  currentBoardId: marker.boardId,
+  ownerToken: marker.reservationId,
+  reservationId: marker.reservationId,
+  state: "pending",
+  creation: {
+    aliasId: marker._id.slice("alias:".length),
+    title: marker.title,
+    boardId: marker.boardId,
+    timestamp: marker.timestamp,
+    presentationFontScale: marker.presentationFontScale,
+  },
+});
+
+/**
+ * Finish a durable create reservation. A revisionless CouchDB write can create
+ * only a hidden lifecycle marker. Publishing the board always advances the
+ * exact marker revision bound to this reservation and board incarnation.
+ */
 export const createPendingBoardCreationCompleter = ({
+  durableRegistryEnabled = true,
   registry,
   normalizeAliasId,
   getAliasDocId,
   getBoardDoc,
   createAliasDoc,
   putBoardDoc,
-  getBoardAliasIncarnationId: getIncarnationId = getBoardAliasIncarnationId,
+  createLifecycleDoc = createPendingBoardAliasLifecycleDoc,
   emitBoardEvent = () => {},
   invalidateBoardAliasIdsByDatabaseCache = () => {},
 }) => async (reservation) => {
@@ -29,7 +72,7 @@ export const createPendingBoardCreationCompleter = ({
 
   let aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
   if (!creation?.boardId || !creation?.title) {
-    if (!aliasDoc) return null;
+    if (!isActiveBoardAliasDoc(aliasDoc)) return null;
     const linkedToReservation = aliasDoc.database === database &&
       normalizeAliasId(aliasDoc.aliasId || "") === aliasId &&
       (!reservation.currentBoardId || includesBoardLifetime(aliasDoc, reservation.currentBoardId));
@@ -47,46 +90,117 @@ export const createPendingBoardCreationCompleter = ({
     return aliasDoc;
   }
 
-  if (!reservation.ownerToken) return null;
-  if (!aliasDoc) {
-    // Reservations created before the revision was captured may adopt an already-written alias,
-    // but cannot create one from a newly observed tombstone.
-    if (!Object.prototype.hasOwnProperty.call(creation, "baseAliasRevision")) return null;
-    aliasDoc = createAliasDoc({
+  if (durableRegistryEnabled && (!reservation.ownerToken || !reservation.reservationId)) return null;
+
+  if (isAliasForCreation(aliasDoc, reservation, database, aliasId)) {
+    if (aliasDoc.deletionPending) return null;
+    if (durableRegistryEnabled) {
+      await registry.activate(aliasId, reservation.ownerToken, {
+        currentBoardId: aliasDoc.currentBoardId,
+        lifecycleRevision: creation.lifecycleRevision || aliasDoc.creationLifecycleRevision,
+      });
+    }
+    const latest = await getBoardDoc(getAliasDocId(aliasId), database);
+    if (!isAliasForCreation(latest, reservation, database, aliasId) || latest.deletionPending) return null;
+    emitBoardEvent(aliasId, "alias-created");
+    invalidateBoardAliasIdsByDatabaseCache();
+    return latest;
+  }
+
+  let lifecycleDoc;
+  if (isPendingMarkerFor(aliasDoc, reservation, database, aliasId)) {
+    lifecycleDoc = aliasDoc;
+    if (creation.lifecycleRevision && creation.lifecycleRevision !== lifecycleDoc._rev) return null;
+  } else {
+    // A retired marker can be reused only from the exact revision captured by
+    // this reservation. An empty base never adopts a later retirement fence.
+    const baseAliasRevision = creation.baseAliasRevision;
+    const isCapturedRetirement = isBoardAliasLifecycleDoc(aliasDoc) &&
+      aliasDoc.lifecycleState === "retired" && Boolean(baseAliasRevision) &&
+      aliasDoc._rev === baseAliasRevision;
+    const isMissing = !aliasDoc && Object.prototype.hasOwnProperty.call(creation, "baseAliasRevision");
+    if (!isCapturedRetirement && !isMissing) return null;
+
+    lifecycleDoc = createLifecycleDoc({
       aliasId,
-      title: creation.title,
       database,
       boardId: creation.boardId,
+      reservationId: reservation.reservationId,
+      title: creation.title,
       presentationFontScale: creation.presentationFontScale,
       timestamp: creation.timestamp,
     });
-    if (creation.baseAliasRevision) aliasDoc._rev = creation.baseAliasRevision;
+    if (baseAliasRevision) lifecycleDoc._rev = baseAliasRevision;
     try {
-      const response = await putBoardDoc(aliasDoc, database);
-      aliasDoc._rev = response.rev;
+      const response = await putBoardDoc(lifecycleDoc, database);
+      lifecycleDoc._rev = response.rev;
     } catch (error) {
-      if (!isConflict(error)) throw error;
-      aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      // A lost acknowledgement is not proof the write failed. Adopt only the
+      // exact marker created for this reservation, never a newer lifecycle.
+      const latest = await getBoardDoc(getAliasDocId(aliasId), database).catch(() => null);
+      if (isPendingMarkerFor(latest, reservation, database, aliasId)) {
+        lifecycleDoc = latest;
+      } else if (isConflict(error)) {
+        return null;
+      } else {
+        throw error;
+      }
     }
   }
 
-  const ownsPersistedAlias = aliasDoc?.database === database &&
-    normalizeAliasId(aliasDoc.aliasId || "") === aliasId;
-  if (!ownsPersistedAlias || !includesBoardLifetime(aliasDoc, creation.boardId) ||
-    getIncarnationId(aliasDoc) !== creation.boardId) return null;
+  if (!isPendingMarkerFor(lifecycleDoc, reservation, database, aliasId) || !lifecycleDoc._rev) return null;
+  if (durableRegistryEnabled) {
+    const bound = await registry.bindCreationLifecycle(aliasId, reservation.ownerToken, {
+      boardId: creation.boardId,
+      lifecycleRevision: lifecycleDoc._rev,
+    });
+    if (!bound) return null;
+    creation.lifecycleRevision = lifecycleDoc._rev;
+  }
 
-  await registry.activate(aliasId, reservation.ownerToken, {
-    currentBoardId: aliasDoc.currentBoardId,
+  const nextAlias = createAliasDoc({
+    aliasId,
+    title: creation.title,
+    database,
+    boardId: creation.boardId,
+    presentationFontScale: creation.presentationFontScale,
+    timestamp: creation.timestamp,
   });
+  // No board content is sent without the revision of this operation's marker.
+  nextAlias._rev = lifecycleDoc._rev;
+  nextAlias.creationReservationId = reservation.reservationId;
+  nextAlias.creationLifecycleRevision = lifecycleDoc._rev;
+
+  let savedAlias = nextAlias;
+  try {
+    const response = await putBoardDoc(nextAlias, database);
+    savedAlias._rev = response.rev;
+  } catch (error) {
+    const latest = await getBoardDoc(getAliasDocId(aliasId), database).catch(() => null);
+    if (isAliasForCreation(latest, reservation, database, aliasId)) {
+      savedAlias = latest;
+    } else if (isConflict(error)) {
+      return null;
+    } else {
+      throw error;
+    }
+  }
+
+  if (!isAliasForCreation(savedAlias, reservation, database, aliasId)) return null;
+  if (durableRegistryEnabled) {
+    await registry.activate(aliasId, reservation.ownerToken, {
+      currentBoardId: savedAlias.currentBoardId,
+      lifecycleRevision: lifecycleDoc._rev,
+    });
+  }
   const latest = await getBoardDoc(getAliasDocId(aliasId), database);
-  if (latest?.database !== database || normalizeAliasId(latest.aliasId || "") !== aliasId ||
-    !includesBoardLifetime(latest, creation.boardId) || getIncarnationId(latest) !== creation.boardId) return null;
+  if (!isAliasForCreation(latest, reservation, database, aliasId) || latest.deletionPending) return null;
   emitBoardEvent(aliasId, "alias-created");
   invalidateBoardAliasIdsByDatabaseCache();
   return latest;
 };
 
-/** Create one CouchDB-owned alias aggregate, with an optional global reservation. */
+/** Create or recover one CouchDB-owned alias aggregate, with an optional global reservation. */
 export const createBoardAliasCreationHandler = ({
   durableRegistryEnabled,
   registry,
@@ -104,9 +218,19 @@ export const createBoardAliasCreationHandler = ({
   completePendingBoardCreation,
   emitBoardEvent,
   invalidateBoardAliasIdsByDatabaseCache,
+  createId = randomUUID,
   now = Date.now,
   onError = () => {},
 }) => async (req, res) => {
+  const respondWithAlias = (aliasDoc, status) => res.status(status).json({
+    alias: serializeBoardAlias(aliasDoc),
+    board: serializeBoardDoc(getBoardSessionFromAlias(aliasDoc)),
+  });
+  const respondPending = () => res.status(503).json({
+    success: false,
+    outcome: "pending",
+    error: "The board is still being confirmed. Refresh the board list shortly.",
+  });
   try {
     const database = req.appSession.database;
     const validation = validateAliasInput({ ...(req.body || {}), database });
@@ -116,31 +240,46 @@ export const createBoardAliasCreationHandler = ({
     await ensureBoardDbExists(database);
     const aliasDocId = getAliasDocId(aliasId);
     const existingAlias = await getBoardDoc(aliasDocId, database);
-    if (existingAlias) {
+
+    if (isActiveBoardAliasDoc(existingAlias)) {
       const owner = durableRegistryEnabled ? await registry.get(aliasId) : null;
       if (owner?.state === "pending" && owner.database === database &&
         includesBoardLifetime(existingAlias, owner.creation?.boardId)) {
         const recoveredAlias = await completePendingBoardCreation(owner);
-        if (recoveredAlias) {
-          return res.status(200).json({
-            alias: serializeBoardAlias(recoveredAlias),
-            board: serializeBoardDoc(getBoardSessionFromAlias(recoveredAlias)),
-          });
-        }
-        return res.status(503).json({
-          success: false,
-          outcome: "pending",
-          error: "The board is still being confirmed. Refresh the board list shortly.",
-        });
+        if (recoveredAlias) return respondWithAlias(recoveredAlias, 200);
+        return respondPending();
       }
       return res.status(409).json({ outcome: "conflict", error: "That link name is already in use." });
     }
-    const baseAliasRevision = await getDeletedBoardAliasRevision(aliasId, database);
+
+    if (isBoardAliasLifecycleDoc(existingAlias) && existingAlias.lifecycleState === "creating") {
+      if (durableRegistryEnabled) {
+        const owner = await registry.get(aliasId);
+        if (owner?.state === "pending" && owner.database === database &&
+          owner.reservationId === existingAlias.reservationId &&
+          owner.creation?.boardId === existingAlias.boardId) {
+          const recoveredAlias = await completePendingBoardCreation(owner);
+          if (recoveredAlias) return respondWithAlias(recoveredAlias, 200);
+        }
+      } else if (existingAlias.database === database && existingAlias.boardId && existingAlias.reservationId) {
+        const recoveredAlias = await completePendingBoardCreation(creationReservationFromMarker(existingAlias));
+        if (recoveredAlias) return respondWithAlias(recoveredAlias, 200);
+      }
+      return respondPending();
+    }
+
+    if (existingAlias && !(
+      isBoardAliasLifecycleDoc(existingAlias) && existingAlias.lifecycleState === "retired"
+    )) {
+      return res.status(409).json({ outcome: "conflict", error: "That link name is already in use." });
+    }
+
+    const baseAliasRevision = existingAlias?._rev || await getDeletedBoardAliasRevision(aliasId, database);
     const timestamp = now();
     const boardDoc = createBoardDoc({ aliasId, database, timestamp });
-    let reservation = null;
+    let reservation;
     if (durableRegistryEnabled) {
-      reservation = await registry.claim(aliasId, database, boardDoc.id, {
+      const claimed = await registry.claim(aliasId, database, boardDoc.id, {
         creation: {
           aliasId,
           title,
@@ -149,16 +288,12 @@ export const createBoardAliasCreationHandler = ({
           baseAliasRevision,
         },
       });
-      if (!reservation.claimed) {
-        const owner = reservation.owner;
+      if (!claimed.claimed) {
+        const owner = claimed.owner;
         if (owner?.state === "pending" && owner.database === database) {
           const recoveredAlias = await completePendingBoardCreation(owner);
-          if (recoveredAlias) {
-            return res.status(200).json({
-              alias: serializeBoardAlias(recoveredAlias),
-              board: serializeBoardDoc(getBoardSessionFromAlias(recoveredAlias)),
-            });
-          }
+          if (recoveredAlias) return respondWithAlias(recoveredAlias, 200);
+          return respondPending();
         }
         return res.status(409).json({
           outcome: owner?.state === "deleting" ? "pending" : "conflict",
@@ -167,41 +302,75 @@ export const createBoardAliasCreationHandler = ({
             : "That link name is already in use.",
         });
       }
+      reservation = {
+        aliasId,
+        database,
+        currentBoardId: boardDoc.id,
+        ownerToken: claimed.ownerToken,
+        reservationId: claimed.ownerToken,
+        state: "pending",
+        creation: {
+          aliasId,
+          title,
+          boardId: boardDoc.id,
+          timestamp,
+          baseAliasRevision,
+        },
+      };
+    } else {
+      const reservationId = createId();
+      reservation = {
+        aliasId,
+        database,
+        currentBoardId: boardDoc.id,
+        ownerToken: reservationId,
+        reservationId,
+        state: "pending",
+        creation: {
+          aliasId,
+          title,
+          boardId: boardDoc.id,
+          timestamp,
+          baseAliasRevision,
+        },
+      };
     }
 
-    const aliasDoc = createAliasDoc({ aliasId, title, database, boardId: boardDoc.id, timestamp });
-    if (baseAliasRevision) aliasDoc._rev = baseAliasRevision;
+    let createdAlias;
     try {
-      const response = await putBoardDoc(aliasDoc, database);
-      aliasDoc._rev = response.rev;
-      if (reservation) await registry.activate(aliasId, reservation.ownerToken);
+      createdAlias = await completePendingBoardCreation(reservation);
     } catch (error) {
-      const persistedAlias = await getBoardDoc(getAliasDocId(aliasId), database).catch(() => null);
-      if (persistedAlias?.database === database && persistedAlias.aliasId === aliasId &&
-        includesBoardLifetime(persistedAlias, boardDoc.id)) {
-        return res.status(503).json({
-          success: false,
-          outcome: "pending",
-          error: "The board was saved but could not be confirmed yet. Refresh the board list shortly.",
-        });
+      const persisted = await getBoardDoc(aliasDocId, database).catch(() => null);
+      if (isPendingMarkerFor(persisted, reservation, database, aliasId) ||
+        isAliasForCreation(persisted, reservation, database, aliasId)) {
+        onError("Discussion board creation is pending confirmation:", error);
+        return respondPending();
       }
-      if (reservation && isConflict(error)) {
-        await registry.release(aliasId, {
-          ownerToken: reservation.ownerToken,
-          database,
-          expectedReservationId: reservation.ownerToken,
-        });
-        return res.status(409).json({ outcome: "conflict", error: "That link name is already in use." });
+      if (durableRegistryEnabled) {
+        const current = await registry.get(aliasId).catch(() => null);
+        if (current?.state === "pending" && current.reservationId === reservation.reservationId) {
+          onError("Discussion board creation is pending confirmation:", error);
+          return respondPending();
+        }
       }
       throw error;
     }
+    if (createdAlias) {
+      return respondWithAlias(createdAlias, 201);
+    }
 
-    emitBoardEvent(aliasId, "alias-created");
-    invalidateBoardAliasIdsByDatabaseCache();
-    return res.status(201).json({
-      alias: serializeBoardAlias(aliasDoc),
-      board: serializeBoardDoc(getBoardSessionFromAlias(aliasDoc)),
-    });
+    const persisted = await getBoardDoc(aliasDocId, database).catch(() => null);
+    const pendingOwned = isPendingMarkerFor(persisted, reservation, database, aliasId) ||
+      isAliasForCreation(persisted, reservation, database, aliasId);
+    if (pendingOwned || persisted?.deletionPending) return respondPending();
+    if (durableRegistryEnabled) {
+      await registry.release(aliasId, {
+        ownerToken: reservation.ownerToken,
+        database,
+        expectedReservationId: reservation.reservationId,
+      }).catch(() => false);
+    }
+    return res.status(409).json({ outcome: "conflict", error: "That link name is already in use." });
   } catch (error) {
     onError("Error creating board alias:", error);
     if (isConflict(error) || error.statusCode === 409) {

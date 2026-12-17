@@ -40,6 +40,7 @@ import {
   filterVisibleBoardPosts,
   formatBoardTimestamp,
   getAliasDocId,
+  isActiveBoardAliasDocument,
   getBoardAuthorNameColorClass,
   getBoardDocId,
   getBoardLabel,
@@ -158,7 +159,7 @@ const getSafeAliasDocs = async (
 
   return result.rows
     .flatMap((row) => (row.doc ? [row.doc] : []))
-    .filter((doc) => doc.database === database)
+    .filter((doc) => isActiveBoardAliasDocument(doc) && doc.database === database)
     .sort((a, b) => a.title.localeCompare(b.title));
 };
 
@@ -175,7 +176,7 @@ const getAliasDocs = async (
 
   return result.rows
     .flatMap((row) => (row.doc ? [row.doc] : []))
-    .filter((doc) => doc.database === database)
+    .filter((doc) => isActiveBoardAliasDocument(doc) && doc.database === database)
     .sort((a, b) => a.title.localeCompare(b.title));
 };
 
@@ -565,6 +566,27 @@ export const BoardControllerContent = () => {
         return;
       }
 
+      if (action.type === "retired-alias") {
+        const retiredAliasId = String(change?.id || "").slice("alias:".length);
+        setAliases((current) => current.filter((alias) => alias.aliasId !== retiredAliasId));
+        if (selectedAliasIdRef.current === retiredAliasId) {
+          loadRequestIdRef.current += 1;
+          selectedAliasRevisionRef.current = null;
+          selectedAliasIdRef.current = "";
+          selectedBoardIdRef.current = "";
+          setSelectedAliasId("");
+          setSelectedBoardId("");
+          setSelectedAlias(null);
+          setBoardsById({});
+          setPosts([]);
+          setCurrentBoardHighlightedCount(0);
+          setHasLoadedSelectedAlias(false);
+          setIsLoading(false);
+        }
+        void loadAliases();
+        return;
+      }
+
       if (action.type === "reload-selected") {
         void loadSelectedAlias();
         return;
@@ -589,7 +611,7 @@ export const BoardControllerContent = () => {
       }
 
       // alias-doc
-      if (!change.deleted && change.doc && typeof change.id === "string") {
+      if (!change.deleted && isActiveBoardAliasDocument(change.doc) && typeof change.id === "string") {
         const updatedAlias = change.doc as unknown as DBBoardAlias;
         setAliases((prev) => {
           const idx = prev.findIndex((a) => a.aliasId === updatedAlias.aliasId);

@@ -26,6 +26,7 @@ import {
   createAliasDoc,
   createBoardDoc,
   createBoardPostDoc,
+  createRetiredBoardAliasLifecycleDoc,
   rotateAliasDoc,
 } from "../../server/boardService.js";
 import {
@@ -317,6 +318,7 @@ export const runCouchDbTenantIntegration = async ({
   let boardLiveSync;
   let boardRenewalRemote;
   let boardRenewalLiveSync;
+  let localBoardRetirementChanges;
 
   const getCredential = (churchId, database, userId, access, sessionKind = "human", role = "member", includeBoardDatabase = false) =>
     issueCouchDbJwt({
@@ -1885,12 +1887,57 @@ export const runCouchDbTenantIntegration = async ({
     bibleLiveSync.cancel();
     boardRenewalLiveSync.cancel();
 
+    const cachedAliasBeforeRetirement = await localBoardA.get(aliasA._id);
+    assert.equal(cachedAliasBeforeRetirement.type, "alias");
+    assert.equal(cachedAliasBeforeRetirement.title, "Integration Church A");
+    assert.ok(cachedAliasBeforeRetirement.sessions?.length, "the local client has previously cached active board content");
+    let resolveRetirementChange;
+    const retirementChangePromise = new Promise((resolve) => { resolveRetirementChange = resolve; });
+    localBoardRetirementChanges = localBoardA.changes({ since: "now", live: true, include_docs: true });
+    localBoardRetirementChanges.on("change", (change) => {
+      if (change.id === aliasA._id) resolveRetirementChange(change);
+    });
+    const currentTenantAlias = await couchRequest(couchDbUrl, `/${boardDbA}/${encodeURIComponent(aliasA._id)}`, { auth: adminAuth });
+    assert.equal(currentTenantAlias.response.status, 200);
+    const retirementDoc = {
+      ...createRetiredBoardAliasLifecycleDoc({
+        aliasId: aliasAId,
+        database: churchAKey,
+        retirementId: `replicated-retirement-${suffix}`,
+      }),
+      _id: aliasA._id,
+      _rev: currentTenantAlias.json._rev,
+    };
+    const retireAlias = await couchRequest(couchDbUrl, `/${boardDbA}/${encodeURIComponent(aliasA._id)}`, {
+      method: "PUT",
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+      body: retirementDoc,
+    });
+    assert.equal(retireAlias.response.status, 201, "CouchDB accepts the revision-checked aggregate retirement");
+    const retirementPull = await remoteBoardA.replicate.to(localBoardA, { retry: false, selector: { database: churchAKey } });
+    assert.equal(retirementPull.ok, true, "the scoped tenant client pulls the retirement revision");
+    const retirementChange = await withTimeout(retirementChangePromise, 10000, "replicated alias retirement change");
+    assert.equal(retirementChange.deleted, false, "retirement is delivered as a live revision, not a PouchDB tombstone");
+    assert.equal(retirementChange.doc.lifecycleState, "retired");
+    const cachedRetiredAlias = await localBoardA.get(aliasA._id);
+    assert.equal(cachedRetiredAlias.lifecycleState, "retired");
+    assert.equal(cachedRetiredAlias._rev, retireAlias.json.rev);
+    assert.deepEqual(
+      Object.keys(cachedRetiredAlias).sort(),
+      ["_id", "_rev", "database", "docType", "lifecycleState", "retirementId", "type"].sort(),
+      "replication replaces the previously cached aggregate body with the minimal lifecycle marker",
+    );
+    localBoardRetirementChanges.cancel();
+    localBoardRetirementChanges = undefined;
+
     await runCouchDbBoardApiIntegration({ couchDbUrl, adminUser, adminPassword, suffix });
 
     console.log("PASS anonymous and tenant-scoped authorization matrix");
     console.log("PASS shared Bible authorization, read-only validation, maintenance access, and tenant/board isolation");
     console.log("PASS tenant board provisioning, alias/history/post migration, conflict/tombstone/attachment verification, and safe reruns");
     console.log("PASS scoped board authorization, read-only PouchDB pulls, live updates, renewal, and network/session recovery");
+    console.log("PASS real PouchDB replication replaces cached alias content with a live retirement marker");
     console.log("PASS capability validation, protected CouchDB endpoints, JWT expiry, and trusted signing key checks");
     console.log("PASS concurrent Bible/content pulls, incremental updates, checkpoints, denied writes, network recovery, cancellation, and session switching");
     console.log("PASS live Bible/content credential renewal and preservation of offline data");
@@ -1907,6 +1954,7 @@ export const runCouchDbTenantIntegration = async ({
     bibleLiveSync?.cancel();
     boardLiveSync?.cancel();
     boardRenewalLiveSync?.cancel();
+    localBoardRetirementChanges?.cancel();
     cleanupProgress("closing reader database");
     await readerDb?.close().catch(() => undefined);
     cleanupProgress("closing renewal database");

@@ -1,11 +1,30 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import axios from "axios";
 import { register as registerTsx } from "tsx/esm/api";
+import { createAliasDoc } from "../../server/boardService.js";
 import { toWorshipSyncBoardsDbName } from "../../server/couchDatabaseName.js";
 
 const clone = (value) => value === undefined ? undefined : structuredClone(value);
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+};
+const waitWithTimeout = async (promise, description, timeoutMs = 15_000) => {
+  let timeout;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(`Timed out waiting for ${description}.`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+};
 
 class MemoryDocumentReference {
   constructor(database, collectionName, id) {
@@ -156,6 +175,8 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
   const couchAuthorizationHeaders = [];
   const oldAuthorization = `Basic ${Buffer.from(`${process.env.COUCHDB_USER}:${process.env.COUCHDB_PASSWORD}`).toString("base64")}`;
   const provisionerAuthorization = `Basic ${Buffer.from(`${adminUser}:${adminPassword}`).toString("base64")}`;
+  let aliasPublicationGate = null;
+  let lifecycleInitializationGate = null;
   axios.defaults.adapter = async (config) => {
     const requestUrl = new URL(config.url);
     if (requestUrl.protocol === "https:" && requestUrl.host === host) {
@@ -165,6 +186,30 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
       couchAuthorizationHeaders.push(authorization || "");
       if (authorization === oldAuthorization) {
         assert.fail("Scoped board API sent the unavailable legacy CouchDB identity.");
+      }
+    }
+    if (config.method?.toLowerCase() === "put") {
+      let body = config.data;
+      if (typeof body === "string") {
+        try { body = JSON.parse(body); } catch { body = null; }
+      }
+      if (lifecycleInitializationGate && !lifecycleInitializationGate.triggered &&
+        body?._id === lifecycleInitializationGate.aliasDocId &&
+        body.type === "alias-lifecycle" && body.lifecycleState === "creating") {
+        lifecycleInitializationGate.triggered = true;
+        lifecycleInitializationGate.paused.resolve();
+        await lifecycleInitializationGate.release.promise;
+      }
+      if (aliasPublicationGate && body?._id === aliasPublicationGate.aliasDocId && body.type === "alias") {
+        aliasPublicationGate.publicationCount += 1;
+        const publication = aliasPublicationGate.publicationCount;
+        if (publication === 1) {
+          aliasPublicationGate.originalPaused.resolve();
+          await aliasPublicationGate.releaseOriginal.promise;
+        } else if (publication === 2) {
+          aliasPublicationGate.recoveryPaused.resolve();
+          await aliasPublicationGate.releaseRecovery.promise;
+        }
       }
     }
     return httpAdapter(config);
@@ -301,10 +346,242 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     });
     assert.equal(deletedAgain.status, 200);
 
+    const databaseName = toWorshipSyncBoardsDbName(ownerDatabase);
+    const adminHeaders = {
+      Authorization: provisionerAuthorization,
+      Accept: "application/json",
+    };
+    const rawCouchRequest = async (documentId, { method = "GET", query = "", body } = {}) => {
+      const response = await fetch(
+        `${couchDbUrl}/${databaseName}/${encodeURIComponent(documentId)}${query}`,
+        {
+          method,
+          headers: {
+            ...adminHeaders,
+            ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        },
+      );
+      const text = await response.text();
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch { /* Keep status-only diagnostics. */ }
+      return { status: response.status, json };
+    };
+
+    // Pin the fixture to CouchDB's actual recreation behavior. Initial
+    // revisionless creation is allowed, but so is revisionless recreation
+    // after a delete; an obsolete live/tombstone revision must conflict.
+    const semanticsAliasId = `revision-semantics-${suffix}`;
+    const semanticsDocId = `alias:${semanticsAliasId}`;
+    const legacyRevisionlessAlias = createAliasDoc({
+      aliasId: semanticsAliasId,
+      title: "Alias created by the previous revisionless flow",
+      database: ownerDatabase,
+      boardId: `revision-semantics-board-${suffix}`,
+      timestamp: Date.now(),
+    });
+    const firstWrite = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: legacyRevisionlessAlias,
+    });
+    assert.equal(firstWrite.status, 201, "a previously nonexistent document can be created without _rev");
+    const revisionlessOverActive = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: legacyRevisionlessAlias,
+    });
+    assert.equal(revisionlessOverActive.status, 409, "a revisionless placeholder cannot overwrite an existing active alias");
+    const deletedFirst = await rawCouchRequest(semanticsDocId, {
+      method: "DELETE",
+      query: `?rev=${encodeURIComponent(firstWrite.json.rev)}`,
+    });
+    assert.equal(deletedFirst.status, 200);
+    const resurrectedWithoutRevision = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: legacyRevisionlessAlias,
+    });
+    assert.equal(resurrectedWithoutRevision.status, 201, "the previous alias flow's revisionless PUT recreates a deleted document");
+    const resurrectedAlias = (await rawCouchRequest(semanticsDocId)).json;
+    assert.equal(resurrectedAlias.type, "alias");
+    assert.equal(resurrectedAlias.title, "Alias created by the previous revisionless flow");
+    assert.equal(resurrectedAlias.sessions?.[0]?.id, `revision-semantics-board-${suffix}`,
+      "the CouchDB recreation restores prior board content, reproducing the previous implementation defect");
+    const deletedResurrection = await rawCouchRequest(semanticsDocId, {
+      method: "DELETE",
+      query: `?rev=${encodeURIComponent(resurrectedWithoutRevision.json.rev)}`,
+    });
+    assert.equal(deletedResurrection.status, 200);
+    const staleLiveRevision = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: { ...legacyRevisionlessAlias, _rev: firstWrite.json.rev, title: "stale-live-write" },
+    });
+    assert.equal(staleLiveRevision.status, 409, "an obsolete live revision cannot recreate the document");
+    const restoredFromCurrentTombstone = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: { ...legacyRevisionlessAlias, _rev: deletedResurrection.json.rev, title: "current-tombstone-recreation" },
+    });
+    assert.equal(restoredFromCurrentTombstone.status, 201, "the current tombstone revision permits deliberate recreation");
+    const deletedCurrentTombstoneRecreation = await rawCouchRequest(semanticsDocId, {
+      method: "DELETE",
+      query: `?rev=${encodeURIComponent(restoredFromCurrentTombstone.json.rev)}`,
+    });
+    assert.equal(deletedCurrentTombstoneRecreation.status, 200);
+    const staleTombstoneRevision = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: { ...legacyRevisionlessAlias, _rev: deletedResurrection.json.rev, title: "stale-tombstone-write" },
+    });
+    assert.equal(staleTombstoneRevision.status, 409, "an obsolete tombstone revision cannot recreate the document");
+    const nonexistentRevision = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: { ...legacyRevisionlessAlias, _rev: "1-no-such-revision", title: "invalid-revision-write" },
+    });
+    assert.equal(nonexistentRevision.status, 409, "an unknown revision cannot recreate the document");
+
+    // Reproduce an original first-time request paused before any CouchDB write.
+    // A duplicate request recovers its Firestore reservation and creates the
+    // board, then deletion leaves a live marker. The original revisionless
+    // placeholder initialization must conflict against that retired marker.
+    const delayedMarkerAliasId = `delayed-marker-${suffix}`;
+    const markerGate = {
+      aliasDocId: `alias:${delayedMarkerAliasId}`,
+      triggered: false,
+      paused: deferred(),
+      release: deferred(),
+    };
+    lifecycleInitializationGate = markerGate;
+    try {
+      const delayedFirstCreate = apiRequest("/api/boards/admin/aliases", {
+        method: "POST",
+        token: owner.humanApiToken,
+        body: { aliasId: delayedMarkerAliasId, title: "Delayed first-time creator" },
+      });
+      await waitWithTimeout(markerGate.paused.promise, "the first-time lifecycle marker initialization");
+      const recoveredFirstCreate = await apiRequest("/api/boards/admin/aliases", {
+        method: "POST",
+        token: owner.humanApiToken,
+        body: { aliasId: delayedMarkerAliasId, title: "Recovery of first-time reservation" },
+      });
+      assert.equal(recoveredFirstCreate.status, 200, "the duplicate request recovers the same pending first-time reservation");
+      const recoveredBoardId = recoveredFirstCreate.json?.alias?.currentBoardId;
+      assert.ok(recoveredBoardId);
+      const delayedMarkerRegistryKey = createHash("sha256").update(delayedMarkerAliasId).digest("hex");
+      const recoveredReservation = firestore.collections.get("boardAliasRegistry")?.get(delayedMarkerRegistryKey);
+      assert.equal(recoveredReservation?.state, "active");
+      assert.equal(recoveredReservation?.currentBoardId, recoveredBoardId);
+      assert.equal(recoveredReservation?.creation?.baseAliasRevision, "", "the original reservation had no preexisting CouchDB revision");
+
+      const deleteAfterRecovery = await apiRequest(`/api/boards/admin/aliases/${delayedMarkerAliasId}`, {
+        method: "DELETE",
+        token: owner.humanApiToken,
+        body: { expectedCurrentBoardId: recoveredBoardId },
+      });
+      assert.equal(deleteAfterRecovery.status, 200);
+      const markerRetirement = (await rawCouchRequest(`alias:${delayedMarkerAliasId}`)).json;
+      assert.equal(markerRetirement.lifecycleState, "retired");
+      assert.equal(firestore.collections.get("boardAliasRegistry")?.has(delayedMarkerRegistryKey), false);
+
+      markerGate.release.resolve();
+      const staleFirstCreate = await delayedFirstCreate;
+      assert.equal(staleFirstCreate.status, 409, "CouchDB rejects the delayed revisionless initializer against the live retirement marker");
+      const markerAfterStaleInitializer = (await rawCouchRequest(`alias:${delayedMarkerAliasId}`)).json;
+      assert.equal(markerAfterStaleInitializer.lifecycleState, "retired");
+      assert.equal(markerAfterStaleInitializer._rev, markerRetirement._rev, "the delayed initializer cannot advance the retirement revision");
+      assert.equal(firestore.collections.get("boardAliasRegistry")?.has(delayedMarkerRegistryKey), false);
+    } finally {
+      markerGate.release.resolve();
+      lifecycleInitializationGate = null;
+    }
+
+    // Pause both the original first-time creator and its recovery immediately
+    // before the content PUT. Recovery wins once, deletion retires the live
+    // alias document, and the delayed revision-checked recovery must conflict.
+    const delayedAliasId = `delayed-recovery-${suffix}`;
+    const publicationGate = {
+      aliasDocId: `alias:${delayedAliasId}`,
+      publicationCount: 0,
+      originalPaused: deferred(),
+      releaseOriginal: deferred(),
+      recoveryPaused: deferred(),
+      releaseRecovery: deferred(),
+    };
+    aliasPublicationGate = publicationGate;
+    try {
+      const originalCreate = apiRequest("/api/boards/admin/aliases", {
+        method: "POST",
+        token: owner.humanApiToken,
+        body: { aliasId: delayedAliasId, title: "Original first-time creation" },
+      });
+      await waitWithTimeout(publicationGate.originalPaused.promise, "the first creation's alias publication");
+      const delayedRecovery = apiRequest("/api/boards/admin/aliases", {
+        method: "POST",
+        token: owner.humanApiToken,
+        body: { aliasId: delayedAliasId, title: "Recovery request" },
+      });
+      await waitWithTimeout(publicationGate.recoveryPaused.promise, "the recovery alias publication");
+
+      publicationGate.releaseOriginal.resolve();
+      const originalCreated = await originalCreate;
+      assert.equal(originalCreated.status, 201, "the original first-time creation completes from its reserved lifecycle marker");
+      const createdBoardId = originalCreated.json?.alias?.currentBoardId;
+      assert.ok(createdBoardId, "the persisted alias identifies its board incarnation");
+      const registryKey = createHash("sha256").update(delayedAliasId).digest("hex");
+      const activeReservation = firestore.collections.get("boardAliasRegistry")?.get(registryKey);
+      assert.equal(activeReservation?.state, "active");
+      assert.equal(activeReservation?.currentBoardId, createdBoardId);
+      assert.ok(activeReservation?.creation?.lifecycleRevision, "Firestore retains the marker revision bound to this creation");
+
+      const deletedDelayedAlias = await apiRequest(`/api/boards/admin/aliases/${delayedAliasId}`, {
+        method: "DELETE",
+        token: owner.humanApiToken,
+        body: { expectedCurrentBoardId: createdBoardId },
+      });
+      assert.equal(deletedDelayedAlias.status, 200, "deletion completes while the recovery publication is delayed");
+      assert.equal((await apiRequest(`/api/boards/${delayedAliasId}`)).status, 404, "a retired alias is unavailable through public resolution");
+      const retiredDoc = (await rawCouchRequest(`alias:${delayedAliasId}`)).json;
+      assert.equal(retiredDoc.lifecycleState, "retired");
+      assert.equal(retiredDoc.database, ownerDatabase);
+      assert.ok(retiredDoc.retirementId);
+      assert.deepEqual(
+        Object.keys(retiredDoc).sort(),
+        ["_id", "_rev", "database", "docType", "lifecycleState", "retirementId", "type"].sort(),
+        "retirement retains only the routing scope and technical lifecycle metadata",
+      );
+      assert.equal(firestore.collections.get("boardAliasRegistry")?.has(registryKey), false, "completed deletion releases the global alias reservation");
+
+      publicationGate.releaseRecovery.resolve();
+      const recoveredAfterDeletion = await delayedRecovery;
+      assert.equal(recoveredAfterDeletion.status, 409, "the stale recovery loses its CouchDB revision check");
+      const stillRetired = (await rawCouchRequest(`alias:${delayedAliasId}`)).json;
+      assert.equal(stillRetired._rev, retiredDoc._rev, "the stale recovery does not advance or replace the retirement revision");
+      assert.equal(stillRetired.lifecycleState, "retired");
+      assert.equal(firestore.collections.get("boardAliasRegistry")?.has(registryKey), false, "stale recovery does not reacquire a released alias");
+
+      const reusedByOtherChurch = await apiRequest("/api/boards/admin/aliases", {
+        method: "POST",
+        token: other.humanApiToken,
+        body: { aliasId: delayedAliasId, title: "Reused by another authorized church" },
+      });
+      assert.equal(reusedByOtherChurch.status, 201, "a released public alias can be reused in another authorized church's tenant database");
+      assert.notEqual(reusedByOtherChurch.json?.alias?.database, ownerDatabase);
+      const routedToNewOwner = await apiRequest(`/api/boards/${delayedAliasId}`);
+      assert.equal(routedToNewOwner.status, 200);
+      assert.equal(routedToNewOwner.json?.alias?.database, reusedByOtherChurch.json?.alias?.database);
+      assert.equal((await rawCouchRequest(`alias:${delayedAliasId}`)).json.lifecycleState, "retired", "the prior tenant's scoped marker cannot override global routing");
+      const deleteNewOwner = await apiRequest(`/api/boards/admin/aliases/${delayedAliasId}`, {
+        method: "DELETE",
+        token: other.humanApiToken,
+        body: { expectedCurrentBoardId: reusedByOtherChurch.json?.alias?.currentBoardId },
+      });
+      assert.equal(deleteNewOwner.status, 200);
+    } finally {
+      publicationGate.releaseOriginal.resolve();
+      publicationGate.releaseRecovery.resolve();
+      aliasPublicationGate = null;
+    }
+
     assert.ok(couchAuthorizationHeaders.length > 0, "board routes should make authenticated CouchDB requests");
     assert.ok(couchAuthorizationHeaders.every((header) => header === provisionerAuthorization), "every scoped board request should use only the provisioner identity");
-    const databaseName = toWorshipSyncBoardsDbName(ownerDatabase);
-    console.log("PASS actual board HTTP routes: creation, global alias reservation, public alias/posts reads, submission, moderation, tenant isolation, deletion, tombstone reuse, and provisioner-only CouchDB access");
+    console.log("PASS CouchDB 3.x board lifecycle: revisionless resurrection semantics, current/stale revision conflicts, delayed recovery after deletion, minimal retirement, cross-church alias reuse, routed API behavior, tenant isolation, and provisioner-only access");
     return { databaseName };
   } finally {
     await unregisterTsx?.();

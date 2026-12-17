@@ -73,6 +73,7 @@ export const classifyBoardMigrationInventory = ({
     conflictDocumentCount: 0,
     attachmentCount: 0,
     aliases: [],
+    lifecycleMarkers: [],
     churches: [],
     orphanedDocuments: [],
     malformedOwnership: [],
@@ -85,6 +86,8 @@ export const classifyBoardMigrationInventory = ({
     tenantDocumentCounts: {},
   };
   const knownType = (doc) => {
+    if (doc?.docType === "board-alias-lifecycle" && doc?.type === "alias-lifecycle" &&
+      ["creating", "retired"].includes(doc.lifecycleState)) return "lifecycle";
     if (doc?.docType === "board-alias" || doc?.type === "alias") return "alias";
     if (doc?.docType === "board" || doc?.type === "board") return "board";
     if (doc?.docType === "board-post" || doc?.type === "post") return "post";
@@ -185,6 +188,22 @@ export const classifyBoardMigrationInventory = ({
       }
       if (deleted || type === "unknown") continue;
 
+      if (type === "lifecycle") {
+        const aliasId = String(revision._id || "").slice("alias:".length);
+        if (!revision._id?.startsWith("alias:") || !aliasId ||
+          !["creating", "retired"].includes(revision.lifecycleState)) {
+          addMalformed(doc._id, "malformed-alias-lifecycle-marker");
+          record.identityValid = false;
+        }
+        if (revision.lifecycleState === "retired" &&
+          ["aliasId", "title", "currentBoardId", "history", "sessions", "presentationFontScale", "posts", "participants"]
+            .some((field) => Object.hasOwn(revision, field))) {
+          addMalformed(doc._id, "retired-alias-marker-retains-board-content");
+          record.identityValid = false;
+        }
+        continue;
+      }
+
       if (type === "alias") {
         const aliasId = normalizeAliasId(String(revision.aliasId || ""));
         if (!aliasId || revision._id !== `alias:${aliasId}` || aliasId !== revision.aliasId) {
@@ -276,6 +295,15 @@ export const classifyBoardMigrationInventory = ({
         addAmbiguous(prior.id, "duplicate-alias-identity");
         addAmbiguous(record.id, "duplicate-alias-identity");
       }
+    }
+    if (record.type === "lifecycle" && record.liveRevisions.length === 1 &&
+      record.liveRevisions[0].lifecycleState === "retired" && record.identityValid &&
+      record.ownerKeys.size === 1) {
+      report.lifecycleMarkers.push({
+        id: record.id,
+        database: [...record.ownerKeys][0],
+        state: "retired",
+      });
     }
     if (record.type === "board" && record.boardIds.size === 1) {
       boardRecords.set([...record.boardIds][0], record);

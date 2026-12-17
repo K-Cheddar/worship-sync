@@ -57,6 +57,7 @@ import {
   normalizeBoardTitle,
   rotateAliasDoc,
   updateAliasPresentationFontScale,
+  isActiveBoardAliasDoc,
   assertAttendeeCanMutateBoardPost,
   validateAliasInput,
   validateBoardPostInput,
@@ -894,7 +895,7 @@ const rebuildBoardAliasIdsByDatabaseCache = async (database) => {
   });
   for (const row of rows) {
     const doc = row.doc;
-    if (!doc?.database || !doc?.aliasId) continue;
+    if (!isActiveBoardAliasDoc(doc) || !doc.database || !doc.aliasId) continue;
     if (database && doc.database !== database) continue;
     let set = boardAliasIdsByDatabase.get(doc.database);
     if (!set) {
@@ -3179,7 +3180,7 @@ app.get("/api/boards/admin/aliases", async (req, res) => {
     });
     const candidateAliases = rows
       .map((row) => row.doc)
-      .filter((doc) => doc?.aliasId && doc.database === database);
+      .filter((doc) => isActiveBoardAliasDoc(doc) && doc.database === database);
     const aliases = [];
     for (const doc of candidateAliases) {
       if (couchDbAuthMode !== "scoped") {
@@ -3200,6 +3201,7 @@ app.get("/api/boards/admin/aliases", async (req, res) => {
 });
 
 const completePendingBoardCreation = createPendingBoardCreationCompleter({
+  durableRegistryEnabled: durableBoardAliasRegistryEnabled,
   registry: boardAliasRegistry,
   normalizeAliasId,
   getAliasDocId,

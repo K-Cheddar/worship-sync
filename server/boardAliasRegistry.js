@@ -69,48 +69,99 @@ export const createBoardAliasRegistry = ({
     return { claimed: true, ownerToken };
   });
 
-  const activate = (aliasId, ownerToken, { currentBoardId } = {}) => serialize(docIdFor(aliasId), async () => {
+  const activate = (aliasId, ownerToken, { currentBoardId, lifecycleRevision } = {}) => serialize(docIdFor(aliasId), async () => {
     const db = getFirestore?.();
     assertStoreAvailable();
+    const matchesCreation = (current) => {
+      const creation = current?.creation;
+      if (!creation?.boardId) return true;
+      const effectiveBoardId = currentBoardId || creation.boardId;
+      return creation.boardId === effectiveBoardId &&
+        (!creation.lifecycleRevision || creation.lifecycleRevision === lifecycleRevision);
+    };
     if (db) {
       const ref = db.collection(collection).doc(docIdFor(aliasId));
       await db.runTransaction(async (transaction) => {
         const snapshot = await transaction.get(ref);
         const current = snapshot.exists ? snapshot.data() : null;
         if (!current || current.ownerToken !== ownerToken || current.state !== "pending") {
-          if (current?.state === "active" && current.database && current.reservationId === ownerToken) return;
+          if (current?.state === "active" && current.database && current.reservationId === ownerToken &&
+            (!currentBoardId || current.currentBoardId === currentBoardId) && matchesCreation(current)) return;
           throw new Error("Board alias reservation changed before activation.");
         }
+        if (!matchesCreation(current)) throw new Error("Board alias lifecycle changed before activation.");
         transaction.update(ref, {
           state: "active",
           ownerToken: "",
-          ...(currentBoardId ? { currentBoardId } : {}),
+          ...((currentBoardId || current.creation?.boardId)
+            ? { currentBoardId: currentBoardId || current.creation.boardId }
+            : {}),
           updatedAt: now(),
         });
       });
       return true;
     }
     const current = await get(aliasId);
-    if (!current || current.ownerToken !== ownerToken || current.state !== "pending") {
+    if (!current || current.ownerToken !== ownerToken || current.state !== "pending" || !matchesCreation(current)) {
       throw new Error("Board alias reservation changed before activation.");
     }
     await setDoc(collection, docIdFor(aliasId), {
       ...current,
       state: "active",
       ownerToken: "",
-      ...(currentBoardId ? { currentBoardId } : {}),
+      ...((currentBoardId || current.creation?.boardId)
+        ? { currentBoardId: currentBoardId || current.creation.boardId }
+        : {}),
       updatedAt: now(),
     });
     return true;
   });
 
+  const bindCreationLifecycle = (aliasId, ownerToken, { boardId, lifecycleRevision } = {}) =>
+    serialize(docIdFor(aliasId), async () => {
+      const db = getFirestore?.();
+      assertStoreAvailable();
+      if (!boardId || !lifecycleRevision) return false;
+      const bind = (current) => {
+        if (!current || current.ownerToken !== ownerToken || current.state !== "pending" ||
+          current.creation?.boardId !== boardId) return null;
+        if (current.creation.lifecycleRevision) {
+          return current.creation.lifecycleRevision === lifecycleRevision ? current : null;
+        }
+        return {
+          ...current,
+          creation: { ...current.creation, lifecycleRevision },
+          updatedAt: now(),
+        };
+      };
+      if (db) {
+        const ref = db.collection(collection).doc(docIdFor(aliasId));
+        return db.runTransaction(async (transaction) => {
+          const snapshot = await transaction.get(ref);
+          const current = snapshot.exists ? snapshot.data() : null;
+          const next = bind(current);
+          if (!next) return false;
+          if (next !== current) transaction.update(ref, { creation: next.creation, updatedAt: next.updatedAt });
+          return true;
+        });
+      }
+      const current = await get(aliasId);
+      const next = bind(current);
+      if (!next) return false;
+      if (next !== current) await setDoc(collection, docIdFor(aliasId), next);
+      return true;
+    });
+
   const recoverPending = (aliasId, database, currentBoardId, expectedReservationId, {
     allowGenerationAdvance = false,
+    lifecycleRevision,
   } = {}) => serialize(docIdFor(aliasId), async () => {
     const db = getFirestore?.();
     assertStoreAvailable();
     const recover = (current) => Boolean(current && current.state === "pending" && current.database === database &&
       (!expectedReservationId || current.reservationId === expectedReservationId) &&
+      (!current.creation?.boardId || (current.creation.boardId === currentBoardId &&
+        (!current.creation.lifecycleRevision || current.creation.lifecycleRevision === lifecycleRevision))) &&
       (!current.currentBoardId || current.currentBoardId === currentBoardId || allowGenerationAdvance));
     if (db) {
       const ref = db.collection(collection).doc(docIdFor(aliasId));
@@ -341,6 +392,7 @@ export const createBoardAliasRegistry = ({
   return {
     claim,
     activate,
+    bindCreationLifecycle,
     recoverPending,
     beginDeletion,
     setDeletionRetryable,

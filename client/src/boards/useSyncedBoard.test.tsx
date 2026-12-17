@@ -71,6 +71,7 @@ const HighlightedPostsProbe = ({ aliasId }: { aliasId: string }) => {
 type TestBoardDb = {
   db: PouchDB.Database;
   setAlias: (alias: DBBoardAlias) => void;
+  setDocument: (aliasId: string, document: unknown) => void;
   setPosts: (boardId: string, posts: DBBoardPost[]) => void;
   emit: (change: BoardSyncChange) => void;
   listeners: BoardSyncChangeListener[];
@@ -79,7 +80,7 @@ type TestBoardDb = {
 type BoardSyncChangeListener = (change: BoardSyncChange) => void;
 
 const createTestBoardDb = (): TestBoardDb => {
-  const aliases: Record<string, DBBoardAlias> = {
+  const aliases: Record<string, unknown> = {
     sunday: makeAlias("sunday", "board-current"),
     other: makeAlias("other", "board-other"),
   };
@@ -117,6 +118,9 @@ const createTestBoardDb = (): TestBoardDb => {
     db,
     setAlias: (alias) => {
       aliases[alias.aliasId] = alias;
+    },
+    setDocument: (aliasId, document) => {
+      aliases[aliasId] = document;
     },
     setPosts: (boardId, posts) => {
       postsByBoard[boardId] = posts;
@@ -242,5 +246,46 @@ describe("useSyncedBoardPosts", () => {
 
     expect(await screen.findByText("Next highlight")).toBeInTheDocument();
     expect(screen.queryByText("Stale current post")).not.toBeInTheDocument();
+  });
+
+  it("clears displayed content when the alias document is replaced by a retired marker", async () => {
+    const testDb = createTestBoardDb();
+    renderSyncedPosts(testDb);
+    expect(await screen.findByText("Initial highlight")).toBeInTheDocument();
+
+    const marker = {
+      _id: "alias:sunday",
+      _rev: "2-retired",
+      type: "alias-lifecycle",
+      docType: "board-alias-lifecycle",
+      lifecycleState: "retired",
+      database: "test",
+      retirementId: "delete-op",
+    };
+    testDb.setDocument("sunday", marker);
+    await act(async () => {
+      testDb.emit({ id: "alias:sunday", doc: marker });
+    });
+
+    await waitFor(() => expect(screen.queryByText("Initial highlight")).not.toBeInTheDocument());
+    expect(screen.getByTestId("loaded")).toHaveTextContent("true");
+  });
+
+  it("does not load a retired alias marker as an active board on startup", async () => {
+    const testDb = createTestBoardDb();
+    testDb.setDocument("sunday", {
+      _id: "alias:sunday",
+      _rev: "2-retired",
+      type: "alias-lifecycle",
+      docType: "board-alias-lifecycle",
+      lifecycleState: "retired",
+      database: "test",
+      retirementId: "delete-op",
+    });
+    renderSyncedPosts(testDb);
+
+    await waitFor(() => expect(screen.getByTestId("loaded")).toHaveTextContent("true"));
+    expect(screen.queryByText("Initial highlight")).not.toBeInTheDocument();
+    expect(testDb.db.allDocs).not.toHaveBeenCalled();
   });
 });

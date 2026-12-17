@@ -6,6 +6,8 @@ import {
 } from "./boardAliasCreation.js";
 import {
   createAliasDoc,
+  createPendingBoardAliasLifecycleDoc,
+  createRetiredBoardAliasLifecycleDoc,
   getAliasDocId,
   getBoardSessionFromAlias,
   validateAliasInput,
@@ -48,14 +50,31 @@ const createMemoryRegistry = () => {
       });
       return { claimed: true, ownerToken: token };
     },
-    async activate(aliasId, ownerToken, { currentBoardId } = {}) {
+    async activate(aliasId, ownerToken, { currentBoardId, lifecycleRevision } = {}) {
       const record = records.get(aliasId);
+      if (record?.state === "active" && record.reservationId === ownerToken &&
+        (!currentBoardId || record.currentBoardId === currentBoardId) &&
+        (!record.creation?.lifecycleRevision || record.creation.lifecycleRevision === lifecycleRevision)) return true;
       if (!record || record.ownerToken !== ownerToken || record.state !== "pending") throw new Error("Reservation changed.");
+      if (record.creation?.boardId && record.creation.boardId !== currentBoardId) throw new Error("Board incarnation changed.");
+      if (record.creation?.lifecycleRevision &&
+        record.creation.lifecycleRevision !== lifecycleRevision) throw new Error("Lifecycle changed.");
       records.set(aliasId, {
         ...record,
         state: "active",
         ownerToken: "",
         ...(currentBoardId ? { currentBoardId } : {}),
+      });
+      return true;
+    },
+    async bindCreationLifecycle(aliasId, ownerToken, { boardId, lifecycleRevision } = {}) {
+      const record = records.get(aliasId);
+      if (!record || record.ownerToken !== ownerToken || record.state !== "pending" ||
+        record.creation?.boardId !== boardId || !lifecycleRevision) return false;
+      if (record.creation.lifecycleRevision && record.creation.lifecycleRevision !== lifecycleRevision) return false;
+      records.set(aliasId, {
+        ...record,
+        creation: { ...record.creation, lifecycleRevision },
       });
       return true;
     },
@@ -84,19 +103,26 @@ const createHarness = ({
   let boardSequence = 0;
   let writeCount = 0;
   let committedWriteCount = 0;
+  let boardPublishCount = 0;
+  const putHistory = [];
+  let putHook = onPutAlias;
   const getBoardDoc = async (id, database) => {
-    if (id === getAliasDocId("sunday")) await onGetAlias?.(database);
+    if (id === getAliasDocId("sunday")) {
+      await onGetAlias?.(database, documents.get(id) ? structuredClone(documents.get(id)) : null);
+    }
     const doc = documents.get(id);
     return doc ? structuredClone(doc) : null;
   };
   const getDeletedBoardAliasRevision = async (aliasId) => tombstones.get(getAliasDocId(aliasId)) || "";
   const putBoardDoc = async (doc, database) => {
     writeCount += 1;
-    const result = onPutAlias ? await onPutAlias({ doc, database, documents }) : null;
+    putHistory.push({ doc: structuredClone(doc), database });
+    const result = putHook ? await putHook({ doc, database, documents }) : null;
     const existing = documents.get(doc._id);
     const tombstoneRevision = tombstones.get(doc._id) || "";
-    if (result === "conflict" || existing || (tombstoneRevision && doc._rev !== tombstoneRevision) ||
-      (!tombstoneRevision && doc._rev)) {
+    if (result === "conflict" || (existing && doc._rev !== existing._rev) ||
+      (tombstoneRevision && doc._rev && doc._rev !== tombstoneRevision) ||
+      (!existing && !tombstoneRevision && doc._rev)) {
       throw Object.assign(new Error("revision conflict"), { status: 409 });
     }
     const priorGeneration = Number.parseInt(String(doc._rev || tombstoneRevision || "0").split("-")[0], 10) || 0;
@@ -104,16 +130,20 @@ const createHarness = ({
     documents.set(doc._id, persisted);
     tombstones.delete(doc._id);
     committedWriteCount += 1;
+    if (doc.type === "alias" && doc.docType === "board-alias") boardPublishCount += 1;
     if (result === "lost-response") throw new Error("The response was lost after commit.");
     return { rev: persisted._rev };
   };
   const completePendingBoardCreation = createPendingBoardCreationCompleter({
+    durableRegistryEnabled,
     registry,
     normalizeAliasId: (value) => value.trim().toLowerCase(),
     getAliasDocId,
     getBoardDoc,
     createAliasDoc,
     putBoardDoc,
+    emitBoardEvent: (...args) => events.push(args),
+    invalidateBoardAliasIdsByDatabaseCache: () => {},
   });
   const handler = createBoardAliasCreationHandler({
     durableRegistryEnabled,
@@ -147,21 +177,39 @@ const createHarness = ({
     handler,
     documents,
     tombstones,
+    putHistory,
+    putBoardDoc,
+    setOnPutAlias: (hook) => { putHook = hook; },
     completePendingBoardCreation,
-    deleteAliasDoc: (aliasId = "sunday") => {
+    deleteAliasDoc: (aliasId = "sunday", retirementId = "delete-op") => {
       const id = getAliasDocId(aliasId);
       const current = documents.get(id);
       if (!current) return;
       const generation = Number.parseInt(String(current._rev).split("-")[0], 10) || 0;
       writeCount += 1;
+      const retired = {
+        ...createRetiredBoardAliasLifecycleDoc({ aliasId, database: current.database, retirementId }),
+        _rev: `${generation + 1}-retired-${writeCount}`,
+      };
+      documents.set(id, retired);
+      committedWriteCount += 1;
+      return retired._rev;
+    },
+    deleteToTombstone: (id = getAliasDocId("sunday")) => {
+      const current = documents.get(id);
+      if (!current) return null;
+      const generation = Number.parseInt(String(current._rev).split("-")[0], 10) || 0;
+      writeCount += 1;
       documents.delete(id);
-      tombstones.set(id, `${generation + 1}-deleted-${writeCount}`);
-      return tombstones.get(id);
+      const revision = `${generation + 1}-deleted-${writeCount}`;
+      tombstones.set(id, revision);
+      return revision;
     },
     events,
     registry,
     get writeCount() { return writeCount; },
     get committedWriteCount() { return committedWriteCount; },
+    get boardPublishCount() { return boardPublishCount; },
     request: (database = "church-a") => ({
       params: {},
       appSession: { database },
@@ -169,6 +217,145 @@ const createHarness = ({
     }),
   };
 };
+
+test("the CouchDB fixture accepts revisionless creation and resurrection, but rejects stale revisions", async () => {
+  const harness = createHarness();
+  const id = getAliasDocId("sunday");
+  const marker = createPendingBoardAliasLifecycleDoc({
+    aliasId: "sunday", database: "church-a", boardId: "board-a",
+    reservationId: "reservation-a", title: "Sunday Board", timestamp: 100,
+  });
+
+  await harness.putBoardDoc(marker, "church-a");
+  const firstLiveRevision = harness.documents.get(id)._rev;
+  assert.ok(firstLiveRevision);
+  const firstTombstoneRevision = harness.deleteToTombstone(id);
+  await assert.rejects(harness.putBoardDoc({ ...marker, _rev: firstLiveRevision }, "church-a"),
+    (error) => error.status === 409);
+  await harness.putBoardDoc(marker, "church-a");
+  const secondTombstoneRevision = harness.deleteToTombstone(id);
+  await assert.rejects(harness.putBoardDoc({ ...marker, _rev: firstTombstoneRevision }, "church-a"),
+    (error) => error.status === 409);
+  await harness.putBoardDoc({ ...marker, _rev: secondTombstoneRevision }, "church-a");
+  assert.equal(harness.documents.get(id).lifecycleState, "creating");
+  assert.notEqual(harness.documents.get(id)._rev, secondTombstoneRevision);
+});
+
+test("first-time creation initializes a hidden marker revision before publishing board content", async () => {
+  const harness = createHarness();
+  const created = response();
+  await harness.handler(harness.request(), created);
+
+  assert.equal(created.statusCode, 201);
+  const [placeholderWrite, boardWrite] = harness.putHistory.map(({ doc }) => doc);
+  assert.equal(placeholderWrite.type, "alias-lifecycle");
+  assert.equal(placeholderWrite.lifecycleState, "creating");
+  assert.equal("_rev" in placeholderWrite, false);
+  assert.equal("sessions" in placeholderWrite, false);
+  assert.equal("currentBoardId" in placeholderWrite, false);
+  assert.equal(boardWrite.type, "alias");
+  assert.equal(boardWrite._rev, harness.documents.get(getAliasDocId("sunday")).creationLifecycleRevision);
+  assert.equal(boardWrite.creationReservationId, placeholderWrite.reservationId);
+  assert.equal(harness.boardPublishCount, 1);
+});
+
+test("recovery overlapping the original first-time request publishes one incarnation", async () => {
+  const registry = createMemoryRegistry();
+  const claimReached = deferred();
+  const resumeOriginal = deferred();
+  const claim = registry.claim.bind(registry);
+  registry.claim = async (...args) => {
+    const result = await claim(...args);
+    claimReached.resolve();
+    await resumeOriginal.promise;
+    return result;
+  };
+  const harness = createHarness({ durableRegistryEnabled: true, registry });
+  const originalResponse = response();
+  const originalRequest = harness.handler(harness.request(), originalResponse);
+  await claimReached.promise;
+
+  const pending = await registry.get("sunday");
+  const recovered = await harness.completePendingBoardCreation(pending);
+  assert.equal(recovered.currentBoardId, pending.creation.boardId);
+  resumeOriginal.resolve();
+  await originalRequest;
+
+  const alias = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(alias.currentBoardId, pending.creation.boardId);
+  assert.equal(harness.boardPublishCount, 1);
+  assert.equal((await registry.get("sunday")).state, "active");
+});
+
+test("a delayed recovery publish cannot replace the board after deletion", async () => {
+  const registry = createMemoryRegistry();
+  const harness = createHarness({ durableRegistryEnabled: true, registry });
+  const claim = await registry.claim("sunday", "church-a", "board-recovery", {
+    creation: {
+      aliasId: "sunday", title: "Sunday Board", boardId: "board-recovery",
+      timestamp: 100, baseAliasRevision: "",
+    },
+  });
+  const staleRecovery = await registry.get("sunday");
+  const publishPaused = deferred();
+  const resumePublish = deferred();
+  let pauseOnce = true;
+  harness.setOnPutAlias(async ({ doc }) => {
+    if (pauseOnce && doc.type === "alias") {
+      pauseOnce = false;
+      publishPaused.resolve();
+      await resumePublish.promise;
+    }
+    return null;
+  });
+
+  const delayed = harness.completePendingBoardCreation(staleRecovery);
+  await publishPaused.promise;
+  const retry = await harness.completePendingBoardCreation(await registry.get("sunday"));
+  assert.equal(retry.currentBoardId, "board-recovery");
+  const retirementRevision = harness.deleteAliasDoc("sunday", "retirement-recovery");
+  assert.equal(await registry.release("sunday", {
+    database: "church-a", expectedReservationId: claim.ownerToken,
+  }), true);
+
+  resumePublish.resolve();
+  assert.equal(await delayed, null);
+  const marker = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(marker.lifecycleState, "retired");
+  assert.equal(marker._rev, retirementRevision);
+  assert.equal(harness.boardPublishCount, 1);
+  assert.equal(await registry.get("sunday"), null);
+});
+
+test("creation against an obsolete tombstone revision cannot replace its newer tombstone", async () => {
+  const registry = createMemoryRegistry();
+  const claimReached = deferred();
+  const resumeCreate = deferred();
+  const claim = registry.claim.bind(registry);
+  registry.claim = async (...args) => {
+    const result = await claim(...args);
+    claimReached.resolve();
+    await resumeCreate.promise;
+    return result;
+  };
+  const harness = createHarness({
+    durableRegistryEnabled: true,
+    registry,
+    initialTombstoneRevision: "5-current-at-read",
+  });
+  const result = response();
+  const request = harness.handler(harness.request(), result);
+  await claimReached.promise;
+  harness.tombstones.set(getAliasDocId("sunday"), "6-newer-tombstone");
+  resumeCreate.resolve();
+  await request;
+
+  assert.equal(result.statusCode, 409);
+  assert.equal(harness.documents.has(getAliasDocId("sunday")), false);
+  assert.equal(harness.tombstones.get(getAliasDocId("sunday")), "6-newer-tombstone");
+  assert.equal(harness.boardPublishCount, 0);
+  assert.equal(await registry.get("sunday"), null);
+});
 
 test("simultaneous creation requests cannot replace the board that wins CouchDB's alias revision", async () => {
   let releaseReaders;
@@ -195,67 +382,57 @@ test("simultaneous creation requests cannot replace the board that wins CouchDB'
   assert.equal(aliasDoc.schemaVersion, 2);
   assert.equal(aliasDoc.sessions.length, 1);
   assert.equal(aliasDoc.title, "Sunday Board");
-  assert.equal(harness.committedWriteCount, 1);
+  assert.equal(harness.boardPublishCount, 1);
+  assert.equal(harness.committedWriteCount, 2);
   assert.equal(harness.events.length, 1);
 });
 
-test("a lost create response is repaired from its exact pending reservation without a second write", async () => {
+test("a lost placeholder acknowledgement is adopted before publishing with its exact revision", async () => {
   const registry = createMemoryRegistry();
   let putOnce = true;
   const harness = createHarness({
     durableRegistryEnabled: true,
     registry,
-    onPutAlias: async () => {
-      if (putOnce) {
+    onPutAlias: async ({ doc }) => {
+      if (putOnce && doc.type === "alias-lifecycle") {
         putOnce = false;
         return "lost-response";
       }
       return null;
     },
-    onCompletePending: async (reservation) => {
-      const alias = harness.documents.get(getAliasDocId("sunday"));
-      if (alias?.currentBoardId !== reservation.creation.boardId) return null;
-      await registry.activate("sunday", reservation.ownerToken, { currentBoardId: alias.currentBoardId });
-      return alias;
-    },
   });
 
   const first = response();
   await harness.handler(harness.request(), first);
-  assert.equal(first.statusCode, 503);
-  assert.equal(first.payload.outcome, "pending");
-  const savedBoardId = harness.documents.get(getAliasDocId("sunday")).currentBoardId;
-
-  const retry = response();
-  await harness.handler(harness.request(), retry);
-  assert.equal(retry.statusCode, 200);
-  assert.equal(retry.payload.alias.currentBoardId, savedBoardId);
-  assert.equal(harness.committedWriteCount, 1);
+  assert.equal(first.statusCode, 201);
+  assert.equal(first.payload.alias.type, "alias");
+  assert.equal(harness.committedWriteCount, 2);
+  assert.equal(harness.boardPublishCount, 1);
   assert.equal(harness.registry.records.get("sunday").state, "active");
 });
 
-test("a delayed original create cannot restore the alias after recovery and deletion", async () => {
+test("a delayed original first-time create cannot restore a retired alias after recovery and deletion", async () => {
   const registry = createMemoryRegistry();
-  const claimReached = deferred();
-  const resumeOriginal = deferred();
-  const originalClaim = registry.claim.bind(registry);
-  registry.claim = async (...args) => {
-    const result = await originalClaim(...args);
-    claimReached.resolve();
-    await resumeOriginal.promise;
-    return result;
-  };
+  const placeholderWritePaused = deferred();
+  const resumePlaceholderWrite = deferred();
+  let pausePlaceholderOnce = true;
   const harness = createHarness({
     durableRegistryEnabled: true,
     registry,
-    initialTombstoneRevision: "3-old-deletion",
+    onPutAlias: async ({ doc }) => {
+      if (pausePlaceholderOnce && doc.type === "alias-lifecycle" && doc.lifecycleState === "creating") {
+        pausePlaceholderOnce = false;
+        placeholderWritePaused.resolve();
+        await resumePlaceholderWrite.promise;
+      }
+    },
   });
   const originalResponse = response();
   const originalRequest = harness.handler(harness.request(), originalResponse);
 
-  await claimReached.promise;
+  await placeholderWritePaused.promise;
   const pending = await registry.get("sunday");
-  assert.equal(pending.creation.baseAliasRevision, "3-old-deletion");
+  assert.equal(pending.creation.baseAliasRevision, "");
   const recovered = await harness.completePendingBoardCreation(pending);
   assert.equal(recovered.currentBoardId, pending.creation.boardId);
   assert.equal((await registry.get("sunday")).state, "active");
@@ -267,20 +444,34 @@ test("a delayed original create cannot restore the alias after recovery and dele
     expectedReservationId: pending.reservationId,
   }), true);
 
-  resumeOriginal.resolve();
+  resumePlaceholderWrite.resolve();
   await originalRequest;
   assert.equal(originalResponse.statusCode, 409);
-  assert.equal(harness.documents.has(getAliasDocId("sunday")), false);
-  assert.equal(harness.tombstones.get(getAliasDocId("sunday")), deletionRevision);
+  const retired = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(retired.lifecycleState, "retired");
+  assert.equal(retired.retirementId, "delete-op");
+  assert.equal(retired._rev, deletionRevision);
+  assert.equal("sessions" in retired, false);
+  assert.equal("title" in retired, false);
+  assert.equal(harness.boardPublishCount, 1);
   assert.equal(await registry.get("sunday"), null);
 });
 
-test("a delayed creation recovery cannot write through a newer deletion tombstone", async () => {
+test("a delayed creation recovery cannot write through a newer retirement marker", async () => {
   const registry = createMemoryRegistry();
+  const recoveryPublishPaused = deferred();
+  const resumeRecoveryPublish = deferred();
+  let pauseFirstPublish = true;
   const harness = createHarness({
     durableRegistryEnabled: true,
     registry,
-    initialTombstoneRevision: "5-before-create",
+    onPutAlias: async ({ doc }) => {
+      if (pauseFirstPublish && doc.type === "alias") {
+        pauseFirstPublish = false;
+        recoveryPublishPaused.resolve();
+        await resumeRecoveryPublish.promise;
+      }
+    },
   });
   const claim = await registry.claim("sunday", "church-a", "board-recovered", {
     creation: {
@@ -288,10 +479,12 @@ test("a delayed creation recovery cannot write through a newer deletion tombston
       title: "Sunday Board",
       boardId: "board-recovered",
       timestamp: 100,
-      baseAliasRevision: "5-before-create",
+      baseAliasRevision: "",
     },
   });
   const staleRecovery = structuredClone(await registry.get("sunday"));
+  const delayedRecovery = harness.completePendingBoardCreation(staleRecovery);
+  await recoveryPublishPaused.promise;
   const recovered = await harness.completePendingBoardCreation(staleRecovery);
   assert.equal(recovered.currentBoardId, "board-recovered");
   const deletionRevision = harness.deleteAliasDoc();
@@ -300,10 +493,51 @@ test("a delayed creation recovery cannot write through a newer deletion tombston
     expectedReservationId: claim.ownerToken,
   });
 
-  assert.equal(await harness.completePendingBoardCreation(staleRecovery), null);
-  assert.equal(harness.documents.has(getAliasDocId("sunday")), false);
-  assert.equal(harness.tombstones.get(getAliasDocId("sunday")), deletionRevision);
+  resumeRecoveryPublish.resolve();
+  assert.equal(await delayedRecovery, null);
+  const retired = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(retired.lifecycleState, "retired");
+  assert.equal(retired._rev, deletionRevision);
+  assert.equal("sessions" in retired, false);
+  assert.equal(harness.boardPublishCount, 1);
   assert.equal(await registry.get("sunday"), null);
+});
+
+test("legacy auth mode keeps publication fenced through deletion and permits revision-checked reuse", async () => {
+  const activeReadPaused = deferred();
+  const resumeActiveRead = deferred();
+  let paused = false;
+  const harness = createHarness({
+    durableRegistryEnabled: false,
+    onGetAlias: async (_database, current) => {
+      if (!paused && current?.type === "alias") {
+        paused = true;
+        activeReadPaused.resolve();
+        await resumeActiveRead.promise;
+      }
+    },
+  });
+  const first = response();
+  const firstRequest = harness.handler(harness.request(), first);
+
+  await activeReadPaused.promise;
+  const initialAlias = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(initialAlias.type, "alias", "the first board aggregate is durably published before its response completes");
+  const retiredRevision = harness.deleteAliasDoc("sunday", "legacy-delete");
+  resumeActiveRead.resolve();
+  await firstRequest;
+
+  assert.equal(first.statusCode, 409, "the delayed legacy completion observes the retired document after deletion");
+  assert.equal(harness.documents.get(getAliasDocId("sunday")).lifecycleState, "retired");
+  assert.equal(harness.documents.get(getAliasDocId("sunday"))._rev, retiredRevision);
+
+  const recreated = response();
+  await harness.handler(harness.request(), recreated);
+  assert.equal(recreated.statusCode, 201, "the next legacy-mode creator reuses the current retirement revision");
+  const activeAlias = harness.documents.get(getAliasDocId("sunday"));
+  assert.equal(activeAlias.type, "alias");
+  assert.notEqual(activeAlias.currentBoardId, initialAlias.currentBoardId);
+  assert.equal(harness.boardPublishCount, 2);
 });
 
 test("creation can reuse the latest tombstone for the same church or a new church", async () => {
@@ -324,6 +558,19 @@ test("creation can reuse the latest tombstone for the same church or a new churc
     expectedReservationId: oldReservation.reservationId,
   });
 
+  const recreatedByOriginalChurch = response();
+  await sameChurch.handler(sameChurch.request("church-a"), recreatedByOriginalChurch);
+  assert.equal(recreatedByOriginalChurch.statusCode, 201);
+  assert.notEqual(recreatedByOriginalChurch.payload.alias.incarnationId, oldIncarnation);
+  const originalChurchRegistry = await registry.get("sunday");
+  assert.equal(originalChurchRegistry.database, "church-a");
+  const secondRetirementRevision = sameChurch.deleteAliasDoc("sunday", "delete-again");
+  assert.ok(secondRetirementRevision);
+  await registry.release("sunday", {
+    database: "church-a",
+    expectedReservationId: originalChurchRegistry.reservationId,
+  });
+
   const otherChurch = createHarness({ durableRegistryEnabled: true, registry });
   const otherChurchResponse = response();
   await otherChurch.handler(otherChurch.request("church-b"), otherChurchResponse);
@@ -331,11 +578,13 @@ test("creation can reuse the latest tombstone for the same church or a new churc
   const newAlias = otherChurch.documents.get(getAliasDocId("sunday"));
   assert.equal(newAlias.database, "church-b");
   assert.notEqual(newAlias.incarnationId, oldIncarnation);
-  assert.equal(otherChurch.documents.get(getAliasDocId("sunday"))._rev.startsWith("1-"), true);
+  assert.equal(newAlias.creationLifecycleRevision.startsWith("1-"), true);
+  assert.equal((await registry.get("sunday")).database, "church-b");
+  assert.equal(sameChurch.documents.get(getAliasDocId("sunday")).lifecycleState, "retired");
   assert.ok(tombstoneRevision);
 });
 
-test("an activation failure is recovered after restart without a second alias write", async () => {
+test("an activation failure is recovered after restart without republishing board content", async () => {
   const registry = createMemoryRegistry();
   const activate = registry.activate.bind(registry);
   let failOnce = true;
@@ -358,7 +607,8 @@ test("an activation failure is recovered after restart without a second alias wr
   assert.equal(restartedProcessResponse.statusCode, 200);
   assert.equal(harness.documents.get(getAliasDocId("sunday"))._rev, savedRev);
   assert.equal((await registry.get("sunday")).state, "active");
-  assert.equal(harness.committedWriteCount, 1);
+  assert.equal(harness.boardPublishCount, 1);
+  assert.equal(harness.committedWriteCount, 2);
 });
 
 test("pending deletion blocks reuse and a reservation owned by another church cannot be claimed", async () => {

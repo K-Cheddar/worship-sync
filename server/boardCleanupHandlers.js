@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { inspectBoardBulkDeleteResults } from "./boardBulkDelete.js";
 import {
   clearBoardSessionPosts,
+  isActiveBoardAliasDoc,
+  isRetiredBoardAliasLifecycleDoc,
   getBoardPostsFromAlias,
   hasBoardRevisionConflicts,
 } from "./boardService.js";
@@ -91,6 +94,13 @@ export const createBoardCleanupHandlers = ({
   };
 
   const finishDeletion = async (aliasId, database, reservation, deletionId, aliasDeleted) => {
+    if (deletionId) {
+      const lifecycleDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      if (!isRetiredBoardAliasLifecycleDoc(lifecycleDoc) ||
+        lifecycleDoc.database !== database || lifecycleDoc.retirementId !== deletionId) {
+        return { outcome: "conflict", deletedCount: 0 };
+      }
+    }
     const childDocs = await getLegacyDocumentsForAlias(aliasId, database);
     const conflicts = childDocs.filter(hasBoardRevisionConflicts);
     if (conflicts.length) {
@@ -129,6 +139,16 @@ export const createBoardCleanupHandlers = ({
     const remaining = await getLegacyDocumentsForAlias(aliasId, database);
     if (remaining.length) return { outcome: "pending", retryable: true, deletedCount: 0, failedCount: remaining.length };
     if (deletionId) {
+      const lifecycleDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      if (!isRetiredBoardAliasLifecycleDoc(lifecycleDoc) ||
+        lifecycleDoc.database !== database || lifecycleDoc.retirementId !== deletionId) {
+        return { outcome: "conflict", deletedCount: 0 };
+      }
+    }
+    emitBoardEvent(aliasId, "alias-deleted");
+    invalidateBoardAliasIdsByDatabaseCache();
+    closeBoardSseClients(aliasId);
+    if (deletionId && reservation) {
       const released = await registry.release(aliasId, {
         database,
         expectedReservationId: reservation.reservationId,
@@ -144,9 +164,6 @@ export const createBoardCleanupHandlers = ({
         return { outcome: "pending", retryable: true, deletedCount: 0, registryReleasePending: true };
       }
     }
-    emitBoardEvent(aliasId, "alias-deleted");
-    invalidateBoardAliasIdsByDatabaseCache();
-    closeBoardSseClients(aliasId);
     return { outcome: "complete", deletedCount: childDocs.length + (aliasDeleted ? 1 : 0) };
   };
 
@@ -197,6 +214,46 @@ export const createBoardCleanupHandlers = ({
       if (!requireBoardDatabaseAccess(req, res, database)) return;
 
       let aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      if (isRetiredBoardAliasLifecycleDoc(aliasDoc)) {
+        if (aliasDoc.database !== database) {
+          return res.status(404).json({ error: "Discussion board not found." });
+        }
+        if (durableRegistryEnabled && reservation &&
+          (reservation.state !== "deleting" || reservation.deletion?.id !== aliasDoc.retirementId ||
+            reservation.database !== database)) {
+          return respondOutcome(res, "conflict", {
+            error: "The board link changed. Refresh the board list before continuing removal.",
+          }, 409);
+        }
+        const completed = await finishDeletion(
+          aliasId,
+          database,
+          reservation?.state === "deleting" ? reservation : null,
+          aliasDoc.retirementId || "",
+          false,
+        );
+        if (completed.outcome === "pending") {
+          return respondOutcome(res, "pending", {
+            retryable: completed.retryable === true,
+            cleanupPending: true,
+            registryReleasePending: Boolean(completed.registryReleasePending),
+            error: "The board is still being removed. Refresh shortly to check its status.",
+          }, 207);
+        }
+        if (completed.outcome === "conflict") {
+          return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list." }, 409);
+        }
+        return res.json({
+          success: true,
+          outcome: "complete",
+          deletedAliasId: aliasId,
+          deletedCount: completed.deletedCount,
+          alreadyDeleted: true,
+        });
+      }
+      if (aliasDoc && !isActiveBoardAliasDoc(aliasDoc)) {
+        return res.status(404).json({ error: "Discussion board not found." });
+      }
       if (aliasDoc && hasBoardRevisionConflicts(aliasDoc)) {
         return respondOutcome(res, "conflict", {
           error: "This board has conflicting saved versions and needs administrator review.",
@@ -212,7 +269,7 @@ export const createBoardCleanupHandlers = ({
         normalizeAliasId(aliasDoc.aliasId || "") !== aliasId)) {
         return res.status(404).json({ error: "Discussion board not found." });
       }
-      let deletionId = "";
+      let deletionId = durableRegistryEnabled ? "" : randomUUID();
       let authorizedBoardIds = [];
       if (aliasDoc && !expectedBoardId) {
         expectedBoardId = reservation?.deletion?.expectedCurrentBoardId ||
@@ -439,7 +496,22 @@ export const createBoardCleanupHandlers = ({
             generationChanged: true,
           }, 409);
         }
-        const completed = await finishDeletion(aliasId, database, null, "", false);
+        deletionId ||= randomUUID();
+        const retirement = await deleteBoardAliasAggregate(aliasId, database, {
+          authorizedBoardIds: [],
+          retirementId: deletionId,
+          allowMissing: true,
+        });
+        if (retirement.conflict || retirement.pending) {
+          return respondOutcome(res, retirement.conflict ? "conflict" : "pending", {
+            retryable: retirement.retryable === true,
+            error: "The board link changed while removal was starting. Refresh the board list.",
+          }, retirement.conflict ? 409 : 207);
+        }
+        const completed = await finishDeletion(aliasId, database, null, deletionId, retirement.deleted);
+        if (completed.outcome !== "complete") {
+          return respondOutcome(res, "conflict", { error: "The board link changed while removal was finishing." }, 409);
+        }
         return res.json({
           success: true,
           outcome: "complete",
@@ -449,7 +521,12 @@ export const createBoardCleanupHandlers = ({
         });
       }
 
-      const removal = await deleteBoardAliasAggregate(aliasId, database, { authorizedBoardIds });
+      deletionId ||= randomUUID();
+      const removal = await deleteBoardAliasAggregate(aliasId, database, {
+        authorizedBoardIds,
+        retirementId: deletionId,
+        allowMissing: true,
+      });
       if (removal.conflict) {
         const generationChanged = removal.reason === "generation-changed";
         if (deletionId && generationChanged) {
@@ -534,7 +611,7 @@ export const createBoardCleanupHandlers = ({
       databaseKey: database,
     });
     const aliasDocs = aliasRows.flatMap((row) => row.doc ? [row.doc] : []).filter((aliasDoc) =>
-      !database || aliasDoc.database === database,
+      isActiveBoardAliasDoc(aliasDoc) && (!database || aliasDoc.database === database),
     );
     const migrationCleanup = aliasDocs.filter((aliasDoc) =>
       aliasDoc.legacyCleanupPending === true && aliasDoc.deletionPending !== true,

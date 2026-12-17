@@ -14,6 +14,8 @@ const createFakeCouch = () => {
   let alias = {
     _id: "alias:sunday",
     _rev: "1-a",
+    type: "alias",
+    docType: "board-alias",
     aliasId: "sunday",
     database: "church-a",
     currentBoardId: "board-a",
@@ -73,11 +75,13 @@ test("a delayed writer cannot commit after alias deletion wins", async () => {
   }), { expectedCurrentBoardId: "board-a", allowDeletionPending: true });
   const deletion = await deletionStore.remove("sunday", "church-a", {
     authorizedBoardIds: ["board-a"],
+    retirementId: "delete-delayed-writer",
   });
   assert.equal(deletion.deleted, true);
   resumeWriter.resolve();
   assert.equal(await writer, null);
-  assert.equal(couch.read(), null);
+  assert.equal(couch.read().lifecycleState, "retired");
+  assert.equal("sessions" in couch.read(), false);
 });
 
 test("a writer that commits before deletion is included in the deleted aggregate", async () => {
@@ -96,10 +100,12 @@ test("a writer that commits before deletion is included in the deleted aggregate
   }), { expectedCurrentBoardId: "board-a", allowDeletionPending: true });
   const deletion = await deletionStore.remove("sunday", "church-a", {
     authorizedBoardIds: ["board-a"],
+    retirementId: "delete-committed-writer",
   });
   assert.equal(deletion.deleted, true);
   assert.deepEqual(deletion.deletedDoc.sessions[0].posts, [{ _id: "post:committed" }]);
-  assert.equal(couch.read(), null);
+  assert.equal(couch.read().lifecycleState, "retired");
+  assert.equal("title" in couch.read(), false);
 });
 
 test("a stale deletion cannot remove a session rotated before its delete commit", async () => {
@@ -317,7 +323,9 @@ test("aggregate writes and deletion fail closed on CouchDB revision conflicts", 
     ...current,
     title: "Must not overwrite a conflicting branch",
   })), { statusCode: 409 });
-  const deletion = await store.remove("sunday", "church-a", { authorizedBoardIds: ["board-a"] });
+  const deletion = await store.remove("sunday", "church-a", {
+    authorizedBoardIds: ["board-a"], retirementId: "delete-conflicting-alias",
+  });
   assert.equal(deletion.conflict, true);
   assert.equal(deletion.reason, "alias-revisions-conflict");
   assert.equal(writes, 0);

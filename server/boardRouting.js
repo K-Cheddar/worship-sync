@@ -1,4 +1,9 @@
-import { BOARD_DB_NAME, hasBoardRevisionConflicts } from "./boardService.js";
+import {
+  BOARD_DB_NAME,
+  getBoardAliasIncarnationId,
+  hasBoardRevisionConflicts,
+  isActiveBoardAliasDoc,
+} from "./boardService.js";
 import { toWorshipSyncBoardsDbName } from "./couchDatabaseName.js";
 
 export const getBoardDatabaseNameForMode = (authMode, databaseKey) =>
@@ -25,7 +30,9 @@ export const resolveBoardAliasDocument = async ({
   const documentId = getAliasDocId(aliasId);
   if (authMode !== "scoped") {
     const legacyAlias = await getBoardDoc(documentId);
-    return hasBoardRevisionConflicts(legacyAlias) ? null : legacyAlias;
+    return !isActiveBoardAliasDoc(legacyAlias) || hasBoardRevisionConflicts(legacyAlias)
+      ? null
+      : legacyAlias;
   }
 
   const owner = await registry.resolve(aliasId);
@@ -34,16 +41,22 @@ export const resolveBoardAliasDocument = async ({
     if (pending?.state !== "pending" || !pending.database) return null;
     const pendingDoc = await getBoardDoc(documentId, pending.database);
     if (
-      pendingDoc?.database !== pending.database ||
+      !isActiveBoardAliasDoc(pendingDoc) ||
+      pendingDoc.database !== pending.database ||
       normalizeAliasId(pendingDoc.aliasId || "") !== aliasId ||
       hasBoardRevisionConflicts(pendingDoc) ||
-      (pending.currentBoardId && pending.currentBoardId !== pendingDoc.currentBoardId)
+      (pending.currentBoardId && pending.currentBoardId !== pendingDoc.currentBoardId) ||
+      (pending.creation?.boardId && getBoardAliasIncarnationId(pendingDoc) !== pending.creation.boardId) ||
+      (pending.creation?.lifecycleRevision &&
+        (pendingDoc.creationReservationId !== pending.reservationId ||
+          pendingDoc.creationLifecycleRevision !== pending.creation.lifecycleRevision))
     ) return null;
     const recovered = await registry.recoverPending(
       aliasId,
       pending.database,
       pendingDoc.currentBoardId,
       pending.reservationId,
+      { lifecycleRevision: pending.creation?.lifecycleRevision },
     );
     if (recovered) return pendingDoc;
     const currentOwner = await registry.resolve(aliasId);
@@ -55,7 +68,7 @@ export const resolveBoardAliasDocument = async ({
 
   const aliasDoc = await getBoardDoc(documentId, owner.database);
   if (
-    !aliasDoc ||
+    !isActiveBoardAliasDoc(aliasDoc) ||
     aliasDoc.database !== owner.database ||
     hasBoardRevisionConflicts(aliasDoc) ||
     normalizeAliasId(aliasDoc.aliasId || "") !== aliasId

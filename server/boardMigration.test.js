@@ -78,6 +78,27 @@ test("inventory validates revision leaves and groups board relationships regardl
   ]);
 });
 
+test("retired lifecycle markers are inventoried as technical markers, never active aliases", () => {
+  const marker = {
+    _id: "alias:sunday",
+    _rev: "4-retired",
+    type: "alias-lifecycle",
+    docType: "board-alias-lifecycle",
+    lifecycleState: "retired",
+    database: "Church-A",
+    retirementId: "delete-op",
+  };
+  const inventory = classifyBoardMigrationInventory({ documents: [marker] });
+
+  assert.deepEqual(inventory.report.aliases, []);
+  assert.deepEqual(inventory.report.lifecycleMarkers, [{
+    id: "alias:sunday", database: "church-a", state: "retired",
+  }]);
+  assert.deepEqual(inventory.groups.get("church-a"), ["alias:sunday"]);
+  assert.deepEqual(inventory.report.unknownDocuments, []);
+  assert.deepEqual(inventory.report.malformedOwnership, []);
+});
+
 test("inventory refuses to guess an unlinked tombstone owner", () => {
   const inventory = classifyBoardMigrationInventory({
     documents: validDocuments,

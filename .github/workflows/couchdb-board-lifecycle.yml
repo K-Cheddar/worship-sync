@@ -1,0 +1,63 @@
+name: CouchDB board lifecycle
+
+on:
+  push:
+    branches:
+      - in-progress
+    paths:
+      - ".github/workflows/couchdb-board-lifecycle.yml"
+      - "server.js"
+      - "server/**"
+      - "scripts/security/couchdb-board-api-integration.mjs"
+      - "scripts/security/couchdb-tenant-integration.mjs"
+      - "scripts/security/run-couchdb-tenant-integration.mjs"
+      - "scripts/security/couchdb-test/**"
+      - "package.json"
+      - "package-lock.json"
+  pull_request:
+    paths:
+      - ".github/workflows/couchdb-board-lifecycle.yml"
+      - "server.js"
+      - "server/**"
+      - "scripts/security/couchdb-board-api-integration.mjs"
+      - "scripts/security/couchdb-tenant-integration.mjs"
+      - "scripts/security/run-couchdb-tenant-integration.mjs"
+      - "scripts/security/couchdb-test/**"
+      - "package.json"
+      - "package-lock.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: couchdb-board-lifecycle-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  couchdb_integration:
+    name: CouchDB ${{ matrix.version }} integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["3.3.3", "3.5.3"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Run isolated CouchDB integration
+        env:
+          COUCHDB_TEST_VERSION: ${{ matrix.version }}
+        run: npm run test:integration:couchdb

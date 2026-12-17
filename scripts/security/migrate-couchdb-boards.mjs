@@ -311,7 +311,11 @@ const main = async () => {
     const verifiedDatabaseKey = verifiedAlias.data?.database
       ? toWorshipSyncContentDbName(verifiedAlias.data.database).slice("worship-sync-".length)
       : "";
-    if (verifiedAlias.data?.aliasId !== alias.aliasId || verifiedDatabaseKey !== alias.databaseKey) {
+    if ((verifiedAlias.data?.type !== "alias" && verifiedAlias.data?.docType !== "board-alias") ||
+      (verifiedAlias.data?.type && verifiedAlias.data.type !== "alias") ||
+      (verifiedAlias.data?.docType && verifiedAlias.data.docType !== "board-alias") ||
+      verifiedAlias.data?.lifecycleState || verifiedAlias.data?.aliasId !== alias.aliasId ||
+      verifiedDatabaseKey !== alias.databaseKey) {
       throw new Error(`Migrated alias ${alias.aliasId} does not match the verified tenant ownership.`);
     }
     let registration = await registry.registerExisting(alias.aliasId, alias.databaseKey);
@@ -322,7 +326,19 @@ const main = async () => {
     ) {
       // A prior interrupted create already wrote this tenant's alias. Migration
       // has now verified the destination, so finish the pending reservation.
-      const recovered = await registry.recoverPending(alias.aliasId, alias.databaseKey);
+      const expectedBoardId = registration.existing.creation?.boardId || verifiedAlias.data.currentBoardId;
+      const hasExpectedIncarnation = !registration.existing.creation?.boardId ||
+        (verifiedAlias.data.incarnationId || verifiedAlias.data.currentBoardId) === expectedBoardId;
+      const hasExpectedLifecycle = !registration.existing.creation?.lifecycleRevision ||
+        (verifiedAlias.data.creationReservationId === registration.existing.reservationId &&
+          verifiedAlias.data.creationLifecycleRevision === registration.existing.creation.lifecycleRevision);
+      const recovered = hasExpectedIncarnation && hasExpectedLifecycle && await registry.recoverPending(
+        alias.aliasId,
+        alias.databaseKey,
+        expectedBoardId,
+        registration.existing.reservationId,
+        { lifecycleRevision: registration.existing.creation?.lifecycleRevision },
+      );
       if (recovered) {
         status = "recovered-pending";
         registration = { conflict: false };

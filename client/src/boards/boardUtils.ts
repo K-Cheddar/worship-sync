@@ -161,6 +161,16 @@ export const normalizeAliasId = (value: string): string =>
 export const getAliasDocId = (aliasId: string): string =>
   `${BOARD_ALIAS_ID_PREFIX}${aliasId}`;
 
+export const isActiveBoardAliasDocument = (document: unknown): document is DBBoardAlias => {
+  if (!document || typeof document !== "object") return false;
+  const alias = document as Partial<DBBoardAlias>;
+  return (alias.type === "alias" || alias.docType === "board-alias") &&
+    (!alias.type || alias.type === "alias") &&
+    (!alias.docType || alias.docType === "board-alias") &&
+    typeof alias.aliasId === "string" &&
+    alias._id === getAliasDocId(alias.aliasId);
+};
+
 export const getBoardDocId = (boardId: string): string =>
   `${BOARD_ID_PREFIX}${boardId}`;
 

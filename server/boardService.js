@@ -3,6 +3,7 @@ import profanityFilter from "leo-profanity";
 
 export const BOARD_DB_NAME = "worship-sync-boards";
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
+export const BOARD_ALIAS_LIFECYCLE_TYPE = "alias-lifecycle";
 export const BOARD_ID_PREFIX = "board:";
 export const BOARD_POST_ID_PREFIX = "post:";
 export const BOARD_ALIAS_SCHEMA_VERSION = 2;
@@ -57,6 +58,65 @@ export const normalizeBoardPresentationFontScale = (value) => {
 };
 
 export const getAliasDocId = (aliasId) => `${BOARD_ALIAS_ID_PREFIX}${aliasId}`;
+
+export const isBoardAliasLifecycleDoc = (document) => Boolean(
+  document &&
+  document.type === BOARD_ALIAS_LIFECYCLE_TYPE &&
+  document.docType === "board-alias-lifecycle" &&
+  typeof document._id === "string" &&
+  document._id.startsWith(BOARD_ALIAS_ID_PREFIX) &&
+  (document.lifecycleState === "creating" || document.lifecycleState === "retired"),
+);
+
+export const isRetiredBoardAliasLifecycleDoc = (document) =>
+  isBoardAliasLifecycleDoc(document) && document.lifecycleState === "retired";
+
+export const isActiveBoardAliasDoc = (document) => Boolean(
+  document &&
+  (document.type === "alias" || document.docType === "board-alias") &&
+  (!document.type || document.type === "alias") &&
+  (!document.docType || document.docType === "board-alias") &&
+  typeof document.aliasId === "string" &&
+  document._id === getAliasDocId(document.aliasId),
+);
+
+/** Temporary, non-public creation intent. A revisionless write may create only this marker. */
+export const createPendingBoardAliasLifecycleDoc = ({
+  aliasId,
+  database,
+  boardId,
+  reservationId,
+  title,
+  presentationFontScale = DEFAULT_BOARD_PRESENTATION_FONT_SCALE,
+  timestamp = Date.now(),
+}) => ({
+  _id: getAliasDocId(aliasId),
+  type: BOARD_ALIAS_LIFECYCLE_TYPE,
+  docType: "board-alias-lifecycle",
+  lifecycleState: "creating",
+  database,
+  boardId,
+  reservationId,
+  title,
+  presentationFontScale: normalizeBoardPresentationFontScale(presentationFontScale),
+  timestamp,
+});
+
+/** A retired fence carries no board content or exclusive alias ownership. */
+export const createRetiredBoardAliasLifecycleDoc = ({
+  aliasId,
+  database,
+  retirementId,
+}) => ({
+  _id: getAliasDocId(aliasId),
+  type: BOARD_ALIAS_LIFECYCLE_TYPE,
+  docType: "board-alias-lifecycle",
+  lifecycleState: "retired",
+  // Keep the tenant scope so read-only PouchDB replication receives this update.
+  // It is not used by Firestore routing and does not reserve the public alias.
+  database,
+  retirementId,
+});
 export const getBoardDocId = (boardId) => `${BOARD_ID_PREFIX}${boardId}`;
 export const getBoardPostDocId = (boardId, postId) =>
   `${BOARD_POST_ID_PREFIX}${boardId}:${postId}`;
