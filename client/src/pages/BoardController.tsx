@@ -89,7 +89,11 @@ import {
 } from "../boards/useRestreamSession";
 import { useYouTubeConnectionStatus } from "../boards/useYouTubeConnectionStatus";
 import { classifyBoardControllerChange } from "../boards/boardControllerChangeHandling";
-import { getLocalBoardPosts } from "../boards/boardSyncData";
+import {
+  getBoardPostsForSession,
+  getBoardSessionForId,
+  getLocalBoardPosts,
+} from "../boards/boardSyncData";
 import {
   allDocsByKeysBatched,
   allDocsByRangeBatched,
@@ -200,6 +204,7 @@ const getBoardAliasRevision = (alias: DBBoardAlias): string =>
 
 const getCurrentBoardHighlightedCount = async (
   db: PouchDB.Database,
+  alias: DBBoardAlias,
   currentBoardId: string,
   boardIdToView: string,
   viewedPosts: DBBoardPost[],
@@ -209,7 +214,7 @@ const getCurrentBoardHighlightedCount = async (
   }
 
   return getHighlightedBoardPostCount(
-    await getLocalBoardPosts(db, currentBoardId),
+    await getBoardPostsForSession(db, alias, currentBoardId),
   );
 };
 
@@ -223,12 +228,22 @@ const getSelectedAliasViewData = async (
     selectedBoardId && boardIds.includes(selectedBoardId)
       ? selectedBoardId
       : alias.currentBoardId;
-  const [boardsById, posts] = await Promise.all([
-    getBoardDocsById(db, boardIds),
-    getLocalBoardPosts(db, boardIdToView),
-  ]);
+  const aggregate = (alias.schemaVersion ?? 1) >= 2 && Array.isArray(alias.sessions);
+  const [boardsById, posts] = aggregate
+    ? [
+        alias.sessions!.reduce<Record<string, DBBoard>>((acc, session) => {
+          acc[session.id] = session;
+          return acc;
+        }, {}),
+        await getBoardPostsForSession(db, alias, boardIdToView),
+      ] as const
+    : await Promise.all([
+        getBoardDocsById(db, boardIds),
+        getLocalBoardPosts(db, boardIdToView),
+      ]);
   const currentBoardHighlightedCount = await getCurrentBoardHighlightedCount(
     db,
+    alias,
     alias.currentBoardId,
     boardIdToView,
     posts,
@@ -757,8 +772,8 @@ export const BoardControllerContent = () => {
           return false;
         }
         const [latestBoard, latestBoardPosts] = await Promise.all([
-          db.get(getBoardDocId(progress.boardId)) as Promise<DBBoard>,
-          getLocalBoardPosts(db, progress.boardId),
+          getBoardSessionForId(db, latestAlias, progress.boardId),
+          getBoardPostsForSession(db, latestAlias, progress.boardId),
         ]);
         if (!isStaleBoardSession({
           boardCreatedAt: latestBoard.createdAt,
@@ -1773,6 +1788,14 @@ export const BoardControllerContent = () => {
               try {
                 result = await deleteBoardAlias(aliasId, deleteAlias.currentBoardId);
               } catch (error) {
+                const releasePending = error instanceof BoardCleanupError && error.details &&
+                  typeof error.details === "object" && "registryReleasePending" in error.details &&
+                  error.details.registryReleasePending === true;
+                if (releasePending) {
+                  keepCleanupAvailable();
+                  showToast("The board was removed, but its link is still being released. Continue cleanup shortly.", "error");
+                  return;
+                }
                 const refreshed = await refreshBoardMutationState(aliasId);
                 if (!refreshed) {
                   showToast("Could not confirm the board cleanup. Refresh the board list before trying again.", "error");
@@ -1783,7 +1806,11 @@ export const BoardControllerContent = () => {
                   error.details && typeof error.details === "object" && "code" in error.details
                   ? error.details.code
                   : undefined;
-                if (errorCode === "BOARD_ALIAS_GENERATION_CHANGED") {
+                const operationOutcome = error instanceof BoardCleanupError && error.details &&
+                  typeof error.details === "object" && "outcome" in error.details
+                  ? error.details.outcome
+                  : undefined;
+                if (errorCode === "BOARD_ALIAS_GENERATION_CHANGED" || operationOutcome === "conflict") {
                   setDeleteAlias(null);
                   showToast(
                     refreshed?.alias
@@ -1796,6 +1823,16 @@ export const BoardControllerContent = () => {
                 if (!stillListed) {
                   keepCleanupAvailable();
                   showToast("The board is no longer listed. Continue cleanup to confirm its link can be reused.", "error");
+                } else if (error instanceof BoardCleanupError && error.outcome === "pending") {
+                  if (stillListed) {
+                    setDeleteAlias((current) => current?.aliasId === aliasId
+                      ? { ...current, cleanupPending: false, cleanupMessage: error.message }
+                      : current);
+                    showToast(error.message, "info");
+                  } else {
+                    keepCleanupAvailable();
+                    showToast("The board was removed and cleanup is still finishing. Continue cleanup shortly.", "info");
+                  }
                 } else if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
                   showToast("Could not confirm deletion. The board is still listed. Try deleting it again.", "error");
                 } else {
@@ -1828,18 +1865,6 @@ export const BoardControllerContent = () => {
                 }
                 keepCleanupAvailable();
                 showToast("The board and posts are deleted, but the link name can't be reused yet. Continue cleanup to finish.", "error");
-                return;
-              }
-              if (result.outcome === "partial") {
-                if (stillListed) {
-                  setDeleteAlias((current) => current?.aliasId === aliasId
-                    ? { ...current, cleanupMessage: "Some posts or sessions remain. Delete the board again to continue cleanup." }
-                    : current);
-                  showToast("Some posts or sessions remain. Delete the board again to continue cleanup.", "error");
-                } else {
-                  keepCleanupAvailable();
-                  showToast("Some cleanup remains. Continue cleanup to finish before reusing this link.", "error");
-                }
                 return;
               }
               if (stillListed) {

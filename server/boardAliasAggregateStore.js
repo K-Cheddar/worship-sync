@@ -1,0 +1,82 @@
+const conflictError = (message) => Object.assign(new Error(message), { statusCode: 409 });
+
+/** Revision checked writes make the CouchDB alias the content and deletion fence. */
+export const createBoardAliasAggregateStore = ({
+  getAliasDoc,
+  putAliasDoc,
+  deleteAliasDoc,
+  ensureAggregate = async (aliasDoc) => aliasDoc,
+  maxAttempts = 8,
+}) => {
+  const update = async (aliasId, database, transform, {
+    expectedCurrentBoardId,
+    allowDeletionPending = false,
+    ensureAggregateBeforeWrite = true,
+  } = {}) => {
+    for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      let current = await getAliasDoc(aliasId, database);
+      if (!current || current.database !== database || current.aliasId !== aliasId) return null;
+      if (ensureAggregateBeforeWrite) {
+        current = await ensureAggregate(current);
+        if (!current) return null;
+      }
+      if (current.deletionPending && !allowDeletionPending) {
+        throw conflictError("This discussion board is being removed. Refresh the board list before trying again.");
+      }
+      if (expectedCurrentBoardId && current.currentBoardId !== expectedCurrentBoardId) {
+        throw conflictError("The discussion board session changed. Refresh and try again.");
+      }
+      const next = await transform(current);
+      if (!next) return { aliasDoc: current, unchanged: true };
+      try {
+        const response = await putAliasDoc({ ...next, _id: current._id, _rev: current._rev }, database);
+        return { aliasDoc: { ...next, _rev: response.rev }, response };
+      } catch (error) {
+        if ((error?.response?.status === 409 || error?.status === 409) && attempt < maxAttempts) continue;
+        if (error?.response?.status === 409 || error?.status === 409) {
+          throw conflictError("The discussion board changed repeatedly. Refresh and try again.");
+        }
+        throw error;
+      }
+    }
+    throw conflictError("The discussion board changed repeatedly. Refresh and try again.");
+  };
+
+  const remove = async (aliasId, database, {
+    authorizedBoardIds = [],
+  } = {}) => {
+    const authorized = new Set(authorizedBoardIds.filter(Boolean));
+    for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      const current = await getAliasDoc(aliasId, database);
+      if (!current) return { deleted: false, alreadyDeleted: true };
+      if (current.database !== database || current.aliasId !== aliasId) {
+        return { conflict: true, reason: "alias-changed" };
+      }
+      if (!current.deletionPending || current.deletionCurrentBoardId !== current.currentBoardId) {
+        return { conflict: true, reason: "deletion-intent-missing" };
+      }
+      if (authorized.size && !authorized.has(current.currentBoardId)) {
+        return { conflict: true, reason: "generation-changed" };
+      }
+      const result = await deleteAliasDoc(current, database);
+      if (result.failedCount && !result.failures?.some((failure) => failure.error === "conflict")) {
+        const permanentFailure = result.failures?.some((failure) =>
+          ["forbidden", "unauthorized", "unauthorized_db"].includes(String(failure.error).toLowerCase()),
+        );
+        return { pending: true, retryable: !permanentFailure };
+      }
+      if (!result.failedCount) {
+        const latest = await getAliasDoc(aliasId, database);
+        if (!latest) return { deleted: true, deletedDoc: current };
+        if (latest.database !== database || latest.aliasId !== aliasId ||
+          (authorized.size && !authorized.has(latest.currentBoardId))) {
+          return { conflict: true, reason: "generation-changed" };
+        }
+      }
+      if (attempt === maxAttempts) return { pending: true, retryable: true };
+    }
+    return { pending: true, retryable: true };
+  };
+
+  return { update, remove };
+};

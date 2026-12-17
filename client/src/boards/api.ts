@@ -20,7 +20,7 @@ type JsonRequestInit = Omit<RequestInit, "body"> & {
 
 const BOARD_REQUEST_TIMEOUT_MS = 15000;
 
-export type BoardCleanupErrorOutcome = "definitive-failure" | "uncertain";
+export type BoardCleanupErrorOutcome = "definitive-failure" | "pending" | "uncertain";
 
 export class BoardCleanupError extends Error {
   outcome: BoardCleanupErrorOutcome;
@@ -36,8 +36,24 @@ export class BoardCleanupError extends Error {
   }
 }
 
+export type BoardMutationOutcome = "conflict" | "pending" | "unknown";
+
+export class BoardMutationError extends Error {
+  outcome: BoardMutationOutcome;
+  status?: number;
+  details?: unknown;
+
+  constructor(message: string, outcome: BoardMutationOutcome, status?: number, details?: unknown) {
+    super(message);
+    this.name = "BoardMutationError";
+    this.outcome = outcome;
+    this.status = status;
+    this.details = details;
+  }
+}
+
 export type BoardCleanupResult<T> = {
-  outcome: "complete" | "partial";
+  outcome: "complete";
   status: number;
   data: T;
 };
@@ -157,7 +173,14 @@ const fetchResponseJson = async <T>(
 
 const fetchJson = async <T>(path: string, init?: JsonRequestInit): Promise<T> => {
   const { response, data } = await fetchResponseJson<T>(path, init);
-  const detail = data as { error?: unknown } | null;
+  const detail = data as { error?: unknown; outcome?: unknown; success?: unknown } | null;
+  if (response.status === 207 && detail?.outcome !== "complete" && detail?.success !== true) {
+    throw new Error(
+      typeof detail?.error === "string"
+        ? detail.error
+        : "The board update is still being confirmed. Refresh the board before trying again.",
+    );
+  }
   if (!response.ok) {
     throw new Error(
       typeof detail?.error === "string" ? detail.error : "Request failed.",
@@ -178,7 +201,7 @@ const fetchBoardCleanup = async <T>(path: string, init: JsonRequestInit): Promis
     );
   }
   if (!response.ok) {
-    const detail = data as { error?: unknown; errorMessage?: unknown } | null;
+    const detail = data as { error?: unknown; errorMessage?: unknown; outcome?: unknown } | null;
     const message = typeof detail?.errorMessage === "string"
       ? detail.errorMessage
       : typeof detail?.error === "string"
@@ -186,13 +209,34 @@ const fetchBoardCleanup = async <T>(path: string, init: JsonRequestInit): Promis
         : "Could not complete the board cleanup.";
     throw new BoardCleanupError(
       message,
-      response.status >= 500 ? "uncertain" : "definitive-failure",
+      detail?.outcome === "pending"
+        ? "pending"
+        : response.status >= 500 || detail?.outcome === "unknown"
+          ? "uncertain"
+          : "definitive-failure",
+      response.status,
+      data,
+    );
+  }
+  const detail = data as { outcome?: unknown; error?: unknown } | null;
+  if (detail?.outcome === "pending" || response.status === 207) {
+    throw new BoardCleanupError(
+      typeof detail?.error === "string" ? detail.error : "The board update is still being confirmed. Refresh shortly.",
+      "pending",
+      response.status,
+      data,
+    );
+  }
+  if (detail?.outcome === "conflict") {
+    throw new BoardCleanupError(
+      typeof detail.error === "string" ? detail.error : "The board changed. Review it before trying again.",
+      "definitive-failure",
       response.status,
       data,
     );
   }
   return {
-    outcome: response.status === 207 ? "partial" : "complete",
+    outcome: "complete",
     status: response.status,
     data,
   };
@@ -297,13 +341,42 @@ export const softResetBoardAlias = (aliasId: string, expectedCurrentBoardId?: st
   );
 
 export const hardResetBoardAlias = (aliasId: string, expectedCurrentBoardId?: string) =>
-  fetchJson<BoardAliasResponse>(
-    `api/boards/admin/aliases/${encodeURIComponent(aliasId)}/hard-reset`,
-    {
-      method: "POST",
-      ...(expectedCurrentBoardId ? { body: { expectedCurrentBoardId } } : {}),
-    },
-  );
+  (async () => {
+    let response: Response;
+    let data: BoardAliasResponse & { outcome?: string; error?: string; success?: boolean };
+    try {
+      ({ response, data } = await fetchResponseJson<BoardAliasResponse & {
+        outcome?: string;
+        error?: string;
+        success?: boolean;
+      }>(`api/boards/admin/aliases/${encodeURIComponent(aliasId)}/hard-reset`, {
+        method: "POST",
+        ...(expectedCurrentBoardId ? { body: { expectedCurrentBoardId } } : {}),
+      }));
+    } catch (error) {
+      throw new BoardMutationError(
+        "Could not confirm the new session. Refresh the board and review its current session before trying again.",
+        "unknown",
+      );
+    }
+    if (!response.ok) {
+      throw new BoardMutationError(
+        data.error || "Could not start a new discussion session.",
+        data.outcome === "conflict" || response.status === 409 ? "conflict" : "unknown",
+        response.status,
+        data,
+      );
+    }
+    if (data.outcome === "pending" || (response.status === 207 && data.success !== true)) {
+      throw new BoardMutationError(
+        data.error || "The new session is still being confirmed. Refresh the board before trying again.",
+        "pending",
+        response.status,
+        data,
+      );
+    }
+    return data;
+  })();
 
 export const updateBoardAliasTitle = (aliasId: string, title: string) =>
   fetchJson<{ alias: DBBoardAlias }>(

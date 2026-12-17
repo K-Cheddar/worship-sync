@@ -15,23 +15,21 @@ const response = (status: number, data: unknown) => ({
 describe("board cleanup API outcomes", () => {
   beforeEach(() => mockAuthenticatedFetch.mockReset());
 
-  it("returns an explicit partial result for HTTP 207 and sends the selected session", async () => {
+  it("keeps HTTP 207 as a pending outcome and sends the selected session", async () => {
     mockAuthenticatedFetch.mockResolvedValue(response(207, {
       success: false,
+      outcome: "pending",
+      retryable: true,
       deletedCount: 2,
       failedCount: 1,
       failedDocumentIds: ["post:board-a:3"],
     }));
 
-    await expect(softResetBoardAlias("sunday", "board-a")).resolves.toEqual({
-      outcome: "partial",
+    await expect(softResetBoardAlias("sunday", "board-a")).rejects.toMatchObject({
+      name: "BoardCleanupError",
+      outcome: "pending",
       status: 207,
-      data: {
-        success: false,
-        deletedCount: 2,
-        failedCount: 1,
-        failedDocumentIds: ["post:board-a:3"],
-      },
+      details: expect.objectContaining({ outcome: "pending", retryable: true }),
     });
     expect(mockAuthenticatedFetch).toHaveBeenCalledWith(
       "api/boards/admin/aliases/sunday/soft-reset",
@@ -40,6 +38,19 @@ describe("board cleanup API outcomes", () => {
         body: JSON.stringify({ expectedCurrentBoardId: "board-a" }),
       }),
     );
+  });
+
+  it("reports complete only after the server confirms its persisted outcome", async () => {
+    mockAuthenticatedFetch.mockResolvedValue(response(200, {
+      success: true,
+      outcome: "complete",
+      deletedCount: 3,
+    }));
+    await expect(softResetBoardAlias("sunday", "board-a")).resolves.toEqual({
+      outcome: "complete",
+      status: 200,
+      data: { success: true, outcome: "complete", deletedCount: 3 },
+    });
   });
 
   it("keeps an HTTP failure distinct from a lost acknowledgement", async () => {

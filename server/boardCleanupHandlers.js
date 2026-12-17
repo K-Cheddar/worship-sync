@@ -1,24 +1,15 @@
-import {
-  filterBoardDocumentsForGenerations,
-  inspectBoardBulkDeleteResults,
-} from "./boardBulkDelete.js";
-import { getBoardPostRange } from "./boardService.js";
-
-const respondBoardDeletePartial = (res, summary, error, extra = {}) => res.status(207).json({
-  success: false,
-  error,
-  deletedCount: summary.deletedCount,
-  failedCount: summary.failedCount,
-  failedDocumentIds: summary.failures.map((failure) => failure.id),
-  ...extra,
-});
+import { inspectBoardBulkDeleteResults } from "./boardBulkDelete.js";
+import { clearBoardSessionPosts, getBoardPostsFromAlias } from "./boardService.js";
 
 const boardIdsForAlias = (aliasDoc) => Array.from(new Set([
   aliasDoc.currentBoardId,
   ...(Array.isArray(aliasDoc.history) ? aliasDoc.history : []),
 ].filter(Boolean)));
 
-/** Express handlers for board cleanup. Dependencies keep route decisions testable against persisted stores. */
+const respondOutcome = (res, outcome, payload, statusCode) =>
+  res.status(statusCode).json({ success: outcome === "complete", outcome, ...payload });
+
+/** Routes that mutate/delete alias content use the CouchDB alias revision as their fence. */
 export const createBoardCleanupHandlers = ({
   authMode,
   useDurableAliasRegistry = authMode === "scoped",
@@ -28,55 +19,113 @@ export const createBoardCleanupHandlers = ({
   getBoardDoc,
   getBoardDocsByRange,
   bulkDeleteBoardDocs,
+  updateBoardAliasAggregate,
+  deleteBoardAliasAggregate,
   requireBoardDatabaseAccess,
   registry,
-  isBoardAliasReservationForGeneration,
   emitBoardEvent,
   invalidateBoardAliasIdsByDatabaseCache,
   closeBoardSseClients,
   onError = () => {},
 }) => {
   const durableRegistryEnabled = useDurableAliasRegistry;
-  const getLiveBoardDocumentsForAlias = async (aliasId, databaseKey) => {
+
+  const getLegacyDocumentsForAlias = async (aliasId, database) => {
     const [boardRows, postRows] = await Promise.all([
-      getBoardDocsByRange({
-        startkey: "board:",
-        endkey: `board:${String.fromCharCode(0xfff0)}`,
-        databaseKey,
-      }),
-      getBoardDocsByRange({
-        startkey: "post:",
-        endkey: `post:${String.fromCharCode(0xfff0)}`,
-        databaseKey,
-      }),
+      getBoardDocsByRange({ startkey: "board:", endkey: `board:${String.fromCharCode(0xfff0)}`, databaseKey: database }),
+      getBoardDocsByRange({ startkey: "post:", endkey: `post:${String.fromCharCode(0xfff0)}`, databaseKey: database }),
     ]);
     return [...boardRows, ...postRows]
       .flatMap((row) => row.doc ? [row.doc] : [])
-      .filter((doc) => doc.aliasId === aliasId && doc.database === databaseKey);
+      .filter((doc) => doc.aliasId === aliasId && doc.database === database);
   };
 
-  const currentReservation = async (aliasId, database, reservationId, deletionId) => {
-    const current = await registry.get(aliasId);
-    if (!current || current.database !== database || current.reservationId !== reservationId ||
-      current.state !== "deleting" || current.deletion?.id !== deletionId) return null;
-    return current;
+  const setDeletionRetryable = async (aliasId, database, reservation, deletionId, retryable) => {
+    if (deletionId && reservation) {
+      return registry.setDeletionRetryable(aliasId, {
+        database,
+        expectedReservationId: reservation.reservationId,
+        deletionId,
+        retryable,
+      });
+    }
+    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+    if (!aliasDoc?.deletionPending) return false;
+    await updateBoardAliasAggregate(aliasId, database, (current) => ({
+      ...current,
+      deletionRetryable: Boolean(retryable),
+    }), {
+      expectedCurrentBoardId: aliasDoc.currentBoardId,
+      allowDeletionPending: true,
+    });
+    return true;
   };
 
-  const mutationCount = async (aliasId, database, reservationId, deletionId) => {
-    const current = await currentReservation(aliasId, database, reservationId, deletionId);
-    if (!current) return null;
-    return registry.getActiveMutationCount(aliasId, { database, expectedReservationId: reservationId });
+  const cleanLegacyChildrenBeforeAliasRemoval = async (aliasId, database, reservation, deletionId) => {
+    const childDocs = await getLegacyDocumentsForAlias(aliasId, database);
+    if (!childDocs.length) return { complete: true, deletedCount: 0 };
+    const deletion = await bulkDeleteBoardDocs(childDocs, database);
+    const remaining = await getLegacyDocumentsForAlias(aliasId, database);
+    if (!remaining.length) return { complete: true, deletedCount: deletion.deletedCount };
+    const permanentFailure = deletion.failures?.some((failure) =>
+      ["forbidden", "unauthorized", "unauthorized_db"].includes(String(failure.error).toLowerCase()),
+    );
+    if (permanentFailure) await setDeletionRetryable(aliasId, database, reservation, deletionId, false);
+    return {
+      complete: false,
+      retryable: !permanentFailure,
+      deletedCount: deletion.deletedCount,
+      failedCount: remaining.length,
+    };
   };
 
-  const returnMutationPending = (res, deletionId, activeMutationCount) => res.status(207).json({
-    success: false,
-    error: "The board is still finishing a change. Continue cleanup to remove it.",
-    deletedCount: 0,
-    failedCount: 0,
-    mutationInProgress: activeMutationCount > 0,
-    cleanupPending: true,
-    deletionId,
-  });
+  const finishDeletion = async (aliasId, database, reservation, deletionId, aliasDeleted) => {
+    const childDocs = await getLegacyDocumentsForAlias(aliasId, database);
+    if (childDocs.length) {
+      const deletion = await bulkDeleteBoardDocs(childDocs, database);
+      if (deletion.failedCount) {
+        const permanentFailure = deletion.failures?.some((failure) =>
+          ["forbidden", "unauthorized", "unauthorized_db"].includes(String(failure.error).toLowerCase()),
+        );
+        if (permanentFailure && deletionId && reservation) {
+          await registry.setDeletionRetryable(aliasId, {
+            database,
+            expectedReservationId: reservation.reservationId,
+            deletionId,
+            retryable: false,
+          });
+        }
+        return {
+          outcome: "pending",
+          retryable: !permanentFailure,
+          deletedCount: deletion.deletedCount,
+          failedCount: deletion.failedCount,
+        };
+      }
+    }
+    const remaining = await getLegacyDocumentsForAlias(aliasId, database);
+    if (remaining.length) return { outcome: "pending", retryable: true, deletedCount: 0, failedCount: remaining.length };
+    if (deletionId) {
+      const released = await registry.release(aliasId, {
+        database,
+        expectedReservationId: reservation.reservationId,
+        expectedDeletionId: deletionId,
+      });
+      if (!released) {
+        const current = await registry.get(aliasId);
+        if (!current) return { outcome: "complete", deletedCount: childDocs.length + (aliasDeleted ? 1 : 0) };
+        if (current.database !== database || current.reservationId !== reservation.reservationId ||
+          current.state !== "deleting" || current.deletion?.id !== deletionId) {
+          return { outcome: "conflict", deletedCount: 0 };
+        }
+        return { outcome: "pending", retryable: true, deletedCount: 0, registryReleasePending: true };
+      }
+    }
+    emitBoardEvent(aliasId, "alias-deleted");
+    invalidateBoardAliasIdsByDatabaseCache();
+    closeBoardSseClients(aliasId);
+    return { outcome: "complete", deletedCount: childDocs.length + (aliasDeleted ? 1 : 0) };
+  };
 
   const softReset = async (req, res) => {
     try {
@@ -84,130 +133,99 @@ export const createBoardCleanupHandlers = ({
       const aliasDoc = await getBoardAliasDoc(aliasId);
       if (!aliasDoc) return res.status(404).json({ error: "Discussion board not found." });
       if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
-      const expectedCurrentBoardId = String(req.body?.expectedCurrentBoardId || "").trim();
-      if (expectedCurrentBoardId && aliasDoc.currentBoardId !== expectedCurrentBoardId) {
-        return res.status(409).json({
+      const expectedBoardId = String(req.body?.expectedCurrentBoardId || "").trim();
+      if (expectedBoardId && expectedBoardId !== aliasDoc.currentBoardId) {
+        return respondOutcome(res, "conflict", {
           error: "The discussion board session changed. Review it before clearing posts.",
-        });
-      }
-
-      let mutation = null;
-      let heartbeat = null;
-      let renewal = Promise.resolve();
-      if (durableRegistryEnabled) {
-        const reservation = await registry.get(aliasId);
-        if (reservation?.state !== "active" || reservation.database !== aliasDoc.database ||
-          !reservation.reservationId || reservation.currentBoardId !== aliasDoc.currentBoardId) {
-          return res.status(409).json({ error: "The board changed. Refresh the board list before clearing posts." });
-        }
-        mutation = await registry.beginMutation(aliasId, {
-          database: aliasDoc.database,
-          expectedReservationId: reservation.reservationId,
-          currentBoardId: aliasDoc.currentBoardId,
-          operation: "soft-reset",
-        });
-        if (!mutation.acquired) {
-          return res.status(409).json({
-            code: "BOARD_CLEANUP_IN_PROGRESS",
-            error: "This board is being removed. Refresh the board list before clearing posts.",
-          });
-        }
-        mutation = { ...mutation, reservationId: reservation.reservationId };
-        heartbeat = setInterval(() => {
-          renewal = renewal.then(() => registry.renewMutation(aliasId, {
-            database: aliasDoc.database,
-            expectedReservationId: reservation.reservationId,
-            token: mutation.token,
-          })).catch((error) => onError("Could not renew board post cleanup:", error));
-        }, 30_000);
-        heartbeat.unref?.();
-      }
-
-      try {
-
-      const range = getBoardPostRange(aliasDoc.currentBoardId);
-      const rows = await getBoardDocsByRange({ ...range, databaseKey: aliasDoc.database });
-      const docs = rows.flatMap((row) => (row.doc ? [row.doc] : []));
-      const deletion = await bulkDeleteBoardDocs(docs, aliasDoc.database);
-      if (deletion.deletedCount) emitBoardEvent(aliasId, "board-soft-reset");
-
-      const currentAlias = await getBoardAliasDoc(aliasId);
-      if (!currentAlias || currentAlias.currentBoardId !== aliasDoc.currentBoardId) {
-        return res.status(207).json({
-          success: false,
-          error: "The board session changed while posts were being cleared.",
-          deletedCount: deletion.deletedCount,
-          failedCount: 0,
           sessionChanged: true,
-        });
+        }, 409);
       }
-
-      const remainingRows = await getBoardDocsByRange({
-        ...getBoardPostRange(aliasDoc.currentBoardId),
-        databaseKey: aliasDoc.database,
-      });
-      const remainingPosts = remainingRows.flatMap((row) => row.doc ? [row.doc] : []);
-      if (remainingPosts.length) {
-        const remaining = inspectBoardBulkDeleteResults(remainingPosts, []);
-        return respondBoardDeletePartial(
-          res,
-          remaining,
-          "Some discussion posts could not be cleared.",
-          { deletedCount: deletion.deletedCount, cleanupStage: "posts" },
-        );
-      }
-      return res.json({ success: true, deletedCount: deletion.deletedCount });
-      } finally {
-        if (heartbeat) clearInterval(heartbeat);
-        await renewal;
-        if (mutation?.token) {
-          await registry.finishMutation(aliasId, {
-            database: aliasDoc.database,
-            expectedReservationId: mutation.reservationId,
-            token: mutation.token,
-          }).catch((error) => onError("Could not finish board post cleanup:", error));
-        }
-      }
+      let deletedCount = 0;
+      const result = await updateBoardAliasAggregate(
+        aliasId,
+        aliasDoc.database,
+        (current) => {
+          deletedCount = getBoardPostsFromAlias(current).length;
+          return clearBoardSessionPosts(current, current.currentBoardId);
+        },
+        { expectedCurrentBoardId: expectedBoardId || aliasDoc.currentBoardId },
+      );
+      if (!result) return res.status(404).json({ error: "Discussion board not found." });
+      emitBoardEvent(aliasId, "board-soft-reset");
+      return respondOutcome(res, "complete", {
+        deletedCount,
+      }, 200);
     } catch (error) {
       onError("Error soft resetting board:", error);
-      return res.status(500).json({ error: "Could not clear posts." });
+      if (error.statusCode === 409) {
+        return respondOutcome(res, "conflict", { error: "The discussion board changed. Refresh it before clearing posts." }, 409);
+      }
+      return respondOutcome(res, "unknown", { retryable: true, error: "Could not confirm that posts were cleared. Refresh the board and try again." }, 503);
     }
   };
 
   const deleteAlias = async (req, res) => {
     try {
       const aliasId = normalizeAliasId(req.params.aliasId || "");
-      const expectedCurrentBoardId = String(req.body?.expectedCurrentBoardId || "").trim();
-      let aliasDoc = await getBoardAliasDoc(aliasId);
+      let expectedBoardId = String(req.body?.expectedCurrentBoardId || "").trim();
       let reservation = durableRegistryEnabled ? await registry.get(aliasId) : null;
-      let deletionId;
-      let database;
+      let database = reservation?.database || req.appSession?.database;
+      if (!database) return res.status(404).json({ error: "Discussion board not found." });
+      if (!requireBoardDatabaseAccess(req, res, database)) return;
 
-      if (aliasDoc) {
-        database = aliasDoc.database;
-        if (!requireBoardDatabaseAccess(req, res, database)) return;
-        const deletingReservation = reservation?.state === "deleting" && reservation.deletion?.id &&
-          (!expectedCurrentBoardId || reservation.deletion.expectedCurrentBoardId === expectedCurrentBoardId) &&
-          (reservation.deletion.boardIds || []).includes(aliasDoc.currentBoardId);
-        if (expectedCurrentBoardId && aliasDoc.currentBoardId !== expectedCurrentBoardId && !deletingReservation) {
-          return res.status(409).json({
-            code: "BOARD_ALIAS_GENERATION_CHANGED",
-            error: "The board session changed. Review it before deleting the board.",
-          });
-        }
+      let aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      let deletionId = "";
+      let authorizedBoardIds = [];
+      if (aliasDoc && !expectedBoardId) {
+        expectedBoardId = reservation?.deletion?.expectedCurrentBoardId ||
+          aliasDoc.deletionCurrentBoardId || "";
+      }
+      if (aliasDoc && !expectedBoardId) {
+        return respondOutcome(res, "conflict", {
+          error: "Refresh the board list before deleting this discussion board.",
+        }, 409);
+      }
 
-        if (durableRegistryEnabled) {
-          if (!reservation && authMode !== "scoped") {
-            const registered = await registry.registerExisting(aliasId, database, aliasDoc.currentBoardId);
-            if (registered.conflict) return res.status(409).json({ error: "The board link changed. Refresh the board list before deleting it." });
-            reservation = await registry.get(aliasId);
+      if (durableRegistryEnabled) {
+        if (!reservation && aliasDoc && authMode !== "scoped") {
+          const registered = await registry.registerExisting(aliasId, database, aliasDoc.currentBoardId);
+          if (registered.conflict) {
+            return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
           }
-          if (reservation?.state === "deleting" && reservation.database === database && reservation.deletion?.id && deletingReservation) {
-            deletionId = reservation.deletion.id;
-          } else if (reservation?.state !== "active" || reservation.database !== database || !reservation.reservationId) {
-            return res.status(409).json({ error: "The board link changed. Refresh the board list before deleting it." });
+          reservation = await registry.get(aliasId);
+        }
+        if (!reservation) {
+          if (aliasDoc) {
+            return respondOutcome(res, "conflict", { error: "The board link could not be verified. Refresh the board list before deleting it." }, 409);
+          }
+          authorizedBoardIds = [];
+        } else if (reservation.database !== database) {
+          return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
+        } else if (reservation.state === "pending") {
+          return respondOutcome(res, "pending", { retryable: true, error: "The board is still being created. Refresh the board list before deleting it." }, 207);
+        } else if (reservation.state === "active") {
+          if (!aliasDoc) {
+            authorizedBoardIds = [reservation.currentBoardId].filter(Boolean);
+            const deletion = await registry.beginDeletion(aliasId, {
+              database,
+              expectedReservationId: reservation.reservationId,
+              expectedCurrentBoardId: reservation.currentBoardId,
+              boardIds: authorizedBoardIds,
+              metadata: { aliasId },
+            });
+            if (!deletion.deletionId) {
+              return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
+            }
+            deletionId = deletion.deletionId;
+            reservation = await registry.get(aliasId);
           } else {
-            const started = await registry.beginDeletion(aliasId, {
+            if (reservation.database !== aliasDoc.database || aliasDoc.aliasId !== aliasId) {
+              return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
+            }
+            if (expectedBoardId && aliasDoc.currentBoardId !== expectedBoardId) {
+              return respondOutcome(res, "conflict", { error: "The board session changed. Review it before deleting the board." }, 409);
+            }
+            const begun = await registry.beginDeletion(aliasId, {
               database,
               expectedReservationId: reservation.reservationId,
               expectedCurrentBoardId: aliasDoc.currentBoardId,
@@ -220,268 +238,291 @@ export const createBoardCleanupHandlers = ({
                 createdAt: aliasDoc.createdAt,
               },
             });
-            if (!started.deletionId) {
-              return res.status(409).json({
-                code: "BOARD_ALIAS_GENERATION_CHANGED",
-                error: "The board link changed while cleanup was starting. Refresh the board list before trying again.",
-              });
+            if (!begun.deletionId) {
+              return respondOutcome(res, "conflict", { error: "The board link changed while deletion was starting." }, 409);
             }
-            deletionId = started.deletionId;
+            deletionId = begun.deletionId;
+            reservation = await registry.get(aliasId);
           }
-          reservation = await currentReservation(aliasId, database, reservation.reservationId, deletionId);
-          if (!reservation) {
-            return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
-          }
-        }
-      } else if (durableRegistryEnabled) {
-        database = reservation?.database;
-        if (!database || !reservation?.reservationId) {
-          if (!reservation && expectedCurrentBoardId) {
-            return res.json({ deletedAliasId: aliasId, deletedCount: 0, alreadyDeleted: true });
-          }
-          return res.status(404).json({ error: "Discussion board not found." });
-        }
-        if (!requireBoardDatabaseAccess(req, res, database)) return;
-        if (reservation.state === "deleting" && reservation.deletion?.id) {
+        } else if (reservation.state === "deleting" && reservation.deletion?.id) {
           deletionId = reservation.deletion.id;
-          if (expectedCurrentBoardId && expectedCurrentBoardId !== reservation.deletion.expectedCurrentBoardId) {
-            return res.status(409).json({
-              code: "BOARD_ALIAS_GENERATION_CHANGED",
-              error: "The board link changed while cleanup was pending. Refresh the board list before continuing.",
+          const recordedExpected = reservation.deletion.expectedCurrentBoardId;
+          if (aliasDoc && recordedExpected && aliasDoc.currentBoardId !== recordedExpected) {
+            if (aliasDoc.deletionPending) {
+              await updateBoardAliasAggregate(aliasId, database, (current) => {
+                const restored = { ...current };
+                delete restored.deletionPending;
+                delete restored.deletionCurrentBoardId;
+                delete restored.deletionRetryable;
+                delete restored.deletionStartedAt;
+                return restored;
+              }, { expectedCurrentBoardId: aliasDoc.currentBoardId, allowDeletionPending: true });
+            }
+            await registry.cancelDeletion(aliasId, {
+              database,
+              expectedReservationId: reservation.reservationId,
+              deletionId,
+              currentBoardId: aliasDoc.currentBoardId,
             });
+            return respondOutcome(res, "conflict", {
+              code: "BOARD_ALIAS_GENERATION_CHANGED",
+              error: "The board session changed. The current board was left untouched.",
+              generationChanged: true,
+            }, 409);
           }
-        } else if (reservation.state === "active" && reservation.currentBoardId &&
-          isBoardAliasReservationForGeneration(reservation, database, expectedCurrentBoardId)) {
-          // Compatibility recovery for deletion records created before durable
-          // cleanup stored the full session list. The exact reservation still
-          // owns the alias, so collect only documents for this tenant and alias.
-          const staleDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
-          const boardIds = new Set([reservation.currentBoardId]);
-          staleDocs.forEach((doc) => boardIds.add(doc.docType === "board" || doc.type === "board" ? doc.id : doc.boardId));
-          const started = await registry.beginDeletion(aliasId, {
-            database,
-            expectedReservationId: reservation.reservationId,
-            expectedCurrentBoardId: reservation.currentBoardId,
-            boardIds: [...boardIds],
-            metadata: { aliasId, title: "Discussion board", currentBoardId: reservation.currentBoardId, history: [] },
-          });
-          if (!started.deletionId) return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
-          deletionId = started.deletionId;
-          reservation = await currentReservation(aliasId, database, reservation.reservationId, deletionId);
+          if (expectedBoardId && recordedExpected && expectedBoardId !== recordedExpected) {
+            return respondOutcome(res, "conflict", { error: "The board link changed while deletion was pending. Refresh the board list." }, 409);
+          }
+          authorizedBoardIds = [...new Set([
+            recordedExpected,
+            ...(reservation.deletion.boardIds || []),
+          ].filter(Boolean))];
         } else {
-          return res.status(409).json({
-            code: "BOARD_ALIAS_GENERATION_CHANGED",
-            error: "The board link changed while cleanup was pending. Refresh the board list before continuing.",
-          });
+          return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
         }
+        if (reservation && !authorizedBoardIds.length) {
+          authorizedBoardIds = [...new Set([
+            reservation?.deletion?.expectedCurrentBoardId,
+            ...(reservation?.deletion?.boardIds || []),
+          ].filter(Boolean))];
+        }
+      } else if (aliasDoc) {
+        if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
+        if (expectedBoardId && aliasDoc.currentBoardId !== expectedBoardId) {
+          return respondOutcome(res, "conflict", { error: "The board session changed. Review it before deleting the board." }, 409);
+        }
+        authorizedBoardIds = boardIdsForAlias(aliasDoc);
       } else {
-        return res.status(404).json({ error: "Discussion board not found." });
+        authorizedBoardIds = [];
       }
 
-      if (durableRegistryEnabled) {
-        const activeCount = await mutationCount(aliasId, database, reservation.reservationId, deletionId);
-        if (activeCount === null) {
-          return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
-        }
-        if (activeCount > 0) return returnMutationPending(res, deletionId, activeCount);
-
-        const persistedAlias = await getBoardDoc(getAliasDocId(aliasId), database);
-        if (persistedAlias) {
-          if (persistedAlias.database !== database || normalizeAliasId(persistedAlias.aliasId || "") !== aliasId) {
-            return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
+      if (aliasDoc) {
+        let marked;
+        try {
+          marked = await updateBoardAliasAggregate(aliasId, database, (current) => {
+            if (current.deletionPending && current.deletionCurrentBoardId !== current.currentBoardId) {
+              const error = new Error("The discussion board session changed before deletion could start.");
+              error.statusCode = 409;
+              throw error;
+            }
+            if (current.deletionPending) {
+              return current.deletionRetryable === false
+                ? { ...current, deletionRetryable: true }
+                : null;
+            }
+            return {
+              ...current,
+              deletionPending: true,
+              deletionCurrentBoardId: current.currentBoardId,
+              deletionRetryable: true,
+              deletionStartedAt: Date.now(),
+            };
+          }, {
+            expectedCurrentBoardId: aliasDoc.currentBoardId,
+            allowDeletionPending: true,
+            ensureAggregateBeforeWrite: false,
+          });
+        } catch (error) {
+          if (error.statusCode === 409) {
+            const latestAlias = await getBoardDoc(getAliasDocId(aliasId), database);
+            const generationChanged = latestAlias?.database === database && latestAlias.aliasId === aliasId &&
+              (latestAlias.currentBoardId !== aliasDoc.currentBoardId ||
+                (latestAlias.deletionPending && latestAlias.deletionCurrentBoardId !== latestAlias.currentBoardId));
+            if (generationChanged) {
+              if (latestAlias.deletionPending && latestAlias.deletionCurrentBoardId !== latestAlias.currentBoardId) {
+                await updateBoardAliasAggregate(aliasId, database, (current) => {
+                  const restored = { ...current };
+                  delete restored.deletionPending;
+                  delete restored.deletionCurrentBoardId;
+                  delete restored.deletionRetryable;
+                  delete restored.deletionStartedAt;
+                  return restored;
+                }, { expectedCurrentBoardId: latestAlias.currentBoardId, allowDeletionPending: true });
+              }
+              if (deletionId && reservation) {
+                await registry.cancelDeletion(aliasId, {
+                  database,
+                  expectedReservationId: reservation.reservationId,
+                  deletionId,
+                  currentBoardId: latestAlias.currentBoardId,
+                });
+              }
+              return respondOutcome(res, "conflict", {
+                code: "BOARD_ALIAS_GENERATION_CHANGED",
+                error: "The board session changed. The current board was left untouched.",
+                generationChanged: true,
+              }, 409);
+            }
           }
-          if (!(reservation.deletion?.boardIds || []).includes(persistedAlias.currentBoardId) &&
-            reservation.currentBoardId !== persistedAlias.currentBoardId) {
-            return res.status(207).json({
-              success: false,
-              error: "The board session changed while cleanup was pending. Review the board before continuing.",
-              deletedCount: 0,
-              failedCount: 0,
-              generationChanged: true,
+          throw error;
+        }
+        if (marked?.aliasDoc) aliasDoc = marked.aliasDoc;
+        else if (!marked) {
+          aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+        }
+        if (aliasDoc) {
+          const aggregate = await updateBoardAliasAggregate(aliasId, database, () => null, {
+            expectedCurrentBoardId: aliasDoc.currentBoardId,
+            allowDeletionPending: true,
+          });
+          aliasDoc = aggregate?.aliasDoc || null;
+        }
+      }
+
+      const legacyCleanup = await cleanLegacyChildrenBeforeAliasRemoval(
+        aliasId,
+        database,
+        reservation,
+        deletionId,
+      );
+      if (!legacyCleanup.complete) {
+        return respondOutcome(res, "pending", {
+          retryable: legacyCleanup.retryable,
+          cleanupPending: true,
+          deletedCount: legacyCleanup.deletedCount,
+          failedCount: legacyCleanup.failedCount,
+          error: "The board is still being removed. Refresh to check its status.",
+        }, 207);
+      }
+
+      if (!durableRegistryEnabled && !aliasDoc) {
+        const latestAlias = await getBoardDoc(getAliasDocId(aliasId), database);
+        if (latestAlias) {
+          return respondOutcome(res, "conflict", {
+            code: "BOARD_ALIAS_GENERATION_CHANGED",
+            error: "A new board is using this link. Review it before continuing cleanup.",
+            generationChanged: true,
+          }, 409);
+        }
+        const completed = await finishDeletion(aliasId, database, null, "", false);
+        return res.json({
+          success: true,
+          outcome: "complete",
+          deletedAliasId: aliasId,
+          deletedCount: completed.deletedCount,
+          alreadyDeleted: true,
+        });
+      }
+
+      const removal = await deleteBoardAliasAggregate(aliasId, database, { authorizedBoardIds });
+      if (removal.conflict) {
+        const generationChanged = removal.reason === "generation-changed";
+        if (deletionId && generationChanged) {
+          const latestAlias = await getBoardDoc(getAliasDocId(aliasId), database);
+          if (latestAlias?.database === database && latestAlias.aliasId === aliasId) {
+            await registry.cancelDeletion(aliasId, {
+              database,
+              expectedReservationId: reservation.reservationId,
+              deletionId,
+              currentBoardId: latestAlias.currentBoardId,
             });
           }
-          const recorded = await registry.updateDeletion(aliasId, {
+        } else if (deletionId) {
+          await registry.release(aliasId, {
+            database,
+            expectedReservationId: reservation.reservationId,
+            expectedDeletionId: deletionId,
+          });
+        }
+        return respondOutcome(res, "conflict", {
+          code: "BOARD_ALIAS_GENERATION_CHANGED",
+          error: generationChanged
+            ? "The board session changed. The current board was left untouched."
+            : "The board link now belongs to another board. The current board was left untouched.",
+          generationChanged,
+        }, 409);
+      }
+      if (removal.pending) {
+        if (removal.retryable === false && deletionId && reservation) {
+          await registry.setDeletionRetryable(aliasId, {
             database,
             expectedReservationId: reservation.reservationId,
             deletionId,
-            boardIds: boardIdsForAlias(persistedAlias),
-            metadata: {
-              title: persistedAlias.title || reservation.deletion?.title || "Discussion board",
-              currentBoardId: persistedAlias.currentBoardId,
-              history: Array.isArray(persistedAlias.history) ? persistedAlias.history : [],
-            },
-          });
-          if (!recorded) return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
-          reservation = await currentReservation(aliasId, database, reservation.reservationId, deletionId);
-          if (!reservation) return res.status(409).json({ code: "BOARD_ALIAS_GENERATION_CHANGED", error: "The board link changed during cleanup." });
-        }
-
-        const authorizedBoardIds = reservation.deletion?.boardIds || [];
-        const liveDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
-        const generationDocs = filterBoardDocumentsForGenerations(liveDocs, authorizedBoardIds);
-        const unexpectedDocs = liveDocs.filter((doc) => !generationDocs.some((authorized) => authorized._id === doc._id));
-        if (unexpectedDocs.length) {
-          return respondBoardDeletePartial(
-            res,
-            inspectBoardBulkDeleteResults(unexpectedDocs, []),
-            "New board data appeared while cleanup was pending. Refresh the board list before continuing.",
-            { generationChanged: true, remainingDocumentIds: unexpectedDocs.map((doc) => doc._id) },
-          );
-        }
-
-        const postDocs = generationDocs.filter((doc) => doc.type === "post" || doc.docType === "board-post");
-        const postDeletion = await bulkDeleteBoardDocs(postDocs, database);
-        if (postDeletion.failedCount) {
-          return respondBoardDeletePartial(res, postDeletion, "Some discussion posts could not be deleted.", {
-            cleanupPending: true,
-            remainingDocumentIds: postDeletion.failures.map((failure) => failure.id),
+            retryable: false,
           });
         }
-        const afterPosts = await getLiveBoardDocumentsForAlias(aliasId, database);
-        const remainingPosts = afterPosts.filter((doc) => (doc.type === "post" || doc.docType === "board-post") &&
-          authorizedBoardIds.includes(doc.boardId));
-        if (remainingPosts.length) {
-          return respondBoardDeletePartial(res, inspectBoardBulkDeleteResults(remainingPosts, []), "Some discussion posts could not be confirmed deleted.", {
-            cleanupPending: true,
-            remainingDocumentIds: remainingPosts.map((doc) => doc._id),
-          });
-        }
-
-        const aliasBeforeBoardDelete = await getBoardDoc(getAliasDocId(aliasId), database);
-        if (aliasBeforeBoardDelete && !authorizedBoardIds.includes(aliasBeforeBoardDelete.currentBoardId)) {
-          return res.status(207).json({
-            success: false,
-            error: "The board session changed while cleanup was pending. Review the board before continuing.",
-            deletedCount: postDeletion.deletedCount,
-            failedCount: 0,
-            generationChanged: true,
-          });
-        }
-        const boardDocs = afterPosts.filter((doc) => (doc.type === "board" || doc.docType === "board") &&
-          authorizedBoardIds.includes(doc.id));
-        const boardDeletion = await bulkDeleteBoardDocs(boardDocs, database);
-        if (boardDeletion.failedCount) {
-          return respondBoardDeletePartial(res, boardDeletion, "Some discussion sessions could not be deleted.", {
-            deletedCount: postDeletion.deletedCount,
-            cleanupPending: true,
-            remainingDocumentIds: boardDeletion.failures.map((failure) => failure.id),
-          });
-        }
-
-        const currentAlias = await getBoardDoc(getAliasDocId(aliasId), database);
-        if (currentAlias) {
-          if (currentAlias.database !== database || normalizeAliasId(currentAlias.aliasId || "") !== aliasId ||
-            !authorizedBoardIds.includes(currentAlias.currentBoardId)) {
-            return res.status(207).json({
-              success: false,
-              error: "The board session changed while cleanup was pending. Review the board before continuing.",
-              deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount,
-              failedCount: 0,
-              generationChanged: true,
-            });
-          }
-          const aliasDeletion = await bulkDeleteBoardDocs([currentAlias], database);
-          if (aliasDeletion.failedCount || await getBoardDoc(getAliasDocId(aliasId), database)) {
-            return respondBoardDeletePartial(res, aliasDeletion.failedCount
-              ? aliasDeletion
-              : inspectBoardBulkDeleteResults([currentAlias], []), "The public board link could not be removed.", {
-              deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount,
-              cleanupPending: true,
-              remainingDocumentIds: [currentAlias._id],
-            });
-          }
-        }
-
-        const remainingDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
-        if (remainingDocs.length) {
-          const authorizedRemaining = filterBoardDocumentsForGenerations(remainingDocs, authorizedBoardIds);
-          const unknownRemaining = remainingDocs.filter((doc) => !authorizedRemaining.some((entry) => entry._id === doc._id));
-          return respondBoardDeletePartial(
-            res,
-            inspectBoardBulkDeleteResults(remainingDocs, []),
-            unknownRemaining.length
-              ? "New board data appeared while cleanup was finishing. Refresh the board list before continuing."
-              : "Some discussion board data could not be confirmed deleted.",
-            {
-              deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount,
-              cleanupPending: true,
-              ...(unknownRemaining.length ? { generationChanged: true } : {}),
-              remainingDocumentIds: remainingDocs.map((doc) => doc._id),
-            },
-          );
-        }
-
-        const released = await registry.release(aliasId, {
-          database,
-          expectedReservationId: reservation.reservationId,
-          expectedDeletionId: deletionId,
-        });
-        if (!released) {
-          return res.status(207).json({
-            success: false,
-            error: "The board was removed, but cleanup still needs confirmation.",
-            deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount,
-            failedCount: 0,
-            cleanupPending: true,
-            registryReleasePending: true,
-          });
-        }
-        emitBoardEvent(aliasId, "alias-deleted");
-        invalidateBoardAliasIdsByDatabaseCache();
-        closeBoardSseClients(aliasId);
-        return res.json({
-          deletedAliasId: aliasId,
-          deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount + (persistedAlias ? 1 : 0),
-        });
+        return respondOutcome(res, "pending", {
+          retryable: removal.retryable === true,
+          error: "The board is still being removed. Refresh to check its status.",
+        }, 207);
       }
 
-      // Legacy mode uses one shared board database and keeps its established
-      // alias document behavior. Scoped mode above is coordinated by Firestore.
-      const legacyAlias = aliasDoc;
-      const boardIds = boardIdsForAlias(legacyAlias);
-      const liveDocs = await getLiveBoardDocumentsForAlias(aliasId, legacyAlias.database);
-      const generationDocs = filterBoardDocumentsForGenerations(liveDocs, boardIds);
-      const unexpectedDocs = liveDocs.filter((doc) => !generationDocs.some((entry) => entry._id === doc._id));
-      if (unexpectedDocs.length) {
-        return respondBoardDeletePartial(res, inspectBoardBulkDeleteResults(unexpectedDocs, []), "New board data appeared while cleanup was pending.", {
-          generationChanged: true,
-          remainingDocumentIds: unexpectedDocs.map((doc) => doc._id),
-        });
+      const result = await finishDeletion(aliasId, database, reservation, deletionId, removal.deleted);
+      if (result.outcome === "conflict") {
+        return respondOutcome(res, "conflict", {
+          error: "The board link changed while deletion was finishing. Refresh the board list before continuing.",
+        }, 409);
       }
-      const postDocs = generationDocs.filter((doc) => doc.type === "post" || doc.docType === "board-post");
-      const postDeletion = await bulkDeleteBoardDocs(postDocs, legacyAlias.database);
-      if (postDeletion.failedCount) return respondBoardDeletePartial(res, postDeletion, "Some discussion posts could not be deleted.");
-      const boardDocs = generationDocs.filter((doc) => doc.type === "board" || doc.docType === "board");
-      const boardDeletion = await bulkDeleteBoardDocs(boardDocs, legacyAlias.database);
-      if (boardDeletion.failedCount) return respondBoardDeletePartial(res, boardDeletion, "Some discussion sessions could not be deleted.");
-      const currentAlias = await getBoardDoc(getAliasDocId(aliasId), legacyAlias.database);
-      if (currentAlias && currentAlias.currentBoardId !== legacyAlias.currentBoardId) {
-        return res.status(207).json({ success: false, error: "The board session changed while cleanup was pending.", generationChanged: true });
+      if (result.outcome === "pending") {
+        return respondOutcome(res, "pending", {
+          retryable: result.retryable === true,
+          cleanupPending: true,
+          deletedCount: result.deletedCount || 0,
+          registryReleasePending: Boolean(result.registryReleasePending),
+          error: result.registryReleasePending
+            ? "The board was removed, but its removal is still being confirmed. Refresh shortly."
+            : "The board is still being removed. Refresh shortly to check its status.",
+        }, 207);
       }
-      if (currentAlias) await bulkDeleteBoardDocs([currentAlias], legacyAlias.database);
-      const remainingDocs = await getLiveBoardDocumentsForAlias(aliasId, legacyAlias.database);
-      const remainingAlias = await getBoardDoc(getAliasDocId(aliasId), legacyAlias.database);
-      if (remainingDocs.length || remainingAlias) {
-        const remaining = [...remainingDocs, ...(remainingAlias ? [remainingAlias] : [])];
-        return respondBoardDeletePartial(res, inspectBoardBulkDeleteResults(remaining, []), "Some discussion board data could not be confirmed deleted.", {
-          remainingDocumentIds: remaining.map((doc) => doc._id),
-        });
-      }
-      emitBoardEvent(aliasId, "alias-deleted");
-      invalidateBoardAliasIdsByDatabaseCache();
-      closeBoardSseClients(aliasId);
-      return res.json({ deletedAliasId: aliasId, deletedCount: postDeletion.deletedCount + boardDeletion.deletedCount + (currentAlias ? 1 : 0) });
+      return res.json({
+        success: true,
+        outcome: "complete",
+        deletedAliasId: aliasId,
+        deletedCount: result.deletedCount,
+        ...(removal.alreadyDeleted ? { alreadyDeleted: true } : {}),
+      });
     } catch (error) {
       onError("Error deleting board alias:", error);
-      return res.status(500).json({ error: "Could not delete discussion board." });
+      return respondOutcome(res, "unknown", {
+        retryable: true,
+        error: "Could not confirm that the board was removed. Refresh the board list and try again.",
+      }, 503);
     }
   };
 
   const recoverPendingDeletions = async (database) => {
-    if (!durableRegistryEnabled) return [];
-    const pending = await registry.listByDatabase(database);
+    const aliasRows = await getBoardDocsByRange({
+      startkey: "alias:",
+      endkey: `alias:${String.fromCharCode(0xfff0)}`,
+      databaseKey: database,
+    });
+    const aliasDocs = aliasRows.flatMap((row) => row.doc ? [row.doc] : []).filter((aliasDoc) =>
+      !database || aliasDoc.database === database,
+    );
+    const migrationCleanup = aliasDocs.filter((aliasDoc) =>
+      aliasDoc.legacyCleanupPending === true && aliasDoc.deletionPending !== true,
+    );
     const outcomes = [];
+    for (const aliasDoc of migrationCleanup) {
+      try {
+        const result = await updateBoardAliasAggregate(aliasDoc.aliasId, aliasDoc.database, () => null);
+        outcomes.push({
+          aliasId: aliasDoc.aliasId,
+          database: aliasDoc.database,
+          operation: "migration-cleanup",
+          outcome: result ? "complete" : "conflict",
+          retryable: false,
+          status: result ? 200 : 409,
+        });
+      } catch (error) {
+        outcomes.push({
+          aliasId: aliasDoc.aliasId,
+          database: aliasDoc.database,
+          operation: "migration-cleanup",
+          outcome: "unknown",
+          retryable: true,
+          status: error.statusCode || 503,
+        });
+      }
+    }
+
+    const pending = durableRegistryEnabled
+      ? await registry.listByDatabase(database)
+      : aliasDocs.filter((aliasDoc) =>
+        aliasDoc.deletionPending === true && aliasDoc.deletionRetryable !== false,
+      );
     for (const reservation of pending) {
+      const targetDatabase = reservation.database || database;
       const response = {
         statusCode: 200,
         payload: null,
@@ -490,10 +531,19 @@ export const createBoardCleanupHandlers = ({
       };
       await deleteAlias({
         params: { aliasId: reservation.aliasId },
-        body: { expectedCurrentBoardId: reservation.deletion?.expectedCurrentBoardId },
-        appSession: { database },
+        body: { expectedCurrentBoardId: durableRegistryEnabled
+          ? reservation.deletion?.expectedCurrentBoardId
+          : reservation.deletionCurrentBoardId },
+        appSession: { database: targetDatabase },
       }, response);
-      outcomes.push({ aliasId: reservation.aliasId, status: response.statusCode, payload: response.payload });
+      outcomes.push({
+        aliasId: reservation.aliasId,
+        database: targetDatabase,
+        outcome: response.payload?.outcome || "unknown",
+        retryable: response.payload?.retryable === true,
+        status: response.statusCode,
+        payload: response.payload,
+      });
     }
     return outcomes;
   };

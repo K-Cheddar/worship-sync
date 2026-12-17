@@ -1389,6 +1389,13 @@ export type DBBoardAlias = {
   database: string;
   currentBoardId: string;
   history: string[];
+  schemaVersion?: number;
+  sessions?: DBBoardSession[];
+  legacyCleanupPending?: boolean;
+  deletionPending?: boolean;
+  deletionCurrentBoardId?: string;
+  deletionRetryable?: boolean;
+  deletionStartedAt?: number;
   presentationFontScale?: number;
   createdAt: number;
   updatedAt: number;
@@ -1404,6 +1411,11 @@ export type DBBoard = {
   database: string;
   createdAt: number;
   archived: boolean;
+};
+
+export type DBBoardSession = DBBoard & {
+  archivedAt?: number;
+  posts: DBBoardPost[];
 };
 
 export type DBBoardPost = {

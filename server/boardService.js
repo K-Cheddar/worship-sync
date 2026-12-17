@@ -5,6 +5,7 @@ export const BOARD_DB_NAME = "worship-sync-boards";
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
 export const BOARD_ID_PREFIX = "board:";
 export const BOARD_POST_ID_PREFIX = "post:";
+export const BOARD_ALIAS_SCHEMA_VERSION = 2;
 export const MAX_BOARD_TITLE_LENGTH = 80;
 export const MAX_BOARD_AUTHOR_LENGTH = 40;
 export const MAX_BOARD_POST_LENGTH = 800;
@@ -244,6 +245,13 @@ export const createAliasDoc = ({
   database,
   currentBoardId: boardId,
   history: [],
+  schemaVersion: BOARD_ALIAS_SCHEMA_VERSION,
+  sessions: [
+    {
+      ...createBoardDoc({ aliasId, database, boardId, timestamp }),
+      posts: [],
+    },
+  ],
   presentationFontScale: normalizeBoardPresentationFontScale(
     presentationFontScale,
   ),
@@ -267,6 +275,21 @@ export const rotateAliasDoc = ({
   history: aliasDoc.currentBoardId
     ? [...(aliasDoc.history || []), aliasDoc.currentBoardId]
     : [...(aliasDoc.history || [])],
+  schemaVersion: BOARD_ALIAS_SCHEMA_VERSION,
+  sessions: [
+    ...(aliasDoc.sessions || []).map((session) => session.id === aliasDoc.currentBoardId
+      ? { ...session, archived: true, archivedAt: timestamp }
+      : session),
+    {
+      ...createBoardDoc({
+        aliasId: aliasDoc.aliasId,
+        database: aliasDoc.database,
+        boardId: nextBoardId,
+        timestamp,
+      }),
+      posts: [],
+    },
+  ],
   presentationFontScale: normalizeBoardPresentationFontScale(
     aliasDoc.presentationFontScale,
   ),
@@ -310,6 +333,61 @@ export const createBoardPostDoc = ({
   highlighted: false,
   deleted: false,
 });
+
+export const getBoardSessionFromAlias = (aliasDoc, boardId = aliasDoc?.currentBoardId) =>
+  Array.isArray(aliasDoc?.sessions)
+    ? aliasDoc.sessions.find((session) => session?.id === boardId) || null
+    : null;
+
+export const getBoardPostsFromAlias = (aliasDoc, boardId = aliasDoc?.currentBoardId) =>
+  getBoardSessionFromAlias(aliasDoc, boardId)?.posts || [];
+
+export const getBoardPostFromAlias = (aliasDoc, postDocId) => {
+  for (const session of aliasDoc?.sessions || []) {
+    const post = (session.posts || []).find((candidate) => candidate?._id === postDocId);
+    if (post) return post;
+  }
+  return null;
+};
+
+export const addBoardPostToAlias = (aliasDoc, postDoc, timestamp = Date.now()) => {
+  let found = false;
+  const sessions = (aliasDoc.sessions || []).map((session) => {
+    if (session.id !== postDoc.boardId) return session;
+    found = true;
+    return { ...session, posts: [...(session.posts || []), postDoc] };
+  });
+  if (!found) throw new Error("The discussion board session was not found.");
+  return { ...aliasDoc, sessions, updatedAt: timestamp };
+};
+
+export const updateBoardPostInAlias = (aliasDoc, postDoc, timestamp = Date.now()) => {
+  let found = false;
+  const sessions = (aliasDoc.sessions || []).map((session) => {
+    if (session.id !== postDoc.boardId) return session;
+    const posts = (session.posts || []).map((post) => {
+      if (post._id !== postDoc._id) return post;
+      found = true;
+      return postDoc;
+    });
+    return { ...session, posts };
+  });
+  if (!found) throw new Error("The discussion board post was not found.");
+  return { ...aliasDoc, sessions, updatedAt: timestamp };
+};
+
+export const clearBoardSessionPosts = (aliasDoc, boardId = aliasDoc?.currentBoardId, timestamp = Date.now()) => {
+  if (!getBoardSessionFromAlias(aliasDoc, boardId)) {
+    throw new Error("The discussion board session was not found.");
+  }
+  return {
+    ...aliasDoc,
+    sessions: (aliasDoc.sessions || []).map((session) => session.id === boardId
+      ? { ...session, posts: [] }
+      : session),
+    updatedAt: timestamp,
+  };
+};
 
 export const getBoardPostRange = (boardId) => ({
   startkey: `${BOARD_POST_ID_PREFIX}${boardId}:`,

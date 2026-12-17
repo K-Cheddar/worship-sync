@@ -16,7 +16,7 @@ The repository's current paths explain how it is issued and why the existing gua
 - Content and Bible replication in `client/src/context/controllerInfo.tsx`, and board replication in `client/src/boards/BoardSyncContext.tsx`, connect directly to `VITE_COUCHDB_HOST`. They do not pass through `/db`.
 - The `worship-sync-boards` remote database is shared. The client selector on its `database` field controls replicated documents only; it is not an access rule.
 - `server/couchContentDatabase.js` creates a church content database but does not set its `_security` object or install a write validator.
-- `/db` forwards arbitrary methods and request bodies with the same server credential after checking only a database path. If that identity has administrative privileges, that check does not prevent database deletion, `_security` changes, or design document operations.
+- At discovery, `/db` forwarded arbitrary methods and request bodies with the same server credential after checking only a database path. The current route now returns HTTP 410 in every authentication mode; no current app consumer was found. Keep it disabled independently of board registry availability. `/api/getDbSession` behavior and the broader production authentication migration remain separate decisions.
 - `COUCHDB_USER` and `COUCHDB_PASSWORD` are also used by server-side database operations. They cannot be rotated or downgraded safely until those callers have been inventoried and moved to distinct server-only credentials or tenant-scoped identities.
 - `/api/getDbSession` currently expires every cookie name received from the browser across several WorshipSync domains. That can clear unrelated app cookies. Cookie cleanup must target only the CouchDB `AuthSession` cookie.
 

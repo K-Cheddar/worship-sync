@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createBoardAliasAggregateStore } from "./boardAliasAggregateStore.js";
 import { createBoardAliasRegistry, BOARD_ALIAS_REGISTRY_COLLECTION } from "./boardAliasRegistry.js";
 import { createBoardCleanupHandlers } from "./boardCleanupHandlers.js";
 import { inspectBoardBulkDeleteResults } from "./boardBulkDelete.js";
-import { getAliasDocId, getBoardPostRange } from "./boardService.js";
-import { isBoardAliasReservationForGeneration } from "./boardRouting.js";
+import { getAliasDocId, rotateAliasDoc } from "./boardService.js";
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+};
 
 const makeResponse = () => ({
   statusCode: 200,
@@ -13,15 +19,22 @@ const makeResponse = () => ({
   json(payload) { this.payload = payload; return this; },
 });
 
-const callHandler = async (handler, aliasId, body = {}) => {
+const callHandler = async (handler, server, aliasId = server.aliasId, body = {}) => {
   const response = makeResponse();
-  await handler({ params: { aliasId }, body }, response);
+  await handler({ params: { aliasId }, body, appSession: { database: server.database } }, response);
   return response;
 };
 
-const createMemoryBoardServer = ({ aliasId = "sunday", database = "church-a", boardId = "board-a" } = {}) => {
+const createMemoryBoardServer = ({
+  aliasId = "sunday",
+  database = "church-a",
+  boardId = "board-a",
+  authMode = "scoped",
+  durableRegistryEnabled = authMode === "scoped",
+} = {}) => {
   const documents = new Map();
   const registryDocuments = new Map();
+  let sequence = 0;
   const registry = createBoardAliasRegistry({
     getDoc: async (collection, id) => {
       assert.equal(collection, BOARD_ALIAS_REGISTRY_COLLECTION);
@@ -29,40 +42,49 @@ const createMemoryBoardServer = ({ aliasId = "sunday", database = "church-a", bo
     },
     setDoc: async (_collection, id, document) => registryDocuments.set(id, structuredClone(document)),
     deleteDoc: async (_collection, id) => registryDocuments.delete(id),
-    id: (() => { let sequence = 0; return () => `reservation-${++sequence}`; })(),
+    id: () => `token-${++sequence}`,
   });
-  let beforeBulkDelete;
-  let beforeBulkDeleteUsed = false;
-  const bulkDeleteCalls = [];
-  const failNextDeleteIds = new Set();
+  registry.listByDatabase = async (targetDatabase) => [...registryDocuments.values()]
+    .filter((record) => record.database === targetDatabase && record.state === "deleting" && record.deletion?.retryable !== false)
+    .map((record) => structuredClone(record));
+  let revision = 1;
+  const failNextDeleteIds = new Map();
+  let bulkDeleteCalls = 0;
 
   const add = (document) => documents.set(document._id, structuredClone(document));
-  const aliasDocument = (currentBoardId = boardId, revision = "1-alias") => ({
+  const aliasDocument = (currentBoardId = boardId, rev = "1-alias", sessions) => ({
     _id: getAliasDocId(aliasId),
-    _rev: revision,
+    _rev: rev,
     type: "alias",
+    docType: "board-alias",
     aliasId,
     database,
     currentBoardId,
     history: [],
+    schemaVersion: 2,
+    sessions: sessions || [{
+      _id: `board:${currentBoardId}`,
+      type: "board",
+      docType: "board",
+      id: currentBoardId,
+      aliasId,
+      database,
+      createdAt: 10,
+      archived: false,
+      posts: [],
+    }],
   });
-  const addBoard = (id, revision = `1-${id}`) => add({
-    _id: `board:${id}`,
-    _rev: revision,
-    type: "board",
-    aliasId,
-    database,
-    id,
-  });
-  const addPost = (id, board = boardId, revision = `1-${id}`) => add({
+  const addBoard = (id) => add({ _id: `board:${id}`, _rev: `1-${id}`, type: "board", aliasId, database, id });
+  const addPost = (id, board = boardId) => add({
     _id: `post:${board}:${id}`,
-    _rev: revision,
+    _rev: `1-${id}`,
     type: "post",
+    docType: "board-post",
     aliasId,
     database,
     boardId: board,
   });
-
+  const getBoardDoc = async (id) => documents.has(id) ? structuredClone(documents.get(id)) : null;
   const getBoardDocsByRange = async ({ startkey, endkey, keys }) => {
     const docs = [...documents.values()];
     if (keys) return keys.map((id) => documents.get(id)).filter(Boolean).map((doc) => ({ doc: structuredClone(doc) }));
@@ -72,18 +94,14 @@ const createMemoryBoardServer = ({ aliasId = "sunday", database = "church-a", bo
     return docs.filter((doc) => doc._id >= startkey && doc._id <= endkey)
       .map((doc) => ({ doc: structuredClone(doc) }));
   };
-  const getBoardDoc = async (id) => documents.has(id) ? structuredClone(documents.get(id)) : null;
-  const getBoardAliasDoc = async (id) => getBoardDoc(getAliasDocId(id));
   const bulkDeleteBoardDocs = async (requested, targetDatabase) => {
-    bulkDeleteCalls.push(requested.map((doc) => doc._id));
-    if (beforeBulkDelete && !beforeBulkDeleteUsed) {
-      beforeBulkDeleteUsed = true;
-      await beforeBulkDelete(requested);
-    }
+    bulkDeleteCalls += 1;
     const results = requested.map((requestedDoc) => {
       const current = documents.get(requestedDoc._id);
-      if (failNextDeleteIds.delete(requestedDoc._id)) {
-        return { id: requestedDoc._id, error: "forbidden", reason: "Injected per-document delete failure." };
+      const injectedFailure = failNextDeleteIds.get(requestedDoc._id);
+      if (injectedFailure) {
+        failNextDeleteIds.delete(requestedDoc._id);
+        return { id: requestedDoc._id, error: injectedFailure, reason: "Injected delete failure." };
       }
       if (requestedDoc.database !== targetDatabase || !current || current._rev !== requestedDoc._rev) {
         return { id: requestedDoc._id, error: "conflict", reason: "The document changed before deletion." };
@@ -93,27 +111,44 @@ const createMemoryBoardServer = ({ aliasId = "sunday", database = "church-a", bo
     });
     return inspectBoardBulkDeleteResults(requested, results);
   };
-
-  const claim = async (generation = boardId) => {
-    const reservation = await registry.claim(aliasId, database, generation);
-    await registry.activate(aliasId, reservation.ownerToken);
-    return reservation;
-  };
+  const store = createBoardAliasAggregateStore({
+    getAliasDoc: async (id) => getBoardDoc(getAliasDocId(id)),
+    putAliasDoc: async (doc) => {
+      const current = documents.get(doc._id);
+      if (!current || current._rev !== doc._rev) {
+        const error = new Error("revision conflict");
+        error.status = 409;
+        throw error;
+      }
+      revision += 1;
+      const rev = `${revision}-alias`;
+      documents.set(doc._id, { ...structuredClone(doc), _rev: rev });
+      return { rev };
+    },
+    deleteAliasDoc: (doc, targetDatabase) => bulkDeleteBoardDocs([doc], targetDatabase),
+  });
   const handlers = createBoardCleanupHandlers({
-    authMode: "scoped",
+    authMode,
+    useDurableAliasRegistry: durableRegistryEnabled,
     normalizeAliasId: (value) => value.trim().toLowerCase(),
     getAliasDocId,
-    getBoardAliasDoc,
+    getBoardAliasDoc: async (id) => getBoardDoc(getAliasDocId(id)),
     getBoardDoc,
     getBoardDocsByRange,
     bulkDeleteBoardDocs,
+    updateBoardAliasAggregate: store.update,
+    deleteBoardAliasAggregate: store.remove,
     requireBoardDatabaseAccess: () => true,
     registry,
-    isBoardAliasReservationForGeneration,
     emitBoardEvent: () => {},
     invalidateBoardAliasIdsByDatabaseCache: () => {},
     closeBoardSseClients: () => {},
   });
+  const claim = async (generation = boardId) => {
+    const result = await registry.claim(aliasId, database, generation);
+    await registry.activate(aliasId, result.ownerToken);
+    return result;
+  };
 
   return {
     aliasId,
@@ -121,254 +156,242 @@ const createMemoryBoardServer = ({ aliasId = "sunday", database = "church-a", bo
     documents,
     registry,
     handlers,
-    bulkDeleteCalls,
+    store,
     add,
-    addAlias: (currentBoardId = boardId, revision = "1-alias") => add(aliasDocument(currentBoardId, revision)),
+    addAlias: (currentBoardId = boardId, rev = "1-alias", sessions) => add(aliasDocument(currentBoardId, rev, sessions)),
     addBoard,
     addPost,
     claim,
-    setBeforeBulkDelete: (callback) => {
-      beforeBulkDelete = callback;
-      beforeBulkDeleteUsed = false;
-    },
-    failNextDelete: (id) => failNextDeleteIds.add(id),
+    failNextDelete: (id, error = "forbidden") => failNextDeleteIds.set(id, error),
+    get bulkDeleteCalls() { return bulkDeleteCalls; },
   };
 };
 
-test("soft reset reports a remaining post and clears it on retry", async () => {
+test("soft reset clears only the selected session with one alias revision", async () => {
   const server = createMemoryBoardServer();
-  server.addAlias();
-  server.addBoard("board-a");
-  server.addPost("one");
-  server.addPost("two");
+  server.addAlias("board-a", "1-alias", [{ id: "board-a", posts: [{ _id: "post:a" }, { _id: "post:b" }] }]);
   await server.claim();
-  server.failNextDelete("post:board-a:two");
 
-  const first = await callHandler(server.handlers.softReset, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(first.statusCode, 207);
-  assert.equal(first.payload.success, false);
-  assert.equal(first.payload.cleanupStage, "posts");
-  assert.equal(server.documents.has("post:board-a:two"), true);
-  assert.equal(server.documents.has("post:board-a:one"), false);
-  assert.equal(server.documents.has("board:board-a"), true);
-
-  const retry = await callHandler(server.handlers.softReset, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(retry.statusCode, 200);
-  assert.equal(retry.payload.success, true);
-  assert.equal(server.documents.has("post:board-a:two"), false);
-  assert.equal(server.documents.has("board:board-a"), true);
-  assert.equal((await server.registry.get(server.aliasId)).currentBoardId, "board-a");
+  const result = await callHandler(server.handlers.softReset, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.payload.outcome, "complete");
+  assert.equal(result.payload.deletedCount, 2);
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)).sessions[0].posts, []);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).currentBoardId, "board-a");
+  assert.equal((await server.registry.get(server.aliasId)).state, "active");
 });
 
-test("soft reset detects a concurrent session change and leaves the new session's post intact", async () => {
+test("soft reset rejects a changed session without clearing its posts", async () => {
   const server = createMemoryBoardServer();
-  server.addAlias("board-a");
-  server.addBoard("board-a");
-  server.addPost("old", "board-a");
-  const reservation = await server.claim("board-a");
-  server.setBeforeBulkDelete(async () => {
-    server.add({ ...server.documents.get(getAliasDocId(server.aliasId)), _rev: "2-alias", currentBoardId: "board-b" });
-    server.addBoard("board-b");
-    server.addPost("new", "board-b");
-    await server.registry.setCurrentBoardId(server.aliasId, {
-      database: server.database,
-      expectedReservationId: reservation.ownerToken,
-      currentBoardId: "board-b",
-    });
-  });
-
-  const result = await callHandler(server.handlers.softReset, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(result.statusCode, 207);
-  assert.equal(result.payload.sessionChanged, true);
-  assert.equal(server.documents.has("post:board-a:old"), false);
-  assert.equal(server.documents.has("post:board-b:new"), true);
-  assert.equal((await server.registry.get(server.aliasId)).currentBoardId, "board-b");
+  server.addAlias("board-b", "2-alias", [{ id: "board-b", posts: [{ _id: "post:new" }] }]);
+  await server.claim("board-b");
+  const result = await callHandler(server.handlers.softReset, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(result.statusCode, 409);
+  assert.equal(result.payload.outcome, "conflict");
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)).sessions[0].posts, [{ _id: "post:new" }]);
 });
 
-test("delete retains the alias after partial post cleanup and retry removes persisted board data", async () => {
+test("delete reports pending for failed legacy cleanup and retry removes historical children", async () => {
   const server = createMemoryBoardServer();
-  server.addAlias();
-  server.addBoard("board-a");
-  server.addPost("one");
-  server.addPost("two");
+  server.addAlias("board-a", "1-alias", [{ id: "board-a", posts: [] }, { id: "board-old", posts: [] }]);
+  server.addBoard("board-old");
+  server.addPost("old", "board-old");
   await server.claim();
-  server.failNextDelete("post:board-a:two");
+  server.failNextDelete("post:board-old:old");
 
-  const partial = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(partial.statusCode, 207);
-  assert.equal(partial.payload.success, false);
-  assert.equal(partial.payload.error, "Some discussion posts could not be deleted.");
+  const pending = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(pending.statusCode, 207);
+  assert.equal(pending.payload.outcome, "pending");
+  assert.equal(pending.payload.retryable, false);
   assert.equal(server.documents.has(getAliasDocId(server.aliasId)), true);
-  assert.equal(server.documents.has("post:board-a:two"), true);
-  assert.equal((await server.registry.get(server.aliasId)).currentBoardId, "board-a");
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).deletionPending, true);
+  assert.equal(server.documents.has("post:board-old:old"), true);
+  assert.equal((await server.registry.get(server.aliasId)).state, "deleting");
+  assert.deepEqual(await server.handlers.recoverPendingDeletions(server.database), []);
 
-  const retry = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  const retry = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
   assert.equal(retry.statusCode, 200);
-  assert.equal(retry.payload.deletedAliasId, server.aliasId);
+  assert.equal(retry.payload.outcome, "complete");
   assert.equal(server.documents.size, 0);
   assert.equal(await server.registry.get(server.aliasId), null);
 });
 
-test("alias deletion waits for an admitted post write, then removes that persisted post", async () => {
-  const server = createMemoryBoardServer();
+test("a pending deletion without Firestore survives restart and blocks writes and alias reuse", async () => {
+  const server = createMemoryBoardServer({ authMode: "legacy", durableRegistryEnabled: false });
   server.addAlias();
-  server.addBoard("board-a");
-  server.addPost("before-delete");
-  const reservation = await server.claim();
-  const admittedPost = await server.registry.beginMutation(server.aliasId, {
-    database: server.database,
-    expectedReservationId: reservation.ownerToken,
-    currentBoardId: "board-a",
-    operation: "post-create",
-  });
-  assert.equal(admittedPost.acquired, true);
+  server.addBoard("board-old");
+  server.addPost("old", "board-old");
+  server.failNextDelete("post:board-old:old", "service_unavailable");
 
-  const waiting = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(waiting.statusCode, 207);
-  assert.equal(waiting.payload.mutationInProgress, true);
-  assert.equal(server.documents.has(getAliasDocId(server.aliasId)), true);
-  assert.equal(server.documents.has("post:board-a:before-delete"), true);
+  const pending = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(pending.statusCode, 207);
+  assert.equal(pending.payload.outcome, "pending");
+  assert.equal(pending.payload.retryable, true);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).deletionPending, true);
+  assert.equal(server.documents.has("post:board-old:old"), true);
 
-  server.addPost("committed-after-delete-started");
-  assert.equal(await server.registry.finishMutation(server.aliasId, {
-    database: server.database,
-    expectedReservationId: reservation.ownerToken,
-    token: admittedPost.token,
-  }), true);
-  const completed = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(completed.statusCode, 200);
+  const blockedReset = await callHandler(server.handlers.softReset, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(blockedReset.statusCode, 409);
+  assert.equal(blockedReset.payload.outcome, "conflict");
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).currentBoardId, "board-a");
+
+  const recovered = await server.handlers.recoverPendingDeletions();
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].outcome, "complete");
   assert.equal(server.documents.size, 0);
-  assert.equal(await server.registry.get(server.aliasId), null);
 });
 
-test("retry after a lost delete acknowledgement confirms persisted completion without repeating deletion", async () => {
+test("deletion fences a delayed writer across independent store instances", async () => {
   const server = createMemoryBoardServer();
   server.addAlias();
-  server.addBoard("board-a");
-  server.addPost("one");
   await server.claim();
+  const reachedTransform = deferred();
+  const resume = deferred();
+  const delayedWriter = server.store.update("sunday", server.database, async (current) => {
+    reachedTransform.resolve();
+    await resume.promise;
+    return { ...current, sessions: [{ ...current.sessions[0], posts: [{ _id: "post:late" }] }] };
+  }, { expectedCurrentBoardId: "board-a" });
+  await reachedTransform.promise;
 
-  await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  const completedDeleteCalls = server.bulkDeleteCalls.length;
-  const retry = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-
-  assert.equal(retry.statusCode, 200);
-  assert.equal(retry.payload.alreadyDeleted, true);
-  assert.equal(server.bulkDeleteCalls.length, completedDeleteCalls);
-  assert.equal(server.documents.size, 0);
-  assert.equal(await server.registry.get(server.aliasId), null);
+  const deletion = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(deletion.payload.outcome, "complete");
+  resume.resolve();
+  assert.equal(await delayedWriter, null);
+  assert.equal(server.documents.has(getAliasDocId(server.aliasId)), false);
+  assert.equal([...server.documents.keys()].some((id) => id.startsWith("post:")), false);
 });
 
-test("stale cleanup cannot remove a recreated board or release its newer reservation", async () => {
-  const server = createMemoryBoardServer({ database: "church-b", boardId: "board-b" });
-  server.addBoard("board-b");
-  server.addPost("new", "board-b");
-  const replacement = await server.claim("board-b");
-
-  const staleRetry = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-
-  assert.equal(staleRetry.statusCode, 409);
-  assert.equal(staleRetry.payload.code, "BOARD_ALIAS_GENERATION_CHANGED");
-  assert.equal(server.documents.has("board:board-b"), true);
-  assert.equal(server.documents.has("post:board-b:new"), true);
-  assert.equal((await server.registry.get(server.aliasId)).reservationId, replacement.ownerToken);
-});
-
-test("a concurrent new session cannot be deleted by an older alias delete", async () => {
+test("a stale deletion leaves a newer board and its reservation intact", async () => {
   const server = createMemoryBoardServer();
-  server.addAlias("board-a");
-  server.addBoard("board-a");
-  server.addPost("old", "board-a");
-  const reservation = await server.claim("board-a");
-  server.setBeforeBulkDelete(async (requested) => {
-    if (!requested.some((document) => document._id === "post:board-a:old")) return;
-    server.add({ ...server.documents.get(getAliasDocId(server.aliasId)), _rev: "2-alias", currentBoardId: "board-b" });
-    server.addBoard("board-b");
-    server.addPost("new", "board-b");
-    await server.registry.setCurrentBoardId(server.aliasId, {
-      database: server.database,
-      expectedReservationId: reservation.ownerToken,
-      currentBoardId: "board-b",
-    });
-  });
-
-  const result = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-
-  assert.equal(result.statusCode, 207);
+  server.addAlias("board-b", "2-alias", [{ id: "board-b", posts: [{ _id: "post:new" }] }]);
+  await server.claim("board-b");
+  const stale = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.payload.outcome, "conflict");
   assert.equal(server.documents.has(getAliasDocId(server.aliasId)), true);
   assert.equal(server.documents.get(getAliasDocId(server.aliasId)).currentBoardId, "board-b");
-  assert.equal(server.documents.has("board:board-b"), true);
-  assert.equal(server.documents.has("post:board-b:new"), true);
-  assert.equal(result.payload.generationChanged, true);
-  assert.equal((await server.registry.get(server.aliasId)).currentBoardId, "board-a");
-  assert.deepEqual((await server.registry.get(server.aliasId)).deletion.boardIds, ["board-a"]);
+  assert.equal((await server.registry.get(server.aliasId)).state, "active");
 });
 
-test("deletion recovery removes every recorded historical session after the alias document is gone", async () => {
-  const server = createMemoryBoardServer({ boardId: "board-current" });
-  server.addAlias("board-current");
-  server.addBoard("board-current");
-  server.addBoard("board-middle");
-  server.addBoard("board-old");
-  server.addPost("current-post", "board-current");
-  server.addPost("middle-post", "board-middle");
-  server.addPost("old-post", "board-old");
-  const reservation = await server.claim("board-current");
-  const started = await server.registry.beginDeletion(server.aliasId, {
-    database: server.database,
-    expectedReservationId: reservation.ownerToken,
-    expectedCurrentBoardId: "board-current",
-    boardIds: ["board-current", "board-middle", "board-old"],
-    metadata: { aliasId: server.aliasId, title: "Sunday board", currentBoardId: "board-current", history: ["board-middle", "board-old"] },
-  });
-  assert.equal(started.deletionId !== undefined, true);
-  server.documents.delete(getAliasDocId(server.aliasId));
-  server.failNextDelete("post:board-old:old-post");
+test("a deletion without a session identity cannot target the current board", async () => {
+  const server = createMemoryBoardServer({ authMode: "legacy", durableRegistryEnabled: false });
+  server.addAlias();
+  const deletion = await callHandler(server.handlers.deleteAlias, server, server.aliasId);
+  assert.equal(deletion.statusCode, 409);
+  assert.equal(deletion.payload.outcome, "conflict");
+  assert.equal(server.documents.has(getAliasDocId(server.aliasId)), true);
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).deletionPending, undefined);
+});
 
-  const partial = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-current" });
-  assert.equal(partial.statusCode, 207);
-  assert.deepEqual(partial.payload.remainingDocumentIds, ["post:board-old:old-post"]);
-  assert.deepEqual([...server.documents.keys()].sort(), [
-    "board:board-current", "board:board-middle", "board:board-old", "post:board-old:old-post",
-  ]);
-  assert.equal((await server.registry.get(server.aliasId)).state, "deleting");
-
-  server.registry.listByDatabase = async (database) => {
-    const current = await server.registry.get(server.aliasId);
-    return current?.database === database && current.state === "deleting" ? [current] : [];
+test("deletion restores the alias reservation when a concurrent rotation wins", async () => {
+  const server = createMemoryBoardServer();
+  const priorPost = { _id: "post:board-a:existing", boardId: "board-a", text: "Keep this post." };
+  server.addAlias("board-a", "1-alias", [{ id: "board-a", posts: [priorPost] }]);
+  const reservation = await server.claim();
+  const originalBegin = server.registry.beginDeletion.bind(server.registry);
+  server.registry.beginDeletion = async (...args) => {
+    const result = await originalBegin(...args);
+    if (result.started) {
+      await server.store.update(server.aliasId, server.database, (current) =>
+        rotateAliasDoc({ aliasDoc: current, nextBoardId: "board-new" }),
+      );
+    }
+    return result;
   };
-  const resumed = await server.handlers.recoverPendingDeletions(server.database);
-  assert.equal(resumed.length, 1);
-  assert.equal(resumed[0].status, 200);
-  assert.equal(server.documents.size, 0);
-  assert.equal(await server.registry.get(server.aliasId), null);
+
+  const deletion = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(deletion.statusCode, 409);
+  assert.equal(deletion.payload.outcome, "conflict");
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).currentBoardId, "board-new");
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)).sessions[0].posts, [priorPost]);
+  const restored = await server.registry.resolve(server.aliasId);
+  assert.equal(restored.database, "church-a");
+  assert.equal(restored.currentBoardId, "board-new");
+  assert.equal(restored.reservationId, reservation.ownerToken);
+  assert.equal(restored.state, "active");
 });
 
-test("a deleted public link with pending reservation cleanup can be safely retried", async () => {
+test("recovery cancels an older deletion after the Couch session has rotated", async () => {
   const server = createMemoryBoardServer();
   server.addAlias();
-  server.addBoard("board-a");
-  server.addPost("one");
-  await server.claim();
-  const release = server.registry.release.bind(server.registry);
-  let leaveReservationPending = true;
-  server.registry.release = async (...args) => {
-    if (leaveReservationPending) {
-      leaveReservationPending = false;
-      return false;
-    }
-    return release(...args);
-  };
+  const reservation = await server.claim();
+  const deletion = await server.registry.beginDeletion(server.aliasId, {
+    database: server.database,
+    expectedReservationId: reservation.ownerToken,
+    expectedCurrentBoardId: "board-a",
+    boardIds: ["board-a"],
+  });
+  await server.store.update(server.aliasId, server.database, (current) =>
+    rotateAliasDoc({ aliasDoc: current, nextBoardId: "board-new" }),
+  );
 
-  const pending = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(pending.statusCode, 207);
-  assert.equal(pending.payload.registryReleasePending, true);
-  assert.equal(server.documents.size, 0);
-  assert.equal((await server.registry.get(server.aliasId)).currentBoardId, "board-a");
+  const recovered = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(recovered.statusCode, 409);
+  assert.equal(recovered.payload.outcome, "conflict");
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).currentBoardId, "board-new");
+  assert.equal(server.documents.get(getAliasDocId(server.aliasId)).deletionPending, undefined);
+  const active = await server.registry.get(server.aliasId);
+  assert.equal(active.state, "active");
+  assert.equal(active.currentBoardId, "board-new");
+  assert.equal(active.reservationId, reservation.ownerToken);
+  assert.ok(deletion.deletionId);
+});
 
-  const retry = await callHandler(server.handlers.deleteAlias, server.aliasId, { expectedCurrentBoardId: "board-a" });
-  assert.equal(retry.statusCode, 200);
-  assert.equal(retry.payload.deletedAliasId, server.aliasId);
+test("server recovery finishes historical cleanup after alias deletion and releases the exact reservation", async () => {
+  const server = createMemoryBoardServer();
+  server.addAlias("board-a");
+  server.addBoard("board-old");
+  server.addPost("old", "board-old");
+  const reservation = await server.claim();
+  const deletion = await server.registry.beginDeletion(server.aliasId, {
+    database: server.database,
+    expectedReservationId: reservation.ownerToken,
+    expectedCurrentBoardId: "board-a",
+    boardIds: ["board-a", "board-old"],
+  });
+  server.documents.delete(getAliasDocId(server.aliasId)); // crash after alias tombstone
+
+  const outcomes = await server.handlers.recoverPendingDeletions(server.database);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].outcome, "complete");
+  assert.equal(outcomes[0].retryable, false);
   assert.equal(server.documents.size, 0);
   assert.equal(await server.registry.get(server.aliasId), null);
+  assert.ok(deletion.deletionId);
+});
+
+test("release failure stays pending and retry confirms deletion", async () => {
+  const server = createMemoryBoardServer();
+  server.addAlias();
+  await server.claim();
+  const originalRelease = server.registry.release.bind(server.registry);
+  let failOnce = true;
+  server.registry.release = async (...args) => {
+    if (failOnce) {
+      failOnce = false;
+      return false;
+    }
+    return originalRelease(...args);
+  };
+  const pending = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(pending.statusCode, 207);
+  assert.equal(pending.payload.outcome, "pending");
+  assert.equal(pending.payload.registryReleasePending, true);
+  const retry = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(retry.payload.outcome, "complete");
+  assert.equal(await server.registry.get(server.aliasId), null);
+});
+
+test("retry after a lost delete acknowledgement confirms completion", async () => {
+  const server = createMemoryBoardServer();
+  server.addAlias();
+  await server.claim();
+  await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  const priorDeleteCalls = server.bulkDeleteCalls;
+  const retry = await callHandler(server.handlers.deleteAlias, server, server.aliasId, { expectedCurrentBoardId: "board-a" });
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.payload.outcome, "complete");
+  assert.equal(retry.payload.alreadyDeleted, true);
+  assert.equal(server.bulkDeleteCalls, priorDeleteCalls);
 });

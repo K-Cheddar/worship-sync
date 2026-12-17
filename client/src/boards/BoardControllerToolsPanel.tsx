@@ -208,16 +208,17 @@ export const BoardToolsPanelBody = ({
               aria-describedby="board-session-clear-hint"
               onClick={() =>
                 runAction(async () => {
-                  let result: Awaited<ReturnType<typeof softResetBoardAlias>>;
                   try {
-                    result = await softResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
+                    await softResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
                   } catch (error) {
                     const refreshed = await refreshBoardState(selectedAlias.aliasId);
                     if (!refreshed) {
                       showToast("Could not confirm whether posts were cleared. Refresh the board before trying again.", "error");
                       return;
                     }
-                    if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
+                    if (error instanceof BoardCleanupError && error.outcome === "pending") {
+                      showToast(error.message, "error");
+                    } else if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
                       showToast(
                         refreshed.alias && refreshed.posts.length
                           ? "Some posts remain. Try clearing them again."
@@ -229,26 +230,13 @@ export const BoardToolsPanelBody = ({
                     }
                     return;
                   }
-                  if (result.outcome === "partial" && result.data.sessionChanged) {
-                    showToast("The board session changed while posts were being cleared. Review the current session, then clear it again if needed.", "error");
-                    return;
-                  }
                   const refreshed = await refreshBoardState(selectedAlias.aliasId);
                   if (!refreshed) {
-                    showToast(
-                      result.outcome === "partial"
-                        ? "Some posts may remain, and the board view changed. Refresh the board before trying again."
-                        : "Posts were cleared, but the board view changed before it could refresh. Refresh the board to review it.",
-                      "error",
-                    );
+                    showToast("Posts were cleared, but the board view changed before it could refresh. Refresh the board to review it.", "error");
                     return;
                   }
                   if (refreshed.alias && refreshed.posts.length) {
                     showToast("Some posts remain. Try clearing them again.", "error");
-                    return;
-                  }
-                  if (result.outcome === "partial") {
-                    showToast("The current session is clear, but the board changed during cleanup. Review the board before continuing.", "error");
                     return;
                   }
                   showToast("All posts removed.", "success");

@@ -4,7 +4,7 @@
 
 **Approval source:** WorshipSync — Board Controller Mobile UX Redesign request, 2026-10-15; Board Controller Composer and Density Refinement request, 2026-10-16.
 
-**Last reviewed:** 2026-10-16
+**Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -34,6 +34,10 @@ Moderators select a board and session, review the unified chronological activity
 - Board and YouTube messages retain separate APIs, validation, permissions, and sending behavior.
 - The redesign applies only to the Discussion Board Controller. Desktop keeps its existing three-panel experience and uses the same posting dock interaction as mobile.
 - No session is silently started, cleared, or reset.
+
+## Confirmed persistence decision
+
+On 2026-12-17, the product owner approved one CouchDB alias document for current and historical sessions and their posts. This makes CouchDB revision checks the boundary shared by all board writers and deletion, at the cost of larger alias writes. The owner also confirmed that `/db` remains disabled because the app has no current consumer and the security runbook treats it as privileged. These choices preserve board links, user-facing workflows, permissions, and API routes.
 
 ## Important scenarios
 
@@ -65,8 +69,12 @@ Moderators select a board and session, review the unified chronological activity
 
 Both destination composers remain mounted inside animated zero-height grid rows while inactive, so their local drafts survive destination switches without leaving collapsed content focusable. The posting action row is outside the feed scroll region. The page uses the visual viewport height when available so the flex layout can resize with a virtual keyboard. The existing follow-latest hook remains the authority for feed pinning.
 
-## Tenant replication notes
+## Persistence and replication notes
 
-The Phase 4 board isolation work changes remote storage routing and authorization only; it does not change the board experience, document IDs/schemas, permissions, public URLs, or moderation APIs. Scoped clients pull from `worship-sync-$boards-<canonical-church-key>` with a tenant reader role. Server board mutations continue through the existing permission-checked APIs. A server-only Firestore alias registry preserves global alias uniqueness and routes public links to the owning church without exposing a cross-tenant CouchDB database. The migration and production cutover procedure is documented in [Discussion-board migration and cutover](../security/couchdb-board-migration.md).
+The public alias document is the authoritative CouchDB record for board configuration, current and historical sessions, and every post in those sessions. Session rotation, post creation/edit/withdrawal/moderation, presentation settings, soft reset, and deletion commit through the alias document's CouchDB revision. A deletion intent on that document rejects later writes while legacy child documents are cleaned; it remains available for recovery after a restart. A stale writer cannot commit after deletion removes that revision. The stable public alias and all operator workflows remain unchanged.
+
+New aliases use aggregate schema version 2. Existing aliases are converted on their first server-side mutation: the server reads legacy session/post documents, saves them under the alias document's current `_rev`, then removes legacy child documents. Reads continue to support the old shape until conversion. The Firestore registry stores global alias ownership/routing and coordinates create/delete intent when enabled; it is not a session or post authority and no mutation lease is required.
+
+Scoped clients continue to replicate `worship-sync-$boards-<canonical-church-key>` and receive the aggregate alias through the existing CouchDB/PouchDB lifecycle. Public URLs and moderation APIs remain stable. The `/db` proxy returns HTTP 410 in every authentication mode; board registry availability no longer selects that route behavior. `/api/getDbSession` and existing legacy/scoped CouchDB authentication behavior are otherwise unchanged. See [Discussion-board migration and cutover](../security/couchdb-board-migration.md) for schema conversion, restart recovery, and deployment ordering.
 
 On Capacitor, a native SQLite `database not open` failure in the live board feed cancels the failed sync, releases the board's local PouchDB and SQLite handles, and retries with the same database name while that board session remains current. It does not remove board documents. Web and Electron retry behavior is unchanged. Authorization: current request, December 2, 2026.

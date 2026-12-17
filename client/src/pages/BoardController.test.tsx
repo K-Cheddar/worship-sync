@@ -69,7 +69,15 @@ jest.mock("../hooks/useAboutChangelogMenu", () => ({
 jest.mock("../boards/api", () => ({
   BoardCleanupError: class BoardCleanupError extends Error {
     outcome: string;
-    constructor(message: string, outcome: string) { super(message); this.outcome = outcome; }
+    status?: number;
+    details?: unknown;
+    constructor(message: string, outcome: string, status?: number, details?: unknown) {
+      super(message);
+      this.name = "BoardCleanupError";
+      this.outcome = outcome;
+      this.status = status;
+      this.details = details;
+    }
   },
   createBoardAlias: jest.fn(),
   createBoardPost: jest.fn(),
@@ -89,6 +97,7 @@ jest.mock("../boards/api", () => ({
 }));
 
 const mockedBoardApi = jest.requireMock("../boards/api") as {
+  BoardCleanupError: new (message: string, outcome: string, status?: number, details?: unknown) => Error;
   createBoardAlias: jest.Mock;
   deleteBoardAlias: jest.Mock;
   hardResetBoardAlias: jest.Mock;
@@ -114,6 +123,10 @@ const mockUpdateBoardPresentationFontScale =
   mockedBoardApi.updateBoardPresentationFontScale;
 const mockUpdateBoardPostHidden = mockedBoardApi.updateBoardPostHidden;
 const mockUpdateBoardPostHighlighted = mockedBoardApi.updateBoardPostHighlighted;
+const createBoardCleanupError = (
+  message: string,
+  details: Record<string, unknown> = { outcome: "pending", retryable: true },
+) => new mockedBoardApi.BoardCleanupError(message, "pending", 207, details);
 const mockUseBoardSync = jest.mocked(useBoardSync);
 const mockUseRestreamSession = jest.mocked(useRestreamSession);
 const mockUseYouTubeConnectionStatus = jest.mocked(useYouTubeConnectionStatus);
@@ -701,11 +714,10 @@ describe("BoardControllerContent", () => {
       name: /Delete discussion board/i,
     });
     mockDeleteBoardAlias
-      .mockResolvedValueOnce({
-        outcome: "partial",
-        status: 207,
-        data: { failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
-      })
+      .mockRejectedValueOnce(createBoardCleanupError(
+        "Some posts or sessions remain. Try deleting the board again.",
+        { outcome: "pending", retryable: true, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      ))
       .mockImplementationOnce(async () => {
         mockBoardDb.__setAliasDoc(null);
         mockBoardDb.__setPosts("board-current", []);
@@ -732,10 +744,10 @@ describe("BoardControllerContent", () => {
       .mockImplementationOnce(async () => {
         mockBoardDb.__setAliasDoc(null);
         mockBoardDb.__setPosts("board-current", []);
-        return {
-          outcome: "partial", status: 207,
-          data: { deletedCount: 3, failedCount: 0, registryReleasePending: true },
-        };
+        throw createBoardCleanupError(
+          "The board is gone, but its public link still needs cleanup.",
+          { outcome: "pending", retryable: true, registryReleasePending: true },
+        );
       })
       .mockResolvedValueOnce({ outcome: "complete", status: 200, data: { deletedAliasId: "sunday", alreadyDeleted: true } });
 
@@ -754,10 +766,10 @@ describe("BoardControllerContent", () => {
     renderPage();
     await findBoardToolsPanel();
     mockSoftResetBoardAlias
-      .mockResolvedValueOnce({
-        outcome: "partial", status: 207,
-        data: { deletedCount: 1, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
-      })
+      .mockRejectedValueOnce(createBoardCleanupError(
+        "Some posts remain. Try clearing them again.",
+        { outcome: "pending", retryable: true, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      ))
       .mockImplementationOnce(async () => {
         mockBoardDb.__setPosts("board-current", []);
         return { outcome: "complete", status: 200, data: { success: true, deletedCount: 2 } };
