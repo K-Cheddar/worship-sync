@@ -278,6 +278,8 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     assert.equal(created.status, 201, "actual admin routing should create a tenant board through the server API");
     ownerDatabase = created.json?.alias?.database;
     assert.ok(ownerDatabase, "created alias should identify its validated tenant database");
+    const createdBoardId = created.json?.alias?.currentBoardId;
+    assert.ok(createdBoardId, "created alias should identify the board incarnation required for deletion");
 
     const crossTenantCreate = await apiRequest("/api/boards/admin/aliases", {
       method: "POST",
@@ -326,6 +328,7 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     const deleted = await apiRequest(`/api/boards/admin/aliases/${aliasId}`, {
       method: "DELETE",
       token: owner.humanApiToken,
+      body: { expectedCurrentBoardId: createdBoardId },
     });
     assert.equal(deleted.status, 200, "actual admin routing should delete tenant board data before releasing its alias");
     assert.equal(deleted.json?.deletedAliasId, aliasId);
@@ -338,11 +341,14 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
       body: { aliasId, title: "Reused after confirmed deletion" },
     });
     assert.equal(recreated.status, 201, "an exact released reservation and alias tombstone should support safe reuse");
+    const recreatedBoardId = recreated.json?.alias?.currentBoardId;
+    assert.ok(recreatedBoardId, "recreated alias should identify its new board incarnation");
     const recreatedAlias = await apiRequest(`/api/boards/${aliasId}`);
     assert.equal(recreatedAlias.status, 200);
     const deletedAgain = await apiRequest(`/api/boards/admin/aliases/${aliasId}`, {
       method: "DELETE",
       token: owner.humanApiToken,
+      body: { expectedCurrentBoardId: recreatedBoardId },
     });
     assert.equal(deletedAgain.status, 200);
 
