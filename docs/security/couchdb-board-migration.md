@@ -22,7 +22,16 @@ The migration inventory reports lifecycle markers separately from active aliases
 
 The first creation fixture incorrectly modeled a `PUT` carrying the current tombstone revision as a valid creation boundary. CouchDB's [3.3.3 recreation tests](https://raw.githubusercontent.com/apache/couchdb/3.3.3/test/elixir/test/recreate_doc_test.exs) allow revisionless creation and repeated revisionless recreation after deletion, while obsolete live and nonexistent revisions conflict. The real lifecycle regression verifies that a `PUT` carrying either the current or an obsolete tombstone revision also conflicts. This means a physical tombstone cannot serve as a safe creation boundary: the application rejects reuse from a physical tombstone and permits reuse through the live retirement marker written by this lifecycle. The API-level race pauses a first-time revisionless marker write, lets recovery publish and deletion retire the alias, then resumes the old request and verifies that the marker revision and Firestore release remain unchanged. A second race delays recovery's content publication across deletion; both races also check that another church can reuse the released public link.
 
-Run the production-matched and compatibility suites on an isolated Docker engine with `npm run test:integration:couchdb`; GitHub Actions runs this command on disposable Ubuntu runners against CouchDB 3.3.3 and 3.5.3. The local Docker daemon was unavailable during this implementation, so real-database results are recorded only after the new workflow passes on this revision.
+Run the production-matched and compatibility suites on an isolated Docker engine with `npm run test:integration:couchdb`; GitHub Actions runs this command on disposable Ubuntu runners against CouchDB 3.3.3 and 3.5.3. The local Docker daemon was unavailable during this implementation, so real-database verification ran in GitHub Actions on isolated runners.
+
+#### CR-032 verification (2026-12-17)
+
+The [CouchDB board lifecycle workflow](https://github.com/K-Cheddar/worship-sync/actions/runs/50114242304) passed on commit `a3ce4104d4cf4914c1d6ad39da70febf4b3d3832` (run attempt 2). Both CouchDB images passed the full isolated tenant and lifecycle integration, including CouchDB revision semantics, first-time creation, delayed placeholder and recovery races, retirement, cache replication, and same-/cross-church reuse. The first 3.3.3 runner attempt exited with a transient `AbortError`; the retry passed. The 3.5.3 job passed, and the full [Checks workflow](https://github.com/K-Cheddar/worship-sync/actions/runs/50114242462) also passed on that commit.
+
+| CouchDB image | Result |
+| --- | --- |
+| 3.3.3 (production-matched) | Passed on retry; isolated database, generated credentials, and container removed |
+| 3.5.3 (compatibility) | Passed; isolated database, generated credentials, and container removed |
 
 Existing v1 aliases are upgraded lazily on the first server mutation. The server copies session and post content into the alias document with a CouchDB revision check, then deletes the old standalone `board:` and `post:` documents. A pending cleanup marker makes that child-document cleanup resumable. Reads continue to support v1 until conversion. Back up the affected CouchDB database before allowing the first v2 mutation; do not roll back by switching only to an older server, because old server versions do not read posts embedded in v2 aliases.
 
