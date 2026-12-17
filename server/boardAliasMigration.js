@@ -1,4 +1,14 @@
+import { getBoardAliasIncarnationId, hasBoardRevisionConflicts } from "./boardService.js";
+
 const isConflict = (error) => error?.response?.status === 409 || error?.status === 409;
+const assertConflictFree = (documents) => {
+  if (documents.some(hasBoardRevisionConflicts)) {
+    throw Object.assign(
+      new Error("This board has conflicting saved versions and needs administrator review."),
+      { statusCode: 409 },
+    );
+  }
+};
 
 /** Move the legacy alias/board/post shape into one revision checked alias document. */
 export const ensureBoardAliasAggregate = async ({
@@ -14,10 +24,12 @@ export const ensureBoardAliasAggregate = async ({
   if (attempt > maxAttempts) throw new Error("The discussion board changed repeatedly. Try again.");
   const current = await getAliasDoc(aliasDoc.aliasId, aliasDoc.database);
   if (!current || current.database !== aliasDoc.database || current.aliasId !== aliasDoc.aliasId) return null;
+  assertConflictFree([current]);
 
   if (current.schemaVersion >= 2 && Array.isArray(current.sessions)) {
-    if (!current.legacyCleanupPending) return current;
+    if (!current.legacyCleanupPending && current.incarnationId) return current;
     const leftovers = await getLegacyDocuments(current.aliasId, current.database);
+    assertConflictFree(leftovers);
     if (leftovers.length) {
       const cleanup = await deleteLegacyDocuments(leftovers, current.database);
       if (cleanup.failedCount) {
@@ -26,6 +38,7 @@ export const ensureBoardAliasAggregate = async ({
       }
     }
     const cleanAlias = { ...current };
+    cleanAlias.incarnationId = getBoardAliasIncarnationId(current);
     delete cleanAlias.legacyCleanupPending;
     try {
       const response = await putAliasDoc(cleanAlias, current.database);
@@ -48,6 +61,7 @@ export const ensureBoardAliasAggregate = async ({
   }
 
   const legacyDocs = await getLegacyDocuments(current.aliasId, current.database);
+  assertConflictFree(legacyDocs);
   const legacyBoards = legacyDocs.filter((doc) => doc.type === "board" || doc.docType === "board");
   const legacyPosts = legacyDocs.filter((doc) => doc.type === "post" || doc.docType === "board-post");
   const boardIds = [...new Set([
@@ -69,6 +83,7 @@ export const ensureBoardAliasAggregate = async ({
   }));
   const aggregate = {
     ...current,
+    incarnationId: getBoardAliasIncarnationId(current),
     schemaVersion: 2,
     sessions,
     ...(legacyDocs.length ? { legacyCleanupPending: true } : {}),

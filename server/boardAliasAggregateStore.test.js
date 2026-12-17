@@ -39,6 +39,7 @@ const createFakeCouch = () => {
       return { failedCount: 0 };
     },
     read: () => alias && structuredClone(alias),
+    replace: (next) => { alias = next ? structuredClone(next) : null; },
   };
 };
 
@@ -225,4 +226,101 @@ test("concurrent rotations of the same session produce one next session", async 
   assert.equal(couch.read().history.filter((id) => id === "board-a").length, 1);
   assert.equal(couch.read().sessions.length, 2);
   assert.notEqual(couch.read().currentBoardId, "board-a");
+});
+
+test("a delayed alias configuration update cannot cross deletion and alias reuse", async () => {
+  const couch = createFakeCouch();
+  const ensureStarted = deferred();
+  const resume = deferred();
+  const store = createBoardAliasAggregateStore({
+    getAliasDoc: couch.get,
+    putAliasDoc: couch.put,
+    deleteAliasDoc: couch.remove,
+    ensureAggregate: async () => {
+      ensureStarted.resolve();
+      await resume.promise;
+      return couch.get();
+    },
+  });
+  const pending = store.update("sunday", "church-a", (current) => ({
+    ...current,
+    title: "Stale title from the deleted board",
+  }), { expectedIncarnationId: "board-a" });
+
+  await ensureStarted.promise;
+  couch.replace({
+    _id: "alias:sunday",
+    _rev: "8-reused",
+    aliasId: "sunday",
+    database: "church-a",
+    incarnationId: "board-replacement",
+    currentBoardId: "board-replacement",
+    history: [],
+    title: "Replacement board",
+    schemaVersion: 2,
+    sessions: [{ id: "board-replacement", posts: [] }],
+  });
+  resume.resolve();
+
+  await assert.rejects(pending, { statusCode: 409 });
+  assert.equal(couch.read().title, "Replacement board");
+  assert.equal(couch.read().incarnationId, "board-replacement");
+});
+
+test("an alias configuration update remains valid across ordinary session rotation", async () => {
+  const couch = createFakeCouch();
+  const ensureStarted = deferred();
+  const resume = deferred();
+  const store = createBoardAliasAggregateStore({
+    getAliasDoc: couch.get,
+    putAliasDoc: couch.put,
+    deleteAliasDoc: couch.remove,
+    ensureAggregate: async () => {
+      ensureStarted.resolve();
+      await resume.promise;
+      return couch.get();
+    },
+  });
+  const pending = store.update("sunday", "church-a", (current) => ({
+    ...current,
+    title: "Updated across a session rotation",
+  }), { expectedIncarnationId: "board-a" });
+
+  await ensureStarted.promise;
+  couch.replace({
+    ...couch.read(),
+    _rev: "2-rotated",
+    currentBoardId: "board-b",
+    history: ["board-a"],
+    sessions: [{ id: "board-a", posts: [], archived: true }, { id: "board-b", posts: [] }],
+    incarnationId: "board-a",
+  });
+  resume.resolve();
+
+  const result = await pending;
+  assert.equal(result.aliasDoc.title, "Updated across a session rotation");
+  assert.equal(result.aliasDoc.currentBoardId, "board-b");
+  assert.equal(result.aliasDoc.incarnationId, "board-a");
+});
+
+test("aggregate writes and deletion fail closed on CouchDB revision conflicts", async () => {
+  const couch = createFakeCouch();
+  couch.replace({ ...couch.read(), _conflicts: ["2-competing-leaf"] });
+  let writes = 0;
+  const store = createBoardAliasAggregateStore({
+    getAliasDoc: couch.get,
+    putAliasDoc: async (doc) => { writes += 1; return couch.put(doc); },
+    deleteAliasDoc: couch.remove,
+  });
+
+  await assert.rejects(store.update("sunday", "church-a", (current) => ({
+    ...current,
+    title: "Must not overwrite a conflicting branch",
+  })), { statusCode: 409 });
+  const deletion = await store.remove("sunday", "church-a", { authorizedBoardIds: ["board-a"] });
+  assert.equal(deletion.conflict, true);
+  assert.equal(deletion.reason, "alias-revisions-conflict");
+  assert.equal(writes, 0);
+  assert.equal(couch.read().title, undefined);
+  assert.deepEqual(couch.read()._conflicts, ["2-competing-leaf"]);
 });

@@ -510,6 +510,11 @@ describe("BoardControllerContent", () => {
           }),
         ).toBeInTheDocument();
       });
+      expect(mockUpdateBoardPostHighlighted).toHaveBeenCalledWith(
+        expect.stringMatching(/^post:/),
+        true,
+        "sunday",
+      );
 
       await user.click(
         within(earlierQuestionArticle as HTMLElement).getByRole("button", {
@@ -523,6 +528,11 @@ describe("BoardControllerContent", () => {
           }),
         ).toBeInTheDocument();
       });
+      expect(mockUpdateBoardPostHidden).toHaveBeenCalledWith(
+        expect.stringMatching(/^post:/),
+        true,
+        "sunday",
+      );
 
       await openBoardToolsSheetIfMobile(user);
       await user.click(

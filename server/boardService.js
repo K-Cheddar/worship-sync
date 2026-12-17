@@ -241,6 +241,7 @@ export const createAliasDoc = ({
   type: "alias",
   docType: "board-alias",
   aliasId,
+  incarnationId: boardId,
   title,
   database,
   currentBoardId: boardId,
@@ -258,6 +259,23 @@ export const createAliasDoc = ({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
+/** Stable identity for one board lifetime; session rotation keeps the first session in history. */
+export const getBoardAliasIncarnationId = (aliasDoc) => {
+  if (!aliasDoc) return "";
+  const stored = String(aliasDoc.incarnationId || "").trim();
+  if (stored) return stored;
+  const firstHistoricalSession = Array.isArray(aliasDoc.history)
+    ? aliasDoc.history.find((boardId) => typeof boardId === "string" && boardId)
+    : "";
+  const firstSession = Array.isArray(aliasDoc.sessions)
+    ? aliasDoc.sessions.find((session) => typeof session?.id === "string" && session.id)?.id
+    : "";
+  return firstHistoricalSession || firstSession || String(aliasDoc.currentBoardId || "").trim();
+};
+
+export const hasBoardRevisionConflicts = (document) =>
+  Array.isArray(document?._conflicts) && document._conflicts.length > 0;
 
 export const archiveBoardDoc = (boardDoc, timestamp = Date.now()) => ({
   ...boardDoc,

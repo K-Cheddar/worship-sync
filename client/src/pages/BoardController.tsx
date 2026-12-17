@@ -1663,7 +1663,7 @@ export const BoardControllerContent = () => {
                           onClick={() => {
                             void runPostAction(
                               post._id,
-                              () => updateBoardPostHidden(post._id, !post.hidden),
+                              () => updateBoardPostHidden(post._id, !post.hidden, selectedAlias?.aliasId),
                               (p) => ({ ...p, hidden: !p.hidden }),
                             );
                           }}
@@ -1684,6 +1684,7 @@ export const BoardControllerContent = () => {
                                 updateBoardPostHighlighted(
                                   post._id,
                                   !post.highlighted,
+                                  selectedAlias?.aliasId,
                                 ),
                               (p) => ({ ...p, highlighted: !p.highlighted }),
                             )

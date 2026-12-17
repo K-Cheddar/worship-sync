@@ -20,8 +20,16 @@ const legacyFixture = () => {
   const docs = new Map([
     ["board:board-current", { _id: "board:board-current", type: "board", id: "board-current", aliasId, database, createdAt: 2 }],
     ["board:board-old", { _id: "board:board-old", type: "board", id: "board-old", aliasId, database, createdAt: 1, archived: true }],
-    ["post:board-current:p1", { _id: "post:board-current:p1", type: "post", aliasId, database, boardId: "board-current", text: "Current post" }],
-    ["post:board-old:p2", { _id: "post:board-old:p2", type: "post", aliasId, database, boardId: "board-old", text: "Archived post" }],
+    ["post:board-current:p1", {
+      _id: "post:board-current:p1", type: "post", aliasId, database, boardId: "board-current",
+      text: "Current post", author: "Sam", authorId: "participant-current", timestamp: 30,
+      hidden: true, highlighted: true, deleted: true, editedAt: 31,
+    }],
+    ["post:board-old:p2", {
+      _id: "post:board-old:p2", type: "post", aliasId, database, boardId: "board-old",
+      text: "Archived post", author: "Lee", authorId: "participant-old", timestamp: 10,
+      hidden: false, highlighted: false, deleted: false,
+    }],
   ]);
   let revision = 1;
   let conflictNextPut = false;
@@ -79,13 +87,16 @@ const migrate = (fixture) => ensureBoardAliasAggregate({
 
 test("migration keeps current and historical sessions with all their posts", async () => {
   const fixture = legacyFixture();
+  const expectedCurrentPost = structuredClone(fixture.docs.get("post:board-current:p1"));
+  const expectedHistoricalPost = structuredClone(fixture.docs.get("post:board-old:p2"));
   const aggregate = await migrate(fixture);
   assert.equal(aggregate.schemaVersion, 2);
   assert.deepEqual(aggregate.sessions.map((session) => session.id), ["board-old", "board-current"]);
-  assert.deepEqual(aggregate.sessions.find((session) => session.id === "board-old").posts.map((post) => post.text), ["Archived post"]);
-  assert.deepEqual(aggregate.sessions.find((session) => session.id === "board-current").posts.map((post) => post.text), ["Current post"]);
+  assert.deepEqual(aggregate.sessions.find((session) => session.id === "board-old").posts, [expectedHistoricalPost]);
+  assert.deepEqual(aggregate.sessions.find((session) => session.id === "board-current").posts, [expectedCurrentPost]);
   assert.equal(fixture.docs.size, 0);
   assert.equal(aggregate.currentBoardId, "board-current");
+  assert.equal(aggregate.incarnationId, "board-old");
 });
 
 test("migration retries a stale alias revision and preserves the concurrent alias update", async () => {
@@ -190,4 +201,73 @@ test("deletion intent survives an interrupted v1-to-v2 conversion", async () => 
   assert.equal(recovered.aliasDoc.deletionPending, true);
   assert.equal(recovered.aliasDoc.legacyCleanupPending, undefined);
   assert.equal(fixture.docs.size, 0);
+});
+
+test("a legacy aggregate receives a stable incarnation id on its first mutation", async () => {
+  const fixture = legacyFixture();
+  const preexistingAggregate = {
+    ...fixture.alias,
+    schemaVersion: 2,
+    sessions: [
+      { id: "board-old", posts: [] },
+      { id: "board-current", posts: [] },
+    ],
+  };
+  const getAliasDoc = async () => structuredClone(fixture.alias.schemaVersion === 2
+    ? fixture.alias
+    : preexistingAggregate);
+  const migrated = await ensureBoardAliasAggregate({
+    aliasDoc: preexistingAggregate,
+    ...fixture.args,
+    getAliasDoc,
+    getLegacyDocuments: async () => [],
+    putAliasDoc: async () => ({ rev: "2-alias" }),
+    deleteLegacyDocuments: fixture.deleteLegacyDocuments,
+    createBoardDoc: fixture.createBoardDoc,
+  });
+  assert.equal(migrated.incarnationId, "board-old");
+  assert.equal(migrated.currentBoardId, "board-current");
+});
+
+test("migration leaves an alias with conflicting CouchDB revisions untouched", async () => {
+  const fixture = legacyFixture();
+  let aliasWrites = 0;
+  let childDeletes = 0;
+  await assert.rejects(ensureBoardAliasAggregate({
+    aliasDoc: fixture.alias,
+    ...fixture.args,
+    getAliasDoc: async () => ({ ...fixture.alias, _conflicts: ["2-losing-alias-revision"] }),
+    getLegacyDocuments: fixture.getLegacyDocuments,
+    putAliasDoc: async () => { aliasWrites += 1; return { rev: "2-alias" }; },
+    deleteLegacyDocuments: async () => { childDeletes += 1; return { failedCount: 0 }; },
+    createBoardDoc: fixture.createBoardDoc,
+  }), { statusCode: 409 });
+  assert.equal(aliasWrites, 0);
+  assert.equal(childDeletes, 0);
+  assert.equal(fixture.alias.schemaVersion, undefined);
+  assert.equal(fixture.docs.size, 4);
+});
+
+test("migration does not delete a legacy child with unresolved revisions", async () => {
+  const fixture = legacyFixture();
+  let aliasWrites = 0;
+  let childDeletes = 0;
+  const getLegacyDocuments = async (...args) => {
+    const docs = await fixture.getLegacyDocuments(...args);
+    return docs.map((doc) => doc._id === "post:board-old:p2"
+      ? { ...doc, _conflicts: ["2-losing-post-revision"] }
+      : doc);
+  };
+  await assert.rejects(ensureBoardAliasAggregate({
+    aliasDoc: fixture.alias,
+    ...fixture.args,
+    getAliasDoc: fixture.getAliasDoc,
+    getLegacyDocuments,
+    putAliasDoc: async () => { aliasWrites += 1; return { rev: "2-alias" }; },
+    deleteLegacyDocuments: async () => { childDeletes += 1; return { failedCount: 0 }; },
+    createBoardDoc: fixture.createBoardDoc,
+  }), { statusCode: 409 });
+  assert.equal(aliasWrites, 0);
+  assert.equal(childDeletes, 0);
+  assert.equal(fixture.docs.size, 4);
 });

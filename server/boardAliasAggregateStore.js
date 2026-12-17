@@ -1,3 +1,5 @@
+import { getBoardAliasIncarnationId, hasBoardRevisionConflicts } from "./boardService.js";
+
 const conflictError = (message) => Object.assign(new Error(message), { statusCode: 409 });
 
 /** Revision checked writes make the CouchDB alias the content and deletion fence. */
@@ -10,15 +12,25 @@ export const createBoardAliasAggregateStore = ({
 }) => {
   const update = async (aliasId, database, transform, {
     expectedCurrentBoardId,
+    expectedIncarnationId,
     allowDeletionPending = false,
     ensureAggregateBeforeWrite = true,
   } = {}) => {
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
       let current = await getAliasDoc(aliasId, database);
       if (!current || current.database !== database || current.aliasId !== aliasId) return null;
+      if (hasBoardRevisionConflicts(current)) {
+        throw conflictError("This board has conflicting saved versions and needs administrator review.");
+      }
+      if (expectedIncarnationId && getBoardAliasIncarnationId(current) !== expectedIncarnationId) {
+        throw conflictError("The discussion board was replaced. Refresh and try again.");
+      }
       if (ensureAggregateBeforeWrite) {
         current = await ensureAggregate(current);
         if (!current) return null;
+      }
+      if (expectedIncarnationId && getBoardAliasIncarnationId(current) !== expectedIncarnationId) {
+        throw conflictError("The discussion board was replaced. Refresh and try again.");
       }
       if (current.deletionPending && !allowDeletionPending) {
         throw conflictError("This discussion board is being removed. Refresh the board list before trying again.");
@@ -51,6 +63,9 @@ export const createBoardAliasAggregateStore = ({
       if (!current) return { deleted: false, alreadyDeleted: true };
       if (current.database !== database || current.aliasId !== aliasId) {
         return { conflict: true, reason: "alias-changed" };
+      }
+      if (hasBoardRevisionConflicts(current)) {
+        return { conflict: true, reason: "alias-revisions-conflict" };
       }
       if (!current.deletionPending || current.deletionCurrentBoardId !== current.currentBoardId) {
         return { conflict: true, reason: "deletion-intent-missing" };

@@ -19,9 +19,9 @@ const makeResponse = () => ({
   json(payload) { this.payload = payload; return this; },
 });
 
-const callHandler = async (handler, server, aliasId = server.aliasId, body = {}) => {
+const callHandler = async (handler, server, aliasId = server.aliasId, body = {}, database = server.database) => {
   const response = makeResponse();
-  await handler({ params: { aliasId }, body, appSession: { database: server.database } }, response);
+  await handler({ params: { aliasId }, body, appSession: { database } }, response);
   return response;
 };
 
@@ -154,6 +154,7 @@ const createMemoryBoardServer = ({
     aliasId,
     database,
     documents,
+    registryDocuments,
     registry,
     handlers,
     store,
@@ -166,6 +167,87 @@ const createMemoryBoardServer = ({
     get bulkDeleteCalls() { return bulkDeleteCalls; },
   };
 };
+
+test("legacy deletion does not register another church's persisted alias", async () => {
+  const server = createMemoryBoardServer({
+    database: "church-a",
+    authMode: "legacy",
+    durableRegistryEnabled: true,
+  });
+  server.addAlias("board-a");
+  const before = structuredClone(server.documents.get(getAliasDocId(server.aliasId)));
+
+  const response = await callHandler(
+    server.handlers.deleteAlias,
+    server,
+    server.aliasId,
+    { expectedCurrentBoardId: "board-a" },
+    "church-b",
+  );
+
+  assert.equal(response.statusCode, 404);
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)), before);
+  assert.equal(server.registryDocuments.size, 0);
+  assert.equal(await server.registry.get(server.aliasId), null);
+});
+
+test("legacy deletion validates the requested board generation before registering it", async () => {
+  const server = createMemoryBoardServer({ authMode: "legacy", durableRegistryEnabled: true });
+  server.addAlias("board-a");
+  const before = structuredClone(server.documents.get(getAliasDocId(server.aliasId)));
+
+  const response = await callHandler(
+    server.handlers.deleteAlias,
+    server,
+    server.aliasId,
+    { expectedCurrentBoardId: "stale-board" },
+  );
+
+  assert.equal(response.statusCode, 409);
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)), before);
+  assert.equal(server.registryDocuments.size, 0);
+});
+
+test("deletion does not mutate the registry or alias when CouchDB reports competing revisions", async () => {
+  const server = createMemoryBoardServer({ authMode: "legacy", durableRegistryEnabled: true });
+  server.addAlias("board-a");
+  const alias = server.documents.get(getAliasDocId(server.aliasId));
+  alias._conflicts = ["2-other-leaf"];
+  const before = structuredClone(alias);
+
+  const response = await callHandler(
+    server.handlers.deleteAlias,
+    server,
+    server.aliasId,
+    { expectedCurrentBoardId: "board-a" },
+  );
+
+  assert.equal(response.statusCode, 409);
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)), before);
+  assert.equal(server.registryDocuments.size, 0);
+});
+
+test("deletion leaves conflicted legacy post revisions untouched for administrator review", async () => {
+  const server = createMemoryBoardServer({ authMode: "legacy", durableRegistryEnabled: true });
+  server.addAlias("board-a");
+  server.addPost("post-a");
+  const post = server.documents.get("post:board-a:post-a");
+  post._conflicts = ["2-conflicting-post"];
+  const aliasBefore = structuredClone(server.documents.get(getAliasDocId(server.aliasId)));
+  const postBefore = structuredClone(post);
+
+  const response = await callHandler(
+    server.handlers.deleteAlias,
+    server,
+    server.aliasId,
+    { expectedCurrentBoardId: "board-a" },
+  );
+
+  assert.equal(response.statusCode, 409);
+  assert.deepEqual(server.documents.get(getAliasDocId(server.aliasId)), aliasBefore);
+  assert.deepEqual(server.documents.get("post:board-a:post-a"), postBefore);
+  assert.equal(server.registryDocuments.size, 0);
+});
 
 test("soft reset clears only the selected session with one alias revision", async () => {
   const server = createMemoryBoardServer();

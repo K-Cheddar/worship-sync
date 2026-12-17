@@ -420,6 +420,7 @@ const updateBoardPostFlag = (
   postId: string,
   field: "hidden" | "highlighted",
   value?: boolean,
+  aliasId?: string,
 ) => {
   const startedAt = Date.now();
   if (field === "highlighted") {
@@ -430,7 +431,10 @@ const updateBoardPostFlag = (
     `api/boards/admin/posts/${encodeURIComponent(postId)}/${field}`,
     {
       method: "POST",
-      body: value === undefined ? {} : { value },
+      body: {
+        ...(value === undefined ? {} : { value }),
+        ...(aliasId ? { aliasId } : {}),
+      },
     },
   ).then(
     (response) => {
@@ -456,11 +460,17 @@ const updateBoardPostFlag = (
   );
 };
 
-export const updateBoardPostHidden = (postId: string, value?: boolean) =>
-  updateBoardPostFlag(postId, "hidden", value);
+export const updateBoardPostHidden = (
+  postId: string,
+  value?: boolean,
+  aliasId?: string,
+) => updateBoardPostFlag(postId, "hidden", value, aliasId);
 
-export const updateBoardPostHighlighted = (postId: string, value?: boolean) =>
-  updateBoardPostFlag(postId, "highlighted", value);
+export const updateBoardPostHighlighted = (
+  postId: string,
+  value?: boolean,
+  aliasId?: string,
+) => updateBoardPostFlag(postId, "highlighted", value, aliasId);
 
 export const getRestreamSessionStatus = (churchId: string) =>
   fetchJson<RestreamSessionStatusResponse>(

@@ -1,4 +1,4 @@
-import { BOARD_DB_NAME } from "./boardService.js";
+import { BOARD_DB_NAME, hasBoardRevisionConflicts } from "./boardService.js";
 import { toWorshipSyncBoardsDbName } from "./couchDatabaseName.js";
 
 export const getBoardDatabaseNameForMode = (authMode, databaseKey) =>
@@ -23,7 +23,10 @@ export const resolveBoardAliasDocument = async ({
   normalizeAliasId,
 }) => {
   const documentId = getAliasDocId(aliasId);
-  if (authMode !== "scoped") return getBoardDoc(documentId);
+  if (authMode !== "scoped") {
+    const legacyAlias = await getBoardDoc(documentId);
+    return hasBoardRevisionConflicts(legacyAlias) ? null : legacyAlias;
+  }
 
   const owner = await registry.resolve(aliasId);
   if (!owner) {
@@ -33,6 +36,7 @@ export const resolveBoardAliasDocument = async ({
     if (
       pendingDoc?.database !== pending.database ||
       normalizeAliasId(pendingDoc.aliasId || "") !== aliasId ||
+      hasBoardRevisionConflicts(pendingDoc) ||
       (pending.currentBoardId && pending.currentBoardId !== pendingDoc.currentBoardId)
     ) return null;
     const recovered = await registry.recoverPending(
@@ -53,6 +57,7 @@ export const resolveBoardAliasDocument = async ({
   if (
     !aliasDoc ||
     aliasDoc.database !== owner.database ||
+    hasBoardRevisionConflicts(aliasDoc) ||
     normalizeAliasId(aliasDoc.aliasId || "") !== aliasId
   ) return null;
   return aliasDoc;

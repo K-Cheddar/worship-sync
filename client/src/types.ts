@@ -1385,6 +1385,7 @@ export type DBBoardAlias = {
   type: "alias";
   docType?: DocType;
   aliasId: string;
+  incarnationId?: string;
   title: string;
   database: string;
   currentBoardId: string;

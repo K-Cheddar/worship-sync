@@ -1,5 +1,9 @@
 import { inspectBoardBulkDeleteResults } from "./boardBulkDelete.js";
-import { clearBoardSessionPosts, getBoardPostsFromAlias } from "./boardService.js";
+import {
+  clearBoardSessionPosts,
+  getBoardPostsFromAlias,
+  hasBoardRevisionConflicts,
+} from "./boardService.js";
 
 const boardIdsForAlias = (aliasDoc) => Array.from(new Set([
   aliasDoc.currentBoardId,
@@ -32,8 +36,8 @@ export const createBoardCleanupHandlers = ({
 
   const getLegacyDocumentsForAlias = async (aliasId, database) => {
     const [boardRows, postRows] = await Promise.all([
-      getBoardDocsByRange({ startkey: "board:", endkey: `board:${String.fromCharCode(0xfff0)}`, databaseKey: database }),
-      getBoardDocsByRange({ startkey: "post:", endkey: `post:${String.fromCharCode(0xfff0)}`, databaseKey: database }),
+      getBoardDocsByRange({ startkey: "board:", endkey: `board:${String.fromCharCode(0xfff0)}`, conflicts: true, databaseKey: database }),
+      getBoardDocsByRange({ startkey: "post:", endkey: `post:${String.fromCharCode(0xfff0)}`, conflicts: true, databaseKey: database }),
     ]);
     return [...boardRows, ...postRows]
       .flatMap((row) => row.doc ? [row.doc] : [])
@@ -63,6 +67,13 @@ export const createBoardCleanupHandlers = ({
 
   const cleanLegacyChildrenBeforeAliasRemoval = async (aliasId, database, reservation, deletionId) => {
     const childDocs = await getLegacyDocumentsForAlias(aliasId, database);
+    const conflicts = childDocs.filter(hasBoardRevisionConflicts);
+    if (conflicts.length) {
+      if (deletionId && reservation) {
+        await setDeletionRetryable(aliasId, database, reservation, deletionId, false);
+      }
+      return { complete: false, deletedCount: 0, failedCount: conflicts.length, retryable: false, conflict: true };
+    }
     if (!childDocs.length) return { complete: true, deletedCount: 0 };
     const deletion = await bulkDeleteBoardDocs(childDocs, database);
     const remaining = await getLegacyDocumentsForAlias(aliasId, database);
@@ -81,6 +92,18 @@ export const createBoardCleanupHandlers = ({
 
   const finishDeletion = async (aliasId, database, reservation, deletionId, aliasDeleted) => {
     const childDocs = await getLegacyDocumentsForAlias(aliasId, database);
+    const conflicts = childDocs.filter(hasBoardRevisionConflicts);
+    if (conflicts.length) {
+      if (deletionId && reservation) {
+        await registry.setDeletionRetryable(aliasId, {
+          database,
+          expectedReservationId: reservation.reservationId,
+          deletionId,
+          retryable: false,
+        });
+      }
+      return { outcome: "pending", retryable: false, deletedCount: 0, failedCount: conflicts.length, conflict: true };
+    }
     if (childDocs.length) {
       const deletion = await bulkDeleteBoardDocs(childDocs, database);
       if (deletion.failedCount) {
@@ -174,6 +197,21 @@ export const createBoardCleanupHandlers = ({
       if (!requireBoardDatabaseAccess(req, res, database)) return;
 
       let aliasDoc = await getBoardDoc(getAliasDocId(aliasId), database);
+      if (aliasDoc && hasBoardRevisionConflicts(aliasDoc)) {
+        return respondOutcome(res, "conflict", {
+          error: "This board has conflicting saved versions and needs administrator review.",
+        }, 409);
+      }
+      const existingChildren = await getLegacyDocumentsForAlias(aliasId, database);
+      if (existingChildren.some(hasBoardRevisionConflicts)) {
+        return respondOutcome(res, "conflict", {
+          error: "This board has conflicting saved versions and needs administrator review.",
+        }, 409);
+      }
+      if (aliasDoc && (aliasDoc.database !== req.appSession?.database ||
+        normalizeAliasId(aliasDoc.aliasId || "") !== aliasId)) {
+        return res.status(404).json({ error: "Discussion board not found." });
+      }
       let deletionId = "";
       let authorizedBoardIds = [];
       if (aliasDoc && !expectedBoardId) {
@@ -188,6 +226,11 @@ export const createBoardCleanupHandlers = ({
 
       if (durableRegistryEnabled) {
         if (!reservation && aliasDoc && authMode !== "scoped") {
+          if (expectedBoardId !== aliasDoc.currentBoardId) {
+            return respondOutcome(res, "conflict", {
+              error: "The board session changed. Review it before deleting the board.",
+            }, 409);
+          }
           const registered = await registry.registerExisting(aliasId, database, aliasDoc.currentBoardId);
           if (registered.conflict) {
             return respondOutcome(res, "conflict", { error: "The board link changed. Refresh the board list before deleting it." }, 409);
@@ -381,7 +424,9 @@ export const createBoardCleanupHandlers = ({
           cleanupPending: true,
           deletedCount: legacyCleanup.deletedCount,
           failedCount: legacyCleanup.failedCount,
-          error: "The board is still being removed. Refresh to check its status.",
+          error: legacyCleanup.conflict
+            ? "The board has conflicting saved versions and needs administrator review before removal can finish."
+            : "The board is still being removed. Refresh to check its status.",
         }, 207);
       }
 
@@ -459,7 +504,9 @@ export const createBoardCleanupHandlers = ({
           cleanupPending: true,
           deletedCount: result.deletedCount || 0,
           registryReleasePending: Boolean(result.registryReleasePending),
-          error: result.registryReleasePending
+          error: result.conflict
+            ? "The board has conflicting saved versions and needs administrator review before removal can finish."
+            : result.registryReleasePending
             ? "The board was removed, but its removal is still being confirmed. Refresh shortly."
             : "The board is still being removed. Refresh shortly to check its status.",
         }, 207);

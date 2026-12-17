@@ -158,6 +158,14 @@ test("spoofed or malformed alias ownership is rejected", async () => {
   assert.equal(await resolve(wrongAlias), null);
 });
 
+test("public routing does not expose one winner from an unresolved CouchDB conflict", async () => {
+  const conflicted = makeResolver({
+    document: { ...aliasDoc("sunday", "church-a"), _conflicts: ["2-competing-alias"] },
+  });
+  assert.equal(await resolve(conflicted), null);
+  assert.equal(await resolve(conflicted, "legacy"), null);
+});
+
 test("legacy alias resolution remains on the shared database", async () => {
   const resolver = makeResolver();
   assert.deepEqual(await resolve(resolver, "legacy"), aliasDoc("sunday", "church-a"));
