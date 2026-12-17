@@ -121,7 +121,7 @@ const createHarness = ({
     const existing = documents.get(doc._id);
     const tombstoneRevision = tombstones.get(doc._id) || "";
     if (result === "conflict" || (existing && doc._rev !== existing._rev) ||
-      (tombstoneRevision && doc._rev && doc._rev !== tombstoneRevision) ||
+      (tombstoneRevision && doc._rev) ||
       (!existing && !tombstoneRevision && doc._rev)) {
       throw Object.assign(new Error("revision conflict"), { status: 409 });
     }
@@ -218,7 +218,7 @@ const createHarness = ({
   };
 };
 
-test("the CouchDB fixture accepts revisionless creation and resurrection, but rejects stale revisions", async () => {
+test("the CouchDB fixture allows revisionless resurrection but rejects deleted revisions", async () => {
   const harness = createHarness();
   const id = getAliasDocId("sunday");
   const marker = createPendingBoardAliasLifecycleDoc({
@@ -236,7 +236,9 @@ test("the CouchDB fixture accepts revisionless creation and resurrection, but re
   const secondTombstoneRevision = harness.deleteToTombstone(id);
   await assert.rejects(harness.putBoardDoc({ ...marker, _rev: firstTombstoneRevision }, "church-a"),
     (error) => error.status === 409);
-  await harness.putBoardDoc({ ...marker, _rev: secondTombstoneRevision }, "church-a");
+  await assert.rejects(harness.putBoardDoc({ ...marker, _rev: secondTombstoneRevision }, "church-a"),
+    (error) => error.status === 409);
+  await harness.putBoardDoc(marker, "church-a");
   assert.equal(harness.documents.get(id).lifecycleState, "creating");
   assert.notEqual(harness.documents.get(id)._rev, secondTombstoneRevision);
 });
@@ -540,19 +542,35 @@ test("legacy auth mode keeps publication fenced through deletion and permits rev
   assert.equal(harness.boardPublishCount, 2);
 });
 
-test("creation can reuse the latest tombstone for the same church or a new church", async () => {
+test("creation cannot use a deleted document revision as a safe creation boundary", async () => {
+  const registry = createMemoryRegistry();
+  const harness = createHarness({
+    durableRegistryEnabled: true,
+    registry,
+    initialTombstoneRevision: "8-prior-board-deleted",
+  });
+  const created = response();
+  await harness.handler(harness.request("church-a"), created);
+
+  assert.equal(created.statusCode, 409, "a physical tombstone cannot provide a revision-checked initializer");
+  assert.equal(harness.documents.has(getAliasDocId("sunday")), false);
+  assert.equal(harness.tombstones.get(getAliasDocId("sunday")), "8-prior-board-deleted");
+  assert.equal(harness.boardPublishCount, 0);
+  assert.equal(await registry.get("sunday"), null);
+});
+
+test("creation reuses the live retirement marker for the same church or a new church", async () => {
   const registry = createMemoryRegistry();
   const sameChurch = createHarness({
     durableRegistryEnabled: true,
     registry,
-    initialTombstoneRevision: "8-prior-board-deleted",
   });
   const sameChurchResponse = response();
   await sameChurch.handler(sameChurch.request("church-a"), sameChurchResponse);
   assert.equal(sameChurchResponse.statusCode, 201);
   const oldIncarnation = sameChurch.documents.get(getAliasDocId("sunday")).incarnationId;
   const oldReservation = await registry.get("sunday");
-  const tombstoneRevision = sameChurch.deleteAliasDoc();
+  const retirementRevision = sameChurch.deleteAliasDoc();
   await registry.release("sunday", {
     database: "church-a",
     expectedReservationId: oldReservation.reservationId,
@@ -581,7 +599,7 @@ test("creation can reuse the latest tombstone for the same church or a new churc
   assert.equal(newAlias.creationLifecycleRevision.startsWith("1-"), true);
   assert.equal((await registry.get("sunday")).database, "church-b");
   assert.equal(sameChurch.documents.get(getAliasDocId("sunday")).lifecycleState, "retired");
-  assert.ok(tombstoneRevision);
+  assert.ok(retirementRevision);
 });
 
 test("an activation failure is recovered after restart without republishing board content", async () => {

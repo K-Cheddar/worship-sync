@@ -376,8 +376,8 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     };
 
     // Pin the fixture to CouchDB's actual recreation behavior. Initial
-    // revisionless creation is allowed, but so is revisionless recreation
-    // after a delete; an obsolete live/tombstone revision must conflict.
+    // revisionless creation is allowed, and revisionless recreation after a
+    // delete is also allowed. A tombstone revision cannot safely fence reuse.
     const semanticsAliasId = `revision-semantics-${suffix}`;
     const semanticsDocId = `alias:${semanticsAliasId}`;
     const legacyRevisionlessAlias = createAliasDoc({
@@ -422,16 +422,21 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
       body: { ...legacyRevisionlessAlias, _rev: firstWrite.json.rev, title: "stale-live-write" },
     });
     assert.equal(staleLiveRevision.status, 409, "an obsolete live revision cannot recreate the document");
-    const restoredFromCurrentTombstone = await rawCouchRequest(semanticsDocId, {
+    const rejectedCurrentTombstoneRevision = await rawCouchRequest(semanticsDocId, {
       method: "PUT",
-      body: { ...legacyRevisionlessAlias, _rev: deletedResurrection.json.rev, title: "current-tombstone-recreation" },
+      body: { ...legacyRevisionlessAlias, _rev: deletedResurrection.json.rev, title: "must-not-recreate-from-tombstone-revision" },
     });
-    assert.equal(restoredFromCurrentTombstone.status, 201, "the current tombstone revision permits deliberate recreation");
-    const deletedCurrentTombstoneRecreation = await rawCouchRequest(semanticsDocId, {
+    assert.equal(rejectedCurrentTombstoneRevision.status, 409, "CouchDB rejects a PUT fenced by the current tombstone revision");
+    const recreatedRevisionlesslyAgain = await rawCouchRequest(semanticsDocId, {
+      method: "PUT",
+      body: legacyRevisionlessAlias,
+    });
+    assert.equal(recreatedRevisionlesslyAgain.status, 201, "revisionless recreation remains allowed after a tombstone");
+    const deletedRevisionlessRecreation = await rawCouchRequest(semanticsDocId, {
       method: "DELETE",
-      query: `?rev=${encodeURIComponent(restoredFromCurrentTombstone.json.rev)}`,
+      query: `?rev=${encodeURIComponent(recreatedRevisionlesslyAgain.json.rev)}`,
     });
-    assert.equal(deletedCurrentTombstoneRecreation.status, 200);
+    assert.equal(deletedRevisionlessRecreation.status, 200);
     const staleTombstoneRevision = await rawCouchRequest(semanticsDocId, {
       method: "PUT",
       body: { ...legacyRevisionlessAlias, _rev: deletedResurrection.json.rev, title: "stale-tombstone-write" },
