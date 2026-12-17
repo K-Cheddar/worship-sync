@@ -1,8 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import OverlayController from "./OverlayController";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { createMockGlobalContext } from "../../test/mocks";
+import { setOverlayControllerPanel } from "../../store/preferencesSlice";
 
 const mockDispatch = jest.fn();
 
@@ -53,6 +55,14 @@ jest.mock("../../containers/Overlays/Overlays", () => ({
 jest.mock("./BoardStreamPanel", () => ({
   __esModule: true,
   default: () => <div data-testid="board-stream-panel-mock" />,
+}));
+
+jest.mock("./OverlayDisplaysPanel", () => ({
+  __esModule: true,
+  default: () => {
+    const activeControllerId = require("../../context/activeController").useActiveControllerId();
+    return <div data-testid="overlay-displays-panel-mock">{activeControllerId}</div>;
+  },
 }));
 
 jest.mock("./OverlaysAndPostsWorkspace", () => ({
@@ -106,15 +116,17 @@ describe("OverlayController shell", () => {
 
   it("shows overlays panel and wires stream-focused transmit controls for full access", () => {
     render(
-      <GlobalInfoContext.Provider
-        value={createMockGlobalContext({ access: "full", user: "op" })}
-      >
-        <ControllerInfoContext.Provider
-          value={{ dbProgress: null, connectionStatus: "connected" } as never}
+      <MemoryRouter>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({ access: "full", user: "op" })}
         >
-          <OverlayController />
-        </ControllerInfoContext.Provider>
-      </GlobalInfoContext.Provider>,
+          <ControllerInfoContext.Provider
+            value={{ dbProgress: null, connectionStatus: "connected" } as never}
+          >
+            <OverlayController />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
     );
 
     expect(screen.getByTestId("overlays-panel-mock")).toBeInTheDocument();
@@ -129,15 +141,17 @@ describe("OverlayController shell", () => {
 
   it("still wires overlay clear/hide controls for music access", () => {
     render(
-      <GlobalInfoContext.Provider
-        value={createMockGlobalContext({ access: "music", user: "music-op" })}
-      >
-        <ControllerInfoContext.Provider
-          value={{ dbProgress: null, connectionStatus: "connected" } as never}
+      <MemoryRouter>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({ access: "music", user: "music-op" })}
         >
-          <OverlayController />
-        </ControllerInfoContext.Provider>
-      </GlobalInfoContext.Provider>,
+          <ControllerInfoContext.Provider
+            value={{ dbProgress: null, connectionStatus: "connected" } as never}
+          >
+            <OverlayController />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
     );
 
     expect(screen.getByTestId("transmit-handler-mock")).toBeInTheDocument();
@@ -145,5 +159,43 @@ describe("OverlayController shell", () => {
       showStreamOverlayOnlyToggle: true,
       showClearStreamOverlaysButton: true,
     });
+  });
+
+  it("opens the existing Displays panel by direct route and keeps the Overlay controller active", async () => {
+    render(
+      <MemoryRouter initialEntries={["/overlay-controller?panel=displays"]}>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({ access: "full", user: "op" })}
+        >
+          <ControllerInfoContext.Provider
+            value={{ dbProgress: null, connectionStatus: "connected" } as never}
+          >
+            <OverlayController />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("overlay-displays-panel-mock")).toHaveTextContent("overlay");
+    await waitFor(() => expect(mockDispatch).toHaveBeenCalledWith(setOverlayControllerPanel("displays")));
+  });
+
+  it("does not expose display configuration to music access through the deep link", () => {
+    render(
+      <MemoryRouter initialEntries={["/overlay-controller?panel=displays"]}>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({ access: "music", user: "music-op" })}
+        >
+          <ControllerInfoContext.Provider
+            value={{ dbProgress: null, connectionStatus: "connected" } as never}
+          >
+            <OverlayController />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByTestId("overlay-displays-panel-mock")).not.toBeInTheDocument();
+    expect(screen.getByTestId("transmit-handler-mock")).toBeInTheDocument();
   });
 });

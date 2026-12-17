@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import MonitorBoardView from "../components/DisplayWindow/MonitorBoardView";
 import { REFERENCE_HEIGHT } from "../constants";
+import type { DisplayRenderIdentity } from "../store/presentationSlice";
 
 // The monitor board view is authored for a full screen, so render it at a fixed
 // 16:9 stage and scale that stage down to whatever width it's placed in. Scaling
@@ -12,6 +13,8 @@ const STAGE_HEIGHT = 720;
 
 type ScaledBoardPreviewProps = {
   aliasId: string;
+  outputId?: string;
+  renderIdentity?: DisplayRenderIdentity;
   missingAliasTitle?: string;
   missingAliasDescription?: string;
 };
@@ -22,6 +25,8 @@ type ScaledBoardPreviewProps = {
  */
 const ScaledBoardPreview = ({
   aliasId,
+  outputId = "monitor",
+  renderIdentity,
   missingAliasTitle,
   missingAliasDescription,
 }: ScaledBoardPreviewProps) => {
@@ -54,6 +59,8 @@ const ScaledBoardPreview = ({
       >
         <MonitorBoardView
           aliasId={aliasId}
+          outputId={outputId}
+          renderIdentity={renderIdentity}
           scale={STAGE_HEIGHT / REFERENCE_HEIGHT}
           missingAliasTitle={missingAliasTitle}
           missingAliasDescription={missingAliasDescription}

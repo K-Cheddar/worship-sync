@@ -2176,16 +2176,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (data) {
           const now = Date.now();
           let inventoryUncertain = false;
+          const activeApplicationHostIds: string[] = [];
           const activeControllerHostIds = Object.entries(data).flatMap(
             ([instanceId, instance]) => {
               if (!instance || typeof instance !== "object") {
                 inventoryUncertain = true;
                 return [];
               }
-              const mightBeController =
-                instance.isOnController === true ||
-                instance.presenceSurface === "controller";
-              if (!mightBeController) return [];
               if (typeof instance.database !== "string") {
                 inventoryUncertain = true;
                 return [];
@@ -2209,14 +2206,20 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
                 inventoryUncertain = true;
                 return [];
               }
+              activeApplicationHostIds.push(instanceId);
+              const mightBeController =
+                instance.isOnController === true ||
+                instance.presenceSurface === "controller";
+              if (!mightBeController) return [];
               return [instanceId];
             },
           );
           controllerPresence.publish(
             inventoryUncertain ? null : activeControllerHostIds,
+            inventoryUncertain ? null : activeApplicationHostIds,
           );
         } else {
-          controllerPresence.publish([]);
+          controllerPresence.publish([], []);
         }
         if (data) {
           const now = Date.now();
@@ -2237,8 +2240,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       },
       {
         label: "active instances",
-        onError: () => controllerPresence.publish(null),
-        onPermissionDenied: () => controllerPresence.publish(null),
+        onError: () => controllerPresence.publish(null, null),
+        onPermissionDenied: () => controllerPresence.publish(null, null),
       }
     );
 
@@ -2351,7 +2354,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       try {
         const authUser = getSharedDataAuth().currentUser;
         const databaseUrl = firebaseDb?.app.options.databaseURL;
-        if (!authUser || !databaseUrl) throw new Error("Firebase read unavailable");
+        const databaseEmulatorAddress = import.meta.env.VITE_FIREBASE_DATABASE_EMULATOR_HOST?.trim();
+        if (!authUser || (!databaseUrl && !databaseEmulatorAddress)) throw new Error("Firebase read unavailable");
 
         const token = await authUser.getIdToken();
         if (
@@ -2365,10 +2369,19 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           .split("/")
           .map((segment) => encodeURIComponent(segment))
           .join("/");
-        const url = new URL(
-          `${encodedPath}.json`,
-          `${databaseUrl.replace(/\/$/, "")}/`,
-        );
+        const databaseRestBase = databaseEmulatorAddress
+          ? new URL(
+              databaseEmulatorAddress.includes("://")
+                ? databaseEmulatorAddress
+                : `http://${databaseEmulatorAddress}`,
+            ).origin
+          : databaseUrl!;
+        const url = new URL(`${encodedPath}.json`, `${databaseRestBase.replace(/\/$/, "")}/`);
+        if (databaseEmulatorAddress) {
+          const projectId = firebaseDb?.app.options.projectId;
+          if (!projectId) throw new Error("Firebase emulator project is unavailable");
+          url.searchParams.set("ns", `${projectId}-default-rtdb`);
+        }
         url.searchParams.set("auth", token);
         activeReadControllers.get(outputId)?.abort();
         const controller = new AbortController();

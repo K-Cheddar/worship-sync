@@ -161,11 +161,13 @@ export function startPreferencesProjection(
     dirty = false;
     refreshRequestedWhileReading = false;
     const generation = ++readGeneration;
+    let readFailed = false;
     try {
       const saved = await readSavedSettings(db);
       if (!current() || generation !== readGeneration) return;
       apply(saved);
     } catch (error) {
+      readFailed = true;
       if (!current()) return;
       options.onError?.(error);
       if (!initialized) {
@@ -174,7 +176,9 @@ export function startPreferencesProjection(
       dirty = true;
     } finally {
       reading = false;
-      if (dirty) schedule(refreshRequestedWhileReading ? 0 : initialized ? 1000 : 0);
+      if (dirty) schedule(
+        refreshRequestedWhileReading ? 0 : readFailed || initialized ? 1000 : 0,
+      );
     }
   };
 

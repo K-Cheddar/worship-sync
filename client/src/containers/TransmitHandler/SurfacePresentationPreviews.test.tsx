@@ -1,5 +1,8 @@
 import { render, screen } from "@testing-library/react";
-import { fromLegacyPresentationShape } from "../../store/presentationSlice";
+import {
+  createOutputSlot,
+  fromLegacyPresentationShape,
+} from "../../store/presentationSlice";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
 import MonitorPresentationPreview from "./MonitorPresentationPreview";
 import StreamPresentationPreview from "./StreamPresentationPreview";
@@ -75,6 +78,8 @@ describe("TransmitHandler surface previews", () => {
     toggle.mockReset();
     mockState.presentation.outputs.monitor.boardAliasId = "";
     mockState.presentation.outputs.stream.itemContentBlocked = true;
+    mockState.presentation.outputs.stream.followingOutputId = "";
+    delete mockState.presentation.outputs.out_stream;
   });
 
   it("wires projector Redux state into PresentationPreview", () => {
@@ -127,10 +132,50 @@ describe("TransmitHandler surface previews", () => {
     );
   });
 
-  it("wires stream overlay-only blocked flag and hides quick links in overlay focus", () => {
+  it("forwards the shared centered layout to Monitor and Stream secondary previews", () => {
+    const { rerender } = render(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        readOnly
+        centerPreview
+        fillWidth
+        previewScale={1.5}
+      />,
+    );
+
+    expect(lastPreviewProps).toMatchObject({
+      centerPreview: true,
+      fillWidth: true,
+      previewScale: 1.5,
+      minimalHeader: true,
+    });
+
+    rerender(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+        readOnly
+        centerPreview
+        fillWidth
+        previewScale={1.5}
+      />,
+    );
+
+    expect(lastPreviewProps).toMatchObject({
+      centerPreview: true,
+      fillWidth: true,
+      previewScale: 1.5,
+      minimalHeader: true,
+    });
+  });
+
+  it("keeps the Quick Links rail available in overlay focus", () => {
     render(
       <StreamPresentationPreview
-        quickLinks={[{ id: "q1", label: "Link", action: "clear" } as never]}
+        quickLinks={[{ id: "q1", label: "Link", action: "slide" } as never]}
         toggleIsTransmitting={toggle}
         variant="overlayStreamFocus"
         showFocusedStreamControls
@@ -140,7 +185,8 @@ describe("TransmitHandler surface previews", () => {
     const preview = screen.getByTestId("presentation-preview-stream");
     expect(preview).toHaveAttribute("data-transmitting", "true");
     expect(preview).toHaveAttribute("data-item-blocked", "true");
-    expect(preview).toHaveAttribute("data-hide-quick-links", "true");
+    expect(preview).toHaveAttribute("data-hide-quick-links", "false");
+    expect(lastPreviewProps?.quickLinks).toHaveLength(1);
     expect(lastPreviewProps?.info).toEqual(
       mockState.presentation.outputs.stream.info,
     );
@@ -198,5 +244,73 @@ describe("TransmitHandler surface previews", () => {
     expect(lastPreviewProps?.streamItemContentBlocked).toBe(true);
     expect(lastPreviewProps?.showContentHiddenIndicator).toBe(true);
     expect(lastPreviewProps?.contentHiddenUnconfirmed).toBe(true);
+  });
+
+  it("previews the source's stream content blocking while its staged preview keeps destination state", () => {
+    const source = createOutputSlot("out_stream", "stream");
+    source.itemContentBlocked = false;
+    mockState.presentation.outputs.out_stream = source;
+    mockState.presentation.outputs.stream.followingOutputId = "out_stream";
+
+    const { rerender } = render(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+      />,
+    );
+
+    expect(lastPreviewProps?.streamItemContentBlocked).toBe(false);
+
+    rerender(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+        renderMode="independent"
+      />,
+    );
+
+    expect(lastPreviewProps?.streamItemContentBlocked).toBe(true);
+  });
+
+  it("uses the same explicit rendering identity for live and independently staged previews", () => {
+    const source = createOutputSlot("out_projector", "projector");
+    source.info.name = "Projector source";
+    mockState.presentation.outputs.out_projector = source;
+    mockState.presentation.outputs.monitor.followingOutputId = source.id;
+
+    const { rerender } = render(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+      />,
+    );
+
+    expect(lastPreviewProps?.info).toEqual(source.info);
+    expect(lastPreviewProps?.renderIdentity).toMatchObject({
+      destinationOutputId: "monitor",
+      renderingOutputId: "out_projector",
+      mode: "effective",
+    });
+
+    rerender(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        renderMode="independent"
+      />,
+    );
+
+    expect(lastPreviewProps?.info).toEqual(mockState.presentation.outputs.monitor.info);
+    expect(lastPreviewProps?.renderIdentity).toMatchObject({
+      destinationOutputId: "monitor",
+      renderingOutputId: "monitor",
+      mode: "independent",
+    });
+    delete mockState.presentation.outputs.out_projector;
+    mockState.presentation.outputs.monitor.followingOutputId = "";
   });
 });

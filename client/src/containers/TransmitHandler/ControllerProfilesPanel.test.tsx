@@ -25,11 +25,7 @@ jest.mock("../../context/toastContext", () => ({
 }));
 
 jest.mock("../../context/globalInfo", () => ({
-  GlobalInfoContext: {
-    Provider: ({ children }: { children: React.ReactNode }) => children,
-    Consumer: () => null,
-    displayName: "GlobalInfoContext",
-  },
+  GlobalInfoContext: require("react").createContext({ firebaseDb: {}, churchId: "church", churchBranding: { colors: [] } }),
 }));
 
 /** A church with the built-ins plus one custom projector that has been retired. */
@@ -78,69 +74,12 @@ const renderPanel = (profiles: unknown[] = PROFILES) => {
   return { store };
 };
 
-/** Groups are per controller, since built-ins are configured the same way. */
-const drivesGroup = (controller = "Visual Technician") =>
-  screen.getByRole("group", {
-    name: new RegExp(`${controller} .* displays it drives`, "i"),
-  });
-
-const defaultsGroup = (controller = "Visual Technician") =>
-  screen.getByRole("group", {
-    name: new RegExp(`${controller} .* default displays for new items`, "i"),
-  });
-
 beforeEach(() => {
   writeControllerProfiles.mockClear();
   showToast.mockClear();
 });
 
-describe("displays a controller can be given", () => {
-  it("offers every custom display, not just the three built-ins", () => {
-    // The reported bug: a display the operator created was missing here.
-    renderPanel();
-    const group = drivesGroup();
-    for (const name of ["Projector", "Monitor", "Stream", "Lobby", "TVs"]) {
-      expect(within(group).getByLabelText(`${name}:`)).toBeInTheDocument();
-    }
-  });
-
-  it("lists a retired display rather than silently dropping it", () => {
-    // Hiding it made a display the operator had just created look like it had
-    // never been saved.
-    renderPanel();
-    const group = drivesGroup();
-    expect(within(group).getByLabelText("TVs:")).toBeDisabled();
-    expect(
-      within(group).getByText(/enable it under Displays above/i),
-    ).toBeInTheDocument();
-  });
-
-  it("leaves live displays selectable", () => {
-    renderPanel();
-    expect(within(drivesGroup()).getByLabelText("Lobby:")).toBeEnabled();
-  });
-
-  it("warns that a freshly created controller drives nothing yet", () => {
-    renderPanel();
-    expect(
-      screen.getByText(/drives no displays and cannot send anything/i),
-    ).toBeInTheDocument();
-  });
-
-  it("keeps the rest when one screen is switched off a built-in", async () => {
-    // Starting from its stored (empty) list would turn one click into
-    // "drive only this one" and silently drop every other screen.
-    const { store } = renderPanel();
-    await userEvent.click(
-      within(drivesGroup("Presentation")).getByLabelText("Monitor:"),
-    );
-    const presentation = store
-      .getState()
-      .controllerProfiles.list.find((p) => p.id === "presentation");
-    expect(presentation?.outputIds).toEqual(["projector", "stream"]);
-    expect(presentation?.outputsConfigured).toBe(true);
-  });
-
+describe("controller display summary", () => {
   it("can be switched off like any other controller, but not removed", () => {
     renderPanel();
     // Every controller gets an Enabled switch; only auxiliary ones can be
@@ -157,6 +96,64 @@ describe("displays a controller can be given", () => {
       store.getState().controllerProfiles.list.find((p) => p.id === "presentation")
         ?.enabled,
     ).toBe(false);
+  });
+
+  it("shows assigned displays read-only and links to their configuration", () => {
+    renderPanel([
+      { ...PROFILES[0], outputIds: ["out_lobby", "out_tvs"] },
+    ]);
+    const summary = screen.getByRole("region", { name: "Visual Technician assigned displays" });
+    expect(within(summary).getByText("Lobby")).toBeInTheDocument();
+    expect(within(summary).getByText(/TVs.*disabled/)).toBeInTheDocument();
+    expect(within(summary).getByRole("link", { name: "Configure displays" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/aux-controller/ctrl_visual/displays"),
+    );
+    expect(screen.queryByRole("switch", { name: "Lobby:" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Default displays for new items")).not.toBeInTheDocument();
+  });
+
+  it("builds valid display-settings links for Presentation, Overlays, and auxiliary controllers", () => {
+    renderPanel([
+      {
+        id: "presentation",
+        type: "presentation",
+        name: "Presentation",
+        order: 0,
+        enabled: true,
+        outputIds: ["projector"],
+        outputsConfigured: true,
+        defaultSendOutputIds: [],
+        outlineScope: "presentation",
+      },
+      {
+        id: "overlay",
+        type: "overlay",
+        name: "Overlays",
+        order: 1,
+        enabled: true,
+        outputIds: ["stream"],
+        outputsConfigured: true,
+        defaultSendOutputIds: [],
+        outlineScope: "presentation",
+      },
+      { ...PROFILES[0], outputIds: ["out_lobby"] },
+    ]);
+
+    expect(within(screen.getByRole("region", { name: "Presentation assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/controller/displays"));
+    expect(within(screen.getByRole("region", { name: "Overlays assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/overlay-controller?panel=displays"));
+    expect(within(screen.getByRole("region", { name: "Visual Technician assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/aux-controller/ctrl_visual/displays"));
+  });
+
+  it("warns when a controller has no assigned displays", () => {
+    renderPanel();
+    expect(screen.getByText(/has no assigned displays/i)).toBeInTheDocument();
   });
 });
 
@@ -203,63 +200,6 @@ describe("controller admin presentation ordering", () => {
       "overlay",
       "presentation",
     ]);
-  });
-});
-
-describe("assigning a display", () => {
-  it("scopes the controller and persists it", async () => {
-    const { store } = renderPanel();
-    await userEvent.click(within(drivesGroup()).getByLabelText("Lobby:"));
-
-    const profile = store
-      .getState()
-      .controllerProfiles.list.find((p) => p.id === "ctrl_visual");
-    expect(profile?.outputIds).toEqual(["out_lobby"]);
-    await waitFor(() => expect(writeControllerProfiles).toHaveBeenCalled());
-  });
-
-  it("leaves the main controller's own displays alone", async () => {
-    renderPanel();
-    await userEvent.click(within(drivesGroup()).getByLabelText("Lobby:"));
-    const presentation = drivesGroup("Presentation");
-    expect(within(presentation).getByLabelText("Projector:")).toBeChecked();
-    expect(within(presentation).getByLabelText("Lobby:")).not.toBeChecked();
-  });
-
-  it("narrows the default choices to the displays it drives", async () => {
-    renderPanel();
-    await userEvent.click(within(drivesGroup()).getByLabelText("Lobby:"));
-
-    expect(within(defaultsGroup()).getByLabelText("Lobby:")).toBeInTheDocument();
-    // Scoped now, so another controller's screens are no longer on offer.
-    expect(within(defaultsGroup()).queryByLabelText("Monitor:")).toBeNull();
-  });
-
-  it("explains an empty default list when every assigned display is off", () => {
-    renderPanel([
-      {
-        ...PROFILES[0],
-        outputIds: ["out_tvs"],
-      },
-    ]);
-    expect(
-      screen.getByText(/Nothing to choose from until this controller drives/i),
-    ).toBeInTheDocument();
-  });
-
-  it("keeps a retired display assigned rather than quietly unassigning it", () => {
-    // Turning a screen off for a week should not lose the controller's wiring.
-    const { store } = renderPanel([
-      {
-        ...PROFILES[0],
-        outputIds: ["out_tvs"],
-      },
-    ]);
-    expect(
-      store.getState().controllerProfiles.list.find((p) => p.id === "ctrl_visual")
-        ?.outputIds,
-    ).toEqual(["out_tvs"]);
-    expect(within(drivesGroup()).getByLabelText("TVs:")).toBeChecked();
   });
 });
 

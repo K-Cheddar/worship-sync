@@ -26,6 +26,10 @@ const renderGuarded = (
               element={<div>Preferences page</div>}
             />
             <Route
+              path="/controller/displays"
+              element={<div>Display settings</div>}
+            />
+            <Route
               path="/controller/service-planning"
               element={<Navigate to="/controller" replace />}
             />
@@ -65,6 +69,12 @@ describe("ControllerViewRouteGuard", () => {
   it("redirects view access away from preferences", () => {
     renderGuarded("view", "/controller/preferences");
     expect(screen.queryByText("Preferences page")).not.toBeInTheDocument();
+    expect(screen.getByText("Controller home")).toBeInTheDocument();
+  });
+
+  it("redirects view access away from display configuration", () => {
+    renderGuarded("view", "/controller/displays");
+    expect(screen.queryByText("Display settings")).not.toBeInTheDocument();
     expect(screen.getByText("Controller home")).toBeInTheDocument();
   });
 

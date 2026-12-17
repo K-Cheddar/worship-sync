@@ -41,6 +41,7 @@ import {
 } from "../utils/authStorage";
 import {
   getControllerPresenceScope,
+  isOnlyActiveContentDatabaseClient,
   isOnlyActiveController,
 } from "../utils/activeControllerPresence";
 import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
@@ -1623,7 +1624,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     }));
   });
 
-  it("publishes only a complete same-database Controller inventory for cleanup gating", async () => {
+  it("publishes same-database app clients for recovery and Controller presence for cleanup gating", async () => {
     localStorage.setItem("loggedIn", "true");
     localStorage.setItem("user", "Test User");
     localStorage.setItem("database", "main");
@@ -1648,6 +1649,27 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       })),
     );
     expect(isOnlyActiveController(scope, globalHostId)).toBe(true);
+    expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(true);
+
+    act(() =>
+      publish(snapshotFor({
+        [globalHostId]: {
+          hostId: globalHostId,
+          database: "main",
+          isOnController: true,
+          lastActive: now,
+        },
+        "other-workspace-client": {
+          hostId: "other-workspace-client",
+          database: "main",
+          isOnController: false,
+          presenceSurface: "workspace",
+          lastActive: now,
+        },
+      })),
+    );
+    expect(isOnlyActiveController(scope, globalHostId)).toBe(true);
+    expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(false);
 
     act(() =>
       publish(snapshotFor({
@@ -1666,6 +1688,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       })),
     );
     expect(isOnlyActiveController(scope, globalHostId)).toBe(false);
+    expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(false);
 
     act(() =>
       publish(snapshotFor({
@@ -1684,6 +1707,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       })),
     );
     expect(isOnlyActiveController(scope, globalHostId)).toBe(true);
+    expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(true);
 
     act(() =>
       onValueErrorCallbacks.get(path)?.(
@@ -1693,6 +1717,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       ),
     );
     expect(isOnlyActiveController(scope, globalHostId)).toBe(false);
+    expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(false);
   });
 
   it("uses the server-bound instance ID for active presence after custom-token sign-in", async () => {

@@ -90,4 +90,4 @@ Before confirming a finding, name the actual production path, a concrete failure
 
 **Regression test:** Make the server return an already-opted-in result during a concurrent consent update and assert the caller follows the idempotent success path. Exercise a delivered code expiring and assert a replacement action is available. Hold a multi-request action pending and assert the UI immediately shows progress and blocks duplicates. For local-source status, verify that presentation distinguishes “configured” from “running” when runtime status cannot be observed.
 
-These are scenario prompts, not a requirement to add a test for every branch in every review. Select the transitions relevant to the change, inspect the actual producer and consumer paths, and report existing test coverage and gaps in the standard review output.
+These are scenario prompts, not a requirement to add a test for every branch in every review. Select the transitions relevant to the change, inspect the actual producer and consumer paths, and report existing test coverage and gaps in the mode-appropriate review output.

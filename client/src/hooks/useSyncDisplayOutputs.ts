@@ -3,12 +3,7 @@ import { type Database } from "firebase/database";
 import { useDispatch, useSelector } from "./reduxHooks";
 import { useFirebaseValueWithRetry } from "./useFirebaseValueWithRetry";
 import { setDisplayOutputsForChurch } from "../store/displayOutputsSlice";
-import { syncOutputSlots } from "../store/presentationSlice";
-import {
-  PushOutputType,
-  isPushOutputType,
-  normalizeDisplayOutputs,
-} from "../utils/displayOutputs";
+import { setDisplayMirrorSettingsForChurch } from "../store/displayMirrorSettingsSlice";
 import { getChurchDataPath } from "../utils/firebasePaths";
 import type { RootState } from "../store/store";
 
@@ -49,15 +44,6 @@ export const useSyncDisplayOutputs = (
     (data: unknown) => {
       if (!churchId) return;
       dispatch(setDisplayOutputsForChurch({ churchId, data }));
-      // Presentation state is keyed by output id, so every push output needs a
-      // slot before content can be sent to it.
-      const pushOutputs = normalizeDisplayOutputs(data)
-        .filter((output) => isPushOutputType(output.type))
-        .map((output) => ({
-          id: output.id,
-          type: output.type as PushOutputType,
-        }));
-      dispatch(syncOutputSlots(pushOutputs));
     },
     [churchId, dispatch],
   );
@@ -68,6 +54,26 @@ export const useSyncDisplayOutputs = (
     enabled: !!firebaseDb && !!churchId && !!sharedDataReady,
     onData: handleDisplayOutputs,
     label: "display outputs",
+    resyncKey,
+  });
+
+  const handleDisplayMirrorSettings = useCallback(
+    (data: unknown) => {
+      if (!churchId) return;
+      dispatch(setDisplayMirrorSettingsForChurch({ churchId, data }));
+    },
+    [churchId, dispatch],
+  );
+
+  // A single church-scoped sidecar keeps mirror choices safe from older clients
+  // that still rewrite the display registry. Missing nodes preserve legacy
+  // same-profile mirroring; explicit empty records stay empty.
+  useFirebaseValueWithRetry({
+    db: firebaseDb,
+    path: churchId ? getChurchDataPath(churchId, "displayMirrorSettings") : null,
+    enabled: !!firebaseDb && !!churchId && !!sharedDataReady,
+    onData: handleDisplayMirrorSettings,
+    label: "display mirror settings",
     resyncKey,
   });
 };

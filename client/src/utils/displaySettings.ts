@@ -63,6 +63,18 @@ export const DISPLAY_SETTINGS_DEFAULTS: Required<
 
 export type ResolvedDisplaySettings = typeof DISPLAY_SETTINGS_DEFAULTS;
 
+/** Source-owned settings that affect how mirrored presentation content paints. */
+export type MirrorRenderSettings = Pick<
+  ResolvedDisplaySettings,
+  | "showClock"
+  | "showTimer"
+  | "clockFontSize"
+  | "timerFontSize"
+  | "showNextSlide"
+  | "showBackground"
+  | "transitionDurationMs"
+>;
+
 /**
  * Defaults that differ by render profile.
  *
@@ -287,6 +299,59 @@ export const resolveDisplaySettings = (
     isHeadless: (screenOverrides?.isHeadless ?? defaults.isHeadless) as boolean,
   };
 };
+
+/** Freeze the source's resolved church defaults without copying local screen or audio settings. */
+export const resolveMirrorRenderSettings = (
+  outputDefaults: DisplaySettings | undefined,
+  legacyMonitorSettings: DisplaySettings | undefined,
+  type: DisplayOutputType,
+): MirrorRenderSettings => {
+  const resolved = resolveDisplaySettings(
+    resolveOutputDefaults(outputDefaults, legacyMonitorSettings),
+    undefined,
+    type,
+  );
+  return {
+    showClock: resolved.showClock,
+    showTimer: resolved.showTimer,
+    clockFontSize: resolved.clockFontSize,
+    timerFontSize: resolved.timerFontSize,
+    showNextSlide: resolved.showNextSlide,
+    showBackground: resolved.showBackground,
+    transitionDurationMs: resolved.transitionDurationMs,
+  };
+};
+
+/** Accept visual settings from snapshots written by newer clients; old snapshots remain valid. */
+export const normalizeMirrorRenderSettings = (
+  value: unknown,
+  type: DisplayOutputType,
+): MirrorRenderSettings | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const normalized = normalizeDisplaySettings(value, type);
+  if (!normalized) return undefined;
+  return resolveMirrorRenderSettings(normalized, undefined, type);
+};
+
+/**
+ * Combine a source's church-configured render settings with the destination's
+ * physical-screen settings while mirroring. The source screen's local
+ * overrides are never passed here. Audio and fullscreen state stay local to
+ * the destination.
+ */
+export const inheritRenderProfileSettings = (
+  destination: ResolvedDisplaySettings,
+  source: MirrorRenderSettings,
+): ResolvedDisplaySettings => ({
+  ...destination,
+  showClock: source.showClock,
+  showTimer: source.showTimer,
+  clockFontSize: source.clockFontSize,
+  timerFontSize: source.timerFontSize,
+  showNextSlide: source.showNextSlide,
+  showBackground: source.showBackground,
+  transitionDurationMs: source.transitionDurationMs,
+});
 
 /**
  * Whether clock/timer chrome may paint for a live surface.

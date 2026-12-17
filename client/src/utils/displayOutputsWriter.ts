@@ -39,6 +39,24 @@ export const writeDisplayOutputs = (
   return run;
 };
 
+const appendObjectFieldUpdates = (
+  updates: Record<string, unknown>,
+  prefix: string,
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+) => {
+  for (const [key, value] of Object.entries(after)) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(value)) {
+      updates[`${prefix}/${key}`] = value;
+    }
+  }
+  for (const key of Object.keys(before)) {
+    if (!Object.prototype.hasOwnProperty.call(after, key)) {
+      updates[`${prefix}/${key}`] = null;
+    }
+  }
+};
+
 const performWrite = async (
   db: Database | null | undefined,
   churchId: string | null | undefined,
@@ -54,11 +72,33 @@ const performWrite = async (
       return true;
     }
 
-    const previousSerialized = serializeDisplayOutputs(previous);
+    const previousSerialized = serializeDisplayOutputs(previous) as Record<
+      string,
+      Record<string, unknown>
+    >;
     const updates: Record<string, unknown> = {};
     for (const [id, value] of Object.entries(serialized)) {
-      if (JSON.stringify(previousSerialized[id]) !== JSON.stringify(value)) {
+      const before = previousSerialized[id];
+      if (!before) {
         updates[id] = value;
+        continue;
+      }
+      for (const [key, nextValue] of Object.entries(value)) {
+        const previousValue = before[key];
+        if (key === "settings" && nextValue && typeof nextValue === "object" && !Array.isArray(nextValue) &&
+            previousValue && typeof previousValue === "object" && !Array.isArray(previousValue)) {
+          appendObjectFieldUpdates(
+            updates,
+            `${id}/settings`,
+            previousValue as Record<string, unknown>,
+            nextValue as Record<string, unknown>,
+          );
+        } else if (JSON.stringify(previousValue) !== JSON.stringify(nextValue)) {
+          updates[`${id}/${key}`] = nextValue;
+        }
+      }
+      for (const key of Object.keys(before)) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) updates[`${id}/${key}`] = null;
       }
     }
     const kept = new Set(Object.keys(serialized));

@@ -251,6 +251,7 @@ const MonitorView = ({
     return (
       <div
         key="monitor-next-slide-layout"
+        data-testid="monitor-next-slide-layout"
         className="relative isolate bg-black w-full h-full flex flex-col px-4"
       >
         {showBackground && (
@@ -304,6 +305,7 @@ const MonitorView = ({
   return (
     <div
       key="monitor-single-slide-layout"
+      data-testid="monitor-single-slide-layout"
       className="bg-black w-full flex flex-col px-4"
       style={{
         height: REFERENCE_HEIGHT,

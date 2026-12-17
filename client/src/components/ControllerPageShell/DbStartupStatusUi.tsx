@@ -14,6 +14,7 @@ const stageLabels: Record<ControllerStartupInfo["stage"], string> = {
   "preparing-local-database-and-reconnecting":
     "Preparing the local database while the server reconnects",
   "connecting-to-server": "Connecting to the server",
+  "optimizing-offline-content": "Optimizing offline content",
   "preparing-database-sync": "Preparing database synchronization",
   "synchronizing-database-content": "Synchronizing database content",
   "finalizing-initialization": "Finalizing initialization",

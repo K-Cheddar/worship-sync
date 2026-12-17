@@ -13,6 +13,14 @@ let fetchMock: jest.Mock;
 let accepted: boolean;
 let recovered: boolean;
 let assignmentResponse: "pending" | "accepted" | "declined";
+
+// This suite exercises the real lazy public route. Load its chunk before the
+// tests so a cold dynamic import cannot consume the Testing Library query
+// window on slower full-suite runs; route behavior and assertions stay intact.
+beforeAll(async () => {
+  await import("../pages/VolunteerPortal");
+});
+
 beforeEach(() => {
   clearVolunteerIngress(); accepted = false; recovered = false; assignmentResponse = "pending";
   window.history.replaceState({}, "", "/s");
@@ -40,7 +48,11 @@ afterEach(() => { global.fetch = originalFetch; clearVolunteerIngress(); });
 it("opens the same My Schedule through the real public providers, including deferred time off and plan views", async () => {
   const user = userEvent.setup();
   render(<PublicApp />);
-  await screen.findByRole("button", { name: "Accept remaining assignments" });
+  await screen.findByRole(
+    "button",
+    { name: "Accept remaining assignments" },
+    { timeout: 10_000 },
+  );
   expect(screen.queryByRole("button", { name: "Open menu" })).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: /Time off/i }));
   expect(screen.getByRole("button", { name: /Add single day/i })).toBeInTheDocument();

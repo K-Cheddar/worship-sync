@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import UserSection from "./UserSection";
 import { GlobalInfoContext } from "../../../context/globalInfo";
@@ -8,6 +8,7 @@ import {
   createMockControllerContext,
   createMockGlobalInfo,
 } from "../../../test/mocks";
+import { trackContentReplication } from "../../../utils/contentReplicationActivity";
 
 jest.mock("../../../chat/ChatContext", () => ({
   useChat: jest.fn(() => null),
@@ -133,6 +134,49 @@ describe("UserSection", () => {
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
+  });
+
+  it("shows Syncing while content replication is active without a pending autosave", () => {
+    const databaseName = "toolbar-replication-status";
+    const activity = trackContentReplication(databaseName);
+    const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalInfo() as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    act(() => activity.setBusy(false));
+    expect(screen.getByText("Synced")).toBeInTheDocument();
+    activity.release();
+  });
+
+  it("does not report Synced after a connection failure and shows retry recovery as Syncing", () => {
+    const globalInfo = createMockGlobalInfo();
+    const failedContext = createMockControllerContext({
+      connectionStatus: { status: "failed", retryCount: 3, message: "Sync failed" },
+    });
+    const retryingContext = createMockControllerContext({
+      connectionStatus: { status: "retrying", retryCount: 1 },
+    });
+    const renderSection = (controllerInfo: ReturnType<typeof createMockControllerContext>) => (
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
+    );
+
+    const view = render(renderSection(failedContext));
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+    expect(screen.queryByText("Syncing...")).not.toBeInTheDocument();
+
+    view.rerender(renderSection(retryingContext));
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
   });
 
   it("does not count displays in the active session total", () => {

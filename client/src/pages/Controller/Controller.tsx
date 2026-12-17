@@ -23,6 +23,7 @@ import Timers from "../../containers/Timers/Timers";
 import Preferences from "./Preferences";
 import QuickLinks from "./QuickLinks";
 import Displays from "./Displays";
+import DisplayRegistry from "./DisplayRegistry";
 import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { setIsLyricsEditorOpen } from "../../store/itemSlice";
@@ -172,6 +173,7 @@ const Controller = () => {
             <Route path="account" element={<Navigate to="/account" replace />} />
             <Route path="quick-links" element={<QuickLinks />} />
             <Route path="displays" element={<Displays />} />
+            <Route path="display-registry" element={<DisplayRegistry />} />
             <Route
               path="monitor-settings"
               element={<Navigate to="/controller/displays" replace />}

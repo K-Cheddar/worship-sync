@@ -65,7 +65,7 @@ jobs:
           npm test --prefix client --
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
-          --testPathIgnorePatterns="src/utils/(monitorSettingsPublication|presenceGeneration).emulator.test.ts"
+          --testPathIgnorePatterns="src/utils/(monitorSettingsPublication|presenceGeneration).emulator.test.ts|e2e/critical/"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
   server_tests:

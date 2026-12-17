@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import { useSelector } from "../../hooks";
@@ -9,9 +11,13 @@ import { useSelector } from "../../hooks";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type ProjectorPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
@@ -26,13 +32,17 @@ type ProjectorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
-  /** Render this display's saved slot rather than its mirrored source. */
-  resolveOwnOutput?: boolean;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
+  previewHeaderClassName?: string;
+  /** Which content owner this preview represents. */
+  renderMode?: DisplayRenderMode;
 };
 
 const ProjectorPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
@@ -44,15 +54,16 @@ const ProjectorPresentationPreview = memo(
     outputId = "projector",
     name = "Projector",
     footer,
-    resolveOwnOutput = false,
+    footerVisible,
+    headerStatus,
+    previewHeaderClassName,
+    renderMode = "effective",
   }: ProjectorPresentationPreviewProps) => {
-    // Content follows the mirror so the preview shows what is on the screen,
-    // not what this display would show if it stopped mirroring. Live state stays
-    // this display's own.
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "projector"),
+    );
     const { info, prevInfo } = useSelector((state) =>
-      resolveOwnOutput
-        ? selectOutputSlot(state, outputId, "projector")
-        : selectResolvedOutputSlot(state, outputId, "projector"),
+      selectDisplayRenderSlot(state, renderIdentity, "projector"),
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "projector").isTransmitting,
@@ -66,7 +77,7 @@ const ProjectorPresentationPreview = memo(
     );
     const previewFooter =
       footer ??
-      (resolveOwnOutput && !info.slide ? (
+      (renderMode === "independent" && !info.slide ? (
         <p className="text-xs text-gray-400">No independent slide staged</p>
       ) : undefined);
 
@@ -74,7 +85,9 @@ const ProjectorPresentationPreview = memo(
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}
@@ -82,6 +95,7 @@ const ProjectorPresentationPreview = memo(
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
         quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
         hideQuickLinks={readOnly}
         minimalHeader={readOnly}
         isMobile={isMobile}
@@ -90,6 +104,8 @@ const ProjectorPresentationPreview = memo(
         fillWidth={fillWidth}
         centerPreview={centerPreview}
         footer={previewFooter}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
       />

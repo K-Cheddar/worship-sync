@@ -91,6 +91,8 @@ Investigate these patterns rather than accepting them automatically:
 
 For applicable changes, record the intended state owner and the components expected to update. For performance-sensitive paths, verify the interaction at realistic frequency and inspect render behavior with the React Profiler or equivalent targeted measurement when available.
 
+For a reported performance regression or optimization, keep a representative before baseline and repeat the same workload after the change. Preserve known-working environments and compare the outcome the operator experiences. For startup or synchronization, report replication progress, completion of required processing, and time to a genuinely usable application as separate milestones; reaching 100% replication does not alone establish readiness.
+
 Add or update focused tests for state transitions, debounced or deferred behavior, cancellation, and persistence boundaries when those behaviors change. Tests verify correctness; use profiling or render-count instrumentation only when it provides meaningful evidence for a suspected regression.
 
 Before handoff, check relevant items only:
@@ -100,7 +102,7 @@ Before handoff, check relevant items only:
 - Shared state has narrow selectors and correct synchronization semantics.
 - Async work is paced and stale results cannot overwrite newer state.
 - Memoization and custom comparisons have an explicit reason and do not conceal required updates.
-- Relevant lint, focused tests, and client type/build checks have been run.
+- Required focused checks and any justified type, integration, build, or runtime evidence have been completed under AGENTS.md.
 
 ## WorshipSync integration
 

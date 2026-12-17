@@ -133,12 +133,15 @@ export function WorshipSyncLoadingLogo({
   );
 }
 
-export function WorshipSyncLoadingContent({ children }: PropsWithChildren) {
+export function WorshipSyncLoadingContent({
+  children,
+  title = "Getting WorshipSync ready",
+}: PropsWithChildren<{ title?: string }>) {
   return (
     <>
       <WorshipSyncLoadingLogo />
       <div className="flex min-h-12 w-full max-w-sm flex-col items-center justify-center gap-1 text-center">
-        <h1 className="text-base font-semibold">Getting WorshipSync ready</h1>
+        <h1 className="text-base font-semibold">{title}</h1>
         {children}
       </div>
     </>

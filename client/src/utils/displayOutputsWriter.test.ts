@@ -44,7 +44,43 @@ describe("persisting the display registry", () => {
     await writeDisplayOutputs(db, "church-1", next, previous);
 
     const [, payload] = updateMock.mock.calls[0];
-    expect(Object.keys(payload)).toEqual(["out_lobby"]);
+    expect(Object.keys(payload)).toEqual(["out_lobby/order"]);
+  });
+
+  it("writes only changed Monitor settings fields", async () => {
+    const previous: DisplayOutput[] = [{
+      ...output("monitor", 0),
+      type: "monitor",
+      settings: { showClock: false, showTimer: false, timerFontSize: 72 },
+    }];
+    const next: DisplayOutput[] = [{
+      ...output("monitor", 0),
+      type: "monitor",
+      settings: { showClock: true, showTimer: false, timerFontSize: 72 },
+    }];
+
+    await writeDisplayOutputs(db, "church-1", next, previous);
+
+    const [, payload] = updateMock.mock.calls[0];
+    expect(payload).toEqual({ "monitor/settings/showClock": true });
+  });
+
+  it("writes the independent Monitor settings field from a stale snapshot", async () => {
+    const previous: DisplayOutput[] = [{
+      ...output("monitor", 0),
+      type: "monitor",
+      settings: { showClock: false, showTimer: false, timerFontSize: 72 },
+    }];
+    const next: DisplayOutput[] = [{
+      ...output("monitor", 0),
+      type: "monitor",
+      settings: { showClock: false, showTimer: true, timerFontSize: 72 },
+    }];
+
+    await writeDisplayOutputs(db, "church-1", next, previous);
+
+    const [, payload] = updateMock.mock.calls[0];
+    expect(payload).toEqual({ "monitor/settings/showTimer": true });
   });
 
   it("nulls a display that was removed", async () => {

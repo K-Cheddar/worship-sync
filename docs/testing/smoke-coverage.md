@@ -1,6 +1,7 @@
 ﻿# WorshipSync browser coverage
 
 For the root aggregate commands, full suite inventory, prerequisites, authentication safeguards, and consolidated logs, see [Aggregate test commands](aggregate-test-commands.md).
+For the branch-wide E2E and integration coverage map, including Phase 2 and Phase 3 gaps, see [Coverage inventory](coverage-inventory.md).
 
 Use the existing demo account and saved authentication, with the local renderer/API running at `E2E_BASE_URL`:
 

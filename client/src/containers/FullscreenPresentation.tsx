@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import DisplayWindow from "../components/DisplayWindow/DisplayWindow";
 import Button from "../components/Button/Button";
 import { Presentation as PresentationType, TimerInfo } from "../types";
+import type { DisplayRenderIdentity } from "../store/presentationSlice";
 
 type FullscreenPresentationProps = {
   displayInfo: PresentationType;
@@ -10,6 +11,7 @@ type FullscreenPresentationProps = {
   prevTimerInfo?: TimerInfo;
   /** Display output whose settings this surface renders with. */
   outputId?: string;
+  renderIdentity?: DisplayRenderIdentity;
   /**
    * Skip the fullscreen gate and render bare output.
    *
@@ -26,10 +28,12 @@ const FullscreenPresentation = ({
   timerInfo,
   prevTimerInfo,
   outputId,
+  renderIdentity: renderIdentityOverride,
   isHeadless = false,
 }: FullscreenPresentationProps) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isElectron, setIsElectron] = useState(false);
+  const renderIdentity = renderIdentityOverride;
 
   const handleClick = () => {
     document.body.requestFullscreen();
@@ -71,6 +75,7 @@ const FullscreenPresentation = ({
     bibleInfoBox: displayInfo.bibleInfoBox,
     displayType: displayInfo.displayType,
     outputId,
+    renderIdentity,
     currentItemId: displayInfo.itemId,
     slideIndex: displayInfo.slideIndex,
     // A live output surface, so it may open the capture device.

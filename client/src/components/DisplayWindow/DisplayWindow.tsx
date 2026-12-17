@@ -45,11 +45,16 @@ import {
   selectDisplayOutputs,
   selectDisplayOutputsLoaded,
 } from "../../store/displayOutputsSlice";
+import { isPushOutputType } from "../../utils/displayOutputs";
 import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
-import { selectResolvedOutputSlot } from "../../store/presentationSlice";
+import {
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 import { getOwningControllerProfile } from "../../utils/controllerProfiles";
 import { resolveOutlineForScope } from "../../utils/outlineScope";
 import {
+  inheritRenderProfileSettings,
   isDisplayChromeReady,
   resolveDisplaySettings,
   resolveOutputDefaults,
@@ -272,6 +277,8 @@ type DisplayWindowProps = {
   displayType?: DisplayType;
   /** Display output whose settings this surface renders with. */
   outputId?: string;
+  /** Rendering owner resolved by the caller; outputId remains the destination. */
+  renderIdentity?: DisplayRenderIdentity;
   /** Current outline item used only as a local media-preparation priority hint. */
   currentItemId?: string;
   /** Current presentation slide index, used for bounded diagnostics. */
@@ -369,6 +376,7 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
       displayType,
 
       outputId,
+      renderIdentity: renderIdentityOverride,
       currentItemId,
       slideIndex,
       editorTransportOwner = false,
@@ -575,9 +583,9 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
     );
     const [streamOverlayKeepAliveByKey, setStreamOverlayKeepAliveByKey] =
       useState<StreamOverlayKeepAliveMap>({});
-    // Settings resolve per display: registry defaults, then this screen's own
-    // overrides. Previews and editors are not tied to a display, so they fall
-    // back to the built-in surface for their render profile.
+    // The output route and the current render profile can differ while
+    // mirroring. Keep screen-local audio and hardware preferences with the
+    // destination, while visual settings follow the source's church defaults.
     const fallbackOutputType =
       displayType === "monitor" ||
       displayType === "stream" ||
@@ -588,11 +596,15 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
     const registryOutputs = useSelector(selectDisplayOutputs);
     const registryLoaded = useSelector(selectDisplayOutputsLoaded);
     const controllerProfiles = useSelector(selectControllerProfiles);
-    const preparationSourceOutputId = useSelector((state) =>
+    const selectedRenderIdentity = useSelector((state) =>
       outputId
-        ? selectResolvedOutputSlot(state, outputId, fallbackOutputType).id
+        ? selectDisplayRenderIdentity(state, outputId, "effective", fallbackOutputType)
         : undefined,
     );
+    const renderIdentity = renderIdentityOverride?.destinationOutputId === settingsOutputId
+      ? renderIdentityOverride
+      : selectedRenderIdentity;
+    const renderProfileOutputId = renderIdentity?.renderingOutputId;
     const preparedMediaOutlines = useSelector(
       (state) => state.undoable?.present?.itemLists?.currentLists ?? [],
     );
@@ -610,10 +622,10 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
         | "outlineName"
       >
     >(() => {
-      const owner = preparationSourceOutputId
+      const owner = renderProfileOutputId
         ? getOwningControllerProfile(
             controllerProfiles,
-            preparationSourceOutputId,
+            renderProfileOutputId,
           )
         : controllerProfiles.find((profile) => profile.type === "presentation");
       const outline = owner
@@ -632,7 +644,7 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
       };
     }, [
       controllerProfiles,
-      preparationSourceOutputId,
+      renderProfileOutputId,
       preparedMediaOutlines,
       preparedMediaSelectedIds,
     ]);
@@ -659,7 +671,7 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
     // it is configured as a display, so legacy monitor settings do not silently
     // stop affecting anything.
     const legacyMonitorSettings = useSelector((state) =>
-      settingsOutputId === "monitor"
+      (settingsOutputId === "monitor" || renderProfileOutputId === "monitor")
         ? state.undoable?.present?.preferences?.monitorSettings
         : undefined,
     );
@@ -670,23 +682,56 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
       pairedDeviceSettings,
     );
     const resolvedDisplaySettings = useMemo(() => {
-      const output = registryOutputs.find(
+      const destination = registryOutputs.find(
         (candidate) => candidate.id === settingsOutputId,
       );
-      const outputDefaults = resolveOutputDefaults(
-        output?.settings,
-        legacyMonitorSettings,
+      const renderProfileOutput = registryOutputs.find(
+        (candidate) => candidate.id === renderProfileOutputId,
       );
-      // The profile decides the defaults: a monitor keeps backgrounds off until
-      // an operator opts in, where a projector has always shown them.
-      return resolveDisplaySettings(
-        outputDefaults,
+      const destinationType = destination && isPushOutputType(destination.type)
+        ? destination.type
+        : fallbackOutputType;
+      const renderProfileType = renderProfileOutput && isPushOutputType(renderProfileOutput.type)
+        ? renderProfileOutput.type
+        : fallbackOutputType;
+      const destinationSettings = resolveDisplaySettings(
+        resolveOutputDefaults(
+          destination?.settings,
+          settingsOutputId === "monitor" ? legacyMonitorSettings : undefined,
+          destinationType,
+        ),
         screenOverrides,
-        output?.type ?? fallbackOutputType,
+        destinationType,
       );
+      if (renderIdentity?.isHoldingSnapshot) {
+        return renderIdentity.heldRenderSettings
+          ? inheritRenderProfileSettings(
+              destinationSettings,
+              renderIdentity.heldRenderSettings,
+            )
+          : destinationSettings;
+      }
+      if (!renderProfileOutput || renderProfileOutput.id === settingsOutputId) {
+        return destinationSettings;
+      }
+
+      // Source visual defaults are church-wide. Do not copy a source screen's
+      // local override to every physical screen following that display.
+      const sourceVisualSettings = resolveDisplaySettings(
+        resolveOutputDefaults(
+          renderProfileOutput.settings,
+          renderProfileOutput.id === "monitor" ? legacyMonitorSettings : undefined,
+          renderProfileType,
+        ),
+        undefined,
+        renderProfileType,
+      );
+      return inheritRenderProfileSettings(destinationSettings, sourceVisualSettings);
     }, [
       fallbackOutputType,
+      renderIdentity,
       legacyMonitorSettings,
+      renderProfileOutputId,
       screenOverrides,
       registryOutputs,
       settingsOutputId,

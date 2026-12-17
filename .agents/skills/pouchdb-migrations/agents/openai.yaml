@@ -1,0 +1,4 @@
+interface:
+  display_name: "PouchDB Migrations"
+  short_description: "Run safe, observable PouchDB migrations"
+  default_prompt: "Use $pouchdb-migrations to plan or implement a safe WorshipSync PouchDB migration."

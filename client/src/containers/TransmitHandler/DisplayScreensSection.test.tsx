@@ -51,6 +51,10 @@ const renderSection = (screens: DisplayDeviceClient[]) =>
     />,
   );
 
+const expandScreenSettings = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(screen.getByText(/^Screen-specific settings/));
+};
+
 beforeEach(() => {
   updateDisplayDeviceSettings.mockClear().mockResolvedValue({ success: true });
   onError.mockClear();
@@ -63,16 +67,19 @@ describe("DisplayScreensSection", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("lists each paired screen by label", () => {
+  it("lists each paired screen by label", async () => {
+    const user = userEvent.setup();
     renderSection([
       makeScreen(),
       makeScreen({ deviceId: "disp_2", label: "Ceiling" }),
     ]);
+    await expandScreenSettings(user);
     expect(screen.getByText("Booth machine")).toBeInTheDocument();
     expect(screen.getByText("Ceiling")).toBeInTheDocument();
   });
 
-  it("shows the display's default until the screen overrides it", () => {
+  it("shows the display's default until the screen overrides it", async () => {
+    const user = userEvent.setup();
     renderSection([
       makeScreen(),
       makeScreen({
@@ -81,6 +88,7 @@ describe("DisplayScreensSection", () => {
         settings: { showClock: true },
       }),
     ]);
+    await expandScreenSettings(user);
     const rows = screen.getAllByRole("listitem");
     // Display default is showClock: false; only the stage screen overrides it.
     expect(within(rows[0]).getAllByRole("switch")[1]).not.toBeChecked();
@@ -90,6 +98,7 @@ describe("DisplayScreensSection", () => {
   it("saves an override for one screen without touching its sibling", async () => {
     const user = userEvent.setup();
     renderSection([makeScreen({ settings: { isHeadless: true } })]);
+    await expandScreenSettings(user);
 
     await user.click(screen.getAllByRole("switch")[1]);
 
@@ -102,13 +111,16 @@ describe("DisplayScreensSection", () => {
     expect(onChanged).toHaveBeenCalled();
   });
 
-  it("offers headless, which no display default can supply", () => {
+  it("offers headless, which no display default can supply", async () => {
+    const user = userEvent.setup();
     renderSection([makeScreen()]);
+    await expandScreenSettings(user);
     expect(screen.getByText(/Headless/)).toBeInTheDocument();
     expect(screen.getAllByRole("switch")).toHaveLength(4);
   });
 
-  it("hides headless on a display whose page never reads it", () => {
+  it("hides headless on a display whose page never reads it", async () => {
+    const user = userEvent.setup();
     // Stream is bare for OBS and has no fullscreen gate to strip, so the
     // toggle would write a setting nothing acts on.
     render(
@@ -121,6 +133,7 @@ describe("DisplayScreensSection", () => {
       />,
     );
 
+    await expandScreenSettings(user);
     expect(screen.queryByText(/Headless/)).not.toBeInTheDocument();
     expect(screen.getByText(/Video sound/)).toBeInTheDocument();
     expect(screen.getAllByRole("switch")).toHaveLength(1);
@@ -143,6 +156,7 @@ describe("DisplayScreensSection", () => {
       />,
     );
 
+    await expandScreenSettings(user);
     expect(screen.getByRole("switch", { name: /Video sound/ })).toBeChecked();
     await user.clear(screen.getByLabelText("Video volume for OBS"));
     await user.type(screen.getByLabelText("Video volume for OBS"), "45");
@@ -158,6 +172,7 @@ describe("DisplayScreensSection", () => {
     updateDisplayDeviceSettings.mockRejectedValue(new Error("offline"));
     const user = userEvent.setup();
     renderSection([makeScreen()]);
+    await expandScreenSettings(user);
 
     await user.click(screen.getAllByRole("switch")[1]);
 
@@ -175,7 +190,8 @@ describe("the window this machine has open", () => {
     window.localStorage.clear();
   });
 
-  it("lists the local window and which screen it is on", () => {
+  it("lists the local window and which screen it is on", async () => {
+    const user = userEvent.setup();
     render(
       <DisplayScreensSection
         output={OUTPUT}
@@ -187,6 +203,7 @@ describe("the window this machine has open", () => {
       />,
     );
 
+    await expandScreenSettings(user);
     expect(screen.getByText("This device")).toBeInTheDocument();
     expect(screen.getByText("Display 2 - External")).toBeInTheDocument();
   });
@@ -204,6 +221,7 @@ describe("the window this machine has open", () => {
       />,
     );
 
+    await expandScreenSettings(user);
     // The local window is listed first, and Headless is its first toggle.
     const local = screen.getAllByRole("listitem")[0];
     await user.click(within(local).getAllByRole("switch")[0]);

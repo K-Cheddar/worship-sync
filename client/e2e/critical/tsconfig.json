@@ -1,0 +1,7 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": ["vite/client", "dom-screen-wake-lock", "node"]
+  },
+  "include": ["./**/*.ts", "../../src/**/*.d.ts"]
+}
