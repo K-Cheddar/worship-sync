@@ -561,7 +561,8 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
 
       publicationGate.releaseRecovery.resolve();
       const recoveredAfterDeletion = await delayedRecovery;
-      assert.equal(recoveredAfterDeletion.status, 409, "the stale recovery loses its CouchDB revision check");
+      assert.equal(recoveredAfterDeletion.status, 503, "the in-flight recovery remains unconfirmed after CouchDB rejects its stale revision");
+      assert.equal(recoveredAfterDeletion.json?.outcome, "pending");
       const stillRetired = (await rawCouchRequest(`alias:${delayedAliasId}`)).json;
       assert.equal(stillRetired._rev, retiredDoc._rev, "the stale recovery does not advance or replace the retirement revision");
       assert.equal(stillRetired.lifecycleState, "retired");
