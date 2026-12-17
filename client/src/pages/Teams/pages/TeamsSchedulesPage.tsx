@@ -27,6 +27,7 @@ const TeamsSchedulesPage = () => {
     flushScheduleDraft,
     clearScheduleDraft,
     canEditTeams,
+    scheduleAccess,
     canEditAnyTeam,
     canEditTeam,
     editableMemberIds,
@@ -36,17 +37,24 @@ const TeamsSchedulesPage = () => {
   const selectedSchedule = pageData.schedules.find(
     (schedule) => schedule.scheduleId === selectedScheduleId,
   );
-  const canEditSelectedSchedule = selectedSchedule
+  const grantAwareReadOnly = scheduleAccess?.authority === "grant-authoritative";
+  const canEditSelectedSchedule = !grantAwareReadOnly && (selectedSchedule
     ? canEditTeam(selectedSchedule.teamId)
-    : canEditAnyTeam;
+    : canEditAnyTeam);
   const editableTeamIds = useMemo(
     () =>
-      new Set(
+      grantAwareReadOnly ? new Set<string>() : new Set(
         pageData.teams
           .filter((team) => canEditTeam(team.teamId))
           .map((team) => team.teamId),
       ),
-    [pageData.teams, canEditTeam],
+    [grantAwareReadOnly, pageData.teams, canEditTeam],
+  );
+  const viewableTeamIds = useMemo(
+    () => scheduleAccess?.authority === "grant-authoritative"
+      ? new Set(scheduleAccess.teamIds)
+      : editableTeamIds,
+    [editableTeamIds, scheduleAccess],
   );
   const scopedScheduleAvailability = !canEditTeams && editableTeamIds.size > 0;
   const availabilityScopeKey = `${churchId}:${[...editableTeamIds].sort().join("|")}`;
@@ -104,8 +112,8 @@ const TeamsSchedulesPage = () => {
   }, [availabilityByMemberId, pageData, scopedScheduleAvailability]);
   const canEditMember = useCallback(
     (member: TeamRosterMember) =>
-      canEditTeams || editableMemberIds.has(member.memberId),
-    [canEditTeams, editableMemberIds],
+      !grantAwareReadOnly && (canEditTeams || editableMemberIds.has(member.memberId)),
+    [canEditTeams, editableMemberIds, grantAwareReadOnly],
   );
   const handleEditMember = useCallback(
     (memberId: string, returnTo: TeamsReturnTo) => {
@@ -129,10 +137,11 @@ const TeamsSchedulesPage = () => {
     <ScheduleTab
       data={scheduleData}
       serviceTimeZone={serviceTimeZone}
-      canEdit={canEditTeams || canEditSelectedSchedule}
+      canEdit={!grantAwareReadOnly && (canEditTeams || canEditSelectedSchedule)}
       // Drives the default team filter: someone scoped to a single team gets
       // their schedules narrowed for them on first visit.
       editableTeamIds={editableTeamIds}
+      viewableTeamIds={viewableTeamIds}
       canEditMember={canEditMember}
       onEditMember={handleEditMember}
       selectedScheduleId={selectedScheduleId}

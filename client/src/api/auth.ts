@@ -1858,6 +1858,8 @@ export const getTeamScheduleDetail = async (
     success: boolean;
     schedule: TeamSchedule;
     relatedSchedules: TeamSchedule[];
+    /** Safe schedule-local aliases needed to render grant-scoped detail reads. */
+    members?: TeamRosterMember[];
   }>(`api/churches/${churchId}/team-schedules/${scheduleId}`);
 
 export const createTeamIntakeForm = async (

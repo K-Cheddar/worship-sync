@@ -3086,6 +3086,7 @@ app.get(
   requireAppSession,
   createTeamsStreamRouteHandler({
     requireBroadTeamsViewSession,
+    resolveGrantAwareScheduleStreamPrincipal: authHandlers.resolveGrantAwareScheduleStreamPrincipal,
     addTeamsSseClient,
     removeTeamsSseClient,
     shadowEvaluate: (context) => authorizationShadow.compare({

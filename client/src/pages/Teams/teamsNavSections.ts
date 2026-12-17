@@ -151,6 +151,7 @@ export type TeamsNavCapabilities = {
   canViewServices: boolean;
   canManageTeamAvailability?: boolean;
   canManageTeamLeadership?: boolean;
+  scheduleReadOnly?: boolean;
 };
 
 /** One permission model for both navigation layouts and nested route guards. */
@@ -160,8 +161,16 @@ export const getAvailableTeamsNavSections = ({
   canViewServices,
   canManageTeamAvailability = false,
   canManageTeamLeadership = false,
+  scheduleReadOnly = false,
 }: TeamsNavCapabilities): TeamsNavSection[] => {
   if (!hasTeamsWorkspaceAccess && !canViewServices) return [];
+
+  if (scheduleReadOnly) {
+    return [
+      ...(hasTeamsWorkspaceAccess ? [teamsNavSections[0]] : []),
+      ...(canViewServices ? servicesNavSections : []),
+    ];
+  }
 
   const availableTeamsSections = hasTeamsWorkspaceAccess
     ? teamsNavSections

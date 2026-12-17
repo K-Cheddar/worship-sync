@@ -964,6 +964,105 @@ describe("Teams", () => {
     expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1);
   });
 
+  it("opens the normal schedule workspace from a grant projection and ignores stale edit flags", async () => {
+    const user = userEvent.setup();
+    const occurrenceId = "category-leader-sunday";
+    const safeMemberId = "published:response-local-member";
+    const scopedMember = {
+      memberId: safeMemberId,
+      churchId: "church-1",
+      firstName: "Avery",
+      lastName: "Stone",
+      positionIds: [],
+      blockoutDates: [],
+    };
+    const detailSchedule: TeamSchedule = {
+      ...scheduleBootstrap.schedules[0],
+      scheduleId: "category-leader-schedule",
+      name: "Category Leader Schedule",
+      published: true,
+      startDate: "2026-12-20",
+      endDate: "2026-12-20",
+      serviceIds: ["service-sunday"],
+      occurrences: [{
+        occurrenceId,
+        serviceId: "service-sunday",
+        name: "Sunday service",
+        startsAt: "2026-12-20T15:00:00.000Z",
+        positionRequirements: [{ positionId: "position-vocal", count: 1 }],
+      }],
+      assignments: {
+        [occurrenceId]: {
+          "position-vocal::0": { primaryMemberId: safeMemberId },
+        },
+      },
+    };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      members: [],
+      teams: [{ ...scheduleBootstrap.teams[0], memberIds: [] }],
+      schedules: [{
+        ...detailSchedule,
+        assignments: {},
+        assignmentsOmitted: true,
+        hasScheduleData: true,
+      }],
+      scheduleAccess: {
+        authority: "grant-authoritative",
+        teamIds: ["team-main"],
+        effectiveCapabilitiesByTeamId: {
+          "team-main": {
+            viewPublished: true,
+            viewDraft: false,
+            assign: false,
+            publish: false,
+            notify: false,
+          },
+        },
+        scheduleMutationsAvailable: false,
+      },
+    }));
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: detailSchedule,
+      relatedSchedules: [],
+      members: [scopedMember],
+    });
+
+    renderTeams("/teams-and-services/schedules", {
+      role: "member",
+      canViewTeams: false,
+      canEditTeams: true,
+      hasBroadTeamsReadAccess: false,
+      canUseTeamsLiveSync: false,
+      canViewServices: false,
+      canEditTeam: () => true,
+      canViewTeam: () => true,
+      permissions: { teams: "edit", teamScopes: { "team-main": "edit" } },
+    });
+
+    await waitForTeamsBootstrap();
+    if (screen.queryAllByRole("button", { name: /Vocal/i }).length === 0) {
+      await user.click(screen.getByRole("button", { name: "More schedule options" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Schedule history" }));
+      await user.click(await screen.findByRole("button", { name: /Category Leader Schedule/i }));
+    }
+    expect(await screen.findByRole("button", { name: /Vocal/i })).toBeInTheDocument();
+    await waitFor(() => expect(mockGetTeamScheduleDetail).toHaveBeenCalledWith("church-1", "category-leader-schedule"));
+    expect(screen.getAllByText("Avery").length).toBeGreaterThan(0);
+    await openTeamsNavigationIfNeeded(user);
+    expect(sectionNavigation().getByRole("link", { name: /^Schedules$/i })).toBeInTheDocument();
+    expect(sectionNavigation().queryByRole("link", { name: /^Members$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send schedule" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "More schedule options" }));
+    expect(await screen.findByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create schedule" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Edit schedule" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Messages" })).not.toBeInTheDocument();
+    expect(mockUpdateTeamScheduleAssignmentsBatch).not.toHaveBeenCalled();
+  });
+
   it("keeps unrelated sections navigable when the church time zone request fails", async () => {
     const user = userEvent.setup();
     mockChurchServiceTimeZone.status = "error";

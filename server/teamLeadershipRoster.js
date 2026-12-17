@@ -151,12 +151,12 @@ export const createTeamLeadershipRosterService = ({
     return snapshot.exists ? { memberId: snapshot.id, ...snapshot.data() } : null;
   };
 
-  const authorize = ({ membership, churchId, actorUserId, capability, resource, directory }) => {
+  const evaluate = ({ membership, churchId, actorUserId, capability, resource, directory }) => {
     const state = resolveMembershipAuthorizationState(membership);
     if (!state.valid || state.source !== "grant-authoritative" || !Array.isArray(membership.authorizationGrants)) throw unavailable();
     const resolved = resolveMembershipAuthorizationGrants({ membership });
     if (!resolved.valid || resolved.source !== "grant-authoritative") throw unavailable();
-    const decision = evaluateCapability({
+    return evaluateCapability({
       principal: {
         type: "human", authenticated: true, credentialActive: true, churchId,
         userId: actorUserId,
@@ -169,6 +169,10 @@ export const createTeamLeadershipRosterService = ({
       ownership: directory,
       now: clock(),
     });
+  };
+
+  const authorize = (context) => {
+    const decision = evaluate(context);
     if (decision.status === "indeterminate") throw unavailable();
     if (decision.status !== "allow") throw denied();
   };
@@ -193,7 +197,7 @@ export const createTeamLeadershipRosterService = ({
     });
   };
 
-  const safeProjection = ({ member, scopePositionIds, areas, scope }) => {
+  const safeProjection = ({ member, scopePositionIds, areas, scope, includeAvailability, availabilityOccurrenceIds }) => {
     const scopedQualifications = areaQualsFor({ member, areas, scope });
     const scopedPositions = (Array.isArray(member.positionIds) ? member.positionIds : [])
       .filter((id) => scopePositionIds.has(id));
@@ -215,7 +219,7 @@ export const createTeamLeadershipRosterService = ({
         ...(qualification.completedAt ? { completedAt: qualification.completedAt } : {}),
         ...(qualification.expiresAt ? { expiresAt: qualification.expiresAt } : {}),
       })),
-      availability: {
+      ...(includeAvailability ? { availability: {
         blockedOutRanges: (Array.isArray(member.blockoutDates) ? member.blockoutDates : []).filter((range) =>
           validDate(range?.startDate) && validDate(range?.endDate)).map((range) => ({
           startDate: range.startDate,
@@ -228,33 +232,66 @@ export const createTeamLeadershipRosterService = ({
             includeLastWeekOfMonth: member.recurringAvailability.includeLastWeekOfMonth === true,
           },
         } : {}),
-      },
+      } } : {}),
+      ...(availabilityOccurrenceIds?.size ? {
+        serviceAvailability: Object.fromEntries([...availabilityOccurrenceIds]
+          .flatMap((occurrenceId) => {
+            const value = member.serviceAvailability?.[occurrenceId];
+            return value === "available" || value === "unavailable" ? [[occurrenceId, value]] : [];
+          })),
+      } : {}),
       scopeFingerprint: scopeFingerprintValue({ positions: scopedPositions, qualifications: scopedQualifications }),
     };
   };
 
-  const getRoster = async ({ churchId, teamId, scope, actorUserId, actorMembershipId, securityContext } = {}) => {
+  const getRoster = async ({ churchId, teamId, scope, actorUserId, actorMembershipId, securityContext,
+    availabilityOccurrences: requestedAvailabilityOccurrences = [], serviceTypes: authorizedServiceTypes = [] } = {}) => {
     if (environment.NODE_ENV === "production") throw unavailable();
     const normalized = normalizeScope({ teamId, scope });
     if (!safeId(churchId) || !safeId(actorUserId) || !safeId(actorMembershipId)) throw invalid();
+    if (!Array.isArray(requestedAvailabilityOccurrences) || requestedAvailabilityOccurrences.length > 200 ||
+        requestedAvailabilityOccurrences.some((row) => !isRecord(row) || !safeId(row.occurrenceId) ||
+          (row.serviceTypeId !== undefined && !safeId(row.serviceTypeId))) ||
+        new Set(requestedAvailabilityOccurrences.map((row) => row.occurrenceId)).size !== requestedAvailabilityOccurrences.length) throw invalid();
+    if (!Array.isArray(authorizedServiceTypes) || authorizedServiceTypes.some((row) => !isRecord(row) ||
+        !safeId(row.serviceTypeId) || row.churchId !== churchId)) throw invalid();
     const db = getFirestore();
     if (!db?.runTransaction || typeof assertCurrentAuthority !== "function") throw unavailable();
     return db.runTransaction(async (transaction) => {
       const reads = { readOperations: 0, queryOperations: 0, returnedDocuments: 0 };
       const measuredTransaction = instrumentTransaction(transaction, reads);
       const context = await readContext({ transaction: measuredTransaction, db, churchId, ...normalized });
+      context.directory.serviceTypes = Object.fromEntries(authorizedServiceTypes.map((row) => [row.serviceTypeId, row]));
       const membershipSnapshot = await measuredTransaction.get(db.collection("memberships").doc(actorMembershipId));
       const membership = membershipSnapshot.exists ? { membershipId: membershipSnapshot.id, ...membershipSnapshot.data() } : null;
       if (!membership || membership.status !== "active" || membership.churchId !== churchId || membership.userId !== actorUserId) throw denied();
       await assertCurrentAuthority({ transaction: measuredTransaction, db, currentMembership: membership, churchId, userId: actorUserId, membershipId: actorMembershipId, securityContext });
       const resource = scopedResource({ churchId, teamId, ...normalized, ...context });
       authorize({ membership, churchId, actorUserId, capability: "teams.roster.view", resource, directory: context.directory });
+      const availabilityDecision = evaluate({ membership, churchId, actorUserId,
+        capability: "teams.availability.view", resource, directory: context.directory });
+      if (availabilityDecision.status === "indeterminate") throw unavailable();
+      const includeAvailability = availabilityDecision.status === "allow";
+      const availabilityOccurrenceIds = new Set();
+      for (const occurrence of requestedAvailabilityOccurrences) {
+        const occurrenceDecision = evaluate({
+          membership,
+          churchId,
+          actorUserId,
+          capability: "teams.availability.view",
+          resource: { ...resource, ...(occurrence.serviceTypeId ? { serviceTypeId: occurrence.serviceTypeId } : {}) },
+          directory: context.directory,
+        });
+        if (occurrenceDecision.status === "indeterminate") throw unavailable();
+        if (occurrenceDecision.status === "allow") availabilityOccurrenceIds.add(occurrence.occurrenceId);
+      }
       const projection = await readRosterProjection({ transaction: measuredTransaction, db, churchId, teamId,
         scope: normalized.scope, context });
       const scopePositionIds = new Set(projection.scopedPositions.map(({ positionId }) => positionId));
       const memberSnapshots = await Promise.all(context.team.memberIds.map((memberId) => readMember({ transaction: measuredTransaction, db, memberId })));
       const members = memberSnapshots.filter((member) => member && member.churchId === churchId && isActive(member))
-        .map((member) => safeProjection({ member, scopePositionIds, areas: projection.areas, scope: normalized.scope }))
+        .map((member) => safeProjection({ member, scopePositionIds, areas: projection.areas, scope: normalized.scope,
+          includeAvailability, availabilityOccurrenceIds }))
         .filter((member) => normalized.scope.type === "team" || member.positionIds.length > 0 || member.desiredPositionIds.length > 0 || member.qualifications.length > 0);
       return {
         scope: normalized.scope,

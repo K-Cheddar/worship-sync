@@ -59,7 +59,9 @@ import {
 } from "./useTeamsLiveSync";
 import {
   isHydratedSchedule,
+  type TeamsScheduleAccess,
   type TeamPosition,
+  type TeamRosterMember,
   type TeamSchedule,
   type TeamScheduleSummary,
 } from "../../../api/authTypes";
@@ -153,6 +155,7 @@ export const useTeamsPageState = (
   const [data, setData] = useState<TeamsData>(emptyData);
   const [loading, setLoading] = useState(true);
   const [membershipAccessGranted, setMembershipAccessGranted] = useState(false);
+  const [scheduleAccess, setScheduleAccess] = useState<TeamsScheduleAccess | null>(null);
   const [selfMemberIdentity, setSelfMemberIdentity] = useState<{
     scopeKey: string;
     memberId: string | null;
@@ -270,6 +273,7 @@ export const useTeamsPageState = (
     accessDeniedRef.current = false;
     setAccessDenied(false);
     setMembershipAccessGranted(false);
+    setScheduleAccess(null);
     setEditableMemberIds(new Set());
     setTeamProfileReadyMemberIds(new Set());
   }, [churchId]);
@@ -517,6 +521,7 @@ export const useTeamsPageState = (
     updateSelfMemberIdentity(null);
     setEditableMemberIds(new Set());
     setTeamProfileReadyMemberIds(new Set());
+    setScheduleAccess(null);
     dataRef.current = emptyData;
     setData(emptyData);
     hydratedSchedulesRef.current.clear();
@@ -534,6 +539,7 @@ export const useTeamsPageState = (
     updateSelfMemberIdentity(null);
     setEditableMemberIds(new Set());
     setTeamProfileReadyMemberIds(new Set());
+    setScheduleAccess(null);
     dataRef.current = emptyData;
     setData(emptyData);
     hydratedSchedulesRef.current.clear();
@@ -624,6 +630,7 @@ export const useTeamsPageState = (
         accessDeniedRef.current = false;
         setAccessDenied(false);
         setMembershipAccessGranted(true);
+        setScheduleAccess(response.scheduleAccess || null);
         updateSelfMemberIdentity(response.selfMemberId);
         setEditableMemberIds(new Set(response.editableMemberIds || []));
         setTeamProfileReadyMemberIds(new Set(response.teamProfileReadyMemberIds || []));
@@ -875,6 +882,7 @@ export const useTeamsPageState = (
     accessDeniedRef.current = false;
     setAccessDenied(false);
     setMembershipAccessGranted(true);
+    setScheduleAccess(response.scheduleAccess || null);
     updateSelfMemberIdentity(response.selfMemberId);
     setEditableMemberIds(new Set(response.editableMemberIds || []));
     setTeamProfileReadyMemberIds(new Set(response.teamProfileReadyMemberIds || []));
@@ -1055,7 +1063,7 @@ export const useTeamsPageState = (
   // Merge server-hydrated schedules over their summaries in place, keeping list
   // order stable so the picker and grid don't reshuffle when hydration lands.
   const mergeHydratedSchedules = useCallback(
-    (hydrated: TeamSchedule[]) => {
+    (hydrated: TeamSchedule[], projectedMembers: TeamRosterMember[] = []) => {
       if (hydrated.length === 0) return;
       const byId = new Map(
         hydrated.map((schedule) => [schedule.scheduleId, schedule]),
@@ -1075,7 +1083,30 @@ export const useTeamsPageState = (
             changed = true;
             return next;
           });
-          return changed ? { ...current, schedules } : current;
+          if (!changed && projectedMembers.length === 0) return current;
+          const referencedScheduleAliases = new Set<string>();
+          for (const schedule of schedules) {
+            if (!isHydratedSchedule(schedule)) continue;
+            for (const cells of Object.values(schedule.assignments)) {
+              for (const cell of Object.values(cells || {})) {
+                for (const memberId of [
+                  cell?.primaryMemberId,
+                  ...(Array.isArray(cell?.shadows) ? cell.shadows.map((shadow) => shadow?.memberId) : []),
+                ]) {
+                  if (typeof memberId === "string" && (memberId.startsWith("published:") || memberId.startsWith("assigned:"))) {
+                    referencedScheduleAliases.add(memberId);
+                  }
+                }
+              }
+            }
+          }
+          const memberById = new Map(current.members.map((member) => [member.memberId, member]));
+          projectedMembers.forEach((member) => memberById.set(member.memberId, member));
+          const members = [...memberById.values()].filter((member) =>
+            (!member.memberId.startsWith("published:") && !member.memberId.startsWith("assigned:")) ||
+            referencedScheduleAliases.has(member.memberId),
+          );
+          return { ...current, ...(changed ? { schedules } : {}), members };
         });
       } finally {
         applyingRemoteRef.current = false;
@@ -1139,15 +1170,10 @@ export const useTeamsPageState = (
             hydratedScheduleIdsRef.current.delete(pending[index]);
           }
         });
+        const fulfilled = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
         mergeHydratedSchedules(
-          results.flatMap((result) =>
-            result.status === "fulfilled"
-              ? [
-                  result.value.schedule,
-                  ...(result.value.relatedSchedules || []),
-                ]
-              : [],
-          ),
+          fulfilled.flatMap((value) => [value.schedule, ...(value.relatedSchedules || [])]),
+          fulfilled.flatMap((value) => value.members || []),
         );
         if (results.some((result) => result.status === "rejected")) {
           showToast("Could not load this date's assignments.", "error");
@@ -1219,7 +1245,7 @@ export const useTeamsPageState = (
           const current = currentById.get(schedule.scheduleId);
           return current !== undefined && !isHydratedSchedule(current);
         });
-        if (stillExisting.length > 0) mergeHydratedSchedules(stillExisting);
+        if (stillExisting.length > 0) mergeHydratedSchedules(stillExisting, response.members || []);
         completed = true;
       } catch (error) {
         // Allow a retry on the next selection rather than stranding the grid on
@@ -1335,7 +1361,7 @@ export const useTeamsPageState = (
             try {
               const detail = await getTeamScheduleDetail(requestChurchId, requestedScheduleId);
               if (projectionVersion === teamsProjectionVersionRef.current && isMountedRef.current && churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity && selectedScheduleIdRef.current === requestedScheduleId) {
-                mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])]);
+                mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])], detail.members || []);
               }
             } catch (error) {
               if (getApiErrorStatus(error) === 403) {
@@ -1409,7 +1435,7 @@ export const useTeamsPageState = (
         scheduleDeferredBackgroundRefresh();
         return false;
       }
-      mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])]);
+      mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])], detail.members || []);
       return true;
     } catch (error) {
       if (getApiErrorStatus(error) === 403) {
@@ -1551,7 +1577,7 @@ export const useTeamsPageState = (
   const teamsLiveSync = useTeamsLiveSync(
     churchId,
     applyTeamsStreamEvent,
-    Boolean(context?.canUseTeamsLiveSync),
+    Boolean(context?.canUseTeamsLiveSync || scheduleAccess?.authority === "grant-authoritative"),
   );
   const { connectionState, reconnectVersion } = teamsLiveSync;
 
@@ -1670,6 +1696,7 @@ export const useTeamsPageState = (
 
   const hasTeamsWorkspaceAccess =
     !accessDenied && (canViewTeams || membershipAccessGranted);
+  const hasGrantAwareScheduleAccess = scheduleAccess?.authority === "grant-authoritative";
   const hasBroadTeamsReadAccess = Boolean(context?.hasBroadTeamsReadAccess);
   const canViewServices = Boolean(context?.canViewServices);
   const servicePlanSummaries = useMemo(() => canViewServices &&
@@ -1694,8 +1721,9 @@ export const useTeamsPageState = (
         canViewServices,
         canManageTeamAvailability,
         canManageTeamLeadership,
+        scheduleReadOnly: hasGrantAwareScheduleAccess,
       }),
-    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability, canManageTeamLeadership],
+    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability, canManageTeamLeadership, hasGrantAwareScheduleAccess],
   );
 
   return useMemo(() => ({
@@ -1707,6 +1735,7 @@ export const useTeamsPageState = (
     hasBroadTeamsReadAccess,
     canViewServices,
     availableNavSections,
+    scheduleAccess,
     editableMemberIds,
     teamProfileReadyMemberIds,
     invalidateTeamProfileReadiness,
@@ -1753,6 +1782,7 @@ export const useTeamsPageState = (
     hasBroadTeamsReadAccess,
     canViewServices,
     availableNavSections,
+    scheduleAccess,
     editableMemberIds,
     teamProfileReadyMemberIds,
     invalidateTeamProfileReadiness,

@@ -731,6 +731,21 @@ export const onlyHydratedSchedules = (
   schedules: (TeamSchedule | TeamScheduleSummary)[],
 ): TeamSchedule[] => schedules.filter(isHydratedSchedule);
 
+export type TeamsScheduleAccess = {
+  authority: "grant-authoritative";
+  teamIds: string[];
+  effectiveCapabilitiesByTeamId: Record<string, {
+    viewPublished: boolean;
+    viewDraft: boolean;
+    /** Normal mutation routes join this capability in TEAM-003B. */
+    assign: boolean;
+    publish: boolean;
+    notify: boolean;
+  }>;
+  /** TEAM-003A exposes a read-only grid while mutation routes remain gated. */
+  scheduleMutationsAvailable: false;
+};
+
 export type TeamsBootstrap = {
   editableMemberIds?: string[];
   /** Members whose scoped team profile is complete in this authorized projection. */
@@ -750,6 +765,8 @@ export type TeamsBootstrap = {
    * `isHydratedSchedule` before reading assignments.
    */
   schedules: (TeamSchedule | TeamScheduleSummary)[];
+  /** Present only for a persisted grant-authoritative schedule reader. */
+  scheduleAccess?: TeamsScheduleAccess;
   /** Present only when the client requested summary mode. */
   scheduleHydrationWindow?: { startDate: string; endDate: string };
   intakeForms?: TeamIntakeForm[];

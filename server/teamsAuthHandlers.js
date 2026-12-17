@@ -17,9 +17,19 @@ import {
   projectViewOnlySchedule,
   resolveSelfMemberId,
 } from "./teamsBootstrapProjection.js";
+import { resolveGrantAwareScheduleAccess, canReadGrantAwareSchedule } from "./grantAwareScheduleReads.js";
+import {
+  projectGrantAwareScheduleBootstrap,
+  projectGrantAwareScheduleDetail,
+} from "./grantAwareScheduleProjection.js";
 import { serializeAuthError } from "./authErrorResponse.js";
 import { classifyAuthorizationError } from "./authorizationResult.js";
 import { resolveAuthorizationFeatureFlags } from "../shared/authorization/featureFlags.js";
+import {
+  resolveMembershipAuthorizationGrants,
+  resolveMembershipAuthorizationState,
+} from "../shared/authorization/membershipState.js";
+import { evaluateCapability } from "../shared/authorization/evaluator.js";
 import {
   classifyScopedScheduleMutationError,
   createScopedScheduleMutationExecutor,
@@ -315,7 +325,65 @@ export const createTeamsAuthHandlers = ({
   const legacyRequireServicesEdit = requireServicesEditSession || legacyRequireTeamsEdit;
   const legacyRequireTeamsEditForTeam = requireTeamsEditForTeamSession ||
     ((req, churchId) => legacyRequireTeamsEdit(req, churchId));
-  const requireTeamsView = requireTeamsViewSession || requireAdminSession;
+  const legacyRequireTeamsView = requireTeamsViewSession || requireAdminSession;
+  const legacyTeamsAuthorityChecks = new WeakMap();
+  const assertLegacyTeamsAuthority = async (req, churchId, legacyPrincipal) => {
+    if (!req || (typeof req !== "object" && typeof req !== "function")) return;
+    let checks = legacyTeamsAuthorityChecks.get(req);
+    if (!checks) {
+      checks = new Map();
+      legacyTeamsAuthorityChecks.set(req, checks);
+    }
+    if (checks.has(churchId)) return checks.get(churchId);
+    const check = (async () => {
+      const bootstrap = await resolveRequestBootstrap?.(req) || legacyPrincipal;
+      if (bootstrap?.sessionKind !== "human") return;
+      if (bootstrap.churchId !== churchId) throw httpError(403, "Teams access required");
+      const membershipId = String(bootstrap.membership?.membershipId || bootstrap.membershipId || "").trim();
+      if (!membershipId) return;
+      let membership;
+      try {
+        membership = await getDoc(COLLECTIONS.memberships, membershipId);
+      } catch {
+        throw httpError(503, "Could not verify current Teams access.");
+      }
+      if (!membership || membership.userId !== getSessionActorUid(bootstrap) ||
+          membership.churchId !== churchId || membership.status !== "active") {
+        throw httpError(403, "Teams access required");
+      }
+      const state = resolveMembershipAuthorizationState(membership);
+      if (!state.valid) throw httpError(503, "Could not verify current Teams access.");
+      if (state.source !== "grant-authoritative") return;
+      const resolved = resolveMembershipAuthorizationGrants({ membership });
+      if (!resolved.valid || resolved.source !== "grant-authoritative") {
+        throw httpError(503, "Could not verify current Teams access.");
+      }
+      const principal = {
+        type: "human",
+        authenticated: true,
+        credentialActive: bootstrap.credentialActive === true,
+        churchId,
+        userId: getSessionActorUid(bootstrap),
+        membership: { membershipId, churchId, active: true },
+        grants: resolved.grants,
+      };
+      const adminDecision = evaluateCapability({
+        principal,
+        capability: "church.admin",
+        churchId,
+        resource: { churchId, scope: { type: "church", id: churchId } },
+        ownership: { churches: { [churchId]: { churchId, status: bootstrap.churchStatus || "active" } } },
+      });
+      if (adminDecision.status !== "allow") throw httpError(403, "Teams access required");
+    })();
+    checks.set(churchId, check);
+    return check;
+  };
+  const requireTeamsView = async (req, churchId) => {
+    const principal = await legacyRequireTeamsView(req, churchId);
+    await assertLegacyTeamsAuthority(req, churchId, principal);
+    return principal;
+  };
   const legacyRequireServicesView =
     requireServicesViewSession || requireServicePlansViewSession || requireTeamsView;
   const observePermissionDecision = ({ req, principal = null, churchId, capability, allowed, error, teamId = "", route }) => {
@@ -356,6 +424,7 @@ export const createTeamsAuthHandlers = ({
   const requireTeamsEdit = async (req, churchId) => {
     try {
       const principal = await legacyRequireTeamsEdit(req, churchId);
+      await assertLegacyTeamsAuthority(req, churchId, principal);
       observePermissionDecision({ req, principal, churchId, capability: "teams.admin", allowed: true, route: "teams.church-edit" });
       return principal;
     } catch (error) {
@@ -386,6 +455,7 @@ export const createTeamsAuthHandlers = ({
   const requireTeamsEditForTeam = async (req, churchId, teamId) => {
     try {
       const principal = await legacyRequireTeamsEditForTeam(req, churchId, teamId);
+      await assertLegacyTeamsAuthority(req, churchId, principal);
       observePermissionDecision({ req, principal, churchId, teamId, capability: "teams.admin", allowed: true, route: "teams.team-edit" });
       return principal;
     } catch (error) {
@@ -395,8 +465,13 @@ export const createTeamsAuthHandlers = ({
   };
   const requireServicesWorkspaceView =
     requireServicesWorkspaceViewSession || requireServicesView;
-  const requireBroadTeamsView =
+  const legacyRequireBroadTeamsView =
     requireBroadTeamsViewSession || requireAdminSession;
+  const requireBroadTeamsView = async (req, churchId) => {
+    const principal = await legacyRequireBroadTeamsView(req, churchId);
+    await assertLegacyTeamsAuthority(req, churchId, principal);
+    return principal;
+  };
   const compareTeamScheduleShadow = ({ bootstrap, access, canonical, churchId, teamId }) => {
     if (!shadowAuthorization || !teamId) return;
     const teamRows = canonical.teams.map((team) => ({
@@ -5750,6 +5825,189 @@ export const createTeamsAuthHandlers = ({
     return { members, teams, truncatedCollections };
   };
 
+  const loadGrantScheduleDirectory = async (churchId, canonical) => {
+    const { truncatedCollections } = canonical;
+    const [teamCategories, positions, schedules] = await Promise.all([
+      listTeamCollectionForChurch(COLLECTIONS.teamCategories, "categoryId", churchId, { truncatedCollections }),
+      listTeamCollectionForChurch(COLLECTIONS.teamPositions, "positionId", churchId, { truncatedCollections }),
+      listTeamCollectionForChurch(COLLECTIONS.teamSchedules, "scheduleId", churchId, { truncatedCollections }),
+    ]);
+    return { ...canonical, teamCategories, positions, schedules };
+  };
+
+  const loadGrantScheduleServiceTypes = async (membership, schedules = []) => {
+    const ids = [...new Set((membership?.authorizationGrants || [])
+      .flatMap((grant) => grant?.restrictions?.serviceTypeIds || [])
+      .concat((Array.isArray(schedules) ? schedules : []).flatMap((schedule) =>
+        (schedule?.occurrences || []).map((occurrence) => occurrence?.serviceTypeId),
+      ))
+      .filter((id) => typeof id === "string" && id.trim() === id && id.length > 0))];
+    if (!ids.length) return [];
+    return (await Promise.all(ids.map((id) => getDoc("scheduleMutationPrototypeServiceTypes", id))))
+      .filter((row) => row && row.churchId === membership.churchId)
+      .map((row) => ({ ...row, serviceTypeId: row.serviceTypeId || row.id }));
+  };
+
+  const collectGrantAwareRosterMembers = async ({ req, bootstrap, scheduleAccess, schedules }) => {
+    if (!teamLeadershipRosterService?.getRoster) throw httpError(503, "Scoped roster access is unavailable.");
+    const scheduleOccurrencesByKey = new Map();
+    const ambiguousScheduleOccurrences = new Set();
+    for (const schedule of schedules || []) {
+      const capability = schedule?.published === false
+        ? "teams.schedule.viewDraft"
+        : "teams.schedule.viewPublished";
+      const scheduleDecision = scheduleAccess.evaluateSchedule(schedule, capability);
+      for (const occurrence of schedule?.occurrences || []) {
+        if (!scheduleDecision.allowedOccurrenceIds.includes(occurrence?.occurrenceId)) continue;
+        const row = {
+          teamId: schedule.teamId,
+          occurrenceId: occurrence.occurrenceId,
+          serviceTypeId: occurrence.serviceTypeId,
+        };
+        const key = `${row.teamId}\u0000${row.occurrenceId}`;
+        const previous = scheduleOccurrencesByKey.get(key);
+        if (previous && previous.serviceTypeId !== row.serviceTypeId) {
+          ambiguousScheduleOccurrences.add(key);
+        } else {
+          scheduleOccurrencesByKey.set(key, row);
+        }
+      }
+    }
+    const scheduleOccurrences = [...scheduleOccurrencesByKey]
+      .filter(([key]) => !ambiguousScheduleOccurrences.has(key))
+      .map(([, row]) => row);
+    const actorUserId = String(getSessionActorUid(bootstrap) || "").trim();
+    const actorMembershipId = String(bootstrap.membership?.membershipId || "").trim();
+    const rosterMembers = await Promise.all(scheduleAccess.rosterScopes.map(async (scopeRow) => {
+      const availabilityOccurrences = scheduleOccurrences.filter(({ teamId, serviceTypeId }) => teamId === scopeRow.teamId &&
+          scheduleAccess.evaluateScopeCapability({
+            capability: "teams.availability.view",
+            teamId: scopeRow.teamId,
+            scope: scopeRow.scope,
+            serviceTypeId,
+          }).status === "allow")
+        .map(({ occurrenceId, serviceTypeId }) => ({ occurrenceId, ...(serviceTypeId ? { serviceTypeId } : {}) }));
+      const result = await teamLeadershipRosterService.getRoster({
+        churchId: bootstrap.churchId,
+        teamId: scopeRow.teamId,
+        scope: scopeRow.scope,
+        actorUserId,
+        actorMembershipId,
+        securityContext: { req, session: bootstrap },
+        availabilityOccurrences: availabilityOccurrences.slice(0, 200),
+        serviceTypes: scheduleAccess.serviceTypes || [],
+      });
+      return {
+        teamId: scopeRow.teamId,
+        scope: scopeRow.scope,
+        members: result.members || [],
+        readProfile: result.readProfile || null,
+      };
+    }));
+    return rosterMembers;
+  };
+
+  const resolveGrantAwareScheduleStreamPrincipal = async (req, churchId) => {
+    const bootstrap = await resolveRequestBootstrap(req);
+    if (!bootstrap || bootstrap.sessionKind !== "human" || bootstrap.churchId !== churchId) return null;
+    if (process.env.NODE_ENV === "production") return null;
+    const membershipId = String(bootstrap.membership?.membershipId || "").trim();
+    const membership = membershipId ? await getDoc(COLLECTIONS.memberships, membershipId) : null;
+    if (!membership || membership.userId !== getSessionActorUid(bootstrap) ||
+        membership.churchId !== churchId || membership.status !== "active") return null;
+    const state = resolveMembershipAuthorizationState(membership);
+    if (!state.valid) throw httpError(503, "Could not verify current schedule access.");
+    if (state.source !== "grant-authoritative") return null;
+    const resolved = resolveMembershipAuthorizationGrants({ membership });
+    if (!resolved.valid || resolved.source !== "grant-authoritative") {
+      throw httpError(503, "Could not verify current schedule access.");
+    }
+    const relevantGrants = resolved.grants.filter((grant) =>
+      ["teams.schedule.viewPublished", "teams.schedule.viewDraft"].includes(grant?.capability),
+    );
+    if (!relevantGrants.length) return null;
+
+    const ids = { teams: new Set(), categories: new Set(), positions: new Set(), serviceTypes: new Set() };
+    for (const grant of relevantGrants) {
+      const scope = grant?.scope;
+      if (typeof scope?.id === "string" && scope.id.trim() === scope.id && scope.id) {
+        if (scope.type === "team") ids.teams.add(scope.id);
+        if (scope.type === "category") ids.categories.add(scope.id);
+        if (scope.type === "position") ids.positions.add(scope.id);
+      }
+      for (const serviceTypeId of grant?.restrictions?.serviceTypeIds || []) {
+        if (typeof serviceTypeId === "string" && serviceTypeId.trim() === serviceTypeId && serviceTypeId) ids.serviceTypes.add(serviceTypeId);
+      }
+    }
+    const readRows = async (collection, resourceIds, idField) => Object.fromEntries((await Promise.all([...resourceIds].map(async (id) => {
+      const row = await getDoc(collection, id);
+      return row ? [id, { ...row, [idField]: row[idField] || row.id || id }] : null;
+    }))).filter(Boolean));
+    const [teams, categories, positions, serviceTypes] = await Promise.all([
+      readRows(COLLECTIONS.teams, ids.teams, "teamId"),
+      readRows(COLLECTIONS.teamCategories, ids.categories, "categoryId"),
+      readRows(COLLECTIONS.teamPositions, ids.positions, "positionId"),
+      readRows("scheduleMutationPrototypeServiceTypes", ids.serviceTypes, "serviceTypeId"),
+    ]);
+    const parentTeamIds = new Set([
+      ...Object.values(categories).map((row) => row.teamId),
+      ...Object.values(positions).map((row) => row.teamId),
+    ].filter((id) => typeof id === "string"));
+    const parentCategoryIds = new Set(Object.values(positions).map((row) => row.categoryId)
+      .filter((id) => typeof id === "string"));
+    const [parentTeams, parentCategories] = await Promise.all([
+      readRows(COLLECTIONS.teams, new Set([...parentTeamIds].filter((id) => !teams[id])), "teamId"),
+      readRows(COLLECTIONS.teamCategories, new Set([...parentCategoryIds].filter((id) => !categories[id])), "categoryId"),
+    ]);
+    Object.assign(teams, parentTeams);
+    Object.assign(categories, parentCategories);
+    const church = { churchId, status: bootstrap.churchStatus || "active" };
+    const ownership = { churches: { [churchId]: church }, teams, categories, positions, serviceTypes };
+    const principal = {
+      type: "human",
+      authenticated: true,
+      credentialActive: bootstrap.credentialActive === true,
+      churchId,
+      userId: getSessionActorUid(bootstrap),
+      membership: { membershipId, churchId, active: true },
+      grants: resolved.grants,
+    };
+    for (const grant of relevantGrants) {
+      const scope = grant.scope;
+      if (!scope || !["team", "category", "position"].includes(scope.type) || typeof scope.id !== "string") continue;
+      const owner = scope.type === "team" ? teams[scope.id]
+        : scope.type === "category" ? categories[scope.id]
+          : positions[scope.id];
+      const teamId = scope.type === "team" ? scope.id : owner?.teamId;
+      if (!teamId || !teams[teamId]) continue;
+      const resource = {
+        churchId,
+        teamId,
+        ...(scope.type === "category" ? { categoryId: scope.id } : {}),
+        ...(scope.type === "position" ? {
+          positionId: scope.id,
+          ...(owner?.categoryId ? { categoryId: owner.categoryId } : {}),
+        } : {}),
+        scope,
+      };
+      const serviceTypeIds = grant.restrictions?.serviceTypeIds || [undefined];
+      for (const serviceTypeId of serviceTypeIds) {
+        const decision = evaluateCapability({
+          principal,
+          capability: grant.capability,
+          churchId,
+          resource: { ...resource, ...(serviceTypeId ? { serviceTypeId } : {}) },
+          ownership,
+          now: Date.now(),
+        });
+        if (decision.status === "allow") {
+          return { ...bootstrap, grantAwareScheduleReader: true };
+        }
+      }
+    }
+    return null;
+  };
+
   // Deliberately used only by bootstrap and schedule hydration. Do not admit
   // membership-derived readers through the generic administrative read guard.
   const resolveTeamsReadAccess = async (req, churchId) => {
@@ -5766,6 +6024,36 @@ export const createTeamsAuthHandlers = ({
     // Retain the existing booth-only workstation restriction.
     if (bootstrap.sessionKind === "workstation")
       await requireTeamsView(req, churchId);
+    if (bootstrap.sessionKind === "human") {
+      const membershipId = String(bootstrap.membership?.membershipId || "").trim();
+      const membership = membershipId ? await getDoc(COLLECTIONS.memberships, membershipId) : null;
+      if (membership?.userId === getSessionActorUid(bootstrap) && membership.churchId === churchId &&
+          membership.status === "active") {
+        const authorizationState = resolveMembershipAuthorizationState(membership);
+        if (!authorizationState.valid) throw httpError(503, "Could not verify current schedule access.");
+        if (authorizationState.source === "grant-authoritative") {
+          if (process.env.NODE_ENV === "production") throw httpError(403, "Grant-based Teams access is unavailable.");
+          const canonical = await loadCanonicalTeamRoster(churchId);
+          const grantDirectory = await loadGrantScheduleDirectory(churchId, canonical);
+          const serviceTypes = await loadGrantScheduleServiceTypes(membership, grantDirectory.schedules);
+          const scheduleAccess = resolveGrantAwareScheduleAccess({
+            bootstrap,
+            membership,
+            churchId,
+            teams: grantDirectory.teams,
+            teamCategories: grantDirectory.teamCategories,
+            positions: grantDirectory.positions,
+            serviceTypes,
+            schedules: grantDirectory.schedules,
+          });
+          if (!scheduleAccess || scheduleAccess.status !== "resolved") {
+            throw httpError(503, "Could not verify current schedule access.");
+          }
+          if (scheduleAccess.teamIds.length === 0) throw httpError(403, "Teams access required");
+          return { access: { grantAwareScheduleRead: true }, canonical: grantDirectory, bootstrap, membership, scheduleAccess };
+        }
+      }
+    }
     const canonical = await loadCanonicalTeamRoster(churchId);
     const access = resolveEffectiveTeamAccess({
       bootstrap,
@@ -5788,7 +6076,7 @@ export const createTeamsAuthHandlers = ({
     churchId,
     { scheduleMode = "full", canonical, includeAdministrativeTeamsData } = {},
   ) => {
-    const { members, teams, truncatedCollections } =
+    const { members, teams, teamCategories: canonicalCategories, positions: canonicalPositions, schedules: canonicalSchedules, truncatedCollections } =
       canonical || (await loadCanonicalTeamRoster(churchId));
     const [
       teamCategories,
@@ -5801,17 +6089,11 @@ export const createTeamsAuthHandlers = ({
       intakeSubmissions,
       intakeRecipients,
     ] = await Promise.all([
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamCategories,
-        "categoryId",
-        churchId,
-        { truncatedCollections },
+      canonicalCategories ? Promise.resolve(canonicalCategories) : listTeamCollectionForChurch(
+        COLLECTIONS.teamCategories, "categoryId", churchId, { truncatedCollections },
       ),
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamPositions,
-        "positionId",
-        churchId,
-        { truncatedCollections },
+      canonicalPositions ? Promise.resolve(canonicalPositions) : listTeamCollectionForChurch(
+        COLLECTIONS.teamPositions, "positionId", churchId, { truncatedCollections },
       ),
       listTeamCollectionForChurch(COLLECTIONS.teamRoles, "roleId", churchId, {
         truncatedCollections,
@@ -5828,11 +6110,8 @@ export const createTeamsAuthHandlers = ({
         churchId,
         { truncatedCollections },
       ),
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamSchedules,
-        "scheduleId",
-        churchId,
-        { truncatedCollections },
+      canonicalSchedules ? Promise.resolve(canonicalSchedules) : listTeamCollectionForChurch(
+        COLLECTIONS.teamSchedules, "scheduleId", churchId, { truncatedCollections },
       ),
       includeAdministrativeTeamsData
         ? listTeamCollectionForChurch(
@@ -14454,6 +14733,7 @@ export const createTeamsAuthHandlers = ({
       saveBlockouts: saveVolunteerBlockouts, getAvailability: getVolunteerAvailability,
       submitAvailability: submitVolunteerAvailability,
     }),
+    resolveGrantAwareScheduleStreamPrincipal,
     recoverPendingTeamSchedulePublicationEvents,
     startTeamSchedulePublicationEventRecovery,
     prepareAvailabilityNotificationRecipients,
@@ -17685,7 +17965,7 @@ export const createTeamsAuthHandlers = ({
     async getTeamsBootstrap(req, res) {
       res.setHeader("Cache-Control", "private, no-store");
       try {
-        const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
+        const { access, canonical, bootstrap, scheduleAccess } = await resolveTeamsReadAccess(
           req,
           req.params.churchId,
         );
@@ -17704,6 +17984,43 @@ export const createTeamsAuthHandlers = ({
             ),
           })
           : null;
+        if (scheduleAccess?.authority === "grant-authoritative") {
+          const data = await buildTeamsBootstrap(req.params.churchId, {
+            scheduleMode,
+            canonical,
+            includeAdministrativeTeamsData: false,
+          });
+          const rosterMembers = await collectGrantAwareRosterMembers({
+            req,
+            bootstrap,
+            scheduleAccess,
+            schedules: canonical.schedules,
+          });
+          const projection = projectGrantAwareScheduleBootstrap({
+            data,
+            scheduleAccess,
+            rosterMembers,
+          });
+          const projectedMemberIds = new Set(projection.members.map((member) => member.memberId));
+          const payload = {
+            success: true,
+            ...projection,
+            selfMemberId: selfMemberId && projectedMemberIds.has(selfMemberId) ? selfMemberId : null,
+          };
+          if (res.locals) {
+            const rosterReadProfiles = rosterMembers.map((row) => row.readProfile).filter(Boolean);
+            res.locals.grantAwareScheduleReadProfile = {
+              requestCount: 1,
+              responseBytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
+              scopedRosterRequests: rosterMembers.length,
+              scopedRosterReadOperations: rosterReadProfiles.reduce((sum, row) => sum + (row.transactionReadOperations || 0), 0),
+              scopedRosterQueryOperations: rosterReadProfiles.reduce((sum, row) => sum + (row.transactionQueryOperations || 0), 0),
+              scopedRosterReturnedDocuments: rosterReadProfiles.reduce((sum, row) => sum + (row.returnedDocuments || 0), 0),
+              authorizationMembershipReads: 1,
+            };
+          }
+          return res.json(payload);
+        }
         return res.json({
           success: true,
           ...projectTeamsBootstrapForAccess({
@@ -18149,7 +18466,7 @@ export const createTeamsAuthHandlers = ({
     async getTeamScheduleDetail(req, res) {
       res.setHeader("Cache-Control", "private, no-store");
       try {
-        const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
+        const { access, canonical, bootstrap, scheduleAccess } = await resolveTeamsReadAccess(
           req,
           req.params.churchId,
         );
@@ -18159,6 +18476,51 @@ export const createTeamsAuthHandlers = ({
         );
         if (!schedule || schedule.churchId !== req.params.churchId) {
           throw httpError(404, "Schedule not found.");
+        }
+        if (scheduleAccess?.authority === "grant-authoritative") {
+          if (!canReadGrantAwareSchedule({ schedule, scheduleAccess })) {
+            throw httpError(403, "Schedule access required.");
+          }
+          const data = {
+            teams: canonical.teams,
+            positions: canonical.positions,
+            schedules: [schedule],
+            members: canonical.members,
+          };
+          const rosterMembers = await collectGrantAwareRosterMembers({
+            req,
+            bootstrap,
+            scheduleAccess,
+            schedules: [schedule],
+          });
+          const projected = projectGrantAwareScheduleDetail({
+            schedule,
+            scheduleAccess,
+            rosterMembers,
+            team: canonical.teams.find((team) => (team.teamId || team.id) === schedule.teamId),
+            positions: canonical.positions,
+            members: data.members,
+          });
+          if (!projected?.schedule) throw httpError(403, "Schedule access required.");
+          const payload = {
+            success: true,
+            schedule: projected.schedule,
+            relatedSchedules: [],
+            members: projected.members,
+          };
+          if (res.locals) {
+            const rosterReadProfiles = rosterMembers.map((row) => row.readProfile).filter(Boolean);
+            res.locals.grantAwareScheduleReadProfile = {
+              requestCount: 1,
+              responseBytes: Buffer.byteLength(JSON.stringify(payload), "utf8"),
+              scopedRosterRequests: rosterMembers.length,
+              scopedRosterReadOperations: rosterReadProfiles.reduce((sum, row) => sum + (row.transactionReadOperations || 0), 0),
+              scopedRosterQueryOperations: rosterReadProfiles.reduce((sum, row) => sum + (row.transactionQueryOperations || 0), 0),
+              scopedRosterReturnedDocuments: rosterReadProfiles.reduce((sum, row) => sum + (row.returnedDocuments || 0), 0),
+              authorizationMembershipReads: 1,
+            };
+          }
+          return res.json(payload);
         }
         compareTeamScheduleShadow({
           bootstrap,

@@ -29,7 +29,7 @@ The Team preset has 17 capabilities: `teams.view`, `teams.roster.view`, `teams.p
 
 Category and Position presets each have 14 capabilities. They use the Team list above without whole-team publication or structural `teams.categories.manage` / `teams.positions.manage`. None of the presets includes `teams.replacements.invite`, `teams.admin`, church capabilities, any `services.*` or `notifications.*` capability, or a leader-assignment capability. Team leaders cannot assign subordinate leaders.
 
-The schedule view grants describe the intended scoped projection. The normal schedule read paths have not adopted it yet; the existing interface remains under its prior route policy until a separate route/read-projection increment.
+TEAM-003A now consumes schedule view grants in the existing Teams bootstrap, schedule detail, and scheduling page for isolated development. Published schedules include safe team context with response-local member IDs; draft assignment identities are exposed only inside the authorized scope, with generic markers for occupied cells elsewhere. Scoped roster names and operational availability are included only where persisted grants also allow roster/availability reads. Grant-authoritative readers are read-only in this increment. Normal assignment mutations remain unavailable until TEAM-003B.
 
 ## Grant groups and lifecycle
 

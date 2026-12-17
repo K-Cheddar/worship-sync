@@ -450,6 +450,7 @@ const ScheduleTab = ({
   serviceTimeZone,
   canEdit: canEditSelectedSchedule,
   editableTeamIds,
+  viewableTeamIds,
   canEditMember,
   onEditMember,
   selectedScheduleId,
@@ -470,6 +471,8 @@ const ScheduleTab = ({
   canEdit: boolean;
   /** Teams this user can edit, used to default the team filter. */
   editableTeamIds?: Set<string>;
+  /** Teams this user can read; never used to enable any mutation path. */
+  viewableTeamIds?: Set<string>;
   canEditMember?: (member: TeamRosterMember) => boolean;
   onEditMember?: (memberId: string, returnTo: TeamsReturnTo) => void;
   selectedScheduleId: string;
@@ -511,8 +514,8 @@ const ScheduleTab = ({
     () => {
       const stored = churchId ? readScheduleTeamFilter(churchId) : null;
       if (stored) return stored === ALL_TEAMS_SCHEDULE_FILTER ? "" : stored;
-      const editable = [...(editableTeamIds || [])];
-      return editable.length === 1 ? editable[0] : "";
+      const visible = [...(viewableTeamIds || editableTeamIds || [])];
+      return visible.length === 1 ? visible[0] : "";
     },
   );
   useEffect(() => {
@@ -524,9 +527,9 @@ const ScheduleTab = ({
     }
     // No saved choice: narrow for someone scoped to exactly one team, otherwise
     // show everything.
-    const editable = [...(editableTeamIds || [])];
-    setScheduleTeamFilter(editable.length === 1 ? editable[0] : "");
-  }, [churchId, editableTeamIds]);
+    const visible = [...(viewableTeamIds || editableTeamIds || [])];
+    setScheduleTeamFilter(visible.length === 1 ? visible[0] : "");
+  }, [churchId, editableTeamIds, viewableTeamIds]);
 
   const updateScheduleTeamFilter = useCallback(
     (teamId: string) => {

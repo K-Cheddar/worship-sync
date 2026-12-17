@@ -11,6 +11,7 @@ import { createTeamsStreamRouteHandler } from "./teamsStreamRoute.js";
 const startStreamServer = async ({
   allowed = { value: true },
   authorizationFailure = { value: null },
+  grantAccess = { value: false },
   churchId = "church-a",
   heartbeatIntervalMs = 60_000,
   maxConnectionLifetimeMs = 60_000,
@@ -20,6 +21,7 @@ const startStreamServer = async ({
   let authorizationChecks = 0;
   let added = 0;
   let removed = 0;
+  let scopedAuthorizationChecks = 0;
   let initialRequest;
   app.use((req, _res, next) => {
     initialRequest = req;
@@ -43,6 +45,16 @@ const startStreamServer = async ({
     "/api/churches/:churchId/teams/stream",
     createTeamsStreamRouteHandler({
       requireBroadTeamsViewSession,
+      resolveGrantAwareScheduleStreamPrincipal: async (_req, requestedChurchId) => {
+        scopedAuthorizationChecks += 1;
+        if (!grantAccess.value) return null;
+        return {
+          authenticated: true,
+          sessionKind: "human",
+          churchId: requestedChurchId,
+          grantAwareScheduleReader: true,
+        };
+      },
       addTeamsSseClient: (...args) => { added += 1; return addTeamsSseClient(...args); },
       removeTeamsSseClient: (...args) => { removed += 1; return removeTeamsSseClient(...args); },
       heartbeatIntervalMs,
@@ -61,6 +73,7 @@ const startStreamServer = async ({
     allowed,
     authorizationFailure,
     get authorizationChecks() { return authorizationChecks; },
+    get scopedAuthorizationChecks() { return scopedAuthorizationChecks; },
     get added() { return added; },
     get removed() { return removed; },
     close: () => new Promise((resolve, reject) => {
@@ -69,6 +82,32 @@ const startStreamServer = async ({
     }),
   };
 };
+
+test("grant-scoped schedule readers get only generic stream invalidations and are rechecked after revocation", async (t) => {
+  const grantAccess = { value: true };
+  const churchId = "route-grant-schedule-reader";
+  const running = await startStreamServer({ allowed: { value: false }, grantAccess, churchId });
+  t.after(() => running.close());
+  const response = await fetch(running.url);
+  assert.equal(response.status, 200);
+  assert.equal(running.scopedAuthorizationChecks, 1);
+  const reader = response.body.getReader();
+  const verified = await readUntil(reader, "authorization-verified");
+  assert.match(verified, /"type":"authorization-verified"/);
+  emitTeamsEvent(churchId, "schedule-updated", {
+    schedule: { scheduleId: "private-schedule", assignments: { private: "member" } },
+  });
+  const invalidation = await readUntil(reader, "teams-data-changed");
+  assert.match(invalidation, /"scope":"teams"/);
+  assert.doesNotMatch(invalidation, /private-schedule|assignments|member/);
+
+  grantAccess.value = false;
+  emitTeamsEvent(churchId, "schedule-updated");
+  const revoked = await readUntil(reader, "access-revoked");
+  assert.match(revoked, /"type":"access-revoked"/);
+  assert.equal(running.scopedAuthorizationChecks, 3);
+  assert.equal((await reader.read()).done, true);
+});
 
 test("Teams stream delivery does not wait for shadow comparison", async (t) => {
   const running = await startStreamServer({
@@ -92,7 +131,7 @@ const readUntil = async (reader, expected) => {
     const result = await Promise.race([
       reader.read(),
       new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("Timed out reading SSE")), 1500);
+        timeout = setTimeout(() => reject(new Error(`Timed out reading SSE: ${expected}`)), 1500);
       }),
     ]).finally(() => clearTimeout(timeout));
     const { value, done } = result;

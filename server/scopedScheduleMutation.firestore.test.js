@@ -21,6 +21,7 @@ const {
   seedActiveHumanBearerForServerTests,
   setDoc,
   setServerFirestoreForTests,
+  setAuthReadObserverForServerTests,
 } = await import("../authService.js");
 
 const emulatorEnabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
@@ -33,15 +34,18 @@ const createSession = () => ({
   destroyed: false,
   destroy(callback) { this.destroyed = true; callback?.(); },
 });
-const createReq = ({ params = {}, headers = {}, session = createSession(), body = {} } = {}) => ({
+const createReq = ({ params = {}, headers = {}, session = createSession(), body = {}, query = {} } = {}) => ({
   params,
   headers,
   session,
   body,
+  query,
 });
 const createRes = () => ({
   statusCode: 200,
   payload: null,
+  locals: {},
+  setHeader() { return this; },
   status(code) { this.statusCode = code; return this; },
   json(payload) { this.payload = payload; return this; },
 });
@@ -216,6 +220,306 @@ test("Firestore emulator consumes persisted category leadership grants for sched
     )]));
     assert.equal(revokedCredential.statusCode, 401, JSON.stringify(revokedCredential.payload));
     assert.equal(await assignmentAt(db, fixture.scheduleA, fixture.occurrencesA.get("offline"), fixture.cameraA), "");
+  });
+});
+
+test("Firestore emulator projects persisted leadership assignments into grant-aware schedule reads", { skip: !emulatorEnabled }, async () => {
+  await withFirestore(async (db) => {
+    const suffix = randomUUID();
+    const fixture = await createCoreFixture(db, suffix);
+    const admin = await createContext({ db, churchId: fixture.churchA, suffix: `read-admin-${suffix}`, role: "admin" });
+    const teamLeader = await createContext({ db, churchId: fixture.churchA, suffix: `read-team-${suffix}` });
+    const categoryLeader = await createContext({ db, churchId: fixture.churchA, suffix: `read-category-${suffix}` });
+    const positionLeader = await createContext({ db, churchId: fixture.churchA, suffix: `read-position-${suffix}` });
+    const multiScopeLeader = await createContext({ db, churchId: fixture.churchA, suffix: `read-multi-${suffix}` });
+    const leadership = createTeamLeadershipManager({ firestore: db, environment: { NODE_ENV: "test" } });
+
+    const assignPersisted = async ({ context, assignmentId, presetId, scope }) => {
+      const membershipRef = db.collection(COLLECTIONS.memberships).doc(context.membershipId);
+      let snapshot = await membershipRef.get();
+      if (!snapshot.get("authorizationState")) {
+        await membershipRef.update({
+          authorizationState: {
+            version: 1,
+            source: "grant-authoritative",
+            grantSchemaVersion: 1,
+            migrationVersion: 1,
+            updatedAt: new Date().toISOString(),
+            updatedBy: admin.userId,
+          },
+        });
+        snapshot = await membershipRef.get();
+      }
+      return leadership.mutate({
+        churchId: fixture.churchA,
+        actorMembershipId: admin.membershipId,
+        actorUid: admin.userId,
+        membershipId: context.membershipId,
+        action: "assign",
+        assignmentId,
+        presetId,
+        scope,
+        expectedPermissionRevision: snapshot.get("permissionsRevision") || 1,
+        operationId: `assign-${assignmentId}`,
+      });
+    };
+    const refreshContext = async (context) => {
+      const response = createRes();
+      await authHandlers.getAuthMe(createReq({ session: context.session, headers: context.headers }), response);
+      assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
+    };
+    const bootstrapFor = async (context, churchId = fixture.churchA, observer) => {
+      const response = createRes();
+      if (observer) setAuthReadObserverForServerTests(observer);
+      try {
+        await authHandlers.getTeamsBootstrap(createReq({
+          params: { churchId },
+          headers: context.headers,
+          session: context.session,
+          query: { schedules: "summary" },
+        }), response);
+      } finally {
+        if (observer) setAuthReadObserverForServerTests(null);
+      }
+      return response;
+    };
+    const detailFor = async (context, scheduleId, churchId = fixture.churchA) => {
+      const response = createRes();
+      await authHandlers.getTeamScheduleDetail(createReq({
+        params: { churchId, scheduleId },
+        headers: context.headers,
+        session: context.session,
+      }), response);
+      return response;
+    };
+
+    const publishedOccurrenceId = fixture.occurrencesA.get("camera-scope");
+    const draftCameraOccurrenceId = fixture.occurrencesA.get("camera");
+    const draftSharedOccurrenceId = fixture.occurrencesA.get("audio");
+    const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleA);
+    const currentScheduleSnapshot = await scheduleRef.get();
+    const currentSchedule = currentScheduleSnapshot.data();
+    const cell = (positionId) => `${positionId}::0`;
+    const publishedAssignments = {
+      [publishedOccurrenceId]: { [cell(fixture.cameraA)]: { primaryMemberId: fixture.members.camera } },
+      [draftSharedOccurrenceId]: {
+        [cell(fixture.cameraA)]: { primaryMemberId: fixture.members.camera2 },
+        [cell(fixture.audioA)]: { primaryMemberId: fixture.members.audio },
+      },
+    };
+    await Promise.all([
+      db.collection(COLLECTIONS.teamRosterMembers).doc(fixture.members.camera).update({
+        firstName: "Camera",
+        lastName: "Volunteer",
+        email: "read-private-contact@example.test",
+        phoneNumber: "+15555550123",
+        userId: "read-private-user-id",
+        birthDate: { month: 3, day: 5, year: 2000 },
+        isMinor: true,
+        notes: "read-private-profile-note",
+        blockoutDates: [{ startDate: "2026-12-20", endDate: "2026-12-20", notes: "read-private-blockout-reason" }],
+        serviceAvailability: {
+          [publishedOccurrenceId]: "unavailable",
+          [draftSharedOccurrenceId]: "available",
+          "unrelated-occurrence": "unavailable",
+        },
+      }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(fixture.members.audio).update({
+        firstName: "Audio",
+        lastName: "Volunteer",
+      }),
+      scheduleRef.update({
+        published: true,
+        assignments: publishedAssignments,
+        responses: { [publishedOccurrenceId]: { [cell(fixture.cameraA)]: "private-response" } },
+        microphoneAssignments: { private: "private-microphone" },
+        adminOnlyExtension: "private-schedule-extension",
+      }),
+    ]);
+    const draftScheduleId = `auth003-draft-${suffix}`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(draftScheduleId).set({
+      ...currentSchedule,
+      scheduleId: draftScheduleId,
+      name: "Read test draft",
+      published: false,
+      assignments: {
+        [draftCameraOccurrenceId]: {
+          [cell(fixture.cameraA)]: {
+            primaryMemberId: fixture.members.camera,
+            shadows: [{ memberId: fixture.members.camera2, kind: "shadow" }],
+          },
+        },
+        [draftSharedOccurrenceId]: {
+          [cell(fixture.cameraA)]: { primaryMemberId: fixture.members.camera2 },
+          [cell(fixture.audioA)]: { primaryMemberId: fixture.members.audio },
+        },
+      },
+      responses: { [draftSharedOccurrenceId]: { [cell(fixture.cameraA)]: "private-draft-response" } },
+      microphoneAssignments: { private: "private-draft-microphone" },
+      adminOnlyExtension: "private-draft-extension",
+    });
+
+    const teamAssignmentId = `read-team-assignment-${suffix}`;
+    const categoryAssignmentId = `read-category-assignment-${suffix}`;
+    const positionAssignmentId = `read-position-assignment-${suffix}`;
+    const multiCategoryAssignmentId = `read-multi-category-assignment-${suffix}`;
+    const multiPositionAssignmentId = `read-multi-position-assignment-${suffix}`;
+    assert.equal((await assignPersisted({ context: teamLeader, assignmentId: teamAssignmentId,
+      presetId: "team-leader", scope: { type: "team", id: fixture.teamA } })).status, "committed");
+    assert.equal((await assignPersisted({ context: categoryLeader, assignmentId: categoryAssignmentId,
+      presetId: "category-leader", scope: { type: "category", id: fixture.cameraCategoryA } })).status, "committed");
+    assert.equal((await assignPersisted({ context: positionLeader, assignmentId: positionAssignmentId,
+      presetId: "position-leader", scope: { type: "position", id: fixture.cameraA } })).status, "committed");
+    assert.equal((await assignPersisted({ context: multiScopeLeader, assignmentId: multiCategoryAssignmentId,
+      presetId: "category-leader", scope: { type: "category", id: fixture.cameraCategoryA } })).status, "committed");
+    assert.equal((await assignPersisted({ context: multiScopeLeader, assignmentId: multiPositionAssignmentId,
+      presetId: "position-leader", scope: { type: "position", id: fixture.audioA } })).status, "committed");
+    await Promise.all([teamLeader, categoryLeader, positionLeader, multiScopeLeader].map(refreshContext));
+
+    const measuredReads = [];
+    const categoryBootstrap = await bootstrapFor(categoryLeader, fixture.churchA, (read) => measuredReads.push(read));
+    assert.equal(categoryBootstrap.statusCode, 200, JSON.stringify(categoryBootstrap.payload));
+    assert.deepEqual(categoryBootstrap.payload.teams.map((team) => team.teamId), [fixture.teamA]);
+    assert.ok(categoryBootstrap.payload.schedules.every((schedule) => schedule.teamId === fixture.teamA));
+    assert.equal(categoryBootstrap.payload.scheduleAccess.authority, "grant-authoritative");
+    assert.equal(categoryBootstrap.payload.scheduleAccess.scheduleMutationsAvailable, false);
+    assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].assign, false);
+    assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].publish, false);
+    assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].notify, false);
+    const serializedBootstrap = JSON.stringify(categoryBootstrap.payload);
+    for (const privateValue of [
+      "read-private-contact@example.test", "+15555550123", "read-private-user-id",
+      "read-private-profile-note", "read-private-blockout-reason", "private-response",
+      "private-microphone", "private-schedule-extension", fixture.members.audio,
+    ]) assert.equal(serializedBootstrap.includes(privateValue), false, `bootstrap leaked ${privateValue}`);
+    const publishedSchedule = categoryBootstrap.payload.schedules.find((schedule) => schedule.scheduleId === fixture.scheduleA);
+    assert.ok(publishedSchedule);
+    assert.equal(publishedSchedule.published, true);
+    const publishedAssignmentId = publishedSchedule.assignments[publishedOccurrenceId][cell(fixture.cameraA)].primaryMemberId;
+    assert.notEqual(publishedAssignmentId, fixture.members.camera, "published names use response-local member keys");
+    assert.ok(categoryBootstrap.payload.members.some((member) => member.memberId === publishedAssignmentId && member.firstName === "Camera"));
+    const publishedAudioCell = publishedSchedule.assignments[draftSharedOccurrenceId]?.[cell(fixture.audioA)];
+    assert.notEqual(publishedAudioCell?.primaryMemberId, fixture.members.audio, "published team context does not expose roster identity keys");
+    assert.ok(categoryBootstrap.payload.members.some((member) => member.memberId === publishedAudioCell?.primaryMemberId && member.firstName === "Audio"));
+    assert.equal(publishedSchedule.responses, undefined);
+    assert.equal(publishedSchedule.microphoneAssignments, undefined);
+    assert.equal(publishedSchedule.adminOnlyExtension, undefined);
+
+    const categoryDraft = await detailFor(categoryLeader, draftScheduleId);
+    assert.equal(categoryDraft.statusCode, 200, JSON.stringify(categoryDraft.payload));
+    const cameraDraftCell = categoryDraft.payload.schedule.assignments[draftCameraOccurrenceId][cell(fixture.cameraA)];
+    const audioDraftCell = categoryDraft.payload.schedule.assignments[draftSharedOccurrenceId][cell(fixture.audioA)];
+    assert.equal(cameraDraftCell.primaryMemberId, fixture.members.camera);
+    assert.deepEqual(cameraDraftCell.shadows, [{ memberId: fixture.members.camera2, kind: "shadow" }]);
+    assert.notEqual(audioDraftCell.primaryMemberId, fixture.members.audio);
+    assert.ok(categoryDraft.payload.members.some((member) => member.memberId === audioDraftCell.primaryMemberId && member.firstName === "Assigned"));
+    assert.equal(JSON.stringify(categoryDraft.payload).includes(fixture.members.audio), false);
+    assert.equal(JSON.stringify(categoryDraft.payload).includes("private-draft-response"), false);
+    assert.equal(JSON.stringify(categoryDraft.payload).includes("private-draft-microphone"), false);
+    assert.deepEqual(categoryDraft.payload.relatedSchedules, []);
+
+    const positionDraft = await detailFor(positionLeader, draftScheduleId);
+    assert.equal(positionDraft.statusCode, 200, JSON.stringify(positionDraft.payload));
+    const positionDraftAudioCell = positionDraft.payload.schedule.assignments[draftSharedOccurrenceId][cell(fixture.audioA)];
+    assert.notEqual(positionDraftAudioCell.primaryMemberId, fixture.members.audio);
+    assert.ok(positionDraft.payload.members.some((member) => member.memberId === positionDraftAudioCell.primaryMemberId && member.firstName === "Assigned"));
+    const teamDraft = await detailFor(teamLeader, draftScheduleId);
+    assert.equal(teamDraft.statusCode, 200, JSON.stringify(teamDraft.payload));
+    assert.equal(teamDraft.payload.schedule.assignments[draftSharedOccurrenceId][cell(fixture.audioA)].primaryMemberId, fixture.members.audio);
+    const multiDraft = await detailFor(multiScopeLeader, draftScheduleId);
+    assert.equal(multiDraft.statusCode, 200, JSON.stringify(multiDraft.payload));
+    assert.equal(multiDraft.payload.schedule.assignments[draftSharedOccurrenceId][cell(fixture.audioA)].primaryMemberId, fixture.members.audio);
+
+    const unrelatedTeamSchedule = await detailFor(categoryLeader, fixture.scheduleB);
+    assert.equal(unrelatedTeamSchedule.statusCode, 403);
+    const crossChurchBootstrap = await bootstrapFor(teamLeader, fixture.churchB);
+    assert.equal(crossChurchBootstrap.statusCode, 403);
+    const adminBootstrap = await bootstrapFor(admin);
+    assert.equal(adminBootstrap.statusCode, 200, JSON.stringify(adminBootstrap.payload));
+    assert.deepEqual(new Set(adminBootstrap.payload.teams.map((team) => team.teamId)), new Set([fixture.teamA, fixture.teamB]));
+
+    // A stale broad legacy permission must not reopen the grant-authoritative
+    // member routes that still use the older Teams guard.
+    await db.collection(COLLECTIONS.memberships).doc(categoryLeader.membershipId).update({
+      permissions: { teams: "edit", teamScopes: { [fixture.teamA]: "edit" } },
+    });
+    await refreshContext(categoryLeader);
+    const broadReadBypass = createRes();
+    await authHandlers.getServicePlanMicrophones(createReq({
+      params: { churchId: fixture.churchA },
+      headers: categoryLeader.headers,
+      session: categoryLeader.session,
+    }), broadReadBypass);
+    assert.equal(broadReadBypass.statusCode, 403);
+
+    const beforeMutationBypass = (await db.collection(COLLECTIONS.teamSchedules).doc(draftScheduleId).get()).data();
+    const mutationBypass = createRes();
+    await authHandlers.updateTeamScheduleAssignment(createReq({
+      params: { churchId: fixture.churchA, scheduleId: draftScheduleId },
+      headers: categoryLeader.headers,
+      session: categoryLeader.session,
+      body: {
+        serviceId: draftCameraOccurrenceId,
+        positionSlotKey: cell(fixture.cameraA),
+        memberId: fixture.members.camera2,
+        serviceDate: "2026-12-07",
+      },
+    }), mutationBypass);
+    assert.equal(mutationBypass.statusCode, 403);
+    const afterMutationBypass = (await db.collection(COLLECTIONS.teamSchedules).doc(draftScheduleId).get()).data();
+    assert.deepEqual(afterMutationBypass.assignments, beforeMutationBypass.assignments);
+    assert.equal(afterMutationBypass.updatedAt, beforeMutationBypass.updatedAt);
+
+    const categoryMembershipRef = db.collection(COLLECTIONS.memberships).doc(categoryLeader.membershipId);
+    await categoryMembershipRef.update({ permissions: { teams: "none", teamScopes: {} } });
+    const categoryMembership = (await categoryMembershipRef.get()).data();
+    const revokedAt = new Date().toISOString();
+    await categoryMembershipRef.update({
+      permissionsRevision: categoryMembership.permissionsRevision + 1,
+      authorizationGrants: categoryMembership.authorizationGrants.map((grant) =>
+        grant.provenance?.reference === categoryAssignmentId && grant.status === "active"
+          ? {
+              ...grant,
+              status: "revoked",
+              grantRevision: (grant.grantRevision || 1) + 1,
+              revokedAt,
+              revokedBy: admin.userId,
+              updatedAt: revokedAt,
+              updatedBy: admin.userId,
+            }
+          : grant,
+      ),
+    });
+    await refreshContext(categoryLeader);
+    assert.equal((await bootstrapFor(categoryLeader)).statusCode, 403);
+
+    const reassignedLeader = await createContext({ db, churchId: fixture.churchA, suffix: `read-reassigned-${suffix}` });
+    const reassignmentId = `read-reassigned-assignment-${suffix}`;
+    assert.equal((await assignPersisted({ context: reassignedLeader, assignmentId: reassignmentId,
+      presetId: "category-leader", scope: { type: "category", id: fixture.cameraCategoryA } })).status, "committed");
+    await refreshContext(reassignedLeader);
+    const beforeReassignment = await bootstrapFor(reassignedLeader);
+    assert.equal(beforeReassignment.statusCode, 200, JSON.stringify(beforeReassignment.payload));
+    await db.collection(COLLECTIONS.teamPositions).doc(fixture.cameraA).update({ categoryId: fixture.audioCategoryA });
+    assert.equal((await bootstrapFor(reassignedLeader)).statusCode, 403);
+
+    const profile = categoryBootstrap.locals.grantAwareScheduleReadProfile;
+    assert.ok(profile.responseBytes > 0);
+    assert.equal(profile.requestCount, 1);
+    assert.equal(profile.scopedRosterRequests, 1);
+    const authorizationReadOverhead = measuredReads.filter((read) => [
+      COLLECTIONS.memberships, COLLECTIONS.humanApiCredentials, COLLECTIONS.trustedHumanDevices,
+    ].includes(read.collectionName)).length;
+    console.log("[team-003a-read-measurements]", JSON.stringify({
+      bootstrapRequests: profile.requestCount,
+      responseBytes: profile.responseBytes,
+      scopedRosterRequests: profile.scopedRosterRequests,
+      scopedRosterReadOperations: profile.scopedRosterReadOperations,
+      scopedRosterQueryOperations: profile.scopedRosterQueryOperations,
+      scopedRosterReturnedDocuments: profile.scopedRosterReturnedDocuments,
+      authorizationReadOverhead,
+      observedFirestoreReads: measuredReads.length,
+    }));
   });
 });
 
