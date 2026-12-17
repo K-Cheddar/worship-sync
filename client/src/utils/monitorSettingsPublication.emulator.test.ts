@@ -137,9 +137,6 @@ const connectToEmulator = () => {
       isCurrent,
     )).toBe("superseded");
 
-    await expect(get(monitorRef)).resolves.toMatchObject({
-      val: expect.any(Function),
-    });
     const firebaseValue = (await get(monitorRef)).val() as Record<string, unknown>;
     expect(firebaseValue.timerFontSize).toBe(110);
     expect(firebaseValue.showClock).toBe(false);

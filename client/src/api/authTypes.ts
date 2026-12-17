@@ -696,6 +696,13 @@ export type TeamScheduleSummary = {
 
 export type TeamSchedule = TeamScheduleSummary & {
   assignments: TeamScheduleAssignments;
+  /** Effective, server-evaluated manual assignment actions for each visible cell. */
+  assignmentCapabilitiesByOccurrenceId?: Record<string, Record<string, {
+    create?: boolean;
+    edit?: boolean;
+    remove?: boolean;
+    shadows?: boolean;
+  }>>;
   /** Accept/decline state, keyed occurrenceId -> cellKey. */
   responses?: TeamScheduleResponses;
   microphoneAssignments?: TeamScheduleMicrophoneAssignments;
@@ -742,8 +749,8 @@ export type TeamsScheduleAccess = {
     publish: boolean;
     notify: boolean;
   }>;
-  /** TEAM-003A exposes a read-only grid while mutation routes remain gated. */
-  scheduleMutationsAvailable: false;
+  /** Scoped manual assignment mutations are available only in isolated development. */
+  scheduleMutationsAvailable: boolean;
 };
 
 export type TeamsBootstrap = {

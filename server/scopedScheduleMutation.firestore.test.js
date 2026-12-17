@@ -304,7 +304,10 @@ test("Firestore emulator projects persisted leadership assignments into grant-aw
       [publishedOccurrenceId]: { [cell(fixture.cameraA)]: { primaryMemberId: fixture.members.camera } },
       [draftSharedOccurrenceId]: {
         [cell(fixture.cameraA)]: { primaryMemberId: fixture.members.camera2 },
-        [cell(fixture.audioA)]: { primaryMemberId: fixture.members.audio },
+        [cell(fixture.audioA)]: {
+          primaryMemberId: fixture.members.audio,
+          shadows: [{ memberId: fixture.members.restrictedEvening, kind: "reverse_shadow" }],
+        },
       },
     };
     await Promise.all([
@@ -382,7 +385,7 @@ test("Firestore emulator projects persisted leadership assignments into grant-aw
     assert.deepEqual(categoryBootstrap.payload.teams.map((team) => team.teamId), [fixture.teamA]);
     assert.ok(categoryBootstrap.payload.schedules.every((schedule) => schedule.teamId === fixture.teamA));
     assert.equal(categoryBootstrap.payload.scheduleAccess.authority, "grant-authoritative");
-    assert.equal(categoryBootstrap.payload.scheduleAccess.scheduleMutationsAvailable, false);
+    assert.equal(categoryBootstrap.payload.scheduleAccess.scheduleMutationsAvailable, true);
     assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].assign, false);
     assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].publish, false);
     assert.equal(categoryBootstrap.payload.scheduleAccess.effectiveCapabilitiesByTeamId[fixture.teamA].notify, false);
@@ -396,14 +399,31 @@ test("Firestore emulator projects persisted leadership assignments into grant-aw
     assert.ok(publishedSchedule);
     assert.equal(publishedSchedule.published, true);
     const publishedAssignmentId = publishedSchedule.assignments[publishedOccurrenceId][cell(fixture.cameraA)].primaryMemberId;
-    assert.notEqual(publishedAssignmentId, fixture.members.camera, "published names use response-local member keys");
-    assert.ok(categoryBootstrap.payload.members.some((member) => member.memberId === publishedAssignmentId && member.firstName === "Camera"));
+    assert.equal(publishedAssignmentId, fixture.members.camera, "editable published cells retain the authoritative assignment identity");
+    assert.equal(publishedSchedule.assignmentCapabilitiesByOccurrenceId[publishedOccurrenceId][fixture.cameraA].create, true);
+    assert.equal(publishedSchedule.assignmentCapabilitiesByOccurrenceId[publishedOccurrenceId][fixture.audioA], undefined);
     const publishedAudioCell = publishedSchedule.assignments[draftSharedOccurrenceId]?.[cell(fixture.audioA)];
     assert.notEqual(publishedAudioCell?.primaryMemberId, fixture.members.audio, "published team context does not expose roster identity keys");
     assert.ok(categoryBootstrap.payload.members.some((member) => member.memberId === publishedAudioCell?.primaryMemberId && member.firstName === "Audio"));
+    assert.equal(publishedAudioCell.shadows[0].kind, "reverse_shadow");
+    assert.notEqual(publishedAudioCell.shadows[0].memberId, fixture.members.restrictedEvening);
     assert.equal(publishedSchedule.responses, undefined);
     assert.equal(publishedSchedule.microphoneAssignments, undefined);
     assert.equal(publishedSchedule.adminOnlyExtension, undefined);
+
+    const serviceRestrictedReader = await createContext({
+      db,
+      churchId: fixture.churchA,
+      suffix: `read-service-restricted-${suffix}`,
+      grants: [
+        ...scheduleCapabilities({ type: "position", id: fixture.cameraA }, { serviceTypeIds: [fixture.sunday] }),
+        grant(`read-sunday-${suffix}`, "teams.schedule.viewPublished", { type: "position", id: fixture.cameraA }, { serviceTypeIds: [fixture.sunday] }),
+      ],
+    });
+    const restrictedDetail = await detailFor(serviceRestrictedReader, fixture.scheduleA);
+    assert.equal(restrictedDetail.statusCode, 200, JSON.stringify(restrictedDetail.payload));
+    assert.ok(restrictedDetail.payload.schedule.occurrences.length > 0);
+    assert.ok(restrictedDetail.payload.schedule.occurrences.every((occurrence) => occurrence.serviceTypeId === fixture.sunday));
 
     const categoryDraft = await detailFor(categoryLeader, draftScheduleId);
     assert.equal(categoryDraft.statusCode, 200, JSON.stringify(categoryDraft.payload));

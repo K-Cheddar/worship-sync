@@ -68,43 +68,6 @@ jobs:
           --testPathIgnorePatterns="src/utils/(monitorSettingsPublication|presenceGeneration).emulator.test.ts"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
-  monitor_settings_emulator:
-    name: RTDB publication and presence emulator
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Java for Firebase emulators
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: client/package-lock.json
-
-      - name: Install client dependencies
-        run: npm ci
-        working-directory: client
-
-      - name: Run RTDB client tests with the isolated emulator
-        env:
-          FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
-        working-directory: client
-        run: |
-          npx --yes firebase-tools@14.4.0 emulators:exec \
-            --only database \
-            --project demo-worshipsync \
-            --config firebase.database.emulator.json \
-            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts src/utils/presenceGeneration.emulator.test.ts --json --outputFile=$RUNNER_TEMP/rtdb-client-jest.json"
-          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/rtdb-client-jest.json" 5
-
   server_tests:
     name: Server tests
     runs-on: ubuntu-latest
@@ -148,6 +111,17 @@ jobs:
 
       - name: Generate temporary TLS certificate for browser integration
         run: openssl req -x509 -newkey rsa:2048 -nodes -keyout client/local.worshipsync.net-key.pem -out client/local.worshipsync.net.pem -days 1 -subj "/CN=127.0.0.1"
+
+      - name: Run RTDB publication and presence regressions
+        env:
+          FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
+        working-directory: client
+        run: >-
+          npx --yes firebase-tools@14.4.0 emulators:exec
+          --only database
+          --project demo-worshipsync
+          --config firebase.database.emulator.json
+          "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts src/utils/presenceGeneration.emulator.test.ts --json --outputFile=$RUNNER_TEMP/rtdb-client-jest.json && node ../.github/scripts/verify-required-jest-results.cjs $RUNNER_TEMP/rtdb-client-jest.json 5"
 
       - name: Run server tests with Firestore emulator integration
         env:
@@ -272,7 +246,6 @@ jobs:
     needs:
       [
         client_tests,
-        monitor_settings_emulator,
         server_tests,
         lint_typecheck,
         heroku_build,

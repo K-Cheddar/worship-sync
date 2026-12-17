@@ -62,6 +62,7 @@ export const resolveGrantAwareScheduleAccess = ({
   positions = [],
   serviceTypes = [],
   schedules = [],
+  allowScopedScheduleMutations = false,
   now = Date.now(),
 } = {}) => {
   const state = resolveMembershipAuthorizationState(membership);
@@ -143,14 +144,8 @@ export const resolveGrantAwareScheduleAccess = ({
         : undefined;
       const resourceFor = (resource) => ({ ...resource, ...(serviceTypeId ? { serviceTypeId } : {}) });
       const teamAllowed = evaluate(capability, resourceFor(teamResource)).status === "allow";
-      const requiredPositionIds = new Set((Array.isArray(occurrence?.positionRequirements)
-        ? occurrence.positionRequirements
-        : []).map((requirement) => requirement?.positionId).filter((id) =>
-          typeof id === "string" && ownership.positions[id]?.teamId === schedule.teamId,
-        ));
       const scopedPositionIds = activePositions
         .filter((position) => position.teamId === schedule.teamId)
-        .filter((position) => !requiredPositionIds.size || requiredPositionIds.has(position.positionId))
         .filter((position) => evaluate(capability, resourceFor(createScopeResource({
           churchId,
           teamId: schedule.teamId,
@@ -268,6 +263,7 @@ export const resolveGrantAwareScheduleAccess = ({
   return {
     status: "resolved",
     authority: "grant-authoritative",
+    scheduleMutationsAvailable: allowScopedScheduleMutations === true,
     teamIds: [...teamIds].sort(),
     teamCapabilitiesByTeamId,
     positionCapabilitiesById,

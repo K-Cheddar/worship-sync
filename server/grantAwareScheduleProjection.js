@@ -7,7 +7,7 @@ const copyFields = (value, fields) => Object.fromEntries(fields
 
 const OCCURRENCE_FIELDS = [
   "occurrenceId", "logicalOccurrenceId", "serviceId", "serviceIds", "groupId",
-  "name", "startsAt", "serviceDate", "positionRequirements",
+  "name", "startsAt", "serviceDate", "serviceTypeId", "positionRequirements",
 ];
 
 const projectOccurrence = (occurrence, positionsById) => ({
@@ -24,7 +24,7 @@ const assignedIds = (cell) => [
   ...(Array.isArray(cell?.shadows) ? cell.shadows.map((shadow) => shadow?.memberId) : []),
 ].filter((id) => typeof id === "string" && id.length > 0);
 
-const projectScopedDraftMember = ({ memberId, positionId, schedule, membersById, scopedRosterById, projectedMembers, teamMemberIds }) => {
+const projectScopedDraftMember = ({ memberId, positionId, schedule, membersById, scopedRosterById, projectedMembers, teamMemberIds, exposeIdentity = false }) => {
   const sourceMember = membersById.get(memberId);
   if (sourceMember && sourceMember.churchId === schedule.churchId && !sourceMember.archivedAt) {
     if (!scopedRosterById.has(memberId)) {
@@ -37,6 +37,18 @@ const projectScopedDraftMember = ({ memberId, positionId, schedule, membersById,
         blockoutDates: [],
       });
     }
+    teamMemberIds.add(memberId);
+    return memberId;
+  }
+  if (exposeIdentity) {
+    projectedMembers.set(memberId, {
+      memberId,
+      churchId: schedule.churchId,
+      firstName: "Assigned",
+      lastName: "",
+      positionIds: [positionId],
+      blockoutDates: [],
+    });
     teamMemberIds.add(memberId);
     return memberId;
   }
@@ -70,38 +82,46 @@ const projectAssignments = ({ schedule, view, scopeByOccurrenceId, membersById, 
       const ids = assignedIds(cell);
       if (ids.length === 0) continue;
 
-      if (schedule.published !== false) {
+      const cellPermissions = schedule.assignmentCapabilitiesByOccurrenceId?.[occurrenceId]?.[positionId];
+      const canEditIdentity = Boolean(cellPermissions?.create || cellPermissions?.edit || cellPermissions?.remove);
+      if (schedule.published !== false && !canEditIdentity) {
         const memberId = typeof cell.primaryMemberId === "string" ? cell.primaryMemberId : "";
-        const sourceMember = membersById.get(memberId);
-        if (!memberId || !sourceMember || sourceMember.churchId !== schedule.churchId || sourceMember.archivedAt) {
-          const safeId = `assigned:${randomUUID()}`;
-          projectedMembers.set(safeId, {
-            memberId: safeId,
-            churchId: schedule.churchId,
-            firstName: "Assigned",
-            lastName: "",
-            positionIds: [],
-            blockoutDates: [],
-          });
+        const projectPublishedId = (sourceId) => {
+          const sourceMember = membersById.get(sourceId);
+          if (!sourceMember || sourceMember.churchId !== schedule.churchId || sourceMember.archivedAt) {
+            const safeId = `assigned:${randomUUID()}`;
+            projectedMembers.set(safeId, {
+              memberId: safeId, churchId: schedule.churchId, firstName: "Assigned", lastName: "",
+              positionIds: [], blockoutDates: [],
+            });
+            teamMemberIds.add(safeId);
+            return safeId;
+          }
+          let safeId = publishedMemberIds.get(sourceId);
+          if (!safeId) {
+            safeId = `published:${randomUUID()}`;
+            publishedMemberIds.set(sourceId, safeId);
+            projectedMembers.set(safeId, {
+              memberId: safeId, churchId: schedule.churchId,
+              firstName: sourceMember.firstName || "", lastName: sourceMember.lastName || "",
+              positionIds: [], blockoutDates: [],
+            });
+          }
           teamMemberIds.add(safeId);
-          cells[cellKey] = { primaryMemberId: safeId };
-          continue;
-        }
-        let safeId = publishedMemberIds.get(memberId);
-        if (!safeId) {
-          safeId = `published:${randomUUID()}`;
-          publishedMemberIds.set(memberId, safeId);
-          projectedMembers.set(safeId, {
-            memberId: safeId,
-            churchId: schedule.churchId,
-            firstName: sourceMember.firstName || "",
-            lastName: sourceMember.lastName || "",
-            positionIds: [],
-            blockoutDates: [],
-          });
-        }
-        cells[cellKey] = { primaryMemberId: safeId };
-      } else if (scopedPositionIds.has(positionId)) {
+          return safeId;
+        };
+        const primaryMemberId = memberId ? projectPublishedId(memberId) : "";
+        const shadows = (Array.isArray(cell.shadows) ? cell.shadows : [])
+          .filter((shadow) => typeof shadow?.memberId === "string" && shadow.memberId)
+          .map((shadow) => ({
+            memberId: projectPublishedId(shadow.memberId),
+            ...(shadow.kind === "shadow" || shadow.kind === "reverse_shadow" ? { kind: shadow.kind } : {}),
+          }));
+        cells[cellKey] = {
+          ...(primaryMemberId ? { primaryMemberId } : {}),
+          ...(shadows.length ? { shadows } : {}),
+        };
+      } else if (scopedPositionIds.has(positionId) || canEditIdentity) {
         const primaryMemberId = typeof cell.primaryMemberId === "string" ? cell.primaryMemberId : "";
         const shadows = (Array.isArray(cell.shadows) ? cell.shadows : [])
           .filter((shadow) => typeof shadow?.memberId === "string" && shadow.memberId.length > 0)
@@ -114,6 +134,7 @@ const projectAssignments = ({ schedule, view, scopeByOccurrenceId, membersById, 
               scopedRosterById,
               projectedMembers,
               teamMemberIds,
+              exposeIdentity: canEditIdentity,
             }),
             ...(shadow.kind === "shadow" || shadow.kind === "reverse_shadow" ? { kind: shadow.kind } : {}),
           }));
@@ -127,22 +148,31 @@ const projectAssignments = ({ schedule, view, scopeByOccurrenceId, membersById, 
             scopedRosterById,
             projectedMembers,
             teamMemberIds,
+            exposeIdentity: canEditIdentity,
           });
         }
         if (shadows.length) projectedCell.shadows = shadows;
         cells[cellKey] = projectedCell;
       } else {
-        const safeId = `assigned:${randomUUID()}`;
-        projectedMembers.set(safeId, {
-          memberId: safeId,
-          churchId: schedule.churchId,
-          firstName: "Assigned",
-          lastName: "",
-          positionIds: [],
-          blockoutDates: [],
-        });
-        cells[cellKey] = { primaryMemberId: safeId };
-        teamMemberIds.add(safeId);
+        const safeAssignmentId = () => {
+          const safeId = `assigned:${randomUUID()}`;
+          projectedMembers.set(safeId, {
+            memberId: safeId, churchId: schedule.churchId, firstName: "Assigned", lastName: "",
+            positionIds: [], blockoutDates: [],
+          });
+          teamMemberIds.add(safeId);
+          return safeId;
+        };
+        cells[cellKey] = {
+          ...(typeof cell.primaryMemberId === "string" ? { primaryMemberId: safeAssignmentId() } : {}),
+          ...(Array.isArray(cell.shadows) && cell.shadows.length ? {
+            shadows: cell.shadows.filter((shadow) => typeof shadow?.memberId === "string" && shadow.memberId)
+              .map((shadow) => ({
+                memberId: safeAssignmentId(),
+                ...(shadow.kind === "shadow" || shadow.kind === "reverse_shadow" ? { kind: shadow.kind } : {}),
+              })),
+          } : {}),
+        };
       }
     }
     if (Object.keys(cells).length) projected[occurrenceId] = cells;
@@ -162,13 +192,31 @@ const projectScheduleRecord = ({ schedule, scheduleAccess, membersById, scopedRo
     published ? "teams.schedule.viewPublished" : "teams.schedule.viewDraft",
   );
   if (!view.allowed) return null;
-  // A matching grant admits a published schedule as team context. Keep its
-  // complete service timeline, then pseudonymize every assignment below.
-  const visibleOccurrenceIds = published
-    ? (Array.isArray(schedule.occurrences) ? schedule.occurrences : [])
-      .map((occurrence) => occurrence?.occurrenceId)
-      .filter((id) => typeof id === "string")
-    : view.allowedOccurrenceIds;
+  // Published access retains team context within each authorized occurrence.
+  // A grant scoped to one service type must never disclose its sibling rows.
+  const visibleOccurrenceIds = view.allowedOccurrenceIds;
+  const assignmentCapabilitiesByOccurrenceId = {};
+  for (const occurrence of Array.isArray(schedule.occurrences) ? schedule.occurrences : []) {
+    const occurrenceId = occurrence?.occurrenceId;
+    if (!visibleOccurrenceIds.includes(occurrenceId)) continue;
+    const serviceTypeId = typeof occurrence.serviceTypeId === "string" ? occurrence.serviceTypeId : undefined;
+    const byPositionId = {};
+    for (const position of scheduleAccess.activePositions || []) {
+      if (position.teamId !== schedule.teamId) continue;
+      const scope = { type: "position", id: position.positionId };
+      const allows = (capability) => scheduleAccess.evaluateScopeCapability({
+        capability, teamId: schedule.teamId, scope, serviceTypeId,
+      }).status === "allow";
+      const capabilities = {
+        create: allows("teams.schedule.assignments.create"),
+        edit: allows("teams.schedule.assignments.edit"),
+        remove: allows("teams.schedule.assignments.remove"),
+        shadows: allows("teams.shadows.manage"),
+      };
+      if (Object.values(capabilities).some(Boolean)) byPositionId[position.positionId] = capabilities;
+    }
+    assignmentCapabilitiesByOccurrenceId[occurrenceId] = byPositionId;
+  }
   const positions = new Map((scheduleAccess.activePositions || [])
     .filter((position) => position.teamId === schedule.teamId)
     .map((position) => [position.positionId, position]));
@@ -182,12 +230,14 @@ const projectScheduleRecord = ({ schedule, scheduleAccess, membersById, scopedRo
     ]),
     serviceIds: [...new Set(occurrences.flatMap((occurrence) => occurrence.serviceIds || [occurrence.serviceId]).filter(Boolean))],
     occurrences,
+    assignmentCapabilitiesByOccurrenceId,
   };
   if (!Object.hasOwn(projected, "published")) projected.published = true;
 
   if (schedule.assignments && isRecord(schedule.assignments)) {
+    const scheduleWithCapabilities = { ...schedule, assignmentCapabilitiesByOccurrenceId };
     const assignmentProjection = projectAssignments({
-      schedule,
+      schedule: scheduleWithCapabilities,
       view: { ...view, allowedOccurrenceIds: visibleOccurrenceIds },
       scopeByOccurrenceId: view.scopedPositionIdsByOccurrenceId,
       membersById,
@@ -316,7 +366,7 @@ export const projectGrantAwareScheduleBootstrap = ({
       authority: "grant-authoritative",
       teamIds: [...visibleTeamIds],
       effectiveCapabilitiesByTeamId: scheduleCapabilitiesByTeamId,
-      scheduleMutationsAvailable: false,
+      scheduleMutationsAvailable: scheduleAccess.scheduleMutationsAvailable === true,
     },
   };
 };

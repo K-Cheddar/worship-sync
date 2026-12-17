@@ -86,16 +86,17 @@ const sameShadows = (first, second) => JSON.stringify(first.shadows) === JSON.st
 const validateOperationShape = (kind, changes) => {
   const [first, second] = changes;
   if (kind === "assign") {
-    if (changes.length !== 1 || cellHasMembers(first.expected) || !first.next.primaryMemberId || first.next.shadows.length) {
+    if (changes.some(({ expected, next }) => expected.primaryMemberId || !next.primaryMemberId ||
+        next.shadows.length !== expected.shadows.length || !sameShadows(expected, next))) {
       throw invalidOperation(changes.map(({ index }) => index));
     }
   } else if (kind === "remove") {
-    if (changes.length !== 1 || !cellHasMembers(first.expected) || cellHasMembers(first.next)) {
+    if (changes.some(({ expected, next }) => !cellHasMembers(expected) || cellHasMembers(next))) {
       throw invalidOperation(changes.map(({ index }) => index));
     }
   } else if (kind === "replace") {
-    if (changes.length !== 1 || !first.expected.primaryMemberId || !first.next.primaryMemberId ||
-        first.expected.primaryMemberId === first.next.primaryMemberId || !sameShadows(first.expected, first.next)) {
+    if (changes.some(({ expected, next }) => !expected.primaryMemberId || !next.primaryMemberId ||
+        expected.primaryMemberId === next.primaryMemberId || !sameShadows(expected, next))) {
       throw invalidOperation(changes.map(({ index }) => index));
     }
   } else if (kind === "move") {
@@ -113,8 +114,8 @@ const validateOperationShape = (kind, changes) => {
       throw invalidOperation(changes.map(({ index }) => index));
     }
   } else if (kind === "shadow") {
-    if (changes.length !== 1 || first.expected.primaryMemberId !== first.next.primaryMemberId ||
-        sameShadows(first.expected, first.next)) {
+    if (changes.some(({ expected, next }) => expected.primaryMemberId !== next.primaryMemberId ||
+        sameShadows(expected, next))) {
       throw invalidOperation(changes.map(({ index }) => index));
     }
   } else if (!new Set(["undo", "redo"]).has(kind)) {

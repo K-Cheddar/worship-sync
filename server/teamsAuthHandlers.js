@@ -6036,6 +6036,7 @@ export const createTeamsAuthHandlers = ({
           const canonical = await loadCanonicalTeamRoster(churchId);
           const grantDirectory = await loadGrantScheduleDirectory(churchId, canonical);
           const serviceTypes = await loadGrantScheduleServiceTypes(membership, grantDirectory.schedules);
+          const scheduleMutationFlags = resolveAuthorizationFeatureFlags(process.env);
           const scheduleAccess = resolveGrantAwareScheduleAccess({
             bootstrap,
             membership,
@@ -6045,6 +6046,7 @@ export const createTeamsAuthHandlers = ({
             positions: grantDirectory.positions,
             serviceTypes,
             schedules: grantDirectory.schedules,
+            allowScopedScheduleMutations: scheduleMutationFlags.configurationValid && scheduleMutationFlags.enforcementEnabled,
           });
           if (!scheduleAccess || scheduleAccess.status !== "resolved") {
             throw httpError(503, "Could not verify current schedule access.");

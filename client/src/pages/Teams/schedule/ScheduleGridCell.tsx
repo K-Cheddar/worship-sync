@@ -59,6 +59,8 @@ type ScheduleGridCellProps = {
   allMembers: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   canEdit: boolean;
+  canManagePosition?: boolean;
+  canEditShadows?: boolean;
   microphones?: ServicePlanMicrophone[];
   microphoneIds?: string[];
   microphoneHolders?: ReadonlyMap<string, ScheduleEquipmentHolder[]>;
@@ -94,6 +96,8 @@ const ScheduleGridCell = memo(({
   allMembers,
   duplicateFirstNames,
   canEdit,
+  canManagePosition = canEdit,
+  canEditShadows = canEdit,
   microphones,
   microphoneIds,
   microphoneHolders,
@@ -257,7 +261,7 @@ const ScheduleGridCell = memo(({
               ) : null}
             </span>
           </button>
-          {canEdit && isAdditionalPosition ? (
+          {canManagePosition && isAdditionalPosition ? (
             <Button
               type="button"
               variant="tertiary"
@@ -307,7 +311,7 @@ const ScheduleGridCell = memo(({
                   shadow={shadow}
                   memberName={scheduleMemberName(member, duplicateFirstNames)}
                   memberId={member?.scheduleGuest ? undefined : shadow.memberId}
-                  canEdit={canEdit}
+                  canEdit={canEditShadows}
                 />
               );
             })}

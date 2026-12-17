@@ -8,7 +8,7 @@ const root = path.resolve(__dirname, "../..");
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/checks.yml"), "utf8").replace(/\r\n/g, "\n");
 const rtdbRulesRunner = fs.readFileSync(path.join(root, "scripts/run-rtdb-rules-emulator-tests.mjs"), "utf8");
 const checker = path.join(__dirname, "verify-checks-status.cjs");
-const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
+const jobs = ["client_tests", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
 const concurrencyBlock = workflow.match(/^concurrency:\n((?:[ \t].+\n)+)/m)?.[1] || "";
 const concurrencyGroup = concurrencyBlock.match(/^  group: (.+)$/m)?.[1];
 const cancelInProgress = concurrencyBlock.match(/^  cancel-in-progress: (.+)$/m)?.[1];
@@ -70,36 +70,30 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   for (const job of jobs) assert.match(required, new RegExp(`^\\s*${job},?$`, "m"));
 });
 
-test("Realtime Database emulator coverage runs once as a required isolated demo-project job", () => {
-  const jobStart = workflow.indexOf("  monitor_settings_emulator:\n");
-  const jobEnd = workflow.indexOf("\n  server_tests:", jobStart);
-  assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
+test("RTDB publication and presence regressions run inside the existing server job with isolated test rules", () => {
+  assert.doesNotMatch(workflow, /^  monitor_settings_emulator:/m, "the standalone emulator job is removed");
+  const jobStart = workflow.indexOf("  server_tests:\n");
+  const jobEnd = workflow.indexOf("\n  lint_typecheck:", jobStart);
+  assert.ok(jobStart >= 0 && jobEnd > jobStart, "the existing emulator job must remain present");
   const job = workflow.slice(jobStart, jobEnd);
-  assert.match(job, /name: Setup Java for Firebase emulators/);
-  assert.match(job, /java-version: "21"/);
-  assert.match(job, /working-directory: client/);
+  assert.match(job, /name: Run RTDB publication and presence regressions/);
   assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
-  assert.match(job, /emulators:exec/);
+  assert.match(job, /working-directory: client/);
   assert.match(job, /--only database/);
-  assert.match(job, /--project demo-worshipsync/);
   assert.match(job, /--config firebase\.database\.emulator\.json/);
-  assert.match(job, /--runInBand --runTestsByPath src\/utils\/monitorSettingsPublication\.emulator\.test\.ts src\/utils\/presenceGeneration\.emulator\.test\.ts/);
+  assert.match(job, /monitorSettingsPublication\.emulator\.test\.ts src\/utils\/presenceGeneration\.emulator\.test\.ts/);
   assert.match(job, /--json --outputFile=\$RUNNER_TEMP\/rtdb-client-jest\.json/);
-  assert.match(job, /verify-required-jest-results\.cjs/);
-  assert.match(job, /rtdb-client-jest\.json" 5/);
+  assert.match(job, /verify-required-jest-results\.cjs \$RUNNER_TEMP\/rtdb-client-jest\.json 5/);
+  assert.match(job, /--only firestore,database,auth/);
+  assert.match(job, /--config firebase\.authz-emulator\.json/);
   assert.match(rtdbRulesRunner, /npx\.cmd" : "npx"/);
   assert.match(rtdbRulesRunner, /firebase-tools@14\.4\.0/);
   assert.doesNotMatch(rtdbRulesRunner, /"firebase\.cmd" : "firebase"/);
 
   const aggregate = workflow.split("  checks:\n")[1];
   const required = aggregate?.split("needs:")[1]?.split("runs-on:")[0] || "";
-  assert.ok(required.includes("monitor_settings_emulator,"), "RTDB emulator coverage must feed the stable required aggregate");
-
-  const results = Object.fromEntries(jobs.map((entry) => [entry, { result: "success" }]));
-  results.monitor_settings_emulator.result = "failure";
-  const failure = runChecker(results);
-  assert.equal(failure.status, 1, failure.stdout);
-  assert.match(failure.stderr, /monitor_settings_emulator: failure/);
+  assert.ok(required.includes("server_tests,"), "RTDB emulator coverage feeds the existing stable aggregate");
+  assert.doesNotMatch(required, /monitor_settings_emulator/);
 });
 
 test("cross-store authorization emulator coverage pins the supported Node, Java, and Firebase CLI contract", () => {

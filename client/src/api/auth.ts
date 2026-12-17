@@ -2917,6 +2917,42 @@ export const updateTeamScheduleAssignmentsBatch = async (
     { method: "POST", body: JSON.stringify(body) },
   );
 
+export const updateTeamScheduleAssignmentsScoped = async (
+  churchId: string,
+  scheduleId: string,
+  body: {
+    operationId: string;
+    operations: Array<{
+      kind: "assign" | "remove" | "replace" | "move" | "swap" | "shadow" | "undo" | "redo";
+      changes: Array<{
+        occurrenceId: string;
+        positionSlotKey: string;
+        expectedCell: TeamScheduleCellAssignment | string | null;
+        nextCell: TeamScheduleCellAssignment | string | null;
+      }>;
+    }>;
+    allowBlockout?: boolean;
+    allowRecurringAvailability?: boolean;
+    confirmedOccurrenceConflictFingerprint?: string;
+  },
+) => {
+  await apiFetch<{ success: boolean; status: string }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/assignments/scoped`,
+    { method: "POST", body: JSON.stringify(body) },
+  );
+  // The mutation response contains no private schedule projection. Hydrate it
+  // through the same permission-aware reader used by the scheduling page.
+  const detail = await getTeamScheduleDetail(churchId, scheduleId);
+  return {
+    ...detail,
+    accepted: body.operations.flatMap((operation) => operation.changes.map((change) => ({
+      serviceId: change.occurrenceId,
+      positionSlotKey: change.positionSlotKey,
+    }))),
+    skipped: [],
+  };
+};
+
 export const updateTeamScheduleAssignmentMicrophones = async (
   churchId: string,
   scheduleId: string,

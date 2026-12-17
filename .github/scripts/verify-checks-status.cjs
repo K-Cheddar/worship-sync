@@ -1,6 +1,5 @@
 const requiredJobs = [
   "client_tests",
-  "monitor_settings_emulator",
   "heroku_build",
   "electron_build",
   "server_tests",

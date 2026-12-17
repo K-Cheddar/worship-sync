@@ -42,6 +42,7 @@ import {
   updateTeamSchedule,
   updateTeamScheduleAssignment,
   updateTeamScheduleAssignmentsBatch,
+  updateTeamScheduleAssignmentsScoped,
   updateTeamScheduleAssignmentMicrophones,
   updateTeamScheduleAssignmentIems,
   updateTeamScheduleAssignmentSwap,
@@ -225,6 +226,7 @@ jest.mock("../../api/auth", () => ({
   updateTeamPosition: jest.fn(),
   updateTeamScheduleAssignment: jest.fn(),
   updateTeamScheduleAssignmentsBatch: jest.fn(),
+  updateTeamScheduleAssignmentsScoped: jest.fn(),
   updateTeamScheduleAssignmentMicrophones: jest.fn(),
   updateTeamScheduleAssignmentIems: jest.fn(),
   updateTeamScheduleAssignmentSwap: jest.fn(),
@@ -279,6 +281,7 @@ const mockUpdateTeamScheduleAssignment = jest.mocked(
   updateTeamScheduleAssignment,
 );
 const mockUpdateTeamScheduleAssignmentsBatch = jest.mocked(updateTeamScheduleAssignmentsBatch);
+const mockUpdateTeamScheduleAssignmentsScoped = jest.mocked(updateTeamScheduleAssignmentsScoped);
 const mockUpdateTeamScheduleAssignmentMicrophones = jest.mocked(
   updateTeamScheduleAssignmentMicrophones,
 );
@@ -1061,6 +1064,67 @@ describe("Teams", () => {
     expect(screen.queryByRole("menuitem", { name: "Edit schedule" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Messages" })).not.toBeInTheDocument();
     expect(mockUpdateTeamScheduleAssignmentsBatch).not.toHaveBeenCalled();
+  });
+
+  it("sends grant-authorized manual cell edits through the scoped assignment route", async () => {
+    const user = userEvent.setup();
+    const schedule = {
+      ...scheduleBootstrap.schedules[0],
+      assignments: {},
+      assignmentCapabilitiesByOccurrenceId: {
+        [sundayOccurrenceId]: {
+          "position-vocal": { create: true, edit: true, remove: true, shadows: true },
+        },
+      },
+    } satisfies TeamSchedule;
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      schedules: [schedule],
+      scheduleAccess: {
+        authority: "grant-authoritative",
+        teamIds: ["team-main"],
+        effectiveCapabilitiesByTeamId: {
+          "team-main": { viewPublished: true, viewDraft: true, assign: false, publish: false, notify: false },
+        },
+        scheduleMutationsAvailable: true,
+      },
+    }));
+    mockUpdateTeamScheduleAssignmentsScoped.mockResolvedValue({
+      success: true,
+      schedule: {
+        ...schedule,
+        assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-avery" } } },
+      },
+      relatedSchedules: [],
+      members: scheduleBootstrap.members,
+      accepted: [{ serviceId: sundayOccurrenceId, positionSlotKey: "position-vocal::0" }],
+      skipped: [],
+    });
+
+    renderTeams("/teams-and-services/schedules", {
+      role: "member",
+      canViewTeams: false,
+      canEditTeams: true,
+      hasBroadTeamsReadAccess: false,
+      canUseTeamsLiveSync: false,
+      canViewServices: false,
+      canEditTeam: () => true,
+      canViewTeam: () => true,
+      permissions: { teams: "edit", teamScopes: { "team-main": "edit" } },
+    });
+    await waitForTeamsBootstrap();
+    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await user.click(await screen.findByRole("option", { name: /Avery/i }));
+    await waitFor(() => expect(mockUpdateTeamScheduleAssignmentsScoped).toHaveBeenCalledTimes(1));
+    const [, scheduleId, body] = mockUpdateTeamScheduleAssignmentsScoped.mock.calls[0];
+    expect(scheduleId).toBe("schedule-july");
+    expect(body.operations).toEqual([expect.objectContaining({
+      kind: "assign",
+      changes: [expect.objectContaining({ occurrenceId: sundayOccurrenceId, positionSlotKey: "position-vocal::0" })],
+    })]);
+    expect(mockUpdateTeamScheduleAssignmentsBatch).not.toHaveBeenCalled();
+    expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Send schedule" })).not.toBeInTheDocument();
   });
 
   it("keeps unrelated sections navigable when the church time zone request fails", async () => {
