@@ -124,9 +124,9 @@ export type OccurrenceFill = {
   accepted: number;
   /** Slots with a primary holder who has not responded. Subset of `filled`. */
   awaitingResponse: number;
-  /** Required slots without a primary holder. */
+  /** Staffing slots without a primary holder. */
   unassigned: number;
-  /** Required slots whose primary holder declined — assigned, but not covered. */
+  /** Staffing slots whose primary holder declined — assigned, but not covered. */
   declined: number;
 };
 
@@ -164,10 +164,10 @@ export const isRequiredOccurrenceSlot = (
 export const matchesScheduleAssignmentFilter = (
   filter: ScheduleAssignmentFilter,
   status: SchedulePrimaryAssignmentStatus,
-  isRequired: boolean,
+  isStaffingSlot: boolean,
 ): boolean => {
   if (filter === "all") return true;
-  if (!isRequired) return false;
+  if (!isStaffingSlot) return false;
   if (filter === "open") {
     return status === "unassigned" || status === "declined";
   }
@@ -221,6 +221,7 @@ export const computeOccurrenceFill = (
     | Record<string, TeamScheduleCellAssignment>
     | undefined,
   responsesForOccurrence?: Record<string, TeamScheduleAssignmentResponse>,
+  additionalSlotKeys?: ReadonlySet<string> | readonly string[],
 ): OccurrenceFill => {
   let filled = 0;
   let required = 0;
@@ -228,8 +229,9 @@ export const computeOccurrenceFill = (
   let awaitingResponse = 0;
   let unassigned = 0;
   let declined = 0;
+  const additionalKeys = additionalSlotKeySet(additionalSlotKeys);
   columns.forEach((column) => {
-    if (!isRequiredOccurrenceSlot(column, requirements)) return;
+    if (!isOccurrenceStaffingSlot(column, requirements, additionalKeys || undefined)) return;
     required += 1;
     const status = getPrimaryAssignmentStatus(
       assignmentsForOccurrence?.[column.columnKey],

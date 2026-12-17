@@ -236,7 +236,6 @@ import {
   getPrimaryAssignmentStatus,
   getRequiredCount,
   isOccurrenceStaffingSlot,
-  isRequiredOccurrenceSlot,
   matchesScheduleAssignmentFilter,
   makeSlotKey,
   parseSlotKey,
@@ -6275,9 +6274,9 @@ const ScheduleTab = ({
     [occurrencesByService],
   );
 
-  // Required primary staffing and its response breakdown share one calculation
-  // across the summary and every layout. Optional positions remain assignable
-  // but do not change the required staffing denominator.
+  // Primary staffing and its response breakdown share one calculation across
+  // the summary and every layout. Enabled occurrence-added slots count only
+  // toward the occurrence where the scheduler added them.
   const fillByOccurrence = useMemo(() => {
     const map = new Map<string, OccurrenceFill>();
     scheduleOccurrences.forEach((occurrence) => {
@@ -6288,6 +6287,7 @@ const ScheduleTab = ({
           requirementsByOccurrence.get(occurrence.occurrenceId),
           selectedSchedule?.assignments?.[occurrence.occurrenceId],
           selectedSchedule?.responses?.[occurrence.occurrenceId],
+          selectedSchedule?.additionalPositionSlots?.[occurrence.occurrenceId],
         ),
       );
     });
@@ -6297,6 +6297,7 @@ const ScheduleTab = ({
     requirementsByOccurrence,
     scheduleOccurrences,
     selectedSchedule?.assignments,
+    selectedSchedule?.additionalPositionSlots,
     // Without this the badge would not move when an accept or decline arrives
     // over SSE — the count would only catch up on a full reload.
     selectedSchedule?.responses,
@@ -6317,7 +6318,8 @@ const ScheduleTab = ({
       const assignments = selectedSchedule?.assignments?.[occurrence.occurrenceId];
       const responses = selectedSchedule?.responses?.[occurrence.occurrenceId];
       scheduleColumns.forEach((column) => {
-        if (!isOccurrenceStaffingSlot(column, requirements, additionalSlotKeys)) return;
+        const isStaffingSlot = isOccurrenceStaffingSlot(column, requirements, additionalSlotKeys);
+        if (!isStaffingSlot) return;
         const status = getPrimaryAssignmentStatus(
           assignments?.[column.columnKey],
           responses?.[column.columnKey],
@@ -6325,7 +6327,7 @@ const ScheduleTab = ({
         if (!matchesScheduleAssignmentFilter(
           assignmentFilter,
           status,
-          isRequiredOccurrenceSlot(column, requirements),
+          isStaffingSlot,
         )) return;
         matchingCellKeys.add(scheduleGridCellKey(occurrence.occurrenceId, column.columnKey));
         matchingAssignmentCount += 1;

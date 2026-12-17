@@ -10,10 +10,11 @@ The existing staffing summary shows required positions filled/open and the prima
 
 ## Counting and filter semantics
 
-- Required totals use only the saved baseline staffing requirements for each occurrence. Enabled optional positions remain visible and editable but do not increase required, filled, or open totals.
-- An unassigned required primary position is unassigned and open. A declined primary assignment remains attached to its current volunteer and counts as open. An awaiting response remains staffed. An accepted primary remains staffed. Shadow and reverse-shadow helper assignments do not satisfy a primary staffing requirement. The schedule cell schema has no separate training-assignment kind; a primary assignment counts as primary even when its holder has an In training qualification status.
+- Positions that are available to add do not count until explicitly enabled for an occurrence. An enabled occurrence-added position participates in that occurrence's required, unassigned, declined, awaiting-response, accepted, filled, and open totals. Removing it removes it from those totals and filters, without changing permanent service requirements or other occurrences.
+- One shared slot-enablement rule drives staffing totals and status filters. `Required = Unassigned + Declined + Awaiting response + Accepted`; `Filled = Awaiting response + Accepted`; `Open = Unassigned + Declined`.
+- An unassigned primary position is open. A declined primary assignment remains attached to its current volunteer and counts as open. An awaiting response remains staffed. An accepted primary remains staffed. Shadow and reverse-shadow helper assignments do not satisfy a primary staffing requirement. The schedule cell schema has no separate training-assignment kind; a primary assignment counts as primary even when its holder has an In training qualification status.
 - Summary totals aggregate the existing occurrence model, including grouped services. If staffing has not started, the workspace retains the existing lifecycle summary. If no positions are required, it retains the existing no-requirements presentation.
-- **Open positions** matches required unassigned or declined positions. The individual Unassigned, Declined, Awaiting response, and Accepted filters also match required positions only, keeping each filter aligned with the summary breakdown. Optional positions remain visible under All assignments.
+- **Open positions** matches enabled unassigned or declined slots. The individual Unassigned, Declined, Awaiting response, and Accepted filters use the same enabled-slot scope. Positions available to add but not enabled stay outside staffing totals and status filters.
 - All assignments is the default. The filter stays selected across layout changes and clears when church/team/period/saved-schedule context changes. It is render-only and is not persisted to Firestore.
 
 ## Layout and interaction behavior
@@ -55,14 +56,14 @@ At 1280px the filter control remained within the 32px desktop pattern. At 768px 
 
 ## Verification
 
-- Focused scheduling tests: **PASS**, 7 suites and 104 tests. Command: `npm test -- --runInBand --runTestsByPath src/pages/Teams/schedule/scheduleRequirements.test.ts src/pages/Teams/schedule/ScheduleStaffingSummary.test.tsx src/pages/Teams/schedule/ScheduleWorkspaceToolbar.test.tsx src/pages/Teams/schedule/ScheduleGridCell.test.tsx src/pages/Teams/schedule/ScheduleBoardCell.test.tsx src/pages/Teams/schedule/ScheduleBoardView.test.tsx src/pages/Teams/schedule/useScheduleAssignmentFilter.test.tsx`.
-- Full scheduling directory: **PASS**, 51 suites and 578 tests. Command: `npm test -- --runInBand src/pages/Teams/schedule`.
-- Teams and Services integration file: **PASS**, 1 suite and 149 tests. The full file passed after updating the required-slot and Unassigned expectations. The added live filter/SSE assertions then passed in a focused run: `npm test -- --runInBand --runTestsByPath src/pages/Teams/TeamsAndServices.test.tsx --testNamePattern="updates staffing totals from an incoming schedule SSE event" --silent` (1 passed, 148 skipped).
-- Client type-check: **PASS**, `npm run type-check`.
-- Client lint: **PASS**, `npm run lint`.
-- Production client build: **PASS**, `npm run build`. Vite reported a dynamic/static `songV2Writer` import advisory and standard large-chunk size warnings; the build completed.
-- Scheduling workspace browser fixture: **PASS**, `npm run test:e2e:schedule-staffing-filters`.
+- Staffing calculation regression: **PASS**, 31 tests. Command: `npm.cmd test -- --runInBand --runTestsByPath src/pages/Teams/schedule/scheduleRequirements.test.ts`.
+- Full scheduling directory: **PASS**, 51 suites and 581 tests. Command: `npm.cmd test -- --runInBand src/pages/Teams/schedule`.
+- Teams and Services integration file: **PASS**, 1 suite and 149 tests. Command: `npm.cmd test -- --runInBand --runTestsByPath src/pages/Teams/TeamsAndServices.test.tsx --silent`. This exercises the actual `ScheduleTab` summary and its live SSE filter update.
+- Client type-check: **PASS**, `npm.cmd run type-check`.
+- Client lint: **PASS**, `npm.cmd run lint`.
+- Scheduling workspace browser fixture: **PASS**, `npm.cmd run test:e2e:schedule-staffing-filters`. Chromium verified the enabled occurrence-added slot in Open and Unassigned filters, summary totals, grid/transposed/board layouts, live responses, and 390px, 768px, and 1280px layouts. At 768px the 1201px grid stayed within its 743px scroll area; at 390px the document stayed 390px wide and the filter measured 44px high.
 - `git diff --check`: **PASS**.
+- The full client suite and production client build were not run for this correction. The browser fixture's Vite build compiled the changed scheduling components.
 
 The client Jest suites are included in `.github/workflows/checks.yml`'s sharded Jest run. The new browser fixture is a direct npm script and is not selected by the current CI browser workflow or root E2E aggregate. GitHub Actions was not run for this change.
 
@@ -70,7 +71,7 @@ The client Jest suites are included in `.github/workflows/checks.yml`'s sharded 
 
 **Scope:** Workflow review of the changed schedule-summary, toolbar, filter derivation, standard/transposed cell, service-board, and schedule-context paths. The production entry is `TeamsAndServices` → `ScheduleTab`; shared totals also feed the existing fill badges and publication-review count. A search found `computeOccurrenceFill` has no other production caller. Filtering remains render-only; assignment persistence, response transactions, publication, and notifications are unchanged.
 
-**Findings by severity:** Critical: None. High: None. Medium: None. Low: None remaining. Review found that optional slots could match individual status filters while remaining absent from their summary counts. The filter helper now scopes all status filters to required positions; optional slots remain visible under All assignments. Unit, browser, and ScheduleTab integration coverage verifies the counts and filters use the same scope.
+**Findings by severity:** Critical: None. High: None. Medium: None. Low: None remaining. Review found that the original calculation omitted enabled occurrence-added slots, while filter matching applied a baseline-only gate after checking occurrence enablement. Summary totals and every applicable status filter now use `isOccurrenceStaffingSlot`, so enabled extras count and available-but-unadded slots remain excluded. Unit, browser, and ScheduleTab integration coverage verifies the shared scope.
 
 **Product authorization:** Authorized by this Phase 4B request and the confirmed Team Scheduling feature contract. No new assignment writes, message sends, publication actions, persisted filter settings, APIs, or collections were introduced.
 
@@ -80,10 +81,10 @@ The client Jest suites are included in `.github/workflows/checks.yml`'s sharded 
 
 | Changed production path | Relevant siblings and legacy consumers | Main failure and compatibility scenarios | Exact command, result, CI inclusion, and runtime | Status |
 | --- | --- | --- | --- | --- |
-| `scheduleRequirements.ts` → `ScheduleTab` summary/fill metrics | `ScheduleFillBadge` and publication review counts consume the same required/filled totals; saved optional position slots remain in the schedule | Decline stays open with original holder; pending and accepted stay filled; stale-holder response is ignored; optional slots do not inflate required totals; grouped occurrences aggregate once | `npm test -- --runInBand src/pages/Teams/schedule` (51 suites/578 pass) and `npm test -- --runInBand --runTestsByPath src/pages/Teams/TeamsAndServices.test.tsx --silent` (149 pass). Jest is included in the checks workflow; jsdom with the actual TeamsAndServices/ScheduleTab harness. | Pass |
-| Shared toolbar, standard/transposed cells, service board, and scoped filter state | Existing grid cell picker and board assignment handlers remain authoritative; all layouts use `ScheduleTab`-derived cell props | Each status, clear, zero matches, read-only edit state, layout switch, schedule/period switch, assignment fill/removal, declined replacement, remote decline/accept | Focused 7-suite command above (104 pass); browser script above (pass at 390/768/1280px; direct local Chromium fixture, not selected by current CI browser workflow). ScheduleTab SSE filter assertions also passed in a targeted run (1 pass/148 skipped). | Pass |
+| `scheduleRequirements.ts` → `ScheduleTab` summary/fill metrics | `ScheduleFillBadge` and publication review counts consume shared occurrence totals; occurrence-added slots remain occurrence-scoped | Decline stays open with original holder; pending and accepted stay filled; stale-holder response is ignored; enabled additional positions count; unadded positions do not; grouped occurrences aggregate once | `scheduleRequirements.test.ts` (31 pass), schedule directory (51 suites/581 pass), Teams and Services integration (149 pass). Jest is included in the checks workflow; integration uses jsdom with the actual TeamsAndServices/ScheduleTab harness. | PASS |
+| Shared toolbar, standard/transposed cells, service board, and scoped filter state | Existing grid cell picker and board assignment handlers remain authoritative; all layouts use `ScheduleTab`-derived cell props | Each status, clear, zero matches, read-only edit state, layout switch, schedule/period switch, assignment fill/removal, declined replacement, remote decline/accept | Browser script above passes at 390/768/1280px using the existing local Chromium fixture. It is not selected by the current CI browser workflow. | PASS |
 
-**Comparison coverage:** Entire change set inspected. Tests inspected include `scheduleRequirements.test.ts`, `ScheduleStaffingSummary.test.tsx`, `ScheduleWorkspaceToolbar.test.tsx`, `ScheduleGridCell.test.tsx`, `ScheduleBoardCell.test.tsx`, `ScheduleBoardView.test.tsx`, `useScheduleAssignmentFilter.test.tsx`, `TeamsAndServices.test.tsx`, and the browser fixture assertions. The focused and full test results above were executed. No CI workflow run was performed.
+**Comparison coverage:** The staffing correction was reviewed with its helper, production caller, all affected regression tests, current toolbar and assignment-cell tests, service-board tests, and the browser fixture assertions. The checks listed above were executed. No CI workflow run was performed.
 
 **Cross-boundary review:** Persistence, notification, publication, authorization, and contract round trips are not applicable because Phase 4B changes no write or server path. Identity switching was reviewed and tested: filter state immediately derives All when church/team/period/saved-schedule scope changes, then clears stored state. Unmount and retry review is not applicable to the synchronous render-only filter.
 

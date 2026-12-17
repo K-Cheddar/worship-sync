@@ -58,9 +58,9 @@ try {
   const summary = page.getByRole("status", { name: "Schedule staffing summary" });
   const filterTrigger = page.getByRole("button", { name: /Assignment filter:/ });
   await summary.waitFor();
-  assert.match((await summary.innerText()).replace(/\s/g, ""), /4\/6/);
-  assert.match(await summary.innerText(), /2\s*Positions open/);
-  assert.match(await summary.innerText(), /1\s*unassigned/);
+  assert.match((await summary.innerText()).replace(/\s/g, ""), /4\/7/);
+  assert.match(await summary.innerText(), /3\s*Positions open/);
+  assert.match(await summary.innerText(), /2\s*unassigned/);
   assert.match(await summary.innerText(), /1\s*declined/);
   assert.match(await summary.innerText(), /2\s*awaiting response/);
   assert.match(await summary.innerText(), /2\s*accepted/);
@@ -88,11 +88,11 @@ try {
     };
   });
 
-  await page.getByRole("button", { name: "Show 2 open positions" }).click();
+  await page.getByRole("button", { name: "Show 3 open positions" }).click();
   assert.equal(await filterTrigger.innerText(), "Filter: Open positions");
-  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 2);
-  assert.equal(await page.locator("td[data-assignment-filter-match='false'] [data-cell-key='occ-1|lighting::0']").count(), 1,
-    "an optional unassigned slot stays outside Open positions");
+  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 3);
+  assert.equal(await page.locator("td[data-assignment-filter-match='true'] [data-cell-key='occ-1|lighting::0']").count(), 1,
+    "an enabled occurrence-added unassigned slot participates in Open positions");
   await page.screenshot({
     path: resolve(screenshotDirectory, "phase-4b-workspace-open-1280.png"),
     clip: { x: 0, y: 0, width: 1280, height: 420 },
@@ -102,28 +102,28 @@ try {
   const assignmentDialog = page.getByRole("dialog", { name: "Edit schedule assignment" });
   await assignmentDialog.waitFor();
   await assignmentDialog.getByRole("button", { name: "Assign Jordan Lee" }).click();
-  assert.match((await summary.innerText()).replace(/\s/g, ""), /5\/6/);
-  assert.match(await summary.innerText(), /1\s*Position open/);
+  assert.match((await summary.innerText()).replace(/\s/g, ""), /5\/7/);
+  assert.match(await summary.innerText(), /2\s*Positions open/);
   assert.equal(await filterTrigger.innerText(), "Filter: Open positions");
-  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 1,
+  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 2,
     "filling an unassigned slot removes it from the active filter without a reload");
 
   await page.evaluate(() => window.scheduleFilterFixture?.remoteDecline());
-  await summary.getByRole("button", { name: "Show 2 open positions" }).waitFor();
-  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 2,
+  await summary.getByRole("button", { name: "Show 3 open positions" }).waitFor();
+  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 3,
     "a remote decline appears in Open positions immediately");
   assert.match(await summary.innerText(), /2\s*declined/);
 
   await page.evaluate(() => window.scheduleFilterFixture?.remoteAccept());
-  await summary.getByRole("button", { name: "Show 1 open position" }).waitFor();
+  await summary.getByRole("button", { name: "Show 2 open positions" }).waitFor();
   assert.match(await summary.innerText(), /3\s*accepted/);
   assert.match(await summary.innerText(), /1\s*declined/);
 
   await page.locator("[data-cell-key='occ-2|slides::0']").click();
   const removeDialog = page.getByRole("dialog", { name: "Edit schedule assignment" });
   await removeDialog.getByRole("button", { name: "Remove assignment" }).click();
-  assert.match((await summary.innerText()).replace(/\s/g, ""), /4\/6/);
-  assert.match(await summary.innerText(), /2\s*Positions open/);
+  assert.match((await summary.innerText()).replace(/\s/g, ""), /4\/7/);
+  assert.match(await summary.innerText(), /3\s*Positions open/);
 
   const chooseLayout = async (label) => {
     await page.getByRole("button", { name: "More schedule actions" }).click();
@@ -134,7 +134,7 @@ try {
   await chooseLayout("By position");
   assert.ok(await page.getByTestId("transposed-grid").isVisible());
   assert.equal(await filterTrigger.innerText(), "Filter: Open positions", "layout changes keep the current filter");
-  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 2);
+  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 3);
   const tablet = { width: 768, height: 900 };
   await page.setViewportSize(tablet);
   const tabletMetrics = await measureGrid();
@@ -147,10 +147,10 @@ try {
   await chooseLayout("Cards");
   assert.equal(await page.getByTestId("schedule-board-card").count(), 2,
     "the board omits services without matching assignments and keeps service context for matches");
-  assert.equal(await page.locator("[data-assignment-filter-match='true']").count(), 2);
+  assert.equal(await page.locator("[data-assignment-filter-match='true']").count(), 3);
 
   await page.evaluate(() => window.scheduleFilterFixture?.fillRequired());
-  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("6 / 6"));
+  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("7 / 7"));
   await page.getByRole("status").filter({ hasText: "No assignments match this filter" }).waitFor();
   assert.equal(await page.getByTestId("schedule-board-card").count(), 0);
 
@@ -160,7 +160,7 @@ try {
   assert.equal(await page.getByTestId("schedule-board-card").count(), 2);
 
   await page.evaluate(() => window.scheduleFilterFixture?.reset());
-  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("4 / 6"));
+  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("4 / 7"));
   await chooseLayout("Grid");
 
   await filterTrigger.focus();
@@ -180,11 +180,11 @@ try {
 
   await filterTrigger.click();
   await page.getByRole("menuitem", { name: /Unassigned/ }).click();
-  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 1,
-    "status filters and summary counts use the same required-position scope");
-  assert.equal(await page.locator("td[data-assignment-filter-match='false'] [data-cell-key='occ-1|lighting::0']").count(), 1,
-    "optional positions remain visible but outside staffing-status filters");
-  assert.match(await summary.innerText(), /1\s*unassigned/);
+  assert.equal(await page.locator("td[data-assignment-filter-match='true']").count(), 2,
+    "status filters and summary counts include enabled occurrence-added slots");
+  assert.equal(await page.locator("td[data-assignment-filter-match='true'] [data-cell-key='occ-1|lighting::0']").count(), 1,
+    "an enabled additional unassigned slot matches Unassigned");
+  assert.match(await summary.innerText(), /2\s*unassigned/);
 
   await filterTrigger.click();
   await page.getByRole("menuitem", { name: /Declined/ }).click();
@@ -217,8 +217,8 @@ try {
   await page.waitForFunction(() => document.querySelector("[aria-label='Assignment filter: All assignments']"));
 
   await page.evaluate(() => window.scheduleFilterFixture?.reset());
-  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("4 / 6"));
-  await page.getByRole("button", { name: "Show 2 open positions" }).click();
+  await page.waitForFunction(() => document.querySelector("[aria-label='Schedule staffing summary']")?.textContent?.includes("4 / 7"));
+  await page.getByRole("button", { name: "Show 3 open positions" }).click();
   await chooseLayout("Cards");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(50);
@@ -247,7 +247,7 @@ try {
   assert.ok(mobileMetrics.filter.x >= 0 && mobileMetrics.filter.right <= 390, "filter stays within the mobile viewport");
   assert.ok(mobileMetrics.filter.height >= 44, "mobile filter keeps a touch-sized target");
   assert.equal(await page.getByTestId("schedule-board-card").count(), 1);
-  assert.equal(await page.locator("[data-assignment-filter-match='true']").count(), 2);
+  assert.equal(await page.locator("[data-assignment-filter-match='true']").count(), 3);
   await page.screenshot({
     path: resolve(screenshotDirectory, "phase-4b-service-board-open-390.png"),
     clip: { x: 0, y: 0, width: 390, height: 405 },

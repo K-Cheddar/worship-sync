@@ -22,7 +22,6 @@ import {
   getPrimaryAssignmentStatus,
   getRequiredCount,
   isOccurrenceStaffingSlot,
-  isRequiredOccurrenceSlot,
   matchesScheduleAssignmentFilter,
   type OccurrenceFill,
   type ScheduleAssignmentFilter,
@@ -146,6 +145,7 @@ const ScheduleStaffingFiltersFixture = () => {
           requirementsByOccurrence.get(occurrence.occurrenceId),
           assignments[occurrence.occurrenceId],
           responses[occurrence.occurrenceId],
+          additionalPositionSlots[occurrence.occurrenceId],
         ),
       );
     });
@@ -161,8 +161,10 @@ const ScheduleStaffingFiltersFixture = () => {
     if (assignmentFilter === "all") return matches;
     occurrences.forEach((occurrence) => {
       const occurrenceRequirements = requirementsByOccurrence.get(occurrence.occurrenceId);
+      const additionalSlotKeys = additionalPositionSlots[occurrence.occurrenceId];
       columns.forEach((column) => {
-        if (!isOccurrenceStaffingSlot(column, occurrenceRequirements, additionalPositionSlots[occurrence.occurrenceId])) return;
+        const isStaffingSlot = isOccurrenceStaffingSlot(column, occurrenceRequirements, additionalSlotKeys);
+        if (!isStaffingSlot) return;
         const status = getPrimaryAssignmentStatus(
           assignments[occurrence.occurrenceId]?.[column.columnKey],
           responses[occurrence.occurrenceId]?.[column.columnKey],
@@ -170,7 +172,7 @@ const ScheduleStaffingFiltersFixture = () => {
         if (matchesScheduleAssignmentFilter(
           assignmentFilter,
           status,
-          isRequiredOccurrenceSlot(column, occurrenceRequirements),
+          isStaffingSlot,
         )) {
           matches.add(scheduleGridCellKey(occurrence.occurrenceId, column.columnKey));
         }
@@ -259,7 +261,11 @@ const ScheduleStaffingFiltersFixture = () => {
           nextAssignments[occurrence.occurrenceId] = { ...(assignments[occurrence.occurrenceId] || {}) };
           nextResponses[occurrence.occurrenceId] = { ...(responses[occurrence.occurrenceId] || {}) };
           columns.forEach((column) => {
-            if (!isRequiredOccurrenceSlot(column, requirementsByOccurrence.get(occurrence.occurrenceId))) return;
+            if (!isOccurrenceStaffingSlot(
+              column,
+              requirementsByOccurrence.get(occurrence.occurrenceId),
+              additionalPositionSlots[occurrence.occurrenceId],
+            )) return;
             const memberId = `fixture-${occurrence.occurrenceId}-${column.positionId}`;
             nextAssignments[occurrence.occurrenceId][column.columnKey] = { primaryMemberId: memberId };
             nextResponses[occurrence.occurrenceId][column.columnKey] = { memberId, response: "accepted" };

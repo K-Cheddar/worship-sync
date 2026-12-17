@@ -360,19 +360,80 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
     });
   });
 
-  it("keeps optional additional positions enabled without counting them as required staffing", () => {
-    const optionalSlot = columnsFor({ sun: ["vocal::2"] }).find(
+  it("counts an enabled occurrence-added slot as staffing and leaves another occurrence unchanged", () => {
+    const columns = columnsFor({ sun: ["vocal::2"] });
+    const optionalSlot = columns.find(
       (column) => column.columnKey === "vocal::2",
     );
     expect(optionalSlot).toBeDefined();
     expect(isOccurrenceStaffingSlot(optionalSlot!, baselineRequirements, ["vocal::2"])).toBe(true);
+    const enabledOccurrence = computeOccurrenceFill(
+      columns,
+      baselineRequirements,
+      baselineAssignments,
+      undefined,
+      ["vocal::2"],
+    );
+    expect(enabledOccurrence).toEqual({
+      filled: 4,
+      required: 5,
+      accepted: 0,
+      awaitingResponse: 4,
+      unassigned: 1,
+      declined: 0,
+    });
+    expect(enabledOccurrence.required).toBe(
+      enabledOccurrence.unassigned + enabledOccurrence.declined + enabledOccurrence.awaitingResponse + enabledOccurrence.accepted,
+    );
+    expect(enabledOccurrence.filled).toBe(
+      enabledOccurrence.awaitingResponse + enabledOccurrence.accepted,
+    );
     expect(
-      computeOccurrenceFill(
-        columnsFor({ sun: ["vocal::2"] }),
-        baselineRequirements,
-        { ...baselineAssignments, "vocal::2": { primaryMemberId: "m5" } },
-      ),
+      computeOccurrenceFill(columns, baselineRequirements, baselineAssignments),
     ).toEqual({
+      filled: 4,
+      required: 4,
+      accepted: 0,
+      awaitingResponse: 4,
+      unassigned: 0,
+      declined: 0,
+    });
+  });
+
+  it("includes an enabled additional slot in its primary status breakdown", () => {
+    const columns = columnsFor({ sun: ["vocal::2"] });
+    const fill = (assignment?: { primaryMemberId: string }, response?: { memberId: string; response: "accepted" | "declined" }) =>
+      computeOccurrenceFill(
+        columns,
+        baselineRequirements,
+        assignment
+          ? { ...baselineAssignments, "vocal::2": assignment }
+          : baselineAssignments,
+        response ? { "vocal::2": response } : undefined,
+        ["vocal::2"],
+      );
+
+    expect(fill({ primaryMemberId: "m5" })).toMatchObject({
+      filled: 5, required: 5, awaitingResponse: 5, accepted: 0, unassigned: 0, declined: 0,
+    });
+    expect(fill({ primaryMemberId: "m5" }, { memberId: "m5", response: "declined" })).toMatchObject({
+      filled: 4, required: 5, awaitingResponse: 4, accepted: 0, unassigned: 0, declined: 1,
+    });
+    expect(fill({ primaryMemberId: "m5" }, { memberId: "m5", response: "accepted" })).toMatchObject({
+      filled: 5, required: 5, awaitingResponse: 4, accepted: 1, unassigned: 0, declined: 0,
+    });
+  });
+
+  it("does not count an available but unadded slot, even if stale assignment data exists", () => {
+    const columns = columnsFor({ sun: ["vocal::2"] });
+    const optionalSlot = columns.find((column) => column.columnKey === "vocal::2")!;
+
+    expect(isOccurrenceStaffingSlot(optionalSlot, baselineRequirements)).toBe(false);
+    expect(computeOccurrenceFill(
+      columns,
+      baselineRequirements,
+      { ...baselineAssignments, "vocal::2": { primaryMemberId: "stale-assignment" } },
+    )).toEqual({
       filled: 4,
       required: 4,
       accepted: 0,
@@ -522,5 +583,33 @@ describe("staffing status and combined occurrence totals", () => {
     expect(matchesScheduleAssignmentFilter("declined", "declined", true)).toBe(true);
     expect(matchesScheduleAssignmentFilter("awaiting-response", "awaiting-response", true)).toBe(true);
     expect(matchesScheduleAssignmentFilter("accepted", "accepted", true)).toBe(true);
+  });
+
+  it("matches enabled additional slots in every applicable status filter", () => {
+    const columns = buildScheduleColumns({
+      occurrences: [{ occurrenceId: "sun" }],
+      requirementsByOccurrence: new Map([["sun", [{ positionId: "cam", count: 1 }]]]),
+      additionalPositionSlots: { sun: ["cam::1"] },
+      positions: [position("cam", "Camera")],
+      teamPositionIds: ["cam"],
+    });
+    const extraSlot = columns.find((column) => column.columnKey === "cam::1")!;
+    const requirements = [{ positionId: "cam", count: 1 }];
+    const enabled = isOccurrenceStaffingSlot(extraSlot, requirements, ["cam::1"]);
+    const availableToAdd = isOccurrenceStaffingSlot(extraSlot, requirements);
+
+    expect(enabled).toBe(true);
+    expect(availableToAdd).toBe(false);
+    expect(matchesScheduleAssignmentFilter("open", "unassigned", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("open", "declined", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("unassigned", "unassigned", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("declined", "declined", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("awaiting-response", "awaiting-response", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("accepted", "accepted", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("open", "unassigned", availableToAdd)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("unassigned", "unassigned", availableToAdd)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("declined", "declined", availableToAdd)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("awaiting-response", "awaiting-response", availableToAdd)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("accepted", "accepted", availableToAdd)).toBe(false);
   });
 });

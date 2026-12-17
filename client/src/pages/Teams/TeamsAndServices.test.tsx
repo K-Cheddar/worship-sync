@@ -2769,7 +2769,7 @@ describe("Teams", () => {
     jest.useRealTimers();
   });
 
-  it("refreshes a changed service time while retaining legacy data and excluding optional slots from required staffing", async () => {
+  it("counts an enabled occurrence-added slot while refreshing a changed service time and retaining legacy data", async () => {
     jest.useFakeTimers({ advanceTimers: true });
     jest.setSystemTime(new Date("2026-11-03T12:00:00.000Z"));
     const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
@@ -2793,8 +2793,16 @@ describe("Teams", () => {
     renderTeams("/teams-and-services/schedules");
     await screen.findByRole("button", { name: /Worship Vocal 1, Avery/i });
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
-    expect(staffingSummary).toHaveTextContent("1 / 1");
-    expect(staffingSummary).toHaveTextContent("0Positions open");
+    expect(staffingSummary).toHaveTextContent("1 / 2");
+    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(staffingSummary).toHaveTextContent("1 unassigned");
+    expect(staffingSummary).toHaveTextContent("1 awaiting response");
+    await user.click(screen.getByRole("button", { name: "Assignment filter: All assignments" }));
+    await user.click(await screen.findByRole("menuitem", { name: /Open positions/ }));
+    const additionalVocalSlot = () => screen.getAllByRole("cell").find((cell) =>
+      cell.querySelector(`[data-cell-key='${row.occurrenceId}|position-vocal::1']`),
+    );
+    expect(additionalVocalSlot()).toHaveAttribute("data-assignment-filter-match", "true");
     expect(screen.queryByText("Compare service changes")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Refresh schedule" }));
     await waitFor(() => expect(mockUpdateTeamSchedule).toHaveBeenCalledTimes(1));
@@ -2806,7 +2814,9 @@ describe("Teams", () => {
     });
     expect(await screen.findByText("Schedule updated to match its services.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Worship Vocal 1, Avery/i })).toBeInTheDocument();
-    expect(staffingSummary).toHaveTextContent("1 / 1");
+    expect(staffingSummary).toHaveTextContent("1 / 2");
+    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(additionalVocalSlot()).toHaveAttribute("data-assignment-filter-match", "true");
     expect(saved.occurrences?.[0]).toEqual(row);
   });
 
@@ -5917,8 +5927,10 @@ describe("Teams", () => {
     expect(screen.getByText("Jul 1, 2026 – Jul 31, 2026")).toBeInTheDocument();
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent(/1\s*Service/);
-    expect(staffingSummary).toHaveTextContent("0 / 2");
-    expect(staffingSummary).toHaveTextContent("2Positions open");
+    expect(staffingSummary).toHaveTextContent("1 / 2");
+    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(staffingSummary).toHaveTextContent("1 unassigned");
+    expect(staffingSummary).toHaveTextContent("1 awaiting response");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "2");
     expect(screen.getByRole("group", { name: "Team schedule controls" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
