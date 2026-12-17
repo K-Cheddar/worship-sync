@@ -1918,7 +1918,7 @@ export const runCouchDbTenantIntegration = async ({
     const retirementPull = await remoteBoardA.replicate.to(localBoardA, { retry: false, selector: { database: churchAKey } });
     assert.equal(retirementPull.ok, true, "the scoped tenant client pulls the retirement revision");
     const retirementChange = await withTimeout(retirementChangePromise, 10000, "replicated alias retirement change");
-    assert.equal(retirementChange.deleted, false, "retirement is delivered as a live revision, not a PouchDB tombstone");
+    assert.equal(Boolean(retirementChange.deleted), false, "retirement is delivered as a live revision, not a PouchDB tombstone");
     assert.equal(retirementChange.doc.lifecycleState, "retired");
     const cachedRetiredAlias = await localBoardA.get(aliasA._id);
     assert.equal(cachedRetiredAlias.lifecycleState, "retired");
