@@ -332,7 +332,7 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     });
     assert.equal(deleted.status, 200, "actual admin routing should delete tenant board data before releasing its alias");
     assert.equal(deleted.json?.deletedAliasId, aliasId);
-    assert.ok(deleted.json?.deletedCount >= 3, "deletion count should include the post, session, and alias rows");
+    assert.equal(deleted.json?.deletedCount, 1, "deletion count should include the single aggregate document containing the session and post");
     assert.equal((await apiRequest(`/api/boards/${aliasId}`)).status, 404);
 
     const recreated = await apiRequest("/api/boards/admin/aliases", {
