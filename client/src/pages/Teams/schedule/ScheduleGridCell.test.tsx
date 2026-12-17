@@ -140,26 +140,12 @@ describe("ScheduleGridCell", () => {
       }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /Sunday Service Camera 2, Unassigned/i }),
+      screen.getByRole("button", { name: /Sunday Service Camera 2, Empty/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Unassigned")).toHaveClass(
+    expect(screen.getByText("Empty")).toHaveClass(
       ...scheduleAssignmentLabelClassName.split(" "),
     );
     expect(screen.queryByAltText("")).not.toBeInTheDocument();
-  });
-
-  it("highlights matching assignments and keeps nonmatching cells in the grid", () => {
-    const { unmount } = renderCell({ isFilterMatch: true });
-    const matchingCell = screen.getByRole("cell");
-    expect(matchingCell).toHaveAttribute("data-assignment-filter-match", "true");
-    expect(matchingCell).toHaveClass("ring-2", "ring-inset");
-
-    unmount();
-    renderCell({ isFilterMatch: false });
-    const nonmatchingCell = screen.getByRole("cell");
-    expect(nonmatchingCell).toHaveAttribute("data-assignment-filter-match", "false");
-    expect(nonmatchingCell).toHaveClass("opacity-60");
-    expect(screen.getByRole("button", { name: /Sunday Service Camera 2, Unassigned/i })).toBeInTheDocument();
   });
 
   it("uses the responsive schedule avatar size for the assigned member", () => {

@@ -56,7 +56,6 @@ type ScheduleGridCellProps = {
   isMemberHighlighted: boolean;
   isActiveSlot: boolean;
   justFilled?: boolean;
-  isFilterMatch?: boolean;
   allMembers: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   canEdit: boolean;
@@ -92,7 +91,6 @@ const ScheduleGridCell = memo(({
   isMemberHighlighted,
   isActiveSlot,
   justFilled = false,
-  isFilterMatch,
   allMembers,
   duplicateFirstNames,
   canEdit,
@@ -131,7 +129,7 @@ const ScheduleGridCell = memo(({
 
   const displayLabel = assignedMember
     ? scheduleMemberName(assignedMember, duplicateFirstNames)
-    : "Unassigned";
+    : "Empty";
 
   // The person in this slot has since blocked the date out. Flagged rather than
   // cleared: only the owner can decide whether to reassign.
@@ -195,7 +193,6 @@ const ScheduleGridCell = memo(({
       highlighted={isMemberHighlighted}
       justFilled={justFilled}
       axisHighlightClassName={axisHighlightClassName}
-      assignmentFilterMatch={isFilterMatch}
     >
       <div className="space-y-2">
         {/* Keep remove as a compact × — grid columns are too narrow for a

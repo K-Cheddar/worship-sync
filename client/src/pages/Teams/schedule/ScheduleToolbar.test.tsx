@@ -23,8 +23,6 @@ const makeProps = (overrides: Partial<ToolbarProps> = {}): ToolbarProps => ({
   onUndo: jest.fn(),
   onRedo: jest.fn(),
   sendAction: <button type="button">Send schedule</button>,
-  assignmentFilter: "all",
-  onAssignmentFilterChange: jest.fn(),
   menuItems: [
     { text: "Auto-fill", onClick: jest.fn() },
     { separator: true },
@@ -58,23 +56,6 @@ describe("ScheduleToolbar", () => {
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Redo" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "More schedule actions" })).toBeDisabled();
-  });
-
-  it("keeps the compact assignment filter available and exposes the selected status", async () => {
-    const user = userEvent.setup();
-    const onAssignmentFilterChange = jest.fn();
-    const props = makeProps({ onAssignmentFilterChange });
-    const { rerender } = render(<ScheduleToolbar {...props} />);
-
-    const filter = screen.getByRole("button", { name: "Assignment filter: All assignments" });
-    expect(filter).toHaveAttribute("aria-pressed", "false");
-    expect(filter).toHaveClass("schedule-toolbar-icon-target");
-    await user.click(filter);
-    await user.click(screen.getByRole("menuitem", { name: "Accepted" }));
-    expect(onAssignmentFilterChange).toHaveBeenCalledWith("accepted");
-
-    rerender(<ScheduleToolbar {...props} assignmentFilter="accepted" />);
-    expect(screen.getByRole("button", { name: "Assignment filter: Accepted" })).toHaveAttribute("aria-pressed", "true");
   });
 });
 

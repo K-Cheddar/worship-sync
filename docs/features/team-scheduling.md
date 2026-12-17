@@ -35,17 +35,6 @@ Availability and service plans refer to the same logical service occurrences use
 - Services in a configured combined group share one scheduling occurrence and one assignment. Each team sees only the requirements for its own positions.
 - Client generation, server validation, team schedules, availability, and service plans agree on occurrence identity, grouping, and service-local date.
 
-### Staffing totals and occurrence-added positions
-
-**Contract status:** Confirmed product intent
-
-**Approval source:** Product-owner clarification supplied for Phase 4B staffing correction, 2026-12-17.
-
-- Positions available to add do not count toward staffing until a leader explicitly adds them to a service occurrence. An enabled occurrence-added position becomes part of that service's staffing target; assigning it fills the position, a decline reopens it, and removing it removes it from the target.
-- Occurrence-added positions affect only their designated occurrence and never change permanent service requirements or other services.
-- Baseline required positions and enabled occurrence-added positions use one shared staffing definition in the summary, grid filters, service board, occurrence fill badges, and publication review. `Required = Unassigned + Declined + Awaiting response + Accepted`; `Filled = Awaiting response + Accepted`; `Open = Unassigned + Declined`.
-- Status is determined by the current primary assignee and that assignee's response. Shadow and reverse-shadow helpers do not satisfy primary staffing. Only enabled occurrence-added positions participate in status totals and filters; unadded positions stay outside them.
-
 ### Schedule lifecycle
 
 A schedule follows **Virtual → Draft ↔ Published**.

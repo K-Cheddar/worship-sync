@@ -1,23 +1,13 @@
 import type { ReactNode, RefObject } from "react";
-import { ListFilter, MoreHorizontal, Redo2, Undo2 } from "lucide-react";
+import { MoreHorizontal, Redo2, Undo2 } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Menu from "../../../components/Menu/Menu";
 import type { MenuItemType } from "../../../types";
 import type { TeamSchedule } from "../../../api/authTypes";
-import type { ScheduleAssignmentFilter } from "./scheduleRequirements";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
 import "./scheduleToolbar.css";
 
 export type ScheduleLifecycleStatus = "virtual" | "draft" | "published";
-
-const ASSIGNMENT_FILTER_OPTIONS: { value: ScheduleAssignmentFilter; label: string }[] = [
-  { value: "all", label: "All assignments" },
-  { value: "open", label: "Open positions" },
-  { value: "unassigned", label: "Unassigned" },
-  { value: "declined", label: "Declined" },
-  { value: "awaiting-response", label: "Awaiting response" },
-  { value: "accepted", label: "Accepted" },
-];
 
 const LIFECYCLE_BANNER_CONTENT: Record<
   ScheduleLifecycleStatus,
@@ -67,8 +57,6 @@ type ScheduleToolbarProps = {
   onUndo: () => void;
   onRedo: () => void;
   sendAction?: ReactNode;
-  assignmentFilter: ScheduleAssignmentFilter;
-  onAssignmentFilterChange: (filter: ScheduleAssignmentFilter) => void;
   menuItems: MenuItemType[];
   actionsTriggerRef: RefObject<HTMLButtonElement | null>;
   actionsDisabled?: boolean;
@@ -88,8 +76,6 @@ export const ScheduleToolbar = ({
   onUndo,
   onRedo,
   sendAction,
-  assignmentFilter,
-  onAssignmentFilterChange,
   menuItems,
   actionsTriggerRef,
   actionsDisabled = false,
@@ -105,26 +91,6 @@ export const ScheduleToolbar = ({
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:flex-none sm:justify-end"
     >
       {membersControl}
-      <Menu
-        align="end"
-        contentClassName="min-w-48"
-        menuItems={ASSIGNMENT_FILTER_OPTIONS.map((option) => ({
-          text: `${assignmentFilter === option.value ? "✓ " : ""}${option.label}`,
-          onClick: () => onAssignmentFilterChange(option.value),
-        }))}
-        TriggeringButton={
-          <Button
-            type="button"
-            variant="tertiary"
-            svg={ListFilter}
-            iconSize="sm"
-            className="schedule-toolbar-icon-target"
-            aria-label={`Assignment filter: ${ASSIGNMENT_FILTER_OPTIONS.find((option) => option.value === assignmentFilter)?.label || "All assignments"}`}
-            aria-pressed={assignmentFilter !== "all"}
-            title="Filter schedule assignments"
-          />
-        }
-      />
       {canEdit ? (
         <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Schedule editing history">
           <Button
