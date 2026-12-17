@@ -1425,7 +1425,7 @@ describe("Teams", () => {
     await user.keyboard("{Escape}");
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
     expect(mockGetTeamSchedulePublicLink).not.toHaveBeenCalled();
-    const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const cell = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     expect(cell).toBeDefined();
     await user.click(cell);
     await screen.findByRole("combobox", { name: /Vocal/i });
@@ -1568,13 +1568,13 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
     await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
-    const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const cell = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     await user.click(cell);
     await screen.findByRole("combobox", { name: /Vocal/i });
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(screen.getAllByRole("button", { name: /Morgan/ }).length).toBeGreaterThan(0);
-    const secondVirtualSlot = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const secondVirtualSlot = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     await user.click(secondVirtualSlot);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1);
@@ -1764,8 +1764,8 @@ describe("Teams", () => {
 
     await user.click(screen.getByRole("button", { name: "Schedule: Fall Revival" }));
     await user.click(screen.getByRole("button", { name: /Current period/ }));
-    const octoberEmptySlots = await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
-    await user.click(octoberEmptySlots[0]);
+    const octoberUnassignedSlots = await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
+    await user.click(octoberUnassignedSlots[0]);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(mockEnsureTeamScheduleForPeriod.mock.calls[0][1]).toMatchObject({
@@ -1882,7 +1882,7 @@ describe("Teams", () => {
 
     const { unmount } = renderTeams();
     await waitForTeamsBootstrap();
-    const [slot] = await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
+    const [slot] = await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
     expect(slot).toBeDefined();
     await user.click(slot);
     await screen.findByRole("combobox", { name: /Saturday service Vocal/i });
@@ -1997,7 +1997,7 @@ describe("Teams", () => {
     mockEnsureTeamScheduleForPeriod.mockRejectedValue(new Error(message));
     mockUpdateTeamScheduleAssignment.mockResolvedValue({ success: true, schedule });
     renderTeams("/teams-and-services/schedules");
-    await user.click(await screen.findByRole("button", { name: /Existing one-time Vocal, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Existing one-time Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(persisted ? 1 : 0));
     await screen.findByText(persisted ? message : "Couldn't save this assignment. Your choice is still here. Retry the save when ready.");
@@ -2057,7 +2057,7 @@ describe("Teams", () => {
     mockSendTeamSchedule.mockResolvedValue({ success: true, sentAt: "2026-11-03T18:00:00.000Z", notified: 1, alreadyNotified: 0, unreachableMemberIds: [] });
     const view = renderTeams("/teams-and-services/schedules");
     expect(await screen.findByRole("button", { name: /Worship & Study Vocal, Avery/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Book Launch Vocal, Empty/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Book Launch Vocal, Unassigned/i })).toBeInTheDocument();
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(mockEnsureTeamScheduleForPeriod.mock.calls[0]?.[1]?.operatorSelectedScheduleId).toBe(saved.scheduleId);
     expect(screen.getByText("Nov 1, 2026 – Nov 30, 2026")).toBeInTheDocument();
@@ -2096,7 +2096,7 @@ describe("Teams", () => {
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Worship");
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Study");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Empty/i }));
+    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(staffingSummary).toHaveTextContent("2 / 3");
@@ -2106,7 +2106,7 @@ describe("Teams", () => {
     view.unmount();
     mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, schedules: [reconciledSchedule] }));
     renderTeams("/teams-and-services/schedules");
-    await screen.findByRole("button", { name: /Book Launch Vocal, Empty/i });
+    await screen.findByRole("button", { name: /Book Launch Vocal, Unassigned/i });
     await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalled());
     expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("status", { name: "Schedule staffing summary" })).toHaveTextContent("2 / 3");
@@ -2137,7 +2137,7 @@ describe("Teams", () => {
     expect(await screen.findByRole("button", { name: /Worship Vocal, Avery/i })).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/Worship are owned by multiple schedules/i);
     expect(screen.getByRole("button", { name: "Manage schedules" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Empty/i }));
+    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(mockUpdateTeamScheduleAssignment.mock.calls[0][1]).toBe(saved.scheduleId);
@@ -2244,9 +2244,9 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
 
-    expect(await screen.findByRole("button", { name: /Media Special 1 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Empty)/i })).toHaveLength(7);
+    expect(await screen.findByRole("button", { name: /Media Special 1 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Unassigned)/i })).toHaveLength(7);
     expect(screen.getByText("Oct 1, 2026 – Oct 31, 2026")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Sabbath Service on Oct 10/i })).toBeInTheDocument();
     expect(screen.getAllByText("Up next")).toHaveLength(1);
@@ -2264,17 +2264,17 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent(/7\s*Services/);
     expect(staffingSummary).toHaveTextContent("1 / 7");
     expect(staffingSummary).toHaveTextContent("6Positions open");
-    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Empty)/i })).toHaveLength(7);
-    expect(screen.getByRole("button", { name: /Media Special 1 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Empty/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Unassigned)/i })).toHaveLength(7);
+    expect(screen.getByRole("button", { name: /Media Special 1 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Unassigned/i })).toBeInTheDocument();
 
-    const openCameraSlots = await screen.findAllByRole("button", { name: /Sabbath Service Camera, Empty/i });
+    const openCameraSlots = await screen.findAllByRole("button", { name: /Sabbath Service Camera, Unassigned/i });
     await user.click(openCameraSlots[0]);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(staffingSummary).toHaveTextContent("2 / 7");
     expect(staffingSummary).toHaveTextContent("5Positions open");
-    const anotherOpenCameraSlot = (await screen.findAllByRole("button", { name: /Sabbath Service Camera, Empty/i }))[0];
+    const anotherOpenCameraSlot = (await screen.findAllByRole("button", { name: /Sabbath Service Camera, Unassigned/i }))[0];
     await user.click(anotherOpenCameraSlot);
     await user.click(await screen.findByRole("button", { name: "Assign Morgan" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(2));
@@ -2412,7 +2412,7 @@ describe("Teams", () => {
     jest.useRealTimers();
   });
 
-  it("refreshes a changed service time while retaining its legacy key, assignments and equipment", async () => {
+  it("counts an enabled occurrence-added slot in staffing while retaining legacy data on refresh", async () => {
     jest.useFakeTimers({ advanceTimers: true });
     jest.setSystemTime(new Date("2026-11-03T12:00:00.000Z"));
     const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
@@ -2552,7 +2552,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: /^October 2026 Oct 1/i }));
 
     expect(await screen.findByRole("button", { name: /Worship Experience Vocal, Morgan/i })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /Vocal, (?:Morgan|Empty)/i })).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: /Vocal, (?:Morgan|Unassigned)/i })).toHaveLength(5);
     expect(screen.queryByRole("button", { name: /Sabbath School & Worship Experience/i })).not.toBeInTheDocument();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
   });
@@ -2618,7 +2618,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    const emptyCells = await screen.findAllByRole("button", { name: /Worship Experience Vocal, Empty/i });
+    const emptyCells = await screen.findAllByRole("button", { name: /Worship Experience Vocal, Unassigned/i });
     expect(emptyCells).toHaveLength(5);
     await user.click(emptyCells[0]);
     await screen.findByRole("combobox", { name: /Worship Experience Vocal/i });
@@ -2816,14 +2816,14 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
+    await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
 
-    await user.click((await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i }))[0]);
+    await user.click((await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i }))[0]);
     await user.click(await screen.findByRole("button", { name: "Assign Morgan" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
-    await user.click((await screen.findAllByRole("button", { name: /Saturday service Keys, Empty/i }))[0]);
+    await user.click((await screen.findAllByRole("button", { name: /Saturday service Keys, Unassigned/i }))[0]);
     await user.click(await screen.findByRole("button", { name: "Assign Avery" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(2));
 
@@ -3025,7 +3025,7 @@ describe("Teams", () => {
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
-    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\)/i });
+    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\)/i });
     await user.click(microphoneSelect);
     await user.click(await screen.findByRole("option", { name: /Lead vocal/i }));
     expect(mockUpdateTeamScheduleAssignmentMicrophones).not.toHaveBeenCalled();
@@ -3067,7 +3067,7 @@ describe("Teams", () => {
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
-    const iemSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\) IEM/i });
+    const iemSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\) IEM/i });
     await user.click(iemSelect);
     await user.click(await screen.findByRole("option", { name: /Stage pack/i }));
     expect(mockUpdateTeamScheduleAssignmentIems).not.toHaveBeenCalled();
@@ -3146,8 +3146,8 @@ describe("Teams", () => {
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
     const label = isMicrophone
-      ? /Microphone for Empty \(Vocal 2\)$/i
-      : /Microphone for Empty \(Vocal 2\) IEM$/i;
+      ? /Microphone for Unassigned \(Vocal 2\)$/i
+      : /Microphone for Unassigned \(Vocal 2\) IEM$/i;
     const selector = await screen.findByRole("combobox", { name: label });
     await user.click(selector);
     await waitFor(() => expect(mockGetServiceEquipment).toHaveBeenCalledTimes(isMicrophone ? 0 : 1));
@@ -3162,7 +3162,7 @@ describe("Teams", () => {
       : mockUpdateTeamScheduleAssignmentIems).not.toHaveBeenCalled();
     expect(screen.getByRole("combobox", { name: label })).toHaveTextContent(isMicrophone ? "Lead vocal" : "Stage pack");
 
-    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: "Assign Avery" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
@@ -3232,7 +3232,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: /Add position/i }));
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
-    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\)/i });
+    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\)/i });
     await user.click(microphoneSelect);
     await user.click(await screen.findByRole("option", { name: "Lead vocal" }));
     expect(mockUpdateTeamScheduleAssignmentMicrophones).not.toHaveBeenCalled();
@@ -3329,7 +3329,7 @@ describe("Teams", () => {
     });
 
     const vocalMicrophone = await screen.findByRole("combobox", {
-      name: /Microphone for Empty \(Vocal\)/i,
+      name: /Microphone for Unassigned \(Vocal\)/i,
     });
     await user.click(vocalMicrophone);
     await user.click(await screen.findByRole("option", { name: /^Lead vocal$/i }));
@@ -3342,14 +3342,14 @@ describe("Teams", () => {
     });
     expect(
       screen.getByRole("combobox", {
-        name: /Microphone for Empty \(Vocal\)/i,
+        name: /Microphone for Unassigned \(Vocal\)/i,
       }),
     ).toHaveTextContent("Lead vocal");
 
     await act(async () => {
       resolveFirstSave({ success: true, schedule: afterKeysCleared });
     });
-    expect(screen.getByRole("combobox", { name: /Microphone for Empty \(Vocal\)/i })).toHaveTextContent("Lead vocal");
+    expect(screen.getByRole("combobox", { name: /Microphone for Unassigned \(Vocal\)/i })).toHaveTextContent("Lead vocal");
     expect(screen.getByRole("combobox", { name: /Microphone for Avery \(Keys\)/i })).toHaveTextContent("No microphone");
   });
 
@@ -3872,10 +3872,10 @@ describe("Teams", () => {
     ).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /Retry save/i })).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Sunday Vocal, Empty/i }),
+      screen.queryByRole("button", { name: /Sunday Vocal, Unassigned/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Sunday Keys, Empty/i }),
+      screen.queryByRole("button", { name: /Sunday Keys, Unassigned/i }),
     ).not.toBeInTheDocument();
     // outline-cyan-300/40 is only applied while justFilled is true.
     const justFilledCells = screen
@@ -4496,7 +4496,7 @@ describe("Teams", () => {
       await screen.findByRole("button", { name: /Sunday Vocal, Avery/i }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByRole("button", { name: /Sunday Keys, Empty/i }),
+      await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }),
     ).toBeInTheDocument();
   });
 
@@ -4570,7 +4570,7 @@ describe("Teams", () => {
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("button", { name: /Sunday Vocal, Morgan/i })).toBeInTheDocument();
 
-    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     expect(await screen.findByRole("button", { name: /Sunday Keys, Avery/i })).toBeInTheDocument();
     expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1);
@@ -4667,7 +4667,7 @@ describe("Teams", () => {
     expect(await screen.findByRole("heading", { name: /Schedule conflict/i })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
     expect(await screen.findByRole("button", { name: /Sunday Vocal, Avery/i })).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: /Sunday Keys, Empty/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Undo move Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignmentsBatch).toHaveBeenCalledTimes(2));
@@ -5650,6 +5650,8 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent(/1\s*Service/);
     expect(staffingSummary).toHaveTextContent("1 / 2");
     expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(staffingSummary).toHaveTextContent("1 unassigned");
+    expect(staffingSummary).toHaveTextContent("1 awaiting response");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "2");
     expect(screen.getByRole("group", { name: "Schedule actions" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
@@ -5705,7 +5707,7 @@ describe("Teams", () => {
     }));
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent("0 / 2");
     expect(staffingSummary).toHaveTextContent("2Positions open");
@@ -5729,6 +5731,7 @@ describe("Teams", () => {
   });
 
   it("updates staffing totals from an incoming schedule SSE event", async () => {
+    const user = userEvent.setup();
     const occurrence = {
       occurrenceId: sundayOccurrenceId,
       serviceId: "service-sunday",
@@ -5757,22 +5760,51 @@ describe("Teams", () => {
     await waitForScheduleGrid();
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent("0 / 2");
+    await user.click(screen.getByRole("button", { name: "Assignment filter: All assignments" }));
+    await user.click(await screen.findByRole("menuitem", { name: /Open positions/ }));
+    const matchingCells = () => screen.getAllByRole("cell").filter(
+      (cell) => cell.getAttribute("data-assignment-filter-match") === "true",
+    );
+    expect(matchingCells()).toHaveLength(2);
     let scheduleStream: (typeof mockTeamsSseConnections)[number] | undefined;
     await waitFor(() => {
       scheduleStream = mockTeamsSseConnections.find(({ path }) => path.endsWith("/teams/stream"));
       expect(scheduleStream).toBeDefined();
     });
 
-    const incomingSchedule: TeamSchedule = {
+    const declinedSchedule: TeamSchedule = {
       ...schedule,
       assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-morgan" } } },
+      responses: { [sundayOccurrenceId]: { "position-vocal::0": { memberId: "member-morgan", response: "declined" } } },
     };
     act(() => {
-      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: incomingSchedule }));
+      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: declinedSchedule }));
     });
 
+    expect(staffingSummary).toHaveTextContent("0 / 2");
+    expect(staffingSummary).toHaveTextContent("2Positions open");
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 declined"));
+    expect(matchingCells()).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: "Show 1 declined" }));
+    expect(screen.getByRole("button", { name: "Assignment filter: Declined" })).toBeInTheDocument();
+    expect(matchingCells()).toHaveLength(1);
+
+    const acceptedSchedule: TeamSchedule = {
+      ...declinedSchedule,
+      responses: { [sundayOccurrenceId]: { "position-vocal::0": { memberId: "member-morgan", response: "accepted" } } },
+    };
+    act(() => {
+      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: acceptedSchedule }));
+    });
+
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 accepted"));
     expect(staffingSummary).toHaveTextContent("1 / 2");
-    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(matchingCells()).toHaveLength(0);
+    expect(screen.getByText("No assignments match this filter. Select All assignments to clear it.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show 1 accepted" }));
+    expect(screen.getByRole("button", { name: "Assignment filter: Accepted" })).toBeInTheDocument();
+    expect(matchingCells()).toHaveLength(1);
   });
 
   it("publishes a Draft before opening send choices and keeps sending explicit", async () => {
@@ -5976,7 +6008,7 @@ describe("Teams", () => {
     });
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
@@ -6018,7 +6050,7 @@ describe("Teams", () => {
     mockUpdateTeamScheduleAssignment.mockRejectedValueOnce(new Error("Network unavailable."));
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     await user.click(screen.getByRole("button", { name: "Publish" }));
@@ -6326,7 +6358,7 @@ describe("Teams", () => {
     });
     retainedShadowRetry = undefined;
     renderTeams("/teams-and-services", {}, true);
-    await user.click(await screen.findByRole("button", { name: /Sunday Vocal, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await openVocalSlot(user, /Sunday Vocal, Avery/i, "Add shadow");
     await user.click(screen.getByRole("option", { name: /^Morgan$/i }));
@@ -6370,7 +6402,7 @@ describe("Teams", () => {
     // Occupy the existing save queue before staging a shadow.
     if (scenario === "queued") {
       await waitForScheduleGrid();
-      await user.click(screen.getByRole("button", { name: /Sunday Keys, Empty/i }));
+      await user.click(screen.getByRole("button", { name: /Sunday Keys, Unassigned/i }));
       await user.click(await screen.findByRole("button", { name: /Assign Jordan/i }));
     }
     await openVocalSlot(user, /Sunday Vocal/i, "Add shadow");

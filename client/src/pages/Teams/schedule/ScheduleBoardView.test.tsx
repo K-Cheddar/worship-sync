@@ -4,6 +4,7 @@ import type {
   TeamScheduleOccurrence,
 } from "../../../api/authTypes";
 import type { ScheduleSlotColumn } from "./scheduleRequirements";
+import type { ScheduleAssignmentFilter } from "./scheduleRequirements";
 import ScheduleBoardView, { getBoardColumnCount } from "./ScheduleBoardView";
 
 const position = (id: string, name: string): TeamPosition => ({
@@ -66,9 +67,18 @@ const renderView = (
     nextUpcomingOccurrenceId?: string | null;
     isExpanded?: (occurrenceId: string) => boolean;
     onToggleExpanded?: (occurrenceId: string) => void;
+    assignmentFilter?: ScheduleAssignmentFilter;
+    matchingCellKeys?: string[];
   } = {},
-) =>
-  render(
+) => {
+  const buildFilteredCellProps = (
+    occ: TeamScheduleOccurrence,
+    col: ScheduleSlotColumn,
+  ) => ({
+    ...buildCellProps(occ, col),
+    isFilterMatch: options.matchingCellKeys?.includes(`${occ.occurrenceId}|${col.columnKey}`) ?? false,
+  });
+  const view = render(
     <ScheduleBoardView
       groups={[
         {
@@ -83,6 +93,7 @@ const renderView = (
       timeZone="UTC"
       canEdit
       nextUpcomingOccurrenceId={options.nextUpcomingOccurrenceId ?? null}
+      assignmentFilter={options.assignmentFilter ?? "all"}
       isExpanded={options.isExpanded ?? (() => true)}
       onToggleExpanded={options.onToggleExpanded ?? jest.fn()}
       fillByOccurrence={
@@ -92,16 +103,25 @@ const renderView = (
             const required = columns.filter(
               (col) => col.slot < (req[col.positionId] ?? 0),
             ).length;
-            return [id, { filled: 0, required, accepted: 0, declined: 0 }];
+            return [id, {
+              filled: 0,
+              required,
+              accepted: 0,
+              awaitingResponse: 0,
+              unassigned: required,
+              declined: 0,
+            }];
           }),
         )
       }
       serviceArchivedById={() => false}
       onOpenServiceSummary={options.onOpenServiceSummary ?? jest.fn()}
       getAdditionalPositionOptions={() => []}
-      buildCellProps={buildCellProps}
+      buildCellProps={buildFilteredCellProps}
     />,
   );
+  return view;
+};
 
 describe("ScheduleBoardView", () => {
   it("adds masonry columns only when the board has room for readable cards", () => {
@@ -147,6 +167,29 @@ describe("ScheduleBoardView", () => {
       screen.getByText("No positions required for this service."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Front Of House Audio")).not.toBeInTheDocument();
+  });
+
+  it("omits service cards without a match and opens matching assignment groups", () => {
+    renderView(["o1", "o2", "o3"], {
+      assignmentFilter: "open",
+      matchingCellKeys: ["o1|p1::0"],
+      isExpanded: () => false,
+    });
+
+    expect(screen.getAllByTestId("schedule-board-card")).toHaveLength(1);
+    expect(screen.getByText("1 match")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sunday Service Front Of House Audio/i })).toBeVisible();
+    expect(screen.queryByText("Graphics Operator")).not.toBeInTheDocument();
+  });
+
+  it("shows a compact empty state when no assignment matches", () => {
+    renderView(["o1", "o2"], {
+      assignmentFilter: "accepted",
+      matchingCellKeys: [],
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent("No assignments match this filter");
+    expect(screen.queryByTestId("schedule-board-card")).not.toBeInTheDocument();
   });
 
   it("opens the service summary when the occurrence date button is clicked", () => {

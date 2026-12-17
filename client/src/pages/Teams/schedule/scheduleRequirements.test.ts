@@ -1,8 +1,11 @@
 import type { PositionRequirement, TeamPosition } from "../../../api/authTypes";
 import {
+  aggregateOccurrenceFill,
   buildScheduleColumns,
   computeOccurrenceFill,
+  getPrimaryAssignmentStatus,
   isOccurrenceStaffingSlot,
+  matchesScheduleAssignmentFilter,
   makeSlotKey,
   parseSlotKey,
   resolveOccurrenceRequirements,
@@ -258,7 +261,7 @@ describe("computeOccurrenceFill", () => {
         "vocal::0": { primaryMemberId: "m1" },
         "camera::0": { primaryMemberId: "m2" },
       }),
-    ).toEqual({ filled: 2, required: 3, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 2, required: 3, accepted: 0, declined: 0 });
   });
 
   it("ignores columns the occurrence does not require", () => {
@@ -270,7 +273,7 @@ describe("computeOccurrenceFill", () => {
         "camera::1": { primaryMemberId: "should-not-count" },
         "vocal::0": { primaryMemberId: "should-not-count" },
       }),
-    ).toEqual({ filled: 1, required: 1, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 1, required: 1, accepted: 0, declined: 0 });
   });
 
   it("treats a slot without a primary member as unfilled", () => {
@@ -278,11 +281,11 @@ describe("computeOccurrenceFill", () => {
       computeOccurrenceFill(columns, requirementsByOccurrence.get("sun"), {
         "vocal::0": { shadows: [] },
       }),
-    ).toEqual({ filled: 0, required: 3, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 0, required: 3, accepted: 0, declined: 0 });
   });
 
   it("reports nothing required when the occurrence needs no positions", () => {
-    expect(computeOccurrenceFill(columns, undefined, undefined)).toEqual({
+    expect(computeOccurrenceFill(columns, undefined, undefined)).toMatchObject({
       filled: 0,
       required: 0,
       accepted: 0,
@@ -324,7 +327,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         baselineRequirements,
         baselineAssignments,
       ),
-    ).toEqual({ filled: 4, required: 4, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 4, accepted: 0, declined: 0 });
   });
 
   it("raises the denominator for one empty occurrence-added slot (4/5)", () => {
@@ -338,7 +341,46 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 4, required: 5, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 5, accepted: 0, declined: 0 });
+  });
+
+  it("counts an enabled unassigned additional position as open and unassigned", () => {
+    const fill = computeOccurrenceFill(
+      columnsFor({ sun: ["vocal::2"] }),
+      baselineRequirements,
+      baselineAssignments,
+      undefined,
+      ["vocal::2"],
+    );
+
+    expect(fill).toMatchObject({
+      filled: 4,
+      required: 5,
+      unassigned: 1,
+      declined: 0,
+      awaitingResponse: 4,
+      accepted: 0,
+    });
+    expect(fill.required).toBe(
+      fill.unassigned + fill.declined + fill.awaitingResponse + fill.accepted,
+    );
+    expect(fill.filled).toBe(fill.awaitingResponse + fill.accepted);
+    expect(fill.required - fill.filled).toBe(fill.unassigned + fill.declined);
+  });
+
+  it("does not count a position available to add until enabled for this occurrence", () => {
+    const fill = computeOccurrenceFill(
+      columnsFor({ sun: ["vocal::2"] }),
+      baselineRequirements,
+      { ...baselineAssignments, "vocal::2": { primaryMemberId: "m5" } },
+    );
+
+    expect(fill).toMatchObject({
+      filled: 4,
+      required: 4,
+      unassigned: 0,
+      awaitingResponse: 4,
+    });
   });
 
   it("counts a filled occurrence-added slot toward the total (5/5)", () => {
@@ -350,7 +392,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 5, required: 5, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 5, required: 5, accepted: 0, declined: 0 });
   });
 
   it("counts an additional slot for a position that already has baseline slots", () => {
@@ -362,7 +404,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["camera::2"],
       ),
-    ).toEqual({ filled: 4, required: 5, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 5, accepted: 0, declined: 0 });
   });
 
   it("counts an additional slot for a different position with no baseline requirement", () => {
@@ -384,7 +426,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["camera::0"],
       ),
-    ).toEqual({ filled: 1, required: 2, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 1, required: 2, accepted: 0, declined: 0 });
   });
 
   it("counts a pending assignment on an added slot as filled", () => {
@@ -396,7 +438,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 5, required: 5, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 5, required: 5, accepted: 0, declined: 0 });
   });
 
   it("counts an accepted assignment on an added slot as filled and accepted", () => {
@@ -408,7 +450,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         { "vocal::2": { memberId: "m5", response: "accepted" } },
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 5, required: 5, accepted: 1, declined: 0 });
+    ).toMatchObject({ filled: 5, required: 5, accepted: 1, declined: 0 });
   });
 
   it("does not count a declined assignment on an added slot as filled", () => {
@@ -420,7 +462,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         { "vocal::2": { memberId: "m5", response: "declined" } },
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 4, required: 5, accepted: 0, declined: 1 });
+    ).toMatchObject({ filled: 4, required: 5, accepted: 0, declined: 1 });
   });
 
   it("returns the denominator to the baseline when the added slot is removed", () => {
@@ -439,7 +481,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         ...baselineAssignments,
         "vocal::2": { primaryMemberId: "m5" },
       }),
-    ).toEqual({ filled: 4, required: 4, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 4, accepted: 0, declined: 0 });
   });
 
   it("counts multiple added slots on one occurrence", () => {
@@ -454,7 +496,7 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["vocal::2", "camera::2"],
       ),
-    ).toEqual({ filled: 5, required: 6, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 5, required: 6, accepted: 0, declined: 0 });
   });
 
   it("does not let one occurrence's added slots affect another's fill total", () => {
@@ -467,10 +509,31 @@ describe("computeOccurrenceFill with additionalPositionSlots", () => {
         undefined,
         ["vocal::2"],
       ),
-    ).toEqual({ filled: 4, required: 5, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 5, accepted: 0, declined: 0 });
     expect(
       computeOccurrenceFill(columns, baselineRequirements, baselineAssignments),
-    ).toEqual({ filled: 4, required: 4, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 4, required: 4, accepted: 0, declined: 0 });
+  });
+
+  it("counts enabled additional slots in every matching assignment-status filter", () => {
+    const columns = columnsFor({ sun: ["vocal::2"] });
+    const addedSlot = columns.find((column) => column.columnKey === "vocal::2")!;
+    const enabled = isOccurrenceStaffingSlot(addedSlot, baselineRequirements, ["vocal::2"]);
+    const notEnabled = isOccurrenceStaffingSlot(addedSlot, baselineRequirements);
+
+    expect(enabled).toBe(true);
+    expect(notEnabled).toBe(false);
+    expect(matchesScheduleAssignmentFilter("open", "unassigned", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("unassigned", "unassigned", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("declined", "declined", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("awaiting-response", "awaiting-response", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("accepted", "accepted", enabled)).toBe(true);
+    expect(matchesScheduleAssignmentFilter("open", "unassigned", notEnabled)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("unassigned", "unassigned", notEnabled)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("declined", "declined", notEnabled)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("awaiting-response", "awaiting-response", notEnabled)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("accepted", "accepted", notEnabled)).toBe(false);
+    expect(matchesScheduleAssignmentFilter("all", "unassigned", notEnabled)).toBe(true);
   });
 });
 
@@ -509,7 +572,7 @@ describe("computeOccurrenceFill with responses", () => {
         },
         { "cam::0": { memberId: "m1", response: "declined" } },
       ),
-    ).toEqual({ filled: 1, required: 2, accepted: 0, declined: 1 });
+    ).toMatchObject({ filled: 1, required: 2, accepted: 0, declined: 1 });
   });
 
   it("counts a pending slot as filled and reports accepted separately", () => {
@@ -523,7 +586,7 @@ describe("computeOccurrenceFill with responses", () => {
         },
         { "cam::0": { memberId: "m1", response: "accepted" } },
       ),
-    ).toEqual({ filled: 2, required: 2, accepted: 1, declined: 0 });
+    ).toMatchObject({ filled: 2, required: 2, accepted: 1, declined: 0 });
   });
 
   it("ignores a response from someone who no longer holds the slot", () => {
@@ -534,6 +597,52 @@ describe("computeOccurrenceFill with responses", () => {
         { "cam::0": { primaryMemberId: "m9" } },
         { "cam::0": { memberId: "m1", response: "declined" } },
       ),
-    ).toEqual({ filled: 1, required: 2, accepted: 0, declined: 0 });
+    ).toMatchObject({ filled: 1, required: 2, accepted: 0, declined: 0 });
+  });
+});
+
+describe("primary assignment status and aggregate totals", () => {
+  it("uses only the current primary holder; shadow and reverse-shadow helpers do not fill a slot", () => {
+    expect(getPrimaryAssignmentStatus({ shadows: [{ memberId: "m2", kind: "shadow" }] }, undefined)).toBe("unassigned");
+    expect(getPrimaryAssignmentStatus({ shadows: [{ memberId: "m2", kind: "reverse_shadow" }] }, undefined)).toBe("unassigned");
+    expect(getPrimaryAssignmentStatus({
+      primaryMemberId: "m1",
+      shadows: [{ memberId: "m2", kind: "shadow" }],
+    }, undefined)).toBe("awaiting-response");
+    expect(getPrimaryAssignmentStatus({ primaryMemberId: "m1" }, { memberId: "m1", response: "accepted" })).toBe("accepted");
+    expect(getPrimaryAssignmentStatus({ primaryMemberId: "m1" }, { memberId: "m1", response: "declined" })).toBe("declined");
+    expect(getPrimaryAssignmentStatus({ primaryMemberId: "m9" }, { memberId: "m1", response: "declined" })).toBe("awaiting-response");
+  });
+
+  it("aggregates grouped occurrence totals without changing the required/filled relationships", () => {
+    const columns = [{
+      columnKey: "camera::0",
+      positionId: "camera",
+      slot: 0,
+      label: "Camera",
+      position: {},
+    }] as unknown as Parameters<typeof computeOccurrenceFill>[0];
+    const first = computeOccurrenceFill(columns, [{ positionId: "camera", count: 1 }], undefined);
+    const second = computeOccurrenceFill(
+      columns,
+      [{ positionId: "camera", count: 1 }],
+      { "camera::0": { primaryMemberId: "m1" } },
+      { "camera::0": { memberId: "m1", response: "accepted" } },
+    );
+    const totals = aggregateOccurrenceFill([first, second]);
+
+    expect(totals).toEqual({
+      filled: 1,
+      required: 2,
+      accepted: 1,
+      awaitingResponse: 0,
+      unassigned: 1,
+      declined: 0,
+    });
+    expect(totals.required).toBe(
+      totals.unassigned + totals.declined + totals.awaitingResponse + totals.accepted,
+    );
+    expect(totals.filled).toBe(totals.awaitingResponse + totals.accepted);
+    expect(totals.required - totals.filled).toBe(totals.unassigned + totals.declined);
   });
 });
