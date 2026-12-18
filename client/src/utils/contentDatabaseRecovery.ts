@@ -1,5 +1,6 @@
 import PouchDB from "pouchdb-browser";
 import { recordVerifiedInitialContentReplication } from "./contentReplicationActivity";
+import { copyDeniedContentRecoveryState } from "./deniedContentReplication";
 import {
   createLocalPouchDatabase,
   destroyLocalPouchDatabase,
@@ -19,6 +20,7 @@ import {
   supportsContentDatabaseStructuralRecovery,
   writeRecoveryRecordIfCurrent,
 } from "./contentDatabaseRecoveryState";
+import { isKnownLocalControlDocument } from "./contentDatabaseLocalDocs";
 
 export const CONTENT_DATABASE_RECOVERY_VERSION = 1;
 export const CONTENT_DATABASE_RECOVERY_ROLLBACK_MS = 30 * 24 * 60 * 60 * 1000;
@@ -47,16 +49,6 @@ const MAX_REVS_DIFF_BYTES = 64 * 1024;
 const MAX_ATTACHMENT_BYTES_PER_REVISION = 64 * 1024 * 1024;
 const MAX_ATTACHMENT_BYTES_PER_RECOVERY = 512 * 1024 * 1024;
 const MEDIA_DOCUMENT_ID = "media";
-const APP_REPLICATION_MARKER_ID = "_local/worship-sync-initial-content-replication-v1";
-const KNOWN_POUCH_LOCAL_DOCUMENTS = new Set([
-  APP_REPLICATION_MARKER_ID,
-  "_local/compaction",
-  "_local/purges",
-  "_local/_pouch_dependentDbs",
-  "_local/purgeSeq",
-  "_local/lastSeq",
-]);
-
 export type ContentRecoveryStatus = "disabled" | "inspecting" | "healthy" | "unknown" | "optimizing" | "complete" | "deferred";
 export type ContentRecoveryReason =
   | "inspection-incomplete"
@@ -989,11 +981,6 @@ const stableSequence = (value: unknown) => {
   }
 };
 
-const isKnownLocalControlDocument = (id: string) =>
-  KNOWN_POUCH_LOCAL_DOCUMENTS.has(id) ||
-  /^_local\/[A-Za-z0-9._]{22}==$/.test(id) ||
-  /^_local\/doc_.+$/.test(id);
-
 const compareRemoteRevisionPresence = async (
   remoteDb: PouchDB.Database,
   leaves: LocalRevisionLeaf[],
@@ -1432,6 +1419,7 @@ export const runContentDatabaseRecovery = async ({
       onPhase?.("verification");
       const verificationRecord = { ...record!, phase: "verification" as const };
       if (!(await persistCurrentRecord(verificationRecord))) return await recoveryStateChanged();
+      await copyDeniedContentRecoveryState(sourceDb, replacementDb);
       await recordVerifiedInitialContentReplication(replacementDb, remoteSourceDatabaseName);
       const replacementSnapshot = await inspectContentDatabaseInWorker(replacementDatabaseName);
       if (replacementSnapshot.kind !== "complete" || !replacementSnapshot.metrics || !replacementSnapshot.leaves) {

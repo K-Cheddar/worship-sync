@@ -12,6 +12,9 @@ on:
       - "scripts/security/couchdb-tenant-integration.mjs"
       - "scripts/security/run-couchdb-tenant-integration.mjs"
       - "scripts/security/couchdb-test/**"
+      - "client/src/context/controllerInfo.tsx"
+      - "client/src/utils/deniedContentReplication.ts"
+      - "client/src/utils/deniedContentReplication.*.test.ts"
       - "package.json"
       - "package-lock.json"
   pull_request:
@@ -23,6 +26,9 @@ on:
       - "scripts/security/couchdb-tenant-integration.mjs"
       - "scripts/security/run-couchdb-tenant-integration.mjs"
       - "scripts/security/couchdb-test/**"
+      - "client/src/context/controllerInfo.tsx"
+      - "client/src/utils/deniedContentReplication.ts"
+      - "client/src/utils/deniedContentReplication.*.test.ts"
       - "package.json"
       - "package-lock.json"
   workflow_dispatch:

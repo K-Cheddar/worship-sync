@@ -80,9 +80,15 @@ import {
 } from "../utils/contentReplicationActivity";
 import { cancelBibleItemCleanupRetry } from "../utils/bibleItemCleanup";
 import {
-  clearDeniedContentDocuments,
-  getDeniedContentDocumentIds,
-  recordDeniedContentDocuments,
+  clearDeniedContentRevisions,
+  getLocalDeniedContentChangesPage,
+  getDeniedContentRecoveryState,
+  getLocalDeniedContentLeafRevisions,
+  migrateLegacyDeniedContentRevisions,
+  parseDeniedContentReplicationEvent,
+  recordDeniedContentRecoveryNeeded,
+  recordDeniedContentAuditPage,
+  recordDeniedContentRevisions,
 } from "../utils/deniedContentReplication";
 import { getCouchDbAuthModeMismatch, getServerVersionInfo } from "../utils/versionUtils";
 import {
@@ -1248,6 +1254,8 @@ const ControllerInfoProvider = ({ children }: any) => {
 
   const updater = useRef(new EventTarget());
   const syncRef = useRef<any>(null);
+  const deniedContentRetryRef = useRef<any>(null);
+  const deniedContentAuditRef = useRef<any>(null);
   const contentSyncActivityRef = useRef<ContentReplicationActivity | null>(
     null,
   );
@@ -1301,6 +1309,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     if (db === request.database) {
       cancelSongV2CleanupMaintenance(request.database);
       syncGenerationRef.current += 1;
+      deniedContentRetryRef.current?.cancel();
+      deniedContentRetryRef.current = null;
+      deniedContentAuditRef.current?.cancel();
+      deniedContentAuditRef.current = null;
       syncRef.current?.cancel();
       syncRef.current = null;
       replicateRef.current?.cancel();
@@ -1511,57 +1523,284 @@ const cancelInitialContentReplication = useCallback(async () => {
       const previousSync = syncRef.current;
       syncRef.current = null;
       previousSync?.cancel();
+      const previousDeniedRetry = deniedContentRetryRef.current;
+      deniedContentRetryRef.current = null;
+      previousDeniedRetry?.cancel();
+      const previousDeniedAudit = deniedContentAuditRef.current;
+      deniedContentAuditRef.current = null;
+      previousDeniedAudit?.cancel();
       let authRecovery: Promise<void> | null = null;
       let startAttempt: Promise<void> | null = null;
+      let restartAfterAttempt = false;
+
+      const isCurrentSyncGeneration = () =>
+        generation === syncGenerationRef.current &&
+        activeDatabaseKeyRef.current === churchKey;
+
+      const verifyRemoteRevisions = async (revisions: Array<{ documentId: string; revisionId: string }>) => {
+        const confirmed: Array<{ documentId: string; revisionId: string }> = [];
+        let request: Record<string, string[]> = {};
+        let requestCount = 0;
+        const maxRequestBytes = 64 * 1024;
+        const encodedRequestBytes = (value: Record<string, string[]>) =>
+          new TextEncoder().encode(JSON.stringify(value)).byteLength;
+        const verifyBatch = async () => {
+          if (!requestCount) return;
+          if (!isCurrentSyncGeneration()) return;
+          const result = await remoteDb.revsDiff(request);
+          if (!result || typeof result !== "object" || Array.isArray(result)) {
+            throw new Error("Remote revision verification returned an invalid response.");
+          }
+          for (const [documentId, revisionIds] of Object.entries(request)) {
+            const documentResult = (result as Record<string, unknown>)[documentId];
+            if (documentResult === undefined) {
+              for (const revisionId of revisionIds) confirmed.push({ documentId, revisionId });
+              continue;
+            }
+            const missing = (documentResult as { missing?: unknown })?.missing;
+            if (!Array.isArray(missing) || missing.some((revisionId) => typeof revisionId !== "string")) {
+              throw new Error("Remote revision verification returned an invalid revision list.");
+            }
+            const missingSet = new Set(missing);
+            for (const revisionId of revisionIds) {
+              if (!missingSet.has(revisionId)) confirmed.push({ documentId, revisionId });
+            }
+          }
+          request = {};
+          requestCount = 0;
+        };
+
+        for (const { documentId, revisionId } of revisions) {
+          const current = request[documentId];
+          if (current?.includes(revisionId)) continue;
+          const candidate = {
+            ...request,
+            [documentId]: [...(current ?? []), revisionId],
+          };
+          if (requestCount && (requestCount >= 100 || encodedRequestBytes(candidate) > maxRequestBytes)) {
+            await verifyBatch();
+          }
+          (request[documentId] ??= []).push(revisionId);
+          requestCount += 1;
+          if (encodedRequestBytes(request) > maxRequestBytes) {
+            throw new Error("Remote revision verification entry exceeded its bounded request limit.");
+          }
+        }
+        await verifyBatch();
+        return confirmed;
+      };
+
+      const MAX_AUDIT_REVISIONS_PER_PAGE = 2048;
 
       const startLiveSync = () => {
-        if (
-          generation !== syncGenerationRef.current ||
-          activeDatabaseKeyRef.current !== churchKey
-        ) return;
+        if (!isCurrentSyncGeneration()) return;
         if (startAttempt) return;
         startAttempt = (async () => {
-          const pendingIds = await getDeniedContentDocumentIds(localDb);
-          if (pendingIds.length) {
-            const deniedIds = new Set<string>();
-            let unscopedFailure = false;
-            const rememberDeniedId = (error: any) => {
-              const documentId = error?.id || error?.doc?._id;
-              if (typeof documentId === "string" && documentId) deniedIds.add(documentId);
-              else unscopedFailure = true;
+          let queueState = await getDeniedContentRecoveryState(localDb);
+          if (!isCurrentSyncGeneration()) return;
+          while (queueState.legacyDocumentIds.length) {
+            const legacyBatch = queueState.legacyDocumentIds.slice(0, 50);
+            const migrated: Array<{ documentId: string; revisionIds: string[] }> = [];
+            for (const documentId of legacyBatch) {
+              if (!isCurrentSyncGeneration()) return;
+              const leaves = await getLocalDeniedContentLeafRevisions(localDb, documentId);
+              migrated.push({ documentId, revisionIds: leaves.map(({ revisionId }) => revisionId) });
+            }
+            if (migrated.some(({ revisionIds }) => revisionIds.length === 0)) {
+              await recordDeniedContentRecoveryNeeded(localDb);
+              queueState = await getDeniedContentRecoveryState(localDb);
+              break;
+            }
+            await migrateLegacyDeniedContentRevisions(localDb, migrated);
+            queueState = await getDeniedContentRecoveryState(localDb);
+          }
+          if (!isCurrentSyncGeneration()) return;
+          let auditPages = 0;
+          if (queueState.needsAudit) {
+            setConnectionStatus({
+              status: "retrying",
+              retryCount: syncRetryRef.current,
+              message: "Checking changes saved on this device before sync resumes.",
+            });
+          }
+          while (queueState.needsAudit && auditPages < 10_000) {
+            if (!isCurrentSyncGeneration()) return;
+            const since = queueState.auditSince ?? 0;
+            const changesPage = getLocalDeniedContentChangesPage(localDb, since, 50) as any;
+            deniedContentAuditRef.current = changesPage;
+            let page: Awaited<typeof changesPage>;
+            try {
+              page = await changesPage;
+            } finally {
+              if (deniedContentAuditRef.current === changesPage) deniedContentAuditRef.current = null;
+            }
+            if (!isCurrentSyncGeneration()) return;
+            const rows = Array.isArray(page?.results) ? page.results : null;
+            if (!rows || page.last_seq === undefined) throw new Error("Local revision audit returned an incomplete page.");
+            const scannedRevisions: Array<{ documentId: string; revisionId: string }> = [];
+            for (const row of rows) {
+              if (typeof row?.id !== "string" || row.id === "media") continue;
+              if (!Array.isArray(row.changes) || row.changes.some((change: any) => typeof change?.rev !== "string")) {
+                throw new Error("Local revision audit returned an invalid revision row.");
+              }
+              if (scannedRevisions.length + row.changes.length > MAX_AUDIT_REVISIONS_PER_PAGE) {
+                // Leave the cursor unchanged so this page cannot be mistaken for a complete audit.
+                throw new Error("Local revision audit page exceeded its bounded revision limit.");
+              }
+              for (const change of row.changes) {
+                scannedRevisions.push({ documentId: row.id, revisionId: change.rev });
+              }
+            }
+            const confirmed = await verifyRemoteRevisions(scannedRevisions);
+            if (!isCurrentSyncGeneration()) return;
+            const confirmedSet = new Set(confirmed.map(({ documentId, revisionId }) => `${documentId}\u0000${revisionId}`));
+            const missingRevisions = scannedRevisions.filter(({ documentId, revisionId }) =>
+              !confirmedSet.has(`${documentId}\u0000${revisionId}`),
+            );
+            const localInfo = await localDb.info();
+            const complete = rows.length < 50 &&
+              JSON.stringify(page.last_seq) === JSON.stringify(localInfo.update_seq);
+            await recordDeniedContentAuditPage(localDb, {
+              scannedRevisions,
+              missingRevisions,
+              nextSince: page.last_seq,
+              complete,
+            });
+            const priorCursor = JSON.stringify(since);
+            queueState = await getDeniedContentRecoveryState(localDb);
+            auditPages += 1;
+            if (queueState.needsAudit && JSON.stringify(queueState.auditSince ?? 0) === priorCursor) break;
+            if (!rows.length && !complete) {
+              if (JSON.stringify(page.last_seq) === priorCursor) throw new Error("Local revision audit did not advance.");
+            }
+          }
+          if (!isCurrentSyncGeneration()) return;
+          if (queueState.legacyDocumentIds.length || (queueState.needsAudit && !queueState.revisions.length)) {
+            setConnectionStatus({
+              status: "failed",
+              retryCount: syncRetryRef.current,
+              failureReason: "replication",
+              message: "Some changes are saved on this device but haven't synced. Keep WorshipSync open; sync will continue checking them when you reconnect.",
+            });
+            syncActivity.release();
+            return;
+          }
+          if (queueState.revisions.length) {
+            const pendingIds = [...new Set(queueState.revisions.map(({ documentId }) => documentId))];
+            let authenticationExpired = false;
+            let permissionDenied = false;
+            let queuePersistenceFailed = false;
+            let denialPersistence = Promise.resolve();
+            const persistRetryDenial = (error: unknown) => {
+              const parsed = parseDeniedContentReplicationEvent(error);
+              if (parsed.status === 401) authenticationExpired = true;
+              if (parsed.status === 403) permissionDenied = true;
+              denialPersistence = denialPersistence.then(async () => {
+                if (!isCurrentSyncGeneration()) return;
+                if (!parsed.documentId) {
+                  await recordDeniedContentRecoveryNeeded(localDb);
+                  return;
+                }
+                if (parsed.revisionId) {
+                  await recordDeniedContentRevisions(localDb, [{
+                    documentId: parsed.documentId,
+                    revisionId: parsed.revisionId,
+                  }]);
+                  return;
+                }
+                const localLeaves = await getLocalDeniedContentLeafRevisions(localDb, parsed.documentId);
+                if (localLeaves.length) await recordDeniedContentRevisions(localDb, localLeaves);
+                else await recordDeniedContentRecoveryNeeded(localDb);
+              }).catch((error) => {
+                queuePersistenceFailed = true;
+                console.error("Could not save targeted content sync recovery state:", sanitizeStartupDiagnostic(error));
+              });
+              return denialPersistence;
             };
             const nativeRetry = isCapacitorNative();
-            const retryIdBatchSize = nativeRetry ? 100 : pendingIds.length;
+            const retryIdBatchSize = 100;
             const retryOptions = getReplicationOptions(nativeRetry).contentRetry;
+            let retryError: unknown;
             for (let index = 0; index < pendingIds.length; index += retryIdBatchSize) {
-              if (generation !== syncGenerationRef.current || activeDatabaseKeyRef.current !== churchKey) return;
+              if (!isCurrentSyncGeneration()) return;
               const targetedRetry = localDb.replicate.to(remoteDb, {
                 retry: false,
                 doc_ids: pendingIds.slice(index, index + retryIdBatchSize),
                 ...retryOptions,
-              }).on("denied", rememberDeniedId);
-              const retryResult: any = await targetedRetry;
-              for (const error of retryResult?.errors || []) rememberDeniedId(error);
+              }).on("denied", persistRetryDenial);
+              deniedContentRetryRef.current = targetedRetry;
+              try {
+                const retryResult: any = await targetedRetry;
+                for (const error of retryResult?.errors || []) await persistRetryDenial(error);
+              } catch (error) {
+                retryError = error;
+                const parsed = parseDeniedContentReplicationEvent(error);
+                if (parsed.status === 401) authenticationExpired = true;
+                if (parsed.status === 403) permissionDenied = true;
+              } finally {
+                if (deniedContentRetryRef.current === targetedRetry) deniedContentRetryRef.current = null;
+              }
+              await denialPersistence;
             }
-            if (generation !== syncGenerationRef.current || activeDatabaseKeyRef.current !== churchKey) return;
-            await clearDeniedContentDocuments(
-              localDb,
-              pendingIds.filter((documentId) => !unscopedFailure && !deniedIds.has(documentId)),
-            );
-            if (deniedIds.size) {
-              const documentId = deniedIds.values().next().value;
+            if (!isCurrentSyncGeneration()) return;
+            if (authenticationExpired) {
+              if (authRecovery) return authRecovery;
+              const retryCount = syncRetryRef.current + 1;
+              syncRetryRef.current = retryCount;
+              setHasCouchSession(false);
+              setConnectionStatus({ status: "retrying", retryCount });
+              if (retryCount >= MAX_REPLICATION_AUTH_RETRIES) {
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount,
+                  failureReason: "replication",
+                  message: "Sign in again before your saved changes can sync.",
+                });
+                syncActivity.release();
+                return;
+              }
+              authRecovery = (async () => {
+                const result = await getCouchSession(isCurrentSyncGeneration);
+                if (!isCurrentSyncGeneration()) return;
+                if (!result.success) await backoff(retryCount);
+                if (!isCurrentSyncGeneration()) return;
+                if (result.success) syncRetryRef.current = 0;
+                restartAfterAttempt = true;
+              })().finally(() => {
+                authRecovery = null;
+              });
+              return authRecovery;
+            }
+
+            if (!queuePersistenceFailed) {
+              const latestQueue = await getDeniedContentRecoveryState(localDb);
+              const confirmed = await verifyRemoteRevisions(latestQueue.revisions);
+              if (!isCurrentSyncGeneration()) return;
+              await clearDeniedContentRevisions(localDb, confirmed);
+            }
+            const remaining = await getDeniedContentRecoveryState(localDb);
+            if (!isCurrentSyncGeneration()) return;
+            if (queuePersistenceFailed || remaining.needsAudit || remaining.legacyDocumentIds.length || remaining.revisions.length) {
               setConnectionStatus({
                 status: "failed",
                 retryCount: syncRetryRef.current,
                 failureReason: "replication",
-                message: `CouchDB still denies a local content change${documentId ? ` (${documentId})` : ""}. It remains saved on this device and will be retried when content permission is available.`,
+                message: queuePersistenceFailed
+                  ? "Some changes are saved on this device, but sync recovery couldn't be saved. Keep WorshipSync open and contact support before signing out or clearing saved content."
+                  : permissionDenied
+                    ? "Some changes are saved on this device but haven't synced. Check that your account can update this content, then reconnect to try again."
+                    : "Some changes are saved on this device but haven't synced. Keep WorshipSync open while WorshipSync checks them.",
               });
               syncActivity.release();
-              startAttempt = null;
               return;
             }
+            if (retryError) {
+              const status = (retryError as { status?: number })?.status;
+              if (status === 401) return;
+              console.warn("A targeted content retry ended before all changes were checked.", sanitizeStartupDiagnostic(retryError));
+            }
           }
-          if (generation !== syncGenerationRef.current || activeDatabaseKeyRef.current !== churchKey) return;
+          if (!isCurrentSyncGeneration()) return;
           const contentLiveOptions = getReplicationOptions(isCapacitorNative()).contentLive;
           const syncOptions = {
             retry: true,
@@ -1583,6 +1822,126 @@ const cancelInitialContentReplication = useCallback(async () => {
             generation === syncGenerationRef.current &&
             activeDatabaseKeyRef.current === churchKey &&
             syncRef.current === liveSync;
+          let unresolvedLocalDenial = false;
+          let unresolvedRemoteDenial = false;
+          let denialQueueWriteFailed = false;
+          let denialCaptureScheduled = false;
+          const pendingDeniedIds = new Set<string>();
+          let needsUnattributedAudit = false;
+          let denialRequiresAudit = false;
+          let denialRecoveryPersisted = false;
+          let authenticationExpired = false;
+          let authenticationRecoveryStarted = false;
+          let denialPersistence = Promise.resolve();
+          const pendingDenialMessage = () => denialQueueWriteFailed
+            ? "Some changes are saved on this device, but sync recovery couldn't be saved. Keep WorshipSync open and contact support before signing out or clearing saved content."
+            : !denialRecoveryPersisted
+              ? "Some content couldn't sync. Checking saved changes on this device before retrying."
+              : needsUnattributedAudit || denialRequiresAudit
+              ? "Some changes need checking before sync can be confirmed. Keep WorshipSync open and contact support before signing out or clearing saved content."
+              : "Some changes are saved on this device but haven't synced. Check your connection and content access; WorshipSync will try again when sync restarts.";
+          const recoverAuthenticationAfterDenialCapture = () => {
+            const persistence = denialPersistence;
+            void persistence.then(() => {
+              if (
+                persistence !== denialPersistence ||
+                !authenticationExpired ||
+                authenticationRecoveryStarted ||
+                denialQueueWriteFailed ||
+                denialCaptureScheduled ||
+                pendingDeniedIds.size > 0 ||
+                needsUnattributedAudit ||
+                !isCurrentAttempt()
+              ) return;
+              authenticationRecoveryStarted = true;
+              void handleSyncError({ status: 401 }, liveSync);
+            });
+          };
+          const persistPendingDenials = () => {
+            denialCaptureScheduled = false;
+            const ids = [...pendingDeniedIds];
+            pendingDeniedIds.clear();
+            const auditNeeded = needsUnattributedAudit;
+            needsUnattributedAudit = false;
+            denialPersistence = denialPersistence.then(async () => {
+              if (!isCurrentAttempt()) return;
+              const revisions: Array<{ documentId: string; revisionId: string }> = [];
+              for (const documentId of ids) {
+                const leaves = await getLocalDeniedContentLeafRevisions(localDb, documentId);
+                if (!leaves.length) {
+                  denialRequiresAudit = true;
+                  await recordDeniedContentRecoveryNeeded(localDb);
+                  continue;
+                }
+                revisions.push(...leaves);
+              }
+              if (auditNeeded) {
+                denialRequiresAudit = true;
+                await recordDeniedContentRecoveryNeeded(localDb);
+              }
+              if (revisions.length) await recordDeniedContentRevisions(localDb, revisions);
+              if (isCurrentAttempt()) {
+                denialRecoveryPersisted = true;
+                setConnectionStatus((current) =>
+                  current.status === "failed" && unresolvedLocalDenial
+                    ? { ...current, message: pendingDenialMessage() }
+                    : current,
+                );
+              }
+            }).catch((error) => {
+              denialQueueWriteFailed = true;
+              if (isCurrentAttempt()) {
+                console.error("Could not save content sync recovery state:", sanitizeStartupDiagnostic(error));
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: syncRetryRef.current,
+                  failureReason: "replication",
+                  message: pendingDenialMessage(),
+                });
+              }
+            });
+            recoverAuthenticationAfterDenialCapture();
+          };
+          const acceptDeniedEvent = (value: unknown) => {
+            if (!isCurrentAttempt()) return;
+            const event = parseDeniedContentReplicationEvent(value);
+            if (event.direction === "pull" && event.status === 401) {
+              authenticationExpired = true;
+              recoverAuthenticationAfterDenialCapture();
+              return;
+            }
+            contentDatabaseSessionRef.current?.invalidateLiveReplication();
+            if (event.direction === "pull") {
+              unresolvedRemoteDenial = true;
+              setConnectionStatus({
+                status: "failed",
+                retryCount: syncRetryRef.current,
+                failureReason: "replication",
+                message: "Some shared content couldn't sync. Check your connection or account access, then reconnect to try again.",
+              });
+              return;
+            }
+            unresolvedLocalDenial = true;
+            denialRecoveryPersisted = false;
+            if (event.status === 401) authenticationExpired = true;
+            if (event.direction !== "push" || !event.documentId) {
+              needsUnattributedAudit = true;
+              denialRequiresAudit = true;
+            }
+            if (event.documentId) pendingDeniedIds.add(event.documentId);
+            setConnectionStatus({
+              status: "failed",
+              retryCount: syncRetryRef.current,
+              failureReason: "replication",
+              message: pendingDenialMessage(),
+            });
+            if (pendingDeniedIds.size || needsUnattributedAudit) {
+              if (!denialCaptureScheduled) {
+                denialCaptureScheduled = true;
+                queueMicrotask(persistPendingDenials);
+              }
+            }
+          };
           liveSync
           .on("change", (event) => {
             if (!isCurrentAttempt()) return;
@@ -1612,15 +1971,23 @@ const cancelInitialContentReplication = useCallback(async () => {
             recordStartupDiagnostic("content", "live-sync.active");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
-            setConnectionStatus({
-              status: "connected",
-              retryCount: syncRetryRef.current,
-            });
+            setConnectionStatus(unresolvedLocalDenial || unresolvedRemoteDenial
+              ? {
+                  status: "failed",
+                  retryCount: syncRetryRef.current,
+                  failureReason: "replication",
+                  message: unresolvedLocalDenial
+                    ? pendingDenialMessage()
+                    : "Some shared content couldn't sync. Check your connection or account access, then reconnect to try again.",
+                }
+              : { status: "connected", retryCount: syncRetryRef.current });
           })
           .on("paused", (error?: unknown) => {
             if (!isCurrentAttempt()) return;
             if (error) {
               diagnosticRun.recordRetry((error as { status?: number }).status);
+              contentDatabaseSessionRef.current?.invalidateLiveReplication();
+            } else if (unresolvedLocalDenial || unresolvedRemoteDenial) {
               contentDatabaseSessionRef.current?.invalidateLiveReplication();
             } else {
               contentDatabaseSessionRef.current?.markLiveReplicationComplete();
@@ -1637,39 +2004,30 @@ const cancelInitialContentReplication = useCallback(async () => {
               );
             } else {
               syncRetryRef.current = 0;
-              setConnectionStatus({ status: "connected", retryCount: 0 });
+              setConnectionStatus(unresolvedLocalDenial || unresolvedRemoteDenial
+                ? {
+                    status: "failed",
+                    retryCount: 0,
+                    failureReason: "replication",
+                    message: unresolvedLocalDenial
+                      ? pendingDenialMessage()
+                      : "Some shared content couldn't sync. Check your connection or account access, then reconnect to try again.",
+                  }
+                : { status: "connected", retryCount: 0 });
             }
           })
           .on("denied", (error: any) => {
-            if (!isCurrentAttempt()) return;
-            contentDatabaseSessionRef.current?.invalidateLiveReplication();
-            syncActivity.setBusy(true);
-            if (error?.status === 401) {
-              void handleSyncError(error, liveSync);
-              return;
-            }
-            const documentId = error?.id || error?.doc?._id;
-            if (typeof documentId === "string" && documentId) {
-              void recordDeniedContentDocuments(localDb, [documentId]).catch((queueError) => {
-                console.error("Could not queue a denied local content change for retry:", describeControllerSyncError(queueError));
-              });
-            }
-            if (syncRef.current === liveSync) {
-              syncRef.current = null;
-              liveSync.cancel();
-              setConnectionStatus({
-                status: "failed",
-                retryCount: syncRetryRef.current,
-                failureReason: "replication",
-                message: `CouchDB denied a local content change${documentId ? ` (${documentId})` : ""}. The change is still saved on this device and queued for retry when content permission is available.`,
-              });
-            }
+            acceptDeniedEvent(error);
           })
           .on("error", (error: any) => {
             if (!isCurrentAttempt()) return;
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
-            void handleSyncError(error, liveSync);
+            const persistence = denialPersistence;
+            void persistence.then(() => {
+              if (persistence !== denialPersistence || !isCurrentAttempt()) return;
+              void handleSyncError(error, liveSync);
+            });
           })
           .on("complete", () => {
             if (!isCurrentAttempt()) return;
@@ -1684,21 +2042,51 @@ const cancelInitialContentReplication = useCallback(async () => {
               contentSyncActivityRef.current = null;
             }
           });
-        })().catch((error) => {
+        })().catch(async (error) => {
           if (
             generation === syncGenerationRef.current &&
             activeDatabaseKeyRef.current === churchKey
           ) {
+            const status = parseDeniedContentReplicationEvent(error).status;
+            if (status === 401) {
+              const retryCount = syncRetryRef.current + 1;
+              syncRetryRef.current = retryCount;
+              setHasCouchSession(false);
+              if (retryCount >= MAX_REPLICATION_AUTH_RETRIES) {
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount,
+                  failureReason: "replication",
+                  message: "Sign in again before your saved changes can sync.",
+                });
+                syncActivity.release();
+                return;
+              }
+              setConnectionStatus({ status: "retrying", retryCount });
+              const current = () =>
+                generation === syncGenerationRef.current && activeDatabaseKeyRef.current === churchKey;
+              const session = await getCouchSession(current);
+              if (!current()) return;
+              if (session.success) syncRetryRef.current = 0;
+              else await backoff(retryCount);
+              if (current()) restartAfterAttempt = true;
+              return;
+            }
+            console.error("Could not verify saved content changes before sync:", sanitizeStartupDiagnostic(error));
             syncActivity.release();
             setConnectionStatus({
               status: "failed",
               retryCount: syncRetryRef.current,
               failureReason: "replication",
-              message: `Sync stopped while retrying a saved content change: ${describeControllerSyncError(error)}. Local data was kept.`,
+              message: "WorshipSync couldn't verify that all saved changes reached the shared library. Keep WorshipSync open and reconnect to try again.",
             });
           }
         }).finally(() => {
           startAttempt = null;
+          if (restartAfterAttempt && isCurrentSyncGeneration()) {
+            restartAfterAttempt = false;
+            startLiveSync();
+          }
         });
       };
 
@@ -4227,6 +4615,10 @@ const cancelInitialContentReplication = useCallback(async () => {
     // Invalidate auth-recovery continuations before cancelling handles or
     // destroying the database owned by the previous church.
     syncGenerationRef.current += 1;
+    deniedContentRetryRef.current?.cancel();
+    deniedContentRetryRef.current = null;
+    deniedContentAuditRef.current?.cancel();
+    deniedContentAuditRef.current = null;
     bibleSetupGenerationRef.current += 1;
     bibleSetupSessionRef.current = null;
     bibleAuthorizationRetryBlockedRef.current = false;
@@ -4351,6 +4743,10 @@ const cancelInitialContentReplication = useCallback(async () => {
       // Prevent its continuation from reconnecting after provider unmount.
       cancelSongV2CleanupMaintenance(contentDbRef.current);
       syncGenerationRef.current += 1;
+      deniedContentRetryRef.current?.cancel();
+      deniedContentRetryRef.current = null;
+      deniedContentAuditRef.current?.cancel();
+      deniedContentAuditRef.current = null;
       bibleSetupGenerationRef.current += 1;
       bibleSetupSessionRef.current = null;
       if (bibleLocalInitRetryTimeoutRef.current) {

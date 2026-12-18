@@ -1,5 +1,6 @@
 import "core-js/stable/structured-clone";
 import "fake-indexeddb/auto";
+import { isKnownLocalControlDocument } from "./contentDatabaseLocalDocs";
 import {
   getUnsupportedAdapterRecovery,
   retryContentDatabaseRecoveryRecord,
@@ -72,6 +73,13 @@ const deleteStateDatabase = () => new Promise<void>((resolve, reject) => {
   request.onsuccess = () => resolve();
   request.onerror = () => reject(request.error);
   request.onblocked = () => reject(new Error("recovery test database deletion was blocked"));
+});
+
+describe("content database local control documents", () => {
+  it("recognizes the denied content recovery record for safe replacement", () => {
+    expect(isKnownLocalControlDocument("_local/worshipsync-denied-content")).toBe(true);
+    expect(isKnownLocalControlDocument("_local/unrecognized-content")).toBe(false);
+  });
 });
 
 describe("content database recovery state ownership", () => {

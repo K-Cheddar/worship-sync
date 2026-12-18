@@ -78,6 +78,7 @@ const mockPouchInstances: Array<{
   originalBulkDocs: jest.Mock;
   allDocs: jest.Mock;
   changes: jest.Mock;
+  revsDiff: jest.Mock;
   sync: jest.Mock;
   replicate: { to: jest.Mock };
 }> = [];
@@ -245,6 +246,7 @@ jest.mock("pouchdb-browser", () => {
         changeFeedHandles.push({ databaseName: name, emit: handle.emit });
         return handle;
       }),
+      revsDiff: jest.fn(async () => ({})),
     };
     mockPouchInstances.push(instance);
     return instance;
@@ -1672,7 +1674,7 @@ describe("controller replication 413 batch policy", () => {
     expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 
-  it("replaces an auth-failed live handle after renewing the session", async () => {
+  it("persists an outgoing 401 denial before cancelling and renewing the live handle", async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       headers: { get: () => "application/json" },
       json: async () => ({ success: true }),
@@ -1687,9 +1689,27 @@ describe("controller replication 413 batch policy", () => {
       </Provider>,
     );
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test")!;
+    await localDb.put({ _id: "denied-401-song", _rev: "1-local", type: "item" });
     const failedHandle = liveSyncHandles[0];
-    act(() => failedHandle.emit("denied", { status: 401, name: "unauthorized" }));
+    act(() => failedHandle.emit("denied", {
+      direction: "push",
+      doc: { id: "denied-401-song", status: 401, error: "unauthorized" },
+    }));
     await waitFor(() => expect(liveSyncHandles).toHaveLength(2));
+    expect(localDb.put).toHaveBeenCalledWith(expect.objectContaining({
+      _id: "_local/worshipsync-denied-content",
+      revisions: [{ documentId: "denied-401-song", revisionId: "1-local" }],
+    }));
+    const queuedWriteIndex = localDb.put.mock.calls.findIndex(([document]) =>
+      (document as { _id?: string })._id === "_local/worshipsync-denied-content" &&
+      Boolean((document as { revisions?: unknown[] }).revisions?.length),
+    );
+    const queuedWriteOrder = localDb.put.mock.invocationCallOrder[queuedWriteIndex];
+    expect(queuedWriteOrder).toBeLessThan(failedHandle.cancel.mock.invocationCallOrder[0]);
+    expect(replicationCalls.some(({ options }) =>
+      (options?.doc_ids as string[] | undefined)?.includes("denied-401-song"),
+    )).toBe(true);
     expect(failedHandle.cancel).toHaveBeenCalledTimes(1);
     expect(liveSyncHandles[1].cancel).not.toHaveBeenCalled();
     expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
@@ -1711,6 +1731,184 @@ describe("controller replication 413 batch policy", () => {
     act(() => liveSyncHandles[1].emit("paused"));
     await waitFor(() => expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(true));
     expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
+  });
+
+  it("persists every outgoing denial in one batch without cancelling live sync", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test")!;
+    const [{ rev: revisionA }, { rev: revisionB }] = await Promise.all([
+      localDb.put({ _id: "blocked-song-a", _rev: "2-a", type: "item" }),
+      localDb.put({ _id: "blocked-song-b", _rev: "3-b", type: "item" }),
+    ]);
+
+    act(() => {
+      liveSyncHandles[0].emit("denied", {
+        direction: "push",
+        doc: { id: "blocked-song-a", status: 403, error: "forbidden" },
+      });
+      liveSyncHandles[0].emit("denied", {
+        direction: "push",
+        doc: { id: "blocked-song-b", status: 403, error: "forbidden" },
+      });
+    });
+
+    await waitFor(async () => {
+      const queue = await localDb.get("_local/worshipsync-denied-content");
+      expect(queue.revisions).toEqual([
+        { documentId: "blocked-song-a", revisionId: revisionA },
+        { documentId: "blocked-song-b", revisionId: revisionB },
+      ]);
+    });
+    expect(screen.getByTestId("status")).toHaveTextContent("failed");
+    expect(screen.getByTestId("message")).toHaveTextContent("saved on this device but haven't synced");
+    expect(liveSyncHandles).toHaveLength(1);
+    expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
+  });
+
+  it("waits for recovery metadata persistence before promising a retry", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test")!;
+    await localDb.put({ _id: "delayed-queue-song", type: "item" });
+    const originalPut = localDb.put.getMockImplementation()!;
+    let releaseQueueWrite: (() => void) | undefined;
+    localDb.put.mockImplementation(async (document) => {
+      if ((document as { _id?: string })._id === "_local/worshipsync-denied-content") {
+        await new Promise<void>((resolve) => { releaseQueueWrite = resolve; });
+      }
+      return originalPut(document);
+    });
+
+    act(() => liveSyncHandles[0].emit("denied", {
+      direction: "push",
+      doc: { id: "delayed-queue-song", status: 403, error: "forbidden" },
+    }));
+
+    await waitFor(() => expect(releaseQueueWrite).toBeDefined());
+    expect(screen.getByTestId("message")).toHaveTextContent("Checking saved changes on this device");
+    expect(screen.getByTestId("message")).not.toHaveTextContent("will try again");
+
+    await act(async () => releaseQueueWrite?.());
+    await waitFor(() => expect(screen.getByTestId("message")).toHaveTextContent("saved on this device but haven't synced"));
+    expect((await localDb.get("_local/worshipsync-denied-content")).revisions).toEqual([
+      { documentId: "delayed-queue-song", revisionId: "1-local" },
+    ]);
+  });
+
+  it("keeps an unidentified outgoing denial in durable recovery-needed state", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+
+    act(() => liveSyncHandles[0].emit("denied", {
+      direction: "push",
+      doc: { status: 403, error: "forbidden" },
+    }));
+
+    await waitFor(async () => {
+      const queue = await mockPouchInstances.find(({ name }) => name === "worship-sync-test")!
+        .get("_local/worshipsync-denied-content");
+      expect(queue).toMatchObject({ needsAudit: true, auditSince: 0 });
+    });
+    expect(screen.getByTestId("status")).toHaveTextContent("failed");
+    expect(screen.getByTestId("message")).toHaveTextContent("Some changes need checking before sync can be confirmed");
+    expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
+  });
+
+  it("keeps an incoming denial out of the local write recovery queue", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test")!;
+
+    act(() => liveSyncHandles[0].emit("denied", {
+      direction: "pull",
+      doc: { id: "shared-song", status: 403, error: "forbidden" },
+    }));
+
+    expect(screen.getByTestId("message")).toHaveTextContent("Some shared content couldn't sync");
+    await expect(localDb.get("_local/worshipsync-denied-content")).rejects.toMatchObject({ status: 404 });
+    expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
+  });
+
+  it("does not claim a denial is queued when local recovery metadata cannot be written", async () => {
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test")!;
+    await localDb.put({ _id: "blocked-song", _rev: "2-a", type: "item" });
+    localDb.put.mockRejectedValueOnce(Object.assign(new Error("storage unavailable"), { status: 500 }));
+
+    act(() => liveSyncHandles[0].emit("denied", {
+      direction: "push",
+      doc: { id: "blocked-song", status: 403, error: "forbidden" },
+    }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("message")).toHaveTextContent("sync recovery couldn't be saved");
+    });
+    expect(screen.getByTestId("status")).toHaveTextContent("failed");
+    expect(liveSyncHandles).toHaveLength(1);
+    expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
   });
 
   it("excludes the legacy media aggregate from startup and reconnect pulls", async () => {
