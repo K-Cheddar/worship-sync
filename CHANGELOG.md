@@ -1,3 +1,10 @@
+# [2.58.0](https://github.com/K-Cheddar/worship-sync/compare/v2.57.2...v2.58.0) (2026-12-18)
+
+
+### Features
+
+* add full screen to the shared menu ([fd4d220](https://github.com/K-Cheddar/worship-sync/commit/fd4d220ff6d95b781a72d933b2facff1ad999cb1))
+
 ## [2.57.2](https://github.com/K-Cheddar/worship-sync/compare/v2.57.1...v2.57.2) (2026-12-18)
 
 
