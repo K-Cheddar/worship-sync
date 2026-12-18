@@ -110,6 +110,17 @@ const createFirestoreMock = () => {
   };
 
   const applyWrites = (writes) => {
+    const createdKeys = new Set();
+    for (const { ref, type } of writes) {
+      if (type !== "create") continue;
+      const key = versionKey(ref.collectionName, ref.id);
+      if (getStore(ref.collectionName).has(ref.id) || createdKeys.has(key)) {
+        const error = new Error("Document already exists.");
+        error.code = 6;
+        throw error;
+      }
+      createdKeys.add(key);
+    }
     for (const { ref, data, options = {}, type = "set" } of writes) {
       const store = getStore(ref.collectionName);
       if (type === "delete") store.delete(ref.id);
@@ -172,6 +183,10 @@ const createFirestoreMock = () => {
           set(ref, data, options = {}) {
             hasWritten = true;
             writes.push({ ref, data, options, type: "set" });
+          },
+          create(ref, data) {
+            hasWritten = true;
+            writes.push({ ref, data, type: "create" });
           },
           update(ref, data) {
             hasWritten = true;

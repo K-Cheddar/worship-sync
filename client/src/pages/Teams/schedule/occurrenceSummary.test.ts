@@ -175,6 +175,49 @@ describe("buildOccurrenceSummaryGroups", () => {
     ]);
   });
 
+  it("groups by stable category ID when display names match or change", () => {
+    const categorizedPositions: TeamPosition[] = [
+      { ...position("camera", "Camera"), categoryId: "category-media", categoryName: "Production", categoryOrder: 0 },
+      { ...position("switcher", "Switcher"), categoryId: "category-media", categoryName: "Production", categoryOrder: 0 },
+      { ...position("audio", "Audio"), categoryId: "category-audio", categoryName: "Production", categoryOrder: 1 },
+    ];
+    const categoryRequirements = categorizedPositions.map(({ positionId }) => ({ positionId, count: 1 }));
+    const categoryColumns = buildScheduleColumns({
+      occurrences: [{ occurrenceId: "occ-category" }],
+      requirementsByOccurrence: new Map([["occ-category", categoryRequirements]]),
+      positions: categorizedPositions,
+      teamPositionIds: categorizedPositions.map(({ positionId }) => positionId),
+    });
+    const groups = buildOccurrenceSummaryGroups({
+      columns: categoryColumns,
+      requirements: categoryRequirements,
+      assignmentsRow: {},
+      members: [],
+      duplicateFirstNames: new Set(),
+    });
+
+    expect(groups.map(({ key }) => key)).toEqual(["category:category-media", "category:category-audio"]);
+    expect(groups.map(({ positions: rows }) => rows.map(({ positionId }) => positionId))).toEqual([
+      ["camera", "switcher"],
+      ["audio"],
+    ]);
+
+    const renamed = buildOccurrenceSummaryGroups({
+      columns: categoryColumns.map((column) => ({
+        ...column,
+        position: column.position.categoryId === "category-media"
+          ? { ...column.position, categoryName: "Media Team" }
+          : column.position,
+      })),
+      requirements: categoryRequirements,
+      assignmentsRow: {},
+      members: [],
+      duplicateFirstNames: new Set(),
+    });
+    expect(renamed.map(({ key }) => key)).toEqual(groups.map(({ key }) => key));
+    expect(renamed[0].positions[0].groupId).toBe("Media Team");
+  });
+
   it("includes a position that only exists as an occurrence-added slot", () => {
     const directorOnly: PositionRequirement[] = [
       { positionId: "director", count: 1 },

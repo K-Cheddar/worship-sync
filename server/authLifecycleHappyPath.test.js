@@ -65,6 +65,9 @@ const createRes = () => {
     set() {
       return this;
     },
+    setHeader() {
+      return this;
+    },
   };
   return res;
 };
@@ -233,6 +236,7 @@ test("Controller None invite preserves independent permissions through acceptanc
     teams: "none",
     services: "view",
     teamScopes: { [teamId]: "edit", [secondTeamId]: "edit" },
+    boards: { moderate: false },
   });
 
   const updatedInvite = await callHandler(authHandlers.updateInviteAccess, {
@@ -259,6 +263,7 @@ test("Controller None invite preserves independent permissions through acceptanc
     teams: "none",
     services: "view",
     teamScopes: { [teamId]: "edit", [secondTeamId]: "edit" },
+    boards: { moderate: false },
   });
 
   setVerifyIdTokenForServerTests(async (idToken) => {
@@ -290,6 +295,7 @@ test("Controller None invite preserves independent permissions through acceptanc
       teams: "none",
       services: "view",
       teamScopes: { [teamId]: "edit", [secondTeamId]: "edit" },
+      boards: { moderate: false },
     });
     assert.equal(acceptedMembership?.controllerAccess, "none");
     assert.equal(acceptedMembership?.appAccess, "member");
@@ -322,11 +328,13 @@ test("Controller None invite preserves independent permissions through acceptanc
       teams: "none",
       services: "view",
       teamScopes: { [teamId]: "edit", [secondTeamId]: "edit" },
+      boards: { moderate: false },
     });
     session.auth = {
       sessionKind: "human",
       userId: "firebase_uid_accept_1",
       churchId,
+      issuedAt: Date.now(),
     };
     const bootstrapRes = createRes();
     await authHandlers.getAuthMe(createReq({ session }), bootstrapRes);
@@ -334,6 +342,7 @@ test("Controller None invite preserves independent permissions through acceptanc
       teams: "none",
       services: "view",
       teamScopes: { [teamId]: "edit", [secondTeamId]: "edit" },
+      boards: { moderate: false },
     });
     assert.equal(bootstrapRes.payload?.controllerAccess, "none");
     assert.equal(bootstrapRes.payload?.appAccess, "member");
@@ -353,7 +362,7 @@ test("Controller None invite preserves independent permissions through acceptanc
         COLLECTIONS.memberships,
         `${churchId}_firebase_uid_accept_1`,
       ))?.permissions,
-      { teams: "none", services: "none", teamScopes: {} },
+      { teams: "none", services: "none", teamScopes: {}, boards: { moderate: false } },
     );
   } finally {
     setVerifyIdTokenForServerTests(null);
@@ -548,7 +557,7 @@ test("church removal unlinks only that church and the account can rejoin on a ne
   assert.deepEqual(preservedSchedule.assignments, schedule.assignments);
   assert.deepEqual(preservedSchedule.responses, schedule.responses);
   assert.deepEqual(preservedSchedule.guests, schedule.guests);
-  assert.equal(await getDoc(COLLECTIONS.memberships, membershipId), null);
+  assert.equal((await getDoc(COLLECTIONS.memberships, membershipId)).status, "removed");
   assert.equal((await getDoc(COLLECTIONS.users, userId)).uid, userId);
   assert.equal((await getDoc(COLLECTIONS.teamRosterMembers, memberBId)).userId, userId);
   assert.equal(await getDoc(COLLECTIONS.teamVolunteerIdentityClaims, claimA), null);
@@ -690,7 +699,7 @@ test("a post-commit audit logger failure does not turn membership removal into a
   }
 
   assert.equal(firstRemoval.statusCode, 200);
-  assert.equal(await getDoc(COLLECTIONS.memberships, membershipId), null);
+  assert.equal((await getDoc(COLLECTIONS.memberships, membershipId)).status, "removed");
   const removedMember = await getDoc(COLLECTIONS.teamRosterMembers, member.memberId);
   assert.equal(removedMember.userId, "");
   assert.equal(removedMember.linkedAt, "");
@@ -706,7 +715,7 @@ test("a post-commit audit logger failure does not turn membership removal into a
   const retry = createRes();
   await authHandlers.removeMember(request, retry);
   assert.equal(retry.statusCode, 404);
-  assert.equal(await getDoc(COLLECTIONS.memberships, membershipId), null);
+  assert.equal((await getDoc(COLLECTIONS.memberships, membershipId)).status, "removed");
   const eventsAfterRetry = await queryDocs(COLLECTIONS.securityEvents, [
     { field: "churchId", value: admin.churchId },
     { field: "targetUserId", value: userId },
@@ -741,6 +750,51 @@ test("workstation create then redeem issues a credential", async (t) => {
   assert.ok(redeemRes.payload?.credential);
   assert.ok(redeemRes.payload?.device);
   assert.equal(redeemRes.payload?.sessionEstablished, undefined);
+  const deviceId = redeemRes.payload.device.deviceId;
+  assert.equal((await getDoc(COLLECTIONS.workstationDevices, deviceId)).deviceRevision, 1);
+  const revoked = await callHandler(authHandlers.revokeWorkstation, {
+    context,
+    params: { deviceId },
+  });
+  assert.equal(revoked.statusCode, 202);
+  assert.equal(revoked.payload?.authorizationPropagation?.status, "pending");
+  const deviceAfterRevocation = await getDoc(COLLECTIONS.workstationDevices, deviceId);
+  assert.equal(deviceAfterRevocation.status, "revoked");
+  assert.equal(deviceAfterRevocation.deviceRevision, 2);
+  const workstationEvents = await queryDocs(COLLECTIONS.authorizationOutbox, [
+    { field: "churchId", value: context.churchId },
+    { field: "kind", value: "device" },
+  ]);
+  assert.deepEqual(workstationEvents.map((item) => item.revision).sort(), [1, 2]);
+});
+
+test("workstation self-unlink reports pending authorization propagation", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+
+  const context = await createAdminContext("ws_unlink_pending");
+  const createResponse = await callHandler(authHandlers.createWorkstationPairing, {
+    context,
+    body: { label: "Booth PC", appAccess: "full", platformType: "electron" },
+  });
+  const redeemResponse = await callHandler(authHandlers.redeemWorkstationPairing, {
+    context,
+    body: { token: createResponse.payload?.pairing?.token },
+  });
+  assert.equal(redeemResponse.statusCode, 200);
+  const deviceId = redeemResponse.payload?.device?.deviceId;
+  const workstationToken = redeemResponse.payload?.credential;
+  assert.ok(deviceId);
+  assert.ok(workstationToken);
+
+  const unlinkResponse = createRes();
+  await authHandlers.unlinkWorkstation(createReq({
+    params: { deviceId },
+    headers: { "x-workstation-token": workstationToken },
+  }), unlinkResponse);
+
+  assert.equal(unlinkResponse.statusCode, 202);
+  assert.equal(unlinkResponse.payload?.authorizationPropagation?.status, "pending");
+  assert.equal((await getDoc(COLLECTIONS.workstationDevices, deviceId)).status, "revoked");
 });
 
 test("workstation redeem with platformType web establishes a session", async (t) => {
@@ -1150,6 +1204,22 @@ test("display create then redeem issues a credential", async (t) => {
   assert.equal(redeemRes.payload?.success, true);
   assert.ok(redeemRes.payload?.credential);
   assert.ok(redeemRes.payload?.device);
+  const deviceId = redeemRes.payload.device.deviceId;
+  assert.equal((await getDoc(COLLECTIONS.displayDevices, deviceId)).deviceRevision, 1);
+  const revoked = await callHandler(authHandlers.revokeDisplayDevice, {
+    context,
+    params: { deviceId },
+  });
+  assert.equal(revoked.statusCode, 202);
+  assert.equal(revoked.payload?.authorizationPropagation?.status, "pending");
+  const deviceAfterRevocation = await getDoc(COLLECTIONS.displayDevices, deviceId);
+  assert.equal(deviceAfterRevocation.status, "revoked");
+  assert.equal(deviceAfterRevocation.deviceRevision, 2);
+  const displayEvents = await queryDocs(COLLECTIONS.authorizationOutbox, [
+    { field: "churchId", value: context.churchId },
+    { field: "kind", value: "device" },
+  ]);
+  assert.deepEqual(displayEvents.map((item) => item.revision).sort(), [1, 2]);
 });
 
 test("bootstrap normalizes legacy appAccess and prefers explicit controllerAccess", async (t) => {
@@ -1197,6 +1267,7 @@ test("bootstrap normalizes legacy appAccess and prefers explicit controllerAcces
       teams: "none",
       services: "view",
       teamScopes: { [`worship_${index}`]: "edit" },
+      boards: { moderate: false },
     });
     if (index === 0) assert.equal(bootstrap.payload?.appAccess, "member");
   }
@@ -1224,5 +1295,6 @@ test("bootstrap normalizes legacy appAccess and prefers explicit controllerAcces
     teams: "edit",
     services: "edit",
     teamScopes: { worship_admin: "edit" },
+    boards: { moderate: false },
   });
 });

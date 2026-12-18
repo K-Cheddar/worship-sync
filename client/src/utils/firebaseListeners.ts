@@ -44,6 +44,12 @@ export const isFirebasePermissionDenied = (error: unknown): boolean => {
   );
 };
 
+const notifyRealtimeAuthorizationDenied = () => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("worship-sync-rtdb-permission-denied"));
+  }
+};
+
 export type FirebaseErrorDetails = {
   code?: string;
   message?: string;
@@ -180,6 +186,7 @@ export const subscribeWithPermissionRetry = (
       (error) => {
         if (cancelled) return;
         if (isFirebasePermissionDenied(error)) {
+          notifyRealtimeAuthorizationDenied();
           onPermissionDenied?.(error as Error);
           if (attempt === 0) {
             firstDeniedAt = Date.now();

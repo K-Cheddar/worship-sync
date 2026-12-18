@@ -3,6 +3,7 @@ import type { TeamsData, TeamsDataKey } from "./types";
 export const teamsDataKeys: TeamsDataKey[] = [
   "members",
   "positions",
+  "teamCategories",
   "teams",
   "teamRoles",
   "qualificationAreas",
@@ -18,6 +19,7 @@ export const emptyDuplicateFirstNames = new Set<string>();
 export const emptyData: TeamsData = {
   members: [],
   positions: [],
+  teamCategories: [],
   teams: [],
   teamRoles: [],
   qualificationAreas: [],

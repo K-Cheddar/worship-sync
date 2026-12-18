@@ -14,6 +14,9 @@ import {
   isStartupDiagnosticsActive,
   recordStartupDiagnostic,
 } from "./utils/startupDiagnostics";
+import { useContext } from "react";
+import { GlobalInfoContext } from "./context/globalInfo";
+import { hasControllerAccess } from "./utils/accessTiers";
 
 const needsLocalVideoListWarming = (pathname: string) =>
   pathname === "/controller" ||
@@ -22,9 +25,15 @@ const needsLocalVideoListWarming = (pathname: string) =>
 
 const ControllerContextWrapper = ({ children }: { children?: ReactNode }) => {
   const { pathname } = useLocation();
+  const globalInfo = useContext(GlobalInfoContext);
+  const isBoardOnlySession = pathname === "/boards/controller" &&
+    globalInfo?.canModerateBoards === true &&
+    !hasControllerAccess(globalInfo.access) &&
+    !globalInfo.canViewTeams &&
+    !globalInfo.canViewServices;
   const warmsLocalVideoList = !children && needsLocalVideoListWarming(pathname);
-  const skipStartupManagers = isStartupDiagnosticsActive() &&
-    ["skip-databases", "replication-only"].includes(getStartupDiagnosticMode());
+  const skipStartupManagers = isBoardOnlySession || (isStartupDiagnosticsActive() &&
+    ["skip-databases", "replication-only"].includes(getStartupDiagnosticMode()));
 
   useEffect(() => {
     recordStartupDiagnostic(

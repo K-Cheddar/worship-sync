@@ -77,8 +77,6 @@ import { selectOverlay as selectControllerOverlay } from "../../store/overlaySli
 import { setIsInitialized as setItemListsIsInitialized } from "../../store/itemListsSlice";
 import { initiateServices } from "../../store/serviceTimesSlice";
 import { ServiceTime } from "../../types";
-import { onValue, ref } from "firebase/database";
-import { getChurchDataPath } from "../../utils/firebasePaths";
 import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
 import { useSyncOnReconnect } from "../../hooks";
 import { CONTROLLER_PAGE_READY, RootState } from "../../store/store";
@@ -169,7 +167,6 @@ export const useControllerPageLifecycle = () => {
     access,
     refreshPresentationListeners,
     churchId,
-    firebaseDb,
     loginState,
   } = useContext(GlobalInfoContext) || {};
   const accessRef = useRef(access);
@@ -790,21 +787,8 @@ export const useControllerPageLifecycle = () => {
     };
   }, [dispatch]);
 
-  // Firebase gives real-time service time updates (same mechanism as StreamInfo.tsx).
-  // Falls back to a one-time DB load for guest / offline sessions.
-  useEffect(() => {
-    if (!firebaseDb || loginState === "guest" || !churchId) return;
-    const servicesRef = ref(
-      firebaseDb,
-      getChurchDataPath(churchId, "services"),
-    );
-    const unsubscribe = onValue(servicesRef, (snapshot) => {
-      const data = snapshot.val() as ServiceTime[] | null;
-      dispatch(initiateServices(data ?? []));
-    });
-    return unsubscribe;
-  }, [firebaseDb, loginState, churchId, dispatch]);
-
+  // Authenticated services arrive through GlobalInfo's single collection
+  // subscription. Guest/offline mode keeps the local PouchDB cache below.
   useEffect(() => {
     if (!db || loginState !== "guest") return;
     const load = async () => {

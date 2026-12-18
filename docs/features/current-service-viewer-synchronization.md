@@ -4,7 +4,7 @@
 
 **Approval source:** Current request, 2026-11-02
 
-**Last reviewed:** 2026-11-02
+**Last reviewed:** 2026-12-07
 
 ## Purpose
 
@@ -23,6 +23,7 @@ An operator changes the authoritative service plan from the Service Workspace or
 - If the live subscription is unavailable while REST reads still work, the viewer indicates that live updates are delayed without presenting the whole application as offline.
 - Browser and Electron paired workstations use the same authenticated stream and refresh behavior.
 - Follow Live continues to track the current item when enabled. Intentional scrolling pauses following, and the existing control resumes it.
+- The separate Services persistence protocol does not change which service plan is current or how its saved plan is read. The Viewer continues to consume the existing authenticated plan snapshot and plan-key invalidations.
 
 ## Behavioral boundaries
 
@@ -58,6 +59,12 @@ An operator changes the authoritative service plan from the Service Workspace or
 ## Technical design notes
 
 The Services stream uses `connectAuthenticatedSse` and sends plan-key invalidations. The viewer performs authenticated reads through `getServicePlanViewer`, preserves its cache and request-order guards, and uses one visibility-aware reconciliation timer. Existing `useSyncOnReconnect` handles online and foreground recovery.
+
+## Approved Services persistence change (AUTH-002C)
+
+The live service timer configuration is separated from service-plan persistence. With protocol v1 enabled, the application composes stable-ID records from `data/serviceDefinitions/{serviceId}`, restricted planning associations from `data/servicePlanningDetails/{serviceId}`, and Controller-owned countdown state from `data/serviceRuntime/{serviceId}`. The display projection reads only the operational schedule definition and runtime countdown fields; it does not read position requirements, plan-template links, Planning Center associations, or service-group membership.
+
+The Current Service Viewer remains on its existing service-plan API and notification stream. This change does not move, redesign, or dual-write service plans. While the protocol marker is absent, the legacy `/data/services` collection remains the sole authority. After an explicitly verified migration sets `data/servicePersistence/protocolVersion` to `1`, compatible clients use the split records and candidate rules deny legacy service reads/writes. Older clients must be upgraded before that marker is enabled. See [the Services persistence migration runbook](../permissions/service-persistence-migration-runbook.md) for ordering and rollback limits.
 
 ## Manual verification
 

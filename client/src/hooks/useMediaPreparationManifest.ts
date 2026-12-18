@@ -1,4 +1,4 @@
-import { onDisconnect, onValue, ref, remove, runTransaction, set } from "firebase/database";
+import { onDisconnect, onValue, ref, remove, runTransaction, serverTimestamp, set } from "firebase/database";
 import { useContext, useEffect, useRef, useState } from "react";
 import { GlobalInfoContext } from "../context/globalInfo";
 import { subscribeWithPermissionRetry } from "../utils/firebaseListeners";
@@ -13,7 +13,6 @@ import {
   type MediaPreparationReadinessReport,
 } from "../utils/mediaPreparationManifest";
 import type { ElectronMediaDiscovery } from "../utils/electronMediaSurfaceDiagnostics";
-import { getOrCreateDeviceId } from "../utils/authStorage";
 import { isHLSVideoSource } from "../utils/isInstantVideoSource";
 import { isPlayableMediaSource } from "../utils/mediaSource";
 import { isFirebasePermissionDenied } from "../utils/firebaseListeners";
@@ -91,19 +90,37 @@ const publishManifestStatus = (
   window.dispatchEvent(new CustomEvent("worship-sync-media-manifest-publish-status", { detail: scopedStatus }));
 };
 
+export type MediaPreparationReadinessPathVersion = "legacy" | "sibling";
+
+export const resolveMediaPreparationReadinessPathVersion = (
+  value: unknown,
+): MediaPreparationReadinessPathVersion => value === "sibling" ? "sibling" : "legacy";
+
+/**
+ * Readiness path migration is a coordinated client/rules cutover. Keep
+ * deployed clients on the old path unless the build explicitly opts in.
+ */
+export const MEDIA_PREPARATION_READINESS_PATH_VERSION =
+  resolveMediaPreparationReadinessPathVersion(
+    import.meta.env.VITE_MEDIA_PREPARATION_READINESS_PATH_VERSION,
+  );
+
 export const getMediaPreparationReadinessPath = (
   churchId: string,
   outputId: string,
-) => getChurchDataPath(
-  churchId,
-  "presentation",
-  "mediaPreparationReadiness",
-  encodeURIComponent(outputId),
-);
-
-const mediaPreparationSessionId = typeof crypto !== "undefined" && crypto.randomUUID
-  ? crypto.randomUUID()
-  : `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  version: MediaPreparationReadinessPathVersion = MEDIA_PREPARATION_READINESS_PATH_VERSION,
+) => version === "sibling"
+  ? getChurchDataPath(
+      churchId,
+      "presentationReadiness",
+      encodeURIComponent(outputId),
+    )
+  : getChurchDataPath(
+      churchId,
+      "presentation",
+      "mediaPreparationReadiness",
+      encodeURIComponent(outputId),
+    );
 
 export const useReportRemoteMediaPreparationReadiness = ({
   enabled,
@@ -136,15 +153,16 @@ export const useReportRemoteMediaPreparationReadiness = ({
   manifest?: MediaPreparationManifest;
   manifestReceivedAt?: number;
 }) => {
-  const { firebaseDb, churchId, sharedDataReady } = useContext(GlobalInfoContext) || {};
+  const { firebaseDb, churchId, sharedDataReady, hostId, device } = useContext(GlobalInfoContext) || {};
+  const deviceId = device?.deviceId || "";
   const latestReportRef = useRef<MediaPreparationReadinessReport | undefined>(undefined);
-  const report: MediaPreparationReadinessReport | undefined = outputId
+  const report: MediaPreparationReadinessReport | undefined = outputId && hostId && deviceId
     ? {
         contract: "worshipsync.media-preparation-readiness",
         version: 1,
         outputId,
-        deviceId: getOrCreateDeviceId(),
-        sessionId: mediaPreparationSessionId,
+        deviceId,
+        sessionId: hostId,
         reportedAt: Date.now(),
         manifestRevision: manifest?.revision ?? null,
         manifestReceivedAt: manifest ? manifestReceivedAt ?? null : null,
@@ -175,7 +193,7 @@ export const useReportRemoteMediaPreparationReadiness = ({
   latestReportRef.current = report;
 
   useEffect(() => {
-    if (!enabled || !outputId || !firebaseDb || !churchId || !sharedDataReady) return;
+    if (!enabled || !outputId || !firebaseDb || !churchId || !sharedDataReady || !hostId || !deviceId) return;
     let active = true;
     let writeInFlight = false;
     let permissionBlocked = false;
@@ -195,7 +213,7 @@ export const useReportRemoteMediaPreparationReadiness = ({
     let disconnectOperation: ReturnType<typeof onDisconnect> | undefined;
     const reportRef = ref(
       firebaseDb,
-      `${getMediaPreparationReadinessPath(churchId, outputId)}/${encodeURIComponent(getOrCreateDeviceId())}/${encodeURIComponent(mediaPreparationSessionId)}`,
+      `${getMediaPreparationReadinessPath(churchId, outputId)}/${encodeURIComponent(deviceId)}/${encodeURIComponent(hostId)}`,
     );
     const registerDisconnectCleanup = async (epoch: number) => {
       if (!active || !connectionState || registrationInFlight || registrationPermissionBlocked) return;
@@ -253,7 +271,7 @@ export const useReportRemoteMediaPreparationReadiness = ({
         Date.now() - lastWriteAt < 14_000
       ) return;
       writeInFlight = true;
-      const value = { ...latest, reportedAt: Date.now() };
+      const value = { ...latest, reportedAt: Date.now(), serverReportedAt: serverTimestamp() };
       publishReadinessLocalStatus({ outputId, churchId, state: "reporting" });
       void set(reportRef, value).then(() => {
         if (!active) {
@@ -349,7 +367,7 @@ export const useReportRemoteMediaPreparationReadiness = ({
       void disconnectOperation?.cancel().catch(() => undefined).finally(() => remove(reportRef).catch(() => undefined));
       publishReadinessLocalStatus({ outputId, churchId, state: "disconnected" });
     };
-  }, [churchId, enabled, firebaseDb, outputId, sharedDataReady]);
+  }, [churchId, deviceId, enabled, firebaseDb, hostId, outputId, sharedDataReady]);
 };
 
 export const useRemoteMediaPreparationReadinessReports = ({

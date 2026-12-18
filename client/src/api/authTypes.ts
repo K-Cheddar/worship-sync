@@ -76,6 +76,12 @@ export type MemberPermissions = {
   teams: TeamsPermission;
   services?: ServicesPermission;
   teamScopes?: Record<string, TeamScopedPermission>;
+  boards?: { moderate?: boolean };
+};
+
+export type EffectiveBoardAccess = {
+  moderate: boolean;
+  administer: boolean;
 };
 
 export type CurrentServiceWorkspaceSectionKey =
@@ -137,6 +143,8 @@ export type AuthBootstrap = {
   controllerAccess?: ControllerAccess;
   appAccess?: "full" | "music" | "view" | "member";
   permissions?: MemberPermissions;
+  /** Server-derived effective authority; client grant fields are never proof. */
+  boardAccess?: EffectiveBoardAccess;
   notifications?: MemberNotifications;
   /**
    * Categories this person should be offered, server-derived. Sent rather than
@@ -163,6 +171,15 @@ export type AuthBootstrap = {
     outputId?: string | null;
     /** Per-screen setting overrides for this paired display. */
     settings?: Record<string, unknown> | null;
+  } | null;
+  /** Revision metadata used only to remint live Firebase credentials when authority changes. */
+  authorizationScope?: {
+    membershipRevision?: number | null;
+    applicationCredentialId?: string | null;
+    applicationCredentialRevision?: number | null;
+    deviceRevision?: number | null;
+    trustedDeviceId?: string | null;
+    trustedDeviceRevision?: number | null;
   } | null;
   errorMessage?: string;
 };
@@ -347,6 +364,12 @@ export type TeamPosition = {
   icon?: import("../components/icons/iconTypes").PositionIcon;
   // optional umbrella grouping (e.g. "Camera" for Roving/Stationary Camera)
   groupId?: string;
+  /** Stable team-owned grouping identity. `groupId` remains legacy display metadata. */
+  categoryId?: string | null;
+  /** Current category display projection; never an authorization input. */
+  categoryName?: string;
+  categoryOrder?: number;
+  categoryStatus?: "active" | "archived";
   // explicit display order within the team; also drives schedule column order
   order?: number;
   /**
@@ -360,6 +383,24 @@ export type TeamPosition = {
   defaultMicrophoneId?: string | null;
   defaultIemId?: string | null;
   archivedAt?: string | null;
+};
+
+export type TeamCategory = {
+  categoryId: string;
+  churchId: string;
+  teamId: string;
+  name: string;
+  order: number;
+  status: "active" | "archived";
+  reviewRequired?: boolean;
+  reviewedAt?: string;
+  reviewedByUid?: string;
+  archivedAt?: string | null;
+  revision: number;
+  createdAt?: string;
+  createdByUid?: string;
+  updatedAt?: string;
+  updatedByUid?: string;
 };
 
 export type TeamRecord = {
@@ -377,6 +418,82 @@ export type TeamRecord = {
   archivedAt?: string | null;
 };
 
+export type TeamLeadershipScope = {
+  type: "team" | "category" | "position";
+  id: string;
+};
+
+export type TeamLeadershipDirectoryMembership = {
+  membershipId: string;
+  permissionsRevision: number;
+};
+
+export type TeamLeadershipDirectoryAssignment = {
+  membershipId: string;
+  permissionsRevision: number;
+  assignmentId: string;
+  presetId: string;
+  presetVersion: number;
+  scope: TeamLeadershipScope;
+  assignmentFingerprint: string;
+  grantCount: number;
+};
+
+export type TeamLeadershipDirectoryResponse = {
+  churchId: string;
+  eligibleMemberships: TeamLeadershipDirectoryMembership[];
+  assignments: TeamLeadershipDirectoryAssignment[];
+};
+
+export type TeamLeadershipEffectiveAccess = {
+  capability: string;
+  scope: TeamLeadershipScope;
+  grantCount: number;
+  leadershipAssignmentIds: string[];
+  directGrantIds: string[];
+};
+
+export type TeamLeadershipAssignmentsResponse = {
+  membershipId: string;
+  permissionsRevision: number;
+  assignments: Array<{
+    assignmentId: string;
+    presetId: string;
+    presetVersion: number;
+    scope: TeamLeadershipScope;
+    active: boolean;
+    grants: Array<{ capability: string; scope: TeamLeadershipScope }>;
+    assignmentFingerprint: string;
+    grantCount: number;
+    effectiveGrantCount: number;
+  }>;
+  effectiveAccess: TeamLeadershipEffectiveAccess[];
+};
+
+export type TeamLeadershipMutationBody = {
+  action: "assign" | "update" | "remove";
+  assignmentId: string;
+  presetId?: string;
+  scope?: TeamLeadershipScope;
+  expectedPermissionRevision: number;
+  expectedAssignmentFingerprint?: string;
+  operationId: string;
+};
+
+export type TeamLeadershipMutationResponse = {
+  success: boolean;
+  status: "committed" | "already-applied";
+  assignmentId: string;
+  action: "assign" | "update" | "remove";
+  presetId: string | null;
+  scope: TeamLeadershipScope | null;
+  grantCount: number;
+  permissionsRevision: number;
+  assignmentFingerprint: string;
+  eventId: string;
+  auditEventId: string;
+};
+
 export type TeamRole = {
   roleId: string;
   churchId: string;
@@ -392,6 +509,9 @@ export type TeamQualificationArea = {
   areaId: string;
   churchId: string;
   teamId: string;
+  /** Optional qualification scope. Omitted means team-wide; only one may be set. */
+  categoryId?: string;
+  positionId?: string;
   name: string;
   description?: string;
   /** Optional structured icon ref; legacy Lucide export-name strings remain supported. */
@@ -576,6 +696,13 @@ export type TeamScheduleSummary = {
 
 export type TeamSchedule = TeamScheduleSummary & {
   assignments: TeamScheduleAssignments;
+  /** Effective, server-evaluated manual assignment actions for each visible cell. */
+  assignmentCapabilitiesByOccurrenceId?: Record<string, Record<string, {
+    create?: boolean;
+    edit?: boolean;
+    remove?: boolean;
+    shadows?: boolean;
+  }>>;
   /** Accept/decline state, keyed occurrenceId -> cellKey. */
   responses?: TeamScheduleResponses;
   microphoneAssignments?: TeamScheduleMicrophoneAssignments;
@@ -611,6 +738,21 @@ export const onlyHydratedSchedules = (
   schedules: (TeamSchedule | TeamScheduleSummary)[],
 ): TeamSchedule[] => schedules.filter(isHydratedSchedule);
 
+export type TeamsScheduleAccess = {
+  authority: "grant-authoritative";
+  teamIds: string[];
+  effectiveCapabilitiesByTeamId: Record<string, {
+    viewPublished: boolean;
+    viewDraft: boolean;
+    /** Normal mutation routes join this capability in TEAM-003B. */
+    assign: boolean;
+    publish: boolean;
+    notify: boolean;
+  }>;
+  /** Scoped manual assignment mutations are available only in isolated development. */
+  scheduleMutationsAvailable: boolean;
+};
+
 export type TeamsBootstrap = {
   editableMemberIds?: string[];
   /** Members whose scoped team profile is complete in this authorized projection. */
@@ -620,6 +762,7 @@ export type TeamsBootstrap = {
   success: boolean;
   members: TeamRosterMember[];
   positions: TeamPosition[];
+  teamCategories?: TeamCategory[];
   teams: TeamRecord[];
   teamRoles?: TeamRole[];
   qualificationAreas?: TeamQualificationArea[];
@@ -629,6 +772,8 @@ export type TeamsBootstrap = {
    * `isHydratedSchedule` before reading assignments.
    */
   schedules: (TeamSchedule | TeamScheduleSummary)[];
+  /** Present only for a persisted grant-authoritative schedule reader. */
+  scheduleAccess?: TeamsScheduleAccess;
   /** Present only when the client requested summary mode. */
   scheduleHydrationWindow?: { startDate: string; endDate: string };
   intakeForms?: TeamIntakeForm[];

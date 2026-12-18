@@ -6,6 +6,10 @@ import { GlobalInfoContext } from "./globalInfo";
 import { ChurchServiceTimeZoneProvider } from "./churchServiceTimeZone";
 import TimerDisplay from "../components/DisplayWindow/TimerDisplay";
 import { createMockGlobalContext } from "../test/mocks";
+import {
+  toServiceDefinitionRecord,
+  toServiceRuntimeRecord,
+} from "../utils/serviceTimesPersistence";
 import { setDisplayToken, setWorkstationToken } from "../utils/authStorage";
 import { setServerTimeOffset } from "../utils/serverTime";
 import { createServiceTime } from "../test/fixtures";
@@ -32,6 +36,7 @@ describe("paired output countdown production composition", () => {
   let zone = "America/New_York";
   let rejected = false;
   let revision = "revision-test";
+  let realtimeServices: ServiceTime[] = [service];
   let streamConnections: Array<{
     path: string;
     handlers: { onMessage: (message: string) => void };
@@ -39,6 +44,7 @@ describe("paired output countdown production composition", () => {
   }>;
   beforeEach(() => {
     configured = true; zone = "America/New_York"; rejected = false; revision = "revision-test";
+    realtimeServices = [service];
     streamConnections = [];
     localStorage.clear();
     setDisplayToken("paired-display-credential");
@@ -65,8 +71,33 @@ describe("paired output countdown production composition", () => {
         headers: { "content-type": "application/json" },
       });
     });
-    jest.mocked(onValue).mockImplementation((_ref, callback) => {
-      if (typeof callback === "function") callback({ val: () => [service] } as never);
+    jest.mocked(onValue).mockImplementation((reference, callback) => {
+      const path = String(reference);
+      let value: unknown = null;
+      if (path.endsWith("/servicePersistence/protocolVersion")) {
+        value = 1;
+      } else if (path.endsWith("/serviceDefinitions")) {
+        value = Object.fromEntries(realtimeServices.map((entry) => [entry.id,
+          toServiceDefinitionRecord(entry, {
+            revision: 1, generation: 1,
+            updatedAt: entry.updatedAt || "2026-12-07T00:00:00.000Z",
+          }),
+        ]));
+      } else if (path.endsWith("/serviceRuntime")) {
+        value = Object.fromEntries(realtimeServices.flatMap((entry) => {
+          const hasRuntime = entry.overrideDateTimeISO || entry.color || entry.background ||
+            entry.position || entry.nameFontSize || entry.timeFontSize || entry.shouldShowName !== undefined;
+          return hasRuntime ? [[entry.id, toServiceRuntimeRecord(entry.id, entry, {
+            revision: 1, generation: 1,
+            updatedAt: entry.updatedAt || "2026-12-07T00:00:00.000Z",
+          })]] : [];
+        }));
+      } else if (path.endsWith("/servicePlanningDetails")) {
+        value = {};
+      } else if (path.endsWith("/services")) {
+        value = realtimeServices;
+      }
+      if (typeof callback === "function") callback({ val: () => value } as never);
       return jest.fn();
     });
   });
@@ -74,6 +105,7 @@ describe("paired output countdown production composition", () => {
     cleanup(); setServerTimeOffset(0); localStorage.clear(); global.fetch = originalFetch; jest.restoreAllMocks();
   });
   const mount = (sessionKind: "human" | "workstation" | "display", surface: string, services: ServiceTime[] = [service]) => {
+    realtimeServices = services;
     const initialState = { undoable: { present: { serviceTimes: { list: sessionKind === "display" ? [] : services, isInitialized: sessionKind !== "display" } } } };
     const store = configureStore({ reducer: (state = initialState) => state });
     const value = createMockGlobalContext({ churchId: "church-a", sessionKind, loginState: "success" });
@@ -89,11 +121,8 @@ describe("paired output countdown production composition", () => {
     const oneTime = createServiceTime({ id: "book-launch", name: "Book Launch 2026", reccurence: "one_time", dateTimeISO });
     jest.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-07T20:30:00.000Z") - 30_000);
     setServerTimeOffset(30_000);
-    jest.mocked(onValue).mockImplementation((refPath, callback) => {
-      if (typeof callback === "function") callback({ val: () => [oneTime] } as never);
-      return jest.fn();
-    });
-    for (const [kind, surface] of [["human", "controller"], ["workstation", "workstation"], ["display", "monitor"], ["display", "projector"], ["display", "stream"]] as const) {
+    realtimeServices = [oneTime];
+    for (const [kind, surface] of [["human", "controller"], ["workstation", "workstation"], ["display", "monitor"], ["display", "projector"], ["display", "stream"], ["display", "aux"]] as const) {
       setDisplayToken(kind === "display" ? "paired-display-credential" : "");
       setWorkstationToken(kind === "workstation" ? "workstation-credential" : "");
       const view = mount(kind, surface, [oneTime]);
@@ -107,7 +136,7 @@ describe("paired output countdown production composition", () => {
   ])("resolves weekly 10:00 New York consistently from %s to %s", async (now, target) => {
     jest.spyOn(Date, "now").mockReturnValue(Date.parse(now) - 30_000);
     setServerTimeOffset(30_000);
-    for (const [kind, surface] of [["human", "controller"], ["workstation", "workstation"], ["display", "monitor"], ["display", "projector"], ["display", "stream"]] as const) {
+    for (const [kind, surface] of [["human", "controller"], ["workstation", "workstation"], ["display", "monitor"], ["display", "projector"], ["display", "stream"], ["display", "aux"]] as const) {
       setDisplayToken(kind === "display" ? "paired-display-credential" : "");
       setWorkstationToken(kind === "workstation" ? "workstation-credential" : "");
       const view = mount(kind, surface);
@@ -121,8 +150,27 @@ describe("paired output countdown production composition", () => {
       expect.any(Object),
       { "x-display-token": "paired-display-credential" },
     );
-    expect(onValue).toHaveBeenCalledWith("churches/church-a/data/services", expect.any(Function));
+    expect(onValue).toHaveBeenCalledWith("churches/church-a/data/servicePersistence/protocolVersion", expect.any(Function), expect.any(Function));
+    expect(onValue).toHaveBeenCalledWith("churches/church-a/data/serviceDefinitions", expect.any(Function), expect.any(Function));
+    expect(onValue).toHaveBeenCalledWith("churches/church-a/data/serviceRuntime", expect.any(Function), expect.any(Function));
   });
+  it.each(["monitor", "projector", "stream", "aux"])(
+    "%s display subscribes only to the operational service projection",
+    async (surface) => {
+      jest.mocked(onValue).mockClear();
+      const view = mount("display", surface);
+      await waitFor(() => expect(jest.mocked(onValue).mock.calls.some(([reference]) =>
+        String(reference) === "churches/church-a/data/servicePersistence/protocolVersion",
+      )).toBe(true));
+
+      const subscribedPaths = jest.mocked(onValue).mock.calls.map(([reference]) => String(reference));
+      expect(subscribedPaths).toContain("churches/church-a/data/servicePersistence/protocolVersion");
+      expect(subscribedPaths).toContain("churches/church-a/data/serviceDefinitions");
+      expect(subscribedPaths).toContain("churches/church-a/data/serviceRuntime");
+      expect(subscribedPaths).not.toContain("churches/church-a/data/servicePlanningDetails");
+      view.unmount();
+    },
+  );
   it("adopts revision events, retains the last zone after a read failure, and recovers on the next change", async () => {
     jest.spyOn(Date, "now").mockReturnValue(Date.parse("2026-07-12T13:00:00Z"));
     configured = false;

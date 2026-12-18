@@ -106,7 +106,7 @@ export type ScheduleSlotColumn = {
   columnKey: string;
   position: Pick<
     TeamPosition,
-    "positionId" | "name" | "icon" | "groupId" | "archivedAt"
+    "positionId" | "name" | "icon" | "groupId" | "categoryId" | "categoryName" | "categoryOrder" | "archivedAt"
   >;
   positionId: string;
   /** 0-based slot index within the position. */
@@ -232,7 +232,7 @@ export const buildScheduleColumns = ({
   additionalPositionSlots?: Record<string, string[]>;
   positions: Pick<
     TeamPosition,
-    "positionId" | "name" | "icon" | "groupId" | "archivedAt"
+    "positionId" | "name" | "icon" | "groupId" | "categoryId" | "categoryName" | "categoryOrder" | "archivedAt"
   >[];
   teamPositionIds: string[];
 }): ScheduleSlotColumn[] => {

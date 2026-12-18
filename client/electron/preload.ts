@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "ele
 import type { WindowType } from "./windowState";
 import type { LocalAssetMetadata } from "./localAssetStore";
 import type { PreparedVideoMetrics } from "../src/types/electron";
+import type { HumanCredentialSnapshot, HumanCredentialWriteResult } from "../src/types/humanCredentialStorage";
 import type { ResourcePolicy } from "./resourceGovernor";
 import type { ChatTaskbarScope, ChatTaskbarUnreadState } from "./chatTaskbar";
 import { createSharedEventSubscription } from "./rendererSubscription";
@@ -33,6 +34,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPlatform: () => ipcRenderer.invoke("get-platform"),
   isElectron: () => ipcRenderer.invoke("is-electron"),
   isDev: () => ipcRenderer.invoke("is-dev"),
+  getHumanApiCredential: () =>
+    ipcRenderer.invoke("get-human-api-credential") as Promise<HumanCredentialSnapshot>,
+  setHumanApiCredential: (credential: string, expectedRevision: number) =>
+    ipcRenderer.invoke("set-human-api-credential", credential, expectedRevision) as Promise<HumanCredentialWriteResult>,
+  clearHumanApiCredential: () =>
+    ipcRenderer.invoke("clear-human-api-credential") as Promise<number>,
   openExternalUrl: (url: string, options?: { allowArbitraryHttps?: boolean }) =>
     ipcRenderer.invoke("open-external-url", url, options),
   fetchGeniusLyrics: (url: string) =>

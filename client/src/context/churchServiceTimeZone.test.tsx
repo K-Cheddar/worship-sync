@@ -6,6 +6,7 @@ import { AuthApiError, getChurchServiceTimeZone } from "../api/auth";
 import { setDisplayToken } from "../utils/authStorage";
 import {
   connectAuthenticatedSse,
+  type AuthenticatedSsePath,
   type AuthenticatedSseHandlers,
 } from "../utils/authenticatedSse";
 import { createMockGlobalContext } from "../test/mocks";
@@ -26,7 +27,7 @@ jest.mock("../utils/authenticatedSse", () => ({
 const mockGetChurchServiceTimeZone = jest.mocked(getChurchServiceTimeZone);
 const mockConnectAuthenticatedSse = jest.mocked(connectAuthenticatedSse);
 const streamConnections: Array<{
-  path: string;
+  path: AuthenticatedSsePath;
   handlers: AuthenticatedSseHandlers;
   extraHeaders?: Record<string, string>;
   close: () => void;

@@ -11,6 +11,7 @@ import {
   type TeamIntakeRecipient,
   type TeamIntakeSubmission,
   type TeamPosition,
+  type TeamCategory,
   type TeamQualificationArea,
   type TeamQualificationLevel,
   type TeamRole,
@@ -82,6 +83,13 @@ export const sortPositionsByOrder = (
   positions: TeamPosition[],
 ): TeamPosition[] =>
   [...positions].sort((a, b) => {
+    const categoryOrderA = Number.isFinite(a?.categoryOrder)
+      ? (a.categoryOrder as number)
+      : Number.MAX_SAFE_INTEGER;
+    const categoryOrderB = Number.isFinite(b?.categoryOrder)
+      ? (b.categoryOrder as number)
+      : Number.MAX_SAFE_INTEGER;
+    if (categoryOrderA !== categoryOrderB) return categoryOrderA - categoryOrderB;
     const orderA = Number.isFinite(a?.order)
       ? (a.order as number)
       : Number.MAX_SAFE_INTEGER;
@@ -90,6 +98,12 @@ export const sortPositionsByOrder = (
       : Number.MAX_SAFE_INTEGER;
     return orderA - orderB;
   });
+
+export const sortTeamCategories = (categories: TeamCategory[]): TeamCategory[] =>
+  [...categories].sort((left, right) =>
+    (left.status === "archived" ? 1 : 0) - (right.status === "archived" ? 1 : 0) ||
+    left.order - right.order || left.name.localeCompare(right.name),
+  );
 
 export const sortTeamsByName = (teams: TeamRecord[]): TeamRecord[] =>
   [...teams].sort((a, b) => a.name.localeCompare(b.name));
@@ -117,6 +131,8 @@ export const sortTeamsDataKey = <K extends keyof TeamsData>(
       return sortTeamsByName(items as TeamRecord[]) as TeamsData[K];
     case "teamRoles":
       return sortTeamRolesByName(items as TeamRole[]) as TeamsData[K];
+    case "teamCategories":
+      return sortTeamCategories(items as TeamCategory[]) as TeamsData[K];
     case "intakeForms":
       return sortIntakeFormsByStartDate(
         items as TeamIntakeForm[],
@@ -152,6 +168,7 @@ export const normalizeTeamsData = (data?: Partial<TeamsData>): TeamsData => ({
   positions: sortPositionsByOrder(data?.positions || []),
   teams: sortTeamsByName(data?.teams || []),
   teamRoles: sortTeamRolesByName(data?.teamRoles || []),
+  teamCategories: sortTeamCategories(data?.teamCategories || []),
   qualificationAreas: data?.qualificationAreas || [],
   qualificationLevels: data?.qualificationLevels || [],
   services: data?.services || [],
@@ -186,6 +203,8 @@ export const normalizeTeamsDataKey = <K extends TeamsDataKey>(
       return sortTeamsByName(items as TeamRecord[]) as TeamsData[K];
     case "teamRoles":
       return sortTeamRolesByName(items as TeamRole[]) as TeamsData[K];
+    case "teamCategories":
+      return sortTeamCategories(items as TeamCategory[]) as TeamsData[K];
     case "intakeForms":
       return sortIntakeFormsByStartDate(
         (items as TeamIntakeForm[]).map(normalizeIntakeForm),
@@ -464,6 +483,7 @@ export const applyTeamEntityDeletionLocally = (
     ...data,
     [key]: (data[key] as Record<string, unknown>[]).filter((entry) => {
       const idFieldByKey: Partial<Record<TeamsDataKey, string>> = {
+        teamCategories: "categoryId",
         teamRoles: "roleId",
         qualificationAreas: "areaId",
         qualificationLevels: "levelId",
@@ -483,6 +503,7 @@ export const buildTeamsDataFromBootstrap = (response: {
   positions?: TeamPosition[];
   teams?: TeamRecord[];
   teamRoles?: TeamRole[];
+  teamCategories?: TeamCategory[];
   qualificationAreas?: TeamQualificationArea[];
   qualificationLevels?: TeamQualificationLevel[];
   schedules?: (TeamSchedule | TeamScheduleSummary)[];
@@ -498,6 +519,7 @@ export const buildTeamsDataFromBootstrap = (response: {
     positions: response.positions,
     teams: response.teams,
     teamRoles: response.teamRoles,
+    teamCategories: response.teamCategories,
     qualificationAreas: response.qualificationAreas,
     qualificationLevels: response.qualificationLevels,
     services: [],

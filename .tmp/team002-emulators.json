@@ -1,0 +1,33 @@
+{
+    "firestore":  {
+                      "database":  "(default)",
+                      "location":  "nam5",
+                      "rules":  "C:\\Users\\KPC\\Desktop\\github\\worship-sync-4\\firestore.rules",
+                      "indexes":  "C:\\Users\\KPC\\Desktop\\github\\worship-sync-4\\firestore.indexes.json"
+                  },
+    "database":  {
+                     "rules":  "C:\\Users\\KPC\\Desktop\\github\\worship-sync-4\\database.rules.candidate.json"
+                 },
+    "emulators":  {
+                      "firestore":  {
+                                        "port":  8180
+                                    },
+                      "database":  {
+                                       "host":  "127.0.0.1",
+                                       "port":  9110
+                                   },
+                      "auth":  {
+                                   "host":  "127.0.0.1",
+                                   "port":  9199
+                               },
+                      "ui":  {
+                                 "enabled":  false
+                             },
+                      "hub":  {
+                                  "port":  4480
+                              },
+                      "logging":  {
+                                      "port":  4580
+                                  }
+                  }
+}

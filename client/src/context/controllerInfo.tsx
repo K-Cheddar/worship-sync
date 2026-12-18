@@ -40,7 +40,7 @@ import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
 import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
-import { getApiBasePath } from "../utils/environment";
+import { authenticatedApiFetch } from "../api/auth";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
   MAX_INITIAL_SESSION_RETRIES,
@@ -92,6 +92,7 @@ import {
   installBoundedRevisionWrites,
   type RevisionBatchComplexity,
 } from "../utils/revisionReplication";
+import { hasControllerAccess } from "../utils/accessTiers";
 import {
   acquireContentSessionLock,
   cleanupRetainedContentDatabase,
@@ -557,6 +558,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     device,
     hostId,
     loginState,
+    access,
+    canModerateBoards,
+    canViewTeams,
+    canViewServices,
     logout,
     setLoginState,
     login,
@@ -570,10 +575,18 @@ const ControllerInfoProvider = ({ children }: any) => {
     location.pathname === "/login" || location.pathname.startsWith("/login/");
   const startupDiagnosticMode = getStartupDiagnosticMode();
   const startupDatabasePlan = resolveStartupDatabasePlan(startupDiagnosticMode);
+  const isBoardOnlySession =
+    location.pathname === "/boards/controller" &&
+    isAuthenticatedSession &&
+    canModerateBoards === true &&
+    !hasControllerAccess(access) &&
+    !canViewTeams &&
+    !canViewServices;
   const shouldInitializeControllerData =
     (isAuthenticatedSession || isGuestSession) &&
     location.pathname !== "/" &&
     !isLoginAuthSurface &&
+    !isBoardOnlySession &&
     (startupDatabasePlan.content || startupDatabasePlan.bible);
   const shouldInitializeContentDatabase =
     shouldInitializeControllerData && startupDatabasePlan.content;
@@ -1201,8 +1214,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
       try {
-        const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
-          credentials: "include",
+        const response = await authenticatedApiFetch("api/getDbSession", {
           signal: controller.signal,
         });
 

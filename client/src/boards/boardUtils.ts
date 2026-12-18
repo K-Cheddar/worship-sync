@@ -185,21 +185,11 @@ export const isBoardPostOwnedByParticipant = (
   return Boolean(postAuthorId && viewerId && postAuthorId === viewerId);
 };
 
-/**
- * Attendee list: public posts plus hidden posts only for the participant who wrote them.
- * Legacy posts without `authorId` never surface as hidden-for-viewer (cannot prove ownership).
- */
+/** Attendee list: only visible, non-deleted posts. Moderation is server-only. */
 export const getBoardPostsForAttendeeView = (
   posts: DBBoardPost[],
-  viewer: { authorId: string },
 ): DBBoardPost[] =>
-  sortBoardPostsAscending(posts).filter((post) => {
-    if (post.deleted) {
-      return false;
-    }
-    if (!post.hidden) return true;
-    return isBoardPostOwnedByParticipant(post, viewer);
-  });
+  sortBoardPostsAscending(posts).filter((post) => !post.deleted && !post.hidden);
 
 /** Stable pastel text colors for author names (Tailwind safelist). */
 const BOARD_AUTHOR_NAME_COLOR_CLASSES = [

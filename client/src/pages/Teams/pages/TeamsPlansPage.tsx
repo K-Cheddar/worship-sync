@@ -25,7 +25,6 @@ import {
   getServicePlanMicrophones,
   getServiceEquipment,
   applyServicePlanTemplateBulk,
-  listServicePlans,
   getServicePlanAssignments,
   updateTeamScheduleAssignmentMicrophones,
   updateTeamScheduleAssignmentIems,
@@ -65,7 +64,6 @@ import {
   type TeamsAssignmentSummaryRow,
 } from "./teamsAssignmentsSummary";
 import type { ServiceEquipment } from "../../../types/servicePlan";
-import type { ServicePlanSummary } from "../../../types/servicePlan";
 import WhosServingPanel from "./WhosServingPanel";
 import { useTeamsRestoreOnMount } from "../hooks/useTeamsReturnNavigation";
 import {
@@ -325,7 +323,9 @@ const TeamsPlansCalendarPage = () => {
     useContext(GlobalInfoContext) || {};
   const {
     pageData,
-    servicePlansRevision,
+    servicePlanSummaries,
+    servicePlanSummariesLoaded,
+    refreshServicePlanSummaries,
     upsertData,
     hydrateSchedules,
     hydratingScheduleIds,
@@ -601,43 +601,28 @@ const TeamsPlansCalendarPage = () => {
   }, [pendingPlanRestore, pageData.services, serviceTimeZone, setRangeSelection, windowStart, windowEnd]);
 
   useEffect(() => {
-    if (!churchId) {
+    if (!churchId || !canViewServices) return;
+    void refreshServicePlanSummaries().then((loaded) => {
+      if (!loaded) setPlanStatusLoading(false);
+    });
+  }, [bulkApplyRevision, canViewServices, churchId, refreshServicePlanSummaries]);
+
+  useEffect(() => {
+    if (!churchId || !canViewServices) {
       planStatusChurchIdRef.current = null;
       setPlanKeysWithPlans(new Set());
       setPlanStatusLoading(false);
       return;
     }
-    let cancelled = false;
-    const isNewChurch = planStatusChurchIdRef.current !== churchId;
-    if (isNewChurch) {
+    if (!servicePlanSummariesLoaded) {
       setPlanStatusLoading(true);
-      // Drop the previous church's badges; skip the empty initial mount set.
-      if (planStatusChurchIdRef.current !== null) {
-        setPlanKeysWithPlans(new Set());
-      }
+      if (planStatusChurchIdRef.current !== churchId) setPlanKeysWithPlans(new Set());
+      return;
     }
-    listServicePlans(churchId)
-      .then((res) => {
-        if (cancelled) return;
-        setPlanKeysWithPlans(
-          new Set(res.servicePlans.map((plan) => plan.planKey)),
-        );
-        planStatusChurchIdRef.current = churchId;
-      })
-      .catch(() => {
-        if (cancelled) return;
-        // Settle without badges rather than spinning forever.
-        planStatusChurchIdRef.current = churchId;
-      })
-      .finally(() => {
-        if (!cancelled) setPlanStatusLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // servicePlansRevision changes when another admin saves/deletes a plan, so
-    // the "Add plan"/"Open plan" badges refresh instead of going stale.
-  }, [bulkApplyRevision, churchId, servicePlansRevision]);
+    setPlanKeysWithPlans(new Set(servicePlanSummaries.map((plan) => plan.planKey)));
+    planStatusChurchIdRef.current = churchId;
+    setPlanStatusLoading(false);
+  }, [canViewServices, churchId, servicePlanSummaries, servicePlanSummariesLoaded]);
 
   useEffect(() => {
     if (!churchId || filtersHydratedForChurchId !== churchId) return;
@@ -1806,40 +1791,26 @@ const SavedServicePlansDuringTimeZoneLoad = ({
   onBack: () => void;
 }) => {
   const { churchId, canEditServices } = useContext(GlobalInfoContext) || {};
-  const { pageData, templates: templateResource } = useTeamsPage();
-  const [requestVersion, setRequestVersion] = useState(0);
-  const [plansState, setPlansState] = useState<{
-    churchId: string;
-    plans: ServicePlanSummary[];
-    loading: boolean;
-    error: string;
-  } | null>(null);
-  const currentPlansState = plansState?.churchId === churchId ? plansState : null;
-  const plans = currentPlansState?.plans || [];
-  const loading = !currentPlansState || currentPlansState.loading;
-  const error = currentPlansState?.error || "";
+  const {
+    pageData,
+    templates: templateResource,
+    servicePlanSummaries,
+    servicePlanSummariesLoaded,
+    refreshServicePlanSummaries,
+  } = useTeamsPage();
+  const plans = servicePlanSummaries;
+  const loading = !servicePlanSummariesLoaded;
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!churchId) {
-      setPlansState(null);
-      return undefined;
-    }
+    if (!churchId) return undefined;
     let active = true;
-    setPlansState({ churchId, plans: [], loading: true, error: "" });
-    listServicePlans(churchId)
-      .then((result) => {
-        if (active) setPlansState({ churchId, plans: result.servicePlans, loading: false, error: "" });
-      })
-      .catch((loadError: unknown) => {
-        if (active) setPlansState({
-          churchId,
-          plans: [],
-          loading: false,
-          error: loadError instanceof Error ? loadError.message : "Could not load saved service plans.",
-        });
-      });
+    setError("");
+    void refreshServicePlanSummaries().then((loaded) => {
+      if (active && !loaded) setError("Could not load saved service plans.");
+    });
     return () => { active = false; };
-  }, [churchId, requestVersion]);
+  }, [churchId, refreshServicePlanSummaries]);
 
   const selectedPlan = selectedPlanKey
     ? plans.find((plan) => plan.planKey === selectedPlanKey) || null
@@ -1907,7 +1878,12 @@ const SavedServicePlansDuringTimeZoneLoad = ({
         {error ? (
           <div role="alert" className="space-y-2 text-sm text-amber-100">
             <p>{error}</p>
-            <Button variant="secondary" onClick={() => setRequestVersion((value) => value + 1)}>
+            <Button variant="secondary" onClick={() => {
+              setError("");
+              void refreshServicePlanSummaries().then((loaded) => {
+                if (!loaded) setError("Could not load saved service plans.");
+              });
+            }}>
               Try again
             </Button>
           </div>

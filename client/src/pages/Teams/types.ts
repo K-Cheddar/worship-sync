@@ -1,5 +1,6 @@
 import type {
   TeamRecord,
+  TeamCategory,
   TeamIntakeForm,
   TeamIntakeRecipient,
   TeamIntakeSubmission,
@@ -20,6 +21,7 @@ import type { TeamSchedulePayload } from "../../api/auth";
 export type TeamsData = {
   members: TeamRosterMember[];
   positions: TeamPosition[];
+  teamCategories?: TeamCategory[];
   teams: TeamRecord[];
   teamRoles: TeamRole[];
   qualificationAreas: TeamQualificationArea[];

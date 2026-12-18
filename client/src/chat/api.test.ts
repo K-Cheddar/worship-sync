@@ -1,7 +1,8 @@
-import { sendChatMessage, uploadChatImage } from "./api";
+import { getChatContext, sendChatMessage, uploadChatImage } from "./api";
 
 const mockIsPackagedElectronRenderer = jest.fn(() => false);
 const mockRequestAuthRecovery = jest.fn();
+const mockLoadHumanApiToken = jest.fn(async () => "");
 
 jest.mock("../utils/environment", () => ({
   getApiBasePath: () => "/",
@@ -11,7 +12,9 @@ jest.mock("../utils/environment", () => ({
 jest.mock("../utils/authStorage", () => ({
   getCsrfToken: () => "csrf",
   getHumanApiToken: () => null,
+  loadHumanApiToken: () => mockLoadHumanApiToken(),
   getWorkstationToken: () => null,
+  getDisplayToken: () => null,
 }));
 
 jest.mock("../api/authErrorBus", () => ({
@@ -64,7 +67,25 @@ describe("chat image API", () => {
     global.XMLHttpRequest = originalXhr;
     mockIsPackagedElectronRenderer.mockReturnValue(false);
     mockRequestAuthRecovery.mockReset();
+    mockLoadHumanApiToken.mockReset().mockResolvedValue("");
     jest.restoreAllMocks();
+  });
+
+  it("uses the OS-stored human credential for packaged Electron requests", async () => {
+    mockIsPackagedElectronRenderer.mockReturnValue(true);
+    mockLoadHumanApiToken.mockResolvedValue("wsh_secure_token");
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ context: {} }),
+    }) as jest.MockedFunction<typeof fetch>;
+
+    await getChatContext("church_1", "UTC");
+
+    const [, init] = (global.fetch as jest.Mock).mock.calls[0];
+    const headers = new Headers(init.headers);
+    expect(headers.get("x-worshipsync-client")).toBe("electron");
+    expect(headers.get("authorization")).toBe("Bearer wsh_secure_token");
   });
 
   it("refreshes auth and retries a chat mutation after a CSRF rejection", async () => {

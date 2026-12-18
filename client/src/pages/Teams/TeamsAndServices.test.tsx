@@ -42,6 +42,7 @@ import {
   updateTeamSchedule,
   updateTeamScheduleAssignment,
   updateTeamScheduleAssignmentsBatch,
+  updateTeamScheduleAssignmentsScoped,
   updateTeamScheduleAssignmentMicrophones,
   updateTeamScheduleAssignmentIems,
   updateTeamScheduleAssignmentSwap,
@@ -67,6 +68,10 @@ import { serviceDateTimeInTimeZone } from "../../utils/teamScheduleOccurrences";
 import type { AuthenticatedSseHandlers } from "../../utils/authenticatedSse";
 import { PAGE_APPEARANCES } from "../pageAppearances";
 import { getLucideIconInnerMarkup } from "../../test/lucideIconTestUtils";
+import {
+  clearRestrictedAuthorizationLease,
+  storeRestrictedAuthorizationLease,
+} from "../../utils/restrictedAuthorizationLease";
 
 const mockTeamsSseConnections: Array<{
   path: string;
@@ -185,6 +190,11 @@ jest.mock("../../api/auth", () => ({
   getTeamsBootstrap: jest.fn(),
   getTeamScheduleDetail: jest.fn(),
   getTeamSchedulePublicLink: jest.fn(),
+  listTeamLeadershipDirectory: jest.fn().mockResolvedValue({
+    churchId: "church-1",
+    eligibleMemberships: [],
+    assignments: [],
+  }),
   getTeamAvailabilityManagementData: jest.fn().mockResolvedValue({ success: true, members: [] }),
   ensureTeamScheduleForPeriod: jest.fn(),
   sendTeamSchedule: jest.fn(),
@@ -216,6 +226,7 @@ jest.mock("../../api/auth", () => ({
   updateTeamPosition: jest.fn(),
   updateTeamScheduleAssignment: jest.fn(),
   updateTeamScheduleAssignmentsBatch: jest.fn(),
+  updateTeamScheduleAssignmentsScoped: jest.fn(),
   updateTeamScheduleAssignmentMicrophones: jest.fn(),
   updateTeamScheduleAssignmentIems: jest.fn(),
   updateTeamScheduleAssignmentSwap: jest.fn(),
@@ -270,6 +281,7 @@ const mockUpdateTeamScheduleAssignment = jest.mocked(
   updateTeamScheduleAssignment,
 );
 const mockUpdateTeamScheduleAssignmentsBatch = jest.mocked(updateTeamScheduleAssignmentsBatch);
+const mockUpdateTeamScheduleAssignmentsScoped = jest.mocked(updateTeamScheduleAssignmentsScoped);
 const mockUpdateTeamScheduleAssignmentMicrophones = jest.mocked(
   updateTeamScheduleAssignmentMicrophones,
 );
@@ -566,16 +578,38 @@ const renderTeams = (
   initialEntry: string | { pathname: string; state?: unknown } = "/teams-and-services",
   contextOverrides: Record<string, unknown> = {},
   captureShadowRetry = false,
+  seedAuthorizationLeases = true,
 ) => {
   const ToastObserver = captureShadowRetry ? CaptureShadowRetry : Fragment;
+  let context = createMockGlobalContext(contextOverrides);
+  const refreshAuthorizationLeaseFixtures = () => {
+    context = createMockGlobalContext(contextOverrides);
+    const churchId = String(context.churchId || "");
+    const subjectId = String(context.sessionKind) === "workstation"
+      ? `workstation:${(context.device as { deviceId?: string } | null)?.deviceId || ""}`
+      : context.userId
+        ? `human:${String(context.userId)}`
+        : "";
+    if (!churchId || !subjectId) return;
+    if (!seedAuthorizationLeases) {
+      for (const capability of ["teams", "services"] as const) {
+        clearRestrictedAuthorizationLease({ capability, churchId, subjectId });
+      }
+      return;
+    }
+    const serverNow = Date.now();
+    for (const capability of ["teams", "services"] as const) {
+      storeRestrictedAuthorizationLease(
+        { capability, churchId, subjectId },
+        { capability, churchId, serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+      );
+    }
+  };
+  refreshAuthorizationLeaseFixtures();
   const tree = () => (
     <MemoryRouter initialEntries={[initialEntry]}>
       <GlobalInfoContext.Provider
-        value={
-          createMockGlobalContext(contextOverrides) as ContextType<
-            typeof GlobalInfoContext
-          >
-        }
+        value={context as ContextType<typeof GlobalInfoContext>}
       >
         <ToastProvider>
           <ToastObserver>
@@ -591,16 +625,27 @@ const renderTeams = (
   const view = render(tree());
   return {
     ...view,
-    rerenderWithCurrentTestState: () => view.rerender(tree()),
+    rerenderWithCurrentTestState: () => {
+      refreshAuthorizationLeaseFixtures();
+      return view.rerender(tree());
+    },
   };
 };
 
 const renderTeamsWithHashRouter = (initialPath: string) => {
   window.history.replaceState({}, "", `/#${initialPath}`);
+  const context = createMockGlobalContext();
+  const serverNow = Date.now();
+  for (const capability of ["teams", "services"] as const) {
+    storeRestrictedAuthorizationLease(
+      { capability, churchId: "church-1", subjectId: "human:test-user-id" },
+      { capability, churchId: "church-1", serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+    );
+  }
   return render(
     <HashRouter>
       <GlobalInfoContext.Provider
-        value={createMockGlobalContext() as ContextType<typeof GlobalInfoContext>}
+        value={context as ContextType<typeof GlobalInfoContext>}
       >
         <ToastProvider>
           <Routes>
@@ -738,6 +783,7 @@ describe("Teams", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    window.localStorage.clear();
     originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     mockTeamsSseConnections.length = 0;
     mockConnectAuthenticatedSse.mockClear();
@@ -752,6 +798,13 @@ describe("Teams", () => {
     // stay stable; production defaults to the card ("board") layout.
     window.matchMedia = makeMatchMedia(false);
     writeTeamScheduleAdminLayout("grid");
+    const serverNow = Date.now();
+    for (const capability of ["teams", "services"] as const) {
+      storeRestrictedAuthorizationLease(
+        { capability, churchId: "church-1", subjectId: "human:test-user-id" },
+        { capability, churchId: "church-1", serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+      );
+    }
     mockState = makeMockState();
     mockGetTeamsBootstrap.mockResolvedValue(
       asTeamsBootstrapResponse(baseBootstrap),
@@ -818,6 +871,28 @@ describe("Teams", () => {
       "h-[48px]",
       "min-h-[48px]",
     );
+  });
+
+  it("hides restricted Teams data when no fresh authorization lease exists", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      members: [{
+        memberId: "member-secret",
+        churchId: "church-1",
+        firstName: "Secret",
+        lastName: "Volunteer",
+        email: "private@example.test",
+        phoneNumber: "+15555550123",
+        notes: "Restricted note",
+        positionIds: [],
+        blockoutDates: [],
+      }],
+    }));
+    renderTeams("/teams-and-services", {}, false, false);
+
+    expect(await screen.findByRole("heading", { name: "Access check needed" })).toBeInTheDocument();
+    expect(screen.queryByText("Secret Volunteer")).not.toBeInTheDocument();
+    expect(screen.queryByText("Restricted note")).not.toBeInTheDocument();
   });
 
   it("confirms guest removal in-app, preserves cancel and blocks duplicate activation", async () => {
@@ -890,6 +965,166 @@ describe("Teams", () => {
     await user.click(sectionNavigation().getByRole("link", { name: /^Schedules$/i }));
     await waitForTeamsBootstrap();
     expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the normal schedule workspace from a grant projection and ignores stale edit flags", async () => {
+    const user = userEvent.setup();
+    const occurrenceId = "category-leader-sunday";
+    const safeMemberId = "published:response-local-member";
+    const scopedMember = {
+      memberId: safeMemberId,
+      churchId: "church-1",
+      firstName: "Avery",
+      lastName: "Stone",
+      positionIds: [],
+      blockoutDates: [],
+    };
+    const detailSchedule: TeamSchedule = {
+      ...scheduleBootstrap.schedules[0],
+      scheduleId: "category-leader-schedule",
+      name: "Category Leader Schedule",
+      published: true,
+      startDate: "2026-12-20",
+      endDate: "2026-12-20",
+      serviceIds: ["service-sunday"],
+      occurrences: [{
+        occurrenceId,
+        serviceId: "service-sunday",
+        name: "Sunday service",
+        startsAt: "2026-12-20T15:00:00.000Z",
+        positionRequirements: [{ positionId: "position-vocal", count: 1 }],
+      }],
+      assignments: {
+        [occurrenceId]: {
+          "position-vocal::0": { primaryMemberId: safeMemberId },
+        },
+      },
+    };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      members: [],
+      teams: [{ ...scheduleBootstrap.teams[0], memberIds: [] }],
+      schedules: [{
+        ...detailSchedule,
+        assignments: {},
+        assignmentsOmitted: true,
+        hasScheduleData: true,
+      }],
+      scheduleAccess: {
+        authority: "grant-authoritative",
+        teamIds: ["team-main"],
+        effectiveCapabilitiesByTeamId: {
+          "team-main": {
+            viewPublished: true,
+            viewDraft: false,
+            assign: false,
+            publish: false,
+            notify: false,
+          },
+        },
+        scheduleMutationsAvailable: false,
+      },
+    }));
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: detailSchedule,
+      relatedSchedules: [],
+      members: [scopedMember],
+    });
+
+    renderTeams("/teams-and-services/schedules", {
+      role: "member",
+      canViewTeams: false,
+      canEditTeams: true,
+      hasBroadTeamsReadAccess: false,
+      canUseTeamsLiveSync: false,
+      canViewServices: false,
+      canEditTeam: () => true,
+      canViewTeam: () => true,
+      permissions: { teams: "edit", teamScopes: { "team-main": "edit" } },
+    });
+
+    await waitForTeamsBootstrap();
+    if (screen.queryAllByRole("button", { name: /Vocal/i }).length === 0) {
+      await user.click(screen.getByRole("button", { name: "More schedule options" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Schedule history" }));
+      await user.click(await screen.findByRole("button", { name: /Category Leader Schedule/i }));
+    }
+    expect(await screen.findByRole("button", { name: /Vocal/i })).toBeInTheDocument();
+    await waitFor(() => expect(mockGetTeamScheduleDetail).toHaveBeenCalledWith("church-1", "category-leader-schedule"));
+    expect(screen.getAllByText("Avery").length).toBeGreaterThan(0);
+    await openTeamsNavigationIfNeeded(user);
+    expect(sectionNavigation().getByRole("link", { name: /^Schedules$/i })).toBeInTheDocument();
+    expect(sectionNavigation().queryByRole("link", { name: /^Members$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send schedule" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "More schedule options" }));
+    expect(await screen.findByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create schedule" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Edit schedule" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Messages" })).not.toBeInTheDocument();
+    expect(mockUpdateTeamScheduleAssignmentsBatch).not.toHaveBeenCalled();
+  });
+
+  it("sends grant-authorized manual cell edits through the scoped assignment route", async () => {
+    const user = userEvent.setup();
+    const schedule = {
+      ...scheduleBootstrap.schedules[0],
+      assignments: {},
+      assignmentCapabilitiesByOccurrenceId: {
+        [sundayOccurrenceId]: {
+          "position-vocal": { create: true, edit: true, remove: true, shadows: true },
+        },
+      },
+    } satisfies TeamSchedule;
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      schedules: [schedule],
+      scheduleAccess: {
+        authority: "grant-authoritative",
+        teamIds: ["team-main"],
+        effectiveCapabilitiesByTeamId: {
+          "team-main": { viewPublished: true, viewDraft: true, assign: false, publish: false, notify: false },
+        },
+        scheduleMutationsAvailable: true,
+      },
+    }));
+    mockUpdateTeamScheduleAssignmentsScoped.mockResolvedValue({
+      success: true,
+      schedule: {
+        ...schedule,
+        assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-avery" } } },
+      },
+      relatedSchedules: [],
+      members: scheduleBootstrap.members,
+      accepted: [{ serviceId: sundayOccurrenceId, positionSlotKey: "position-vocal::0" }],
+      skipped: [],
+    });
+
+    renderTeams("/teams-and-services/schedules", {
+      role: "member",
+      canViewTeams: false,
+      canEditTeams: true,
+      hasBroadTeamsReadAccess: false,
+      canUseTeamsLiveSync: false,
+      canViewServices: false,
+      canEditTeam: () => true,
+      canViewTeam: () => true,
+      permissions: { teams: "edit", teamScopes: { "team-main": "edit" } },
+    });
+    await waitForTeamsBootstrap();
+    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await user.click(await screen.findByRole("option", { name: /Avery/i }));
+    await waitFor(() => expect(mockUpdateTeamScheduleAssignmentsScoped).toHaveBeenCalledTimes(1));
+    const [, scheduleId, body] = mockUpdateTeamScheduleAssignmentsScoped.mock.calls[0];
+    expect(scheduleId).toBe("schedule-july");
+    expect(body.operations).toEqual([expect.objectContaining({
+      kind: "assign",
+      changes: [expect.objectContaining({ occurrenceId: sundayOccurrenceId, positionSlotKey: "position-vocal::0" })],
+    })]);
+    expect(mockUpdateTeamScheduleAssignmentsBatch).not.toHaveBeenCalled();
+    expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Send schedule" })).not.toBeInTheDocument();
   });
 
   it("keeps unrelated sections navigable when the church time zone request fails", async () => {
@@ -5672,12 +5907,22 @@ describe("Teams", () => {
       ...schedule,
       assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-morgan" } } },
     };
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: incomingSchedule,
+      relatedSchedules: [],
+    } as never);
     act(() => {
-      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: incomingSchedule }));
+      scheduleStream?.handlers.onMessage(JSON.stringify({
+        type: "teams-data-changed",
+        scope: "teams",
+        scheduleIds: [schedule.scheduleId],
+      }));
     });
 
-    expect(staffingSummary).toHaveTextContent("1 / 2");
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 / 2"));
     expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(mockGetTeamScheduleDetail).toHaveBeenCalledWith("church-1", schedule.scheduleId);
   });
 
   it("publishes a Draft before opening send choices and keeps sending explicit", async () => {

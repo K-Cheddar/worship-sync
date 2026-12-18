@@ -107,9 +107,22 @@ const AppEntry = () => {
   };
 
   if (context?.sessionKind === "human") {
+    const routeContext = {
+      loginState: context.loginState,
+      sessionKind: context.sessionKind,
+      access: context.access,
+      controllerAccess: context.controllerAccess,
+      role: context.role,
+      permissions: context.permissions,
+      boardAccess: context.boardAccess,
+    };
+    const nextPath = getAllowedRouteOrDefault(
+      requestedTo && requestedTo !== "/" ? requestedTo : null,
+      routeContext,
+    );
     return (
       <Navigate
-        to={requestedTo && requestedTo !== "/" ? requestedTo : "/home"}
+        to={nextPath}
         replace
       />
     );
@@ -134,6 +147,7 @@ const AppEntry = () => {
       access: context.access,
       role: context.role,
       permissions: context.permissions,
+      boardAccess: context.boardAccess,
       operatorName: context.operatorName,
       displaySurfaceType: context.device?.surfaceType,
       displayOutputId: context.device?.outputId,

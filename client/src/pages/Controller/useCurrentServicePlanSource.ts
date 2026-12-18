@@ -1205,7 +1205,20 @@ export const useCurrentServicePlanSource = () => {
         return;
       }
 
-      if (event.type === "schedule-updated" || event.type === "schedule-removed") {
+      if (event.type === "teams-data-changed") {
+        const scope = event.scope || "all";
+        if (scope === "service-plans" || scope === "all") {
+          void reconcileSelectedPlan({ refreshPlanList: true });
+          return;
+        }
+        if (scope !== "teams") return;
+      }
+
+      if (
+        event.type === "teams-data-changed" ||
+        event.type === "schedule-updated" ||
+        event.type === "schedule-removed"
+      ) {
         const planKeyAtStart = selectedPlanKeyRef.current;
         if (!churchId || !planKeyAtStart) return;
         const existing = reconciliationInFlightRef.current;

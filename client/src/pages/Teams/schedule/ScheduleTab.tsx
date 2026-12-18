@@ -104,6 +104,7 @@ import {
   unpublishTeamSchedule,
   updateTeamScheduleAssignment,
   updateTeamScheduleAssignmentsBatch,
+  updateTeamScheduleAssignmentsScoped,
   updateTeamScheduleAssignmentMicrophones,
   updateTeamScheduleAssignmentIems,
   updateTeamScheduleAssignmentSwap,
@@ -159,6 +160,7 @@ import {
   type TeamRecord,
   type TeamRosterMember,
   type TeamSchedule,
+  type TeamScheduleCellAssignment,
   type TeamScheduleAssignments,
   type TeamScheduleGuest,
   type TeamScheduleOccurrence,
@@ -425,6 +427,31 @@ const setScheduleCellMapValue = (
   return { ...schedule, [field]: map };
 };
 
+const scopedAssignmentCell = (value: unknown): TeamScheduleCellAssignment | "" => {
+  const cell = normalizeAssignmentCell(value as TeamScheduleCellAssignment | string | null | undefined);
+  if (!cell.primaryMemberId && cell.shadows.length === 0) return "";
+  return {
+    primaryMemberId: cell.primaryMemberId || undefined,
+    shadows: cell.shadows.map(({ memberId, kind }) => ({ memberId, kind })),
+  };
+};
+const scopedPrimaryMemberId = (value: ReturnType<typeof scopedAssignmentCell>) =>
+  typeof value === "string" ? value : getCellPrimaryMemberId(value);
+const assignmentCellHasMembers = (value: TeamScheduleCellAssignment | string | null | undefined) => {
+  const cell = normalizeAssignmentCell(value as TeamScheduleCellAssignment | string | null | undefined);
+  return Boolean(cell.primaryMemberId || cell.shadows.length);
+};
+const assignmentActionBetween = (
+  before: TeamScheduleCellAssignment | string | null | undefined,
+  after: TeamScheduleCellAssignment | string | null | undefined,
+): "create" | "edit" | "remove" => {
+  const hadMembers = assignmentCellHasMembers(before);
+  const hasMembers = assignmentCellHasMembers(after);
+  if (!hadMembers && hasMembers) return "create";
+  if (hadMembers && !hasMembers) return "remove";
+  return "edit";
+};
+
 export const applyPendingScheduleCellEdits = (
   schedule: TeamSchedule,
   pending: Iterable<PendingScheduleCellEdit>,
@@ -449,7 +476,9 @@ const ScheduleTab = ({
   data,
   serviceTimeZone,
   canEdit: canEditSelectedSchedule,
+  isGranularLeader = false,
   editableTeamIds,
+  viewableTeamIds,
   canEditMember,
   onEditMember,
   selectedScheduleId,
@@ -468,8 +497,11 @@ const ScheduleTab = ({
   data: TeamsData;
   serviceTimeZone: string;
   canEdit: boolean;
+  isGranularLeader?: boolean;
   /** Teams this user can edit, used to default the team filter. */
   editableTeamIds?: Set<string>;
+  /** Teams this user can read; never used to enable any mutation path. */
+  viewableTeamIds?: Set<string>;
   canEditMember?: (member: TeamRosterMember) => boolean;
   onEditMember?: (memberId: string, returnTo: TeamsReturnTo) => void;
   selectedScheduleId: string;
@@ -511,8 +543,8 @@ const ScheduleTab = ({
     () => {
       const stored = churchId ? readScheduleTeamFilter(churchId) : null;
       if (stored) return stored === ALL_TEAMS_SCHEDULE_FILTER ? "" : stored;
-      const editable = [...(editableTeamIds || [])];
-      return editable.length === 1 ? editable[0] : "";
+      const visible = [...(viewableTeamIds || editableTeamIds || [])];
+      return visible.length === 1 ? visible[0] : "";
     },
   );
   useEffect(() => {
@@ -524,9 +556,9 @@ const ScheduleTab = ({
     }
     // No saved choice: narrow for someone scoped to exactly one team, otherwise
     // show everything.
-    const editable = [...(editableTeamIds || [])];
-    setScheduleTeamFilter(editable.length === 1 ? editable[0] : "");
-  }, [churchId, editableTeamIds]);
+    const visible = [...(viewableTeamIds || editableTeamIds || [])];
+    setScheduleTeamFilter(visible.length === 1 ? visible[0] : "");
+  }, [churchId, editableTeamIds, viewableTeamIds]);
 
   const updateScheduleTeamFilter = useCallback(
     (teamId: string) => {
@@ -575,6 +607,7 @@ const ScheduleTab = ({
       (workspaceTeamId && editableTeamIds?.has(workspaceTeamId)) ||
       (!editableTeamIds && canEditSelectedSchedule),
     );
+  const canManageSchedule = canEdit && !isGranularLeader;
   const persistedPeriodRange = periodRange;
   const operatorSelectedPeriodScheduleId = periodScheduleSelection?.scope === periodSelectionScope
     ? periodScheduleSelection.scheduleId
@@ -698,6 +731,37 @@ const ScheduleTab = ({
       pendingScheduleCellEditsRef.current.values(),
     )
     : null;
+  const canEditAssignmentCell = useCallback((occurrenceId: string, cellKey: string, action?: "create" | "edit" | "remove" | "shadows") => {
+    if (!canEdit || !selectedSchedule) return false;
+    if (!isGranularLeader) return true;
+    const slot = parseSlotKey(cellKey);
+    if (!slot) return false;
+    const capabilities = selectedSchedule.assignmentCapabilitiesByOccurrenceId?.[occurrenceId]?.[slot.positionId];
+    if (!capabilities) return false;
+    if (action) return capabilities[action] === true;
+    const cell = selectedSchedule.assignments?.[occurrenceId]?.[cellKey];
+    const hasAssignment = assignmentCellHasMembers(cell);
+    return hasAssignment
+      ? capabilities.edit === true || capabilities.remove === true
+      : capabilities.create === true;
+  }, [canEdit, isGranularLeader, selectedSchedule]);
+  const persistAssignmentOperations = useCallback(async (
+    scheduleId: string,
+    operations: Parameters<typeof updateTeamScheduleAssignmentsScoped>[2]["operations"],
+    operationId: string,
+    legacySave: () => Promise<{
+      schedule: TeamSchedule;
+      accepted?: Array<{ serviceId: string; positionSlotKey: string }>;
+      skipped?: Array<{ serviceId: string; positionSlotKey: string }>;
+    }>,
+    options: { allowBlockout?: boolean; allowRecurringAvailability?: boolean; confirmedOccurrenceConflictFingerprint?: string } = {},
+  ) => isGranularLeader
+    ? updateTeamScheduleAssignmentsScoped(churchId, scheduleId, {
+      operationId,
+      operations,
+      ...options,
+    })
+    : legacySave(), [churchId, isGranularLeader]);
   const safeReconciliationOccurrences = useMemo(() => filterSafeScheduleReconciliationOccurrences({
     storedOccurrences: selectedSchedule?.occurrences || [],
     currentOccurrences: generatedPeriodOccurrences,
@@ -963,6 +1027,15 @@ const ScheduleTab = ({
   ): Promise<TeamSchedule | null> => {
     const active = requestedSchedule || latestScheduleRef.current;
     if (!active) throw new Error("Choose a service period before scheduling.");
+    if (isGranularLeader) {
+      if (!isPersistedScheduleId(active.scheduleId) || active.churchId !== churchId || active.teamId !== workspaceTeamId) {
+        throw new Error("A saved schedule for this team is required before assignments can be changed.");
+      }
+      // Grant-authoritative manual edits must never create or reconcile schedule
+      // structure as an incidental step. The scoped mutation route validates
+      // the existing occurrence and ownership again inside its transaction.
+      return active;
+    }
     if (!active.scheduleId.startsWith("virtual:") && viewingSavedSchedule) return active;
     const saved = schedules.find((schedule) =>
       schedule.scheduleId === active.scheduleId && schedule.churchId === churchId &&
@@ -1094,6 +1167,7 @@ const ScheduleTab = ({
     return request;
   }, [
     churchId,
+    isGranularLeader,
     generatedPeriodOccurrences,
     makePeriodReconciliationKey,
     persistedPeriodRange,
@@ -1645,7 +1719,7 @@ const ScheduleTab = ({
   ).length;
 
   const handleSendScheduleIntent = async (intent: NotificationIntent) => {
-    if (!canEdit || sendingNotificationIntentId || scheduleSmsPreview || intent.churchId !== churchId) return;
+    if (!canManageSchedule || sendingNotificationIntentId || scheduleSmsPreview || intent.churchId !== churchId) return;
     setSendingNotificationIntentId(intent.intentId);
     let awaitingConfirmation = false;
     try {
@@ -1743,7 +1817,7 @@ const ScheduleTab = ({
   };
 
   const handleResolveReplacementIntent = async (intent: NotificationIntent) => {
-    if (!canEdit || intent.replacementResolvedAt || ["sending", "unknown"].includes(intent.status)) return;
+    if (!canManageSchedule || intent.replacementResolvedAt || ["sending", "unknown"].includes(intent.status)) return;
     setReplacementIntentToClose(intent);
   };
 
@@ -2416,11 +2490,22 @@ const ScheduleTab = ({
         return;
       }
       const previousSchedule = selectedSchedule;
-      const { changes, skippedChanges } = prepareScheduleUndoChanges(
+      const prepared = prepareScheduleUndoChanges(
         entry,
         direction,
         previousSchedule.assignments || {},
       );
+      const changes = prepared.changes.filter((change) => {
+        const current = previousSchedule.assignments?.[change.serviceId]?.[change.positionSlotKey] ?? "";
+        const next = change.assignment;
+        const action = assignmentActionBetween(current, next);
+        return canEditAssignmentCell(change.serviceId, change.positionSlotKey, action) &&
+          (!isGranularLeader || (
+            !getCellShadowAssignments(current || undefined).length &&
+            !getCellShadowAssignments(next || undefined).length
+          ) || canEditAssignmentCell(change.serviceId, change.positionSlotKey, "shadows"));
+      });
+      const skippedChanges = [...prepared.skippedChanges, ...prepared.changes.filter((change) => !changes.includes(change))];
       if (changes.length === 0) {
         if (skippedChanges.length) {
           showToast(
@@ -2467,15 +2552,23 @@ const ScheduleTab = ({
       };
       const persist = async (fingerprint?: string): Promise<void> => {
         try {
-          const response = await enqueueAssignmentSave(previousSchedule.scheduleId, () => updateTeamScheduleAssignmentsBatch(
-            churchId,
+          const scopedChanges = changes.map((change) => ({
+            occurrenceId: change.serviceId,
+            positionSlotKey: change.positionSlotKey,
+            expectedCell: scopedAssignmentCell(change.expectedCell),
+            nextCell: scopedAssignmentCell(change.assignment),
+          }));
+        const response = await enqueueAssignmentSave(previousSchedule.scheduleId, () => persistAssignmentOperations(
             previousSchedule.scheduleId,
-            {
+            [{ kind: direction, changes: scopedChanges }],
+            operationId,
+            () => updateTeamScheduleAssignmentsBatch(churchId, previousSchedule.scheduleId, {
               changes,
               skipChangedCells: true,
               operationId,
               ...assignmentConflictPayload(fingerprint),
-            },
+            }),
+            assignmentConflictPayload(fingerprint),
           ));
           mutationSchedule = response.schedule;
           publishScheduleCellResponses(response.schedule, "assignments", stagedEdits);
@@ -2484,7 +2577,7 @@ const ScheduleTab = ({
           const result = resolveScheduleUndoBatchResult(
             entry,
             changes,
-            response.accepted,
+            response.accepted || [],
           );
           if (!historyRecorded) {
             historyRecorded = true;
@@ -2536,6 +2629,7 @@ const ScheduleTab = ({
     },
     [
       canEdit,
+      canEditAssignmentCell,
       churchId,
       clearActiveSlot,
       clearScheduleCellEdit,
@@ -2544,6 +2638,8 @@ const ScheduleTab = ({
       publishScheduleSnapshot,
       pushRedo,
       pushUndo,
+      isGranularLeader,
+      persistAssignmentOperations,
       requestCrossTeamConflictConfirmation,
       removeToast,
       selectedSchedule,
@@ -2606,6 +2702,7 @@ const ScheduleTab = ({
       anchorEl: HTMLElement,
       mode: "assign" | "replace" = "assign",
     ) => {
+      if (!canEditAssignmentCell(cell.occurrenceId, cell.columnKey)) return;
       setActiveSlot(cell);
       setSlotPickerMode(mode);
       setPickerAnchorEl(anchorEl);
@@ -2620,7 +2717,7 @@ const ScheduleTab = ({
       // picker showing "No eligible members" with no way to replace or shadow.
       setAssignmentQuery("");
     },
-    [scheduleColumns],
+    [canEditAssignmentCell, scheduleColumns],
   );
 
   // Set when the user arrived from somewhere that wants them back — e.g. a plan's
@@ -3081,7 +3178,7 @@ const ScheduleTab = ({
     published: boolean,
   ): Promise<TeamSchedule | null> => {
     if (
-      !canEdit || !churchId || !isPersistedScheduleId(schedule.scheduleId) ||
+      !canManageSchedule || !churchId || !isPersistedScheduleId(schedule.scheduleId) ||
       scheduleActionPendingRef.current
     ) return null;
     const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
@@ -3116,7 +3213,7 @@ const ScheduleTab = ({
       scheduleActionPendingRef.current = false;
       setIsPublicationPending(false);
     }
-  }, [canEdit, churchId, flushPendingScheduleSaves, publishScheduleSnapshot, showToast, trackTeamsSave]);
+  }, [canManageSchedule, churchId, flushPendingScheduleSaves, publishScheduleSnapshot, showToast, trackTeamsSave]);
 
   const handleSchedulePublication = useCallback(async () => {
     if (!selectedSchedule) return;
@@ -3257,6 +3354,17 @@ const ScheduleTab = ({
     if (!canEdit) return;
     if (!selectedSchedule) return;
     const previousSchedule = selectedSchedule;
+    const targetBefore = previousSchedule.assignments?.[serviceId]?.[cellKey] ?? "";
+    const targetIsOccupied = Boolean(getCellPrimaryMemberId(targetBefore) || getCellShadowAssignments(targetBefore).length);
+    const targetAction = memberId
+      ? targetIsOccupied ? "edit" : "create"
+      : "remove";
+    if (!canEditAssignmentCell(serviceId, cellKey, targetAction)) return;
+    if (sourceServiceId && sourcePositionSlotKey) {
+      const sourceBefore = previousSchedule.assignments?.[sourceServiceId]?.[sourcePositionSlotKey] ?? "";
+      const sourceAction = getCellShadowAssignments(sourceBefore).length ? "edit" : "remove";
+      if (!canEditAssignmentCell(sourceServiceId, sourcePositionSlotKey, sourceAction)) return;
+    }
     const occurrence = scheduleOccurrences.find((item) => item.occurrenceId === serviceId);
     if (memberId) {
       const issue = getAssignmentIssue(memberId, serviceId, basePositionId, {
@@ -3404,6 +3512,7 @@ const ScheduleTab = ({
     clearActiveSlot();
     let mutationSchedule = optimisticSchedule;
     let assignmentUndoRecorded = false;
+    const operationId = globalThis.crypto.randomUUID();
 
     const restoreAssignmentEdits = () => {
       const active = latestScheduleRef.current;
@@ -3448,10 +3557,20 @@ const ScheduleTab = ({
           );
           if (remappedEdit) stagedEdits[index] = remappedEdit;
         });
-        const response = await enqueueAssignmentSave(ensuredSchedule.scheduleId, () => updateTeamScheduleAssignment(
-          churchId,
+        const scopedChanges = undoChanges.map((change) => ({
+          occurrenceId: change.occurrenceId,
+          positionSlotKey: change.cellKey,
+          expectedCell: scopedAssignmentCell(change.before),
+          nextCell: scopedAssignmentCell(change.after),
+        }));
+        const operationKind = sourceServiceId && sourcePositionSlotKey
+          ? "move"
+          : memberId ? (getCellPrimaryMemberId(targetBefore) ? "replace" : "assign") : "remove";
+        const response = await enqueueAssignmentSave(ensuredSchedule.scheduleId, () => persistAssignmentOperations(
           ensuredSchedule.scheduleId,
-          {
+          [{ kind: operationKind, changes: scopedChanges }],
+          operationId,
+          () => updateTeamScheduleAssignment(churchId, ensuredSchedule.scheduleId, {
             serviceId,
             positionSlotKey: cellKey,
             memberId,
@@ -3462,6 +3581,11 @@ const ScheduleTab = ({
             ...(allowRecurringAvailability
               ? { allowRecurringAvailability: true }
               : {}),
+            ...assignmentConflictPayload(fingerprint),
+          }),
+          {
+            ...(allowBlockout ? { allowBlockout: true } : {}),
+            ...(allowRecurringAvailability ? { allowRecurringAvailability: true } : {}),
             ...assignmentConflictPayload(fingerprint),
           },
         ));
@@ -3528,7 +3652,7 @@ const ScheduleTab = ({
   const commitGuestAssignment = async (
     guest: Omit<TeamScheduleGuest, "guestId"> & { guestId?: string },
   ) => {
-    if (!canEdit || !selectedSchedule || !activeSlot) return;
+    if (!canManageSchedule || !selectedSchedule || !activeSlot) return;
     const occurrence = scheduleOccurrences.find(
       (item) => item.occurrenceId === activeSlot.occurrenceId,
     );
@@ -3588,7 +3712,7 @@ const ScheduleTab = ({
           serviceDate: getOccurrenceDate(occurrence, serviceTimeZone),
           before,
           after,
-        },
+    },
       );
       recordAssignmentChange(
         `${moveSource ? "move" : "assign"} ${guest.name} to ${column.label}`,
@@ -3603,7 +3727,7 @@ const ScheduleTab = ({
   };
 
   const commitGuestEdit = async (guest: TeamScheduleGuest) => {
-    if (!canEdit || !selectedSchedule) return;
+    if (!canManageSchedule || !selectedSchedule) return;
     try {
       const schedule = await ensureActiveSchedule();
       if (!schedule) return;
@@ -3619,7 +3743,7 @@ const ScheduleTab = ({
   };
 
   const commitGuestRemoval = async (guest: TeamScheduleGuest) => {
-    if (!canEdit || !selectedSchedule || !editableScheduleGuestIds.has(guest.guestId)) return false;
+    if (!canManageSchedule || !selectedSchedule || !editableScheduleGuestIds.has(guest.guestId)) return false;
     const owner = `${churchId}:${selectedSchedule.scheduleId}`;
     const assignmentCount = Object.values(selectedSchedule.assignments || {}).reduce(
       (count, row) => count + Object.values(row || {}).filter((cell) =>
@@ -3734,6 +3858,11 @@ const ScheduleTab = ({
       showToast("The schedule changed. Choose this move again.", "neutral");
       return;
     }
+    if (!pending.sourceServiceId || !pending.sourcePositionSlotKey ||
+        !canEditAssignmentCell(pending.serviceId, pending.cellKey,
+          getCellPrimaryMemberId(selectedSchedule.assignments?.[pending.serviceId]?.[pending.cellKey]) ? "edit" : "create") ||
+        !canEditAssignmentCell(pending.sourceServiceId, pending.sourcePositionSlotKey,
+          getCellShadowAssignments(selectedSchedule.assignments?.[pending.sourceServiceId]?.[pending.sourcePositionSlotKey]).length ? "edit" : "remove")) return;
     setPendingMoveAssignment(null);
     void commitAssignment({
       serviceId: pending.serviceId,
@@ -3746,7 +3875,8 @@ const ScheduleTab = ({
   };
 
   const confirmPendingShadow = (shadowKind: TeamScheduleShadowKind) => {
-    if (!canEdit) return;
+    if (!canEdit || !activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "shadows") ||
+        !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey)) return;
     const pending = pendingCellAssignmentRef.current;
     if (!pending) return;
     setPendingCellAssignment(null);
@@ -3843,6 +3973,13 @@ const ScheduleTab = ({
     if (!canEdit) return;
     if (!selectedSchedule) return;
     const previousSchedule = selectedSchedule;
+    const shadowBefore = previousSchedule.assignments?.[serviceId]?.[cellKey] ?? "";
+    const shadowActionCapability = getCellPrimaryMemberId(shadowBefore) || getCellShadowAssignments(shadowBefore).length
+      ? "edit"
+      : "create";
+    if (!canEditAssignmentCell(serviceId, cellKey, shadowActionCapability) ||
+        !canEditAssignmentCell(serviceId, cellKey, "shadows")) return;
+    const operationId = globalThis.crypto.randomUUID();
     const occurrence = scheduleOccurrences.find((item) => item.occurrenceId === serviceId);
     if (action === "add") {
       const issue = getAssignmentIssue(
@@ -3931,7 +4068,7 @@ const ScheduleTab = ({
     }
 
     const serviceDate = occurrence ? getOccurrenceDate(occurrence, serviceTimeZone) : "";
-    const before = previousSchedule.assignments?.[serviceId]?.[cellKey] ?? "";
+    const before = shadowBefore;
     const after = nextAssignments[serviceId]?.[cellKey] ?? "";
     const staged = stageScheduleCellEdit(
       previousSchedule,
@@ -3975,10 +4112,17 @@ const ScheduleTab = ({
         if (!persistedEdit) return;
         const response = await enqueueAssignmentSave(ensuredSchedule.scheduleId, async () => {
           if (!isShadowEditPending(ensuredSchedule.scheduleId)) return null;
-          return updateTeamScheduleAssignment(
-          churchId,
-          ensuredSchedule.scheduleId,
-          {
+          const scopedChanges = [{
+            occurrenceId: serviceId,
+            positionSlotKey: cellKey,
+            expectedCell: scopedAssignmentCell(before),
+            nextCell: scopedAssignmentCell(after),
+          }];
+          return persistAssignmentOperations(
+            ensuredSchedule.scheduleId,
+            [{ kind: "shadow", changes: scopedChanges }],
+            operationId,
+            () => updateTeamScheduleAssignment(churchId, ensuredSchedule.scheduleId, {
             serviceId,
             positionSlotKey: cellKey,
             memberId,
@@ -3990,8 +4134,13 @@ const ScheduleTab = ({
               ? { allowRecurringAvailability: true }
               : {}),
             ...assignmentConflictPayload(fingerprint),
-          },
-        );
+            }),
+            {
+              ...(allowBlockout ? { allowBlockout: true } : {}),
+              ...(allowRecurringAvailability ? { allowRecurringAvailability: true } : {}),
+              ...assignmentConflictPayload(fingerprint),
+            },
+          );
         });
         if (!response) return;
         if (!shadowUndoRecorded) {
@@ -4088,6 +4237,12 @@ const ScheduleTab = ({
     const usedMemberIds = new Set<string>();
     for (const entry of entries) {
       if (usedMemberIds.has(entry.memberId)) continue;
+      const currentCell = previousSchedule.assignments?.[occurrenceId]?.[entry.columnKey] ?? "";
+      const action = assignmentActionBetween(currentCell, {
+        primaryMemberId: entry.memberId,
+        shadows: getCellShadowAssignments(currentCell),
+      });
+      if (!canEditAssignmentCell(occurrenceId, entry.columnKey, action)) continue;
       if (getAssignmentIssue(entry.memberId, occurrenceId, entry.positionId)) continue;
       const cell = normalizeAssignmentCell(targetRow[entry.columnKey]);
       const nextCell = serializeAssignmentCell({
@@ -4130,6 +4285,7 @@ const ScheduleTab = ({
     );
     let mutationSchedule = optimisticSchedule;
     let historyRecorded = false;
+    const operationId = globalThis.crypto.randomUUID();
     const restore = () => {
       let current = schedulesByOwnerRef.current.get(virtualSchedulePreviewKey(
         mutationSchedule.churchId,
@@ -4159,10 +4315,26 @@ const ScheduleTab = ({
           pendingEdit.cellKey === edit.cellKey &&
           pendingEdit.sequence === edit.sequence,
         ) || edit);
-        const response = await enqueueAssignmentSave(schedule.scheduleId, () => updateTeamScheduleAssignmentsBatch(
-          churchId,
+        const operationsByKind = new Map<"assign" | "replace" | "remove", Array<{ occurrenceId: string; positionSlotKey: string; expectedCell: ReturnType<typeof scopedAssignmentCell>; nextCell: ReturnType<typeof scopedAssignmentCell> }>>();
+        for (const change of changes) {
+          const expectedCell = scopedAssignmentCell(change.expectedCell);
+          const nextCell = scopedAssignmentCell(change.assignment);
+          const kind: "assign" | "replace" | "remove" = scopedPrimaryMemberId(expectedCell)
+            ? scopedPrimaryMemberId(nextCell) ? "replace" : "remove"
+            : "assign";
+          const grouped = operationsByKind.get(kind) || [];
+          grouped.push({ occurrenceId, positionSlotKey: change.positionSlotKey, expectedCell, nextCell });
+          operationsByKind.set(kind, grouped);
+        }
+        const scopedOperations = [...operationsByKind].map(([kind, scopedChanges]) => ({ kind, changes: scopedChanges }));
+        const response = await enqueueAssignmentSave(schedule.scheduleId, () => persistAssignmentOperations(
           schedule.scheduleId,
-          { changes, ...assignmentConflictPayload(fingerprint) },
+          scopedOperations,
+          operationId,
+          () => updateTeamScheduleAssignmentsBatch(churchId, schedule.scheduleId, {
+            changes, ...assignmentConflictPayload(fingerprint),
+          }),
+          assignmentConflictPayload(fingerprint),
         ));
         if (!historyRecorded) {
           historyRecorded = true;
@@ -4469,7 +4641,7 @@ const ScheduleTab = ({
     // dispatched before React re-renders the disabled button would both read
     // the same (still-false) state value and could each plan and commit a
     // bulk write against the same starting grid.
-    if (!canEdit || !selectedSchedule || autoFillRunningRef.current) return;
+    if (!canManageSchedule || !selectedSchedule || autoFillRunningRef.current) return;
     if (hasUnhydratedOverlappingTeamSchedule) {
       showToast(
         "Other team schedules are still loading. Try Auto-fill again in a moment.",
@@ -4571,7 +4743,7 @@ const ScheduleTab = ({
     basePositionId: string;
     existingMemberId?: string;
   }): Promise<ScheduleQuickMemberResult> => {
-    if (!canEdit || !selectedSchedule || !selectedTeam) throw new Error("Choose an editable schedule before adding a member.");
+    if (!canManageSchedule || !selectedSchedule || !selectedTeam) throw new Error("Choose an editable schedule before adding a member.");
     const owner = quickMemberOwnerRef.current;
     const isCurrent = () => scheduleTabMountedRef.current && quickMemberOwnerRef.current === owner;
     const assertCurrent = () => { if (!isCurrent()) throw new Error("The schedule changed. Select the member from the roster to continue."); };
@@ -4858,7 +5030,7 @@ const ScheduleTab = ({
 
   const copyPublicLink = useCallback(async () => {
     if (
-      !canEdit || !selectedSchedule ||
+      !canManageSchedule || !selectedSchedule ||
       !isPersistedScheduleId(selectedSchedule.scheduleId) || copyingLinkRef.current
     ) return;
     copyingLinkRef.current = true;
@@ -4898,7 +5070,7 @@ const ScheduleTab = ({
       copyingLinkRef.current = false;
       setCopyingLink(false);
     }
-  }, [canEdit, copySchedulePublicUrl, ensureActiveSchedule, getSchedulePublicUrl, selectedSchedule, showToast]);
+  }, [canManageSchedule, copySchedulePublicUrl, ensureActiveSchedule, getSchedulePublicUrl, selectedSchedule, showToast]);
 
   const confirmPublishAndCopyLink = useCallback(async () => {
     const pending = publishAndCopyLink;
@@ -4940,7 +5112,7 @@ const ScheduleTab = ({
   // typically just changes the date; assignments are remapped onto the new
   // dates on save.
   const handleCopySchedule = useCallback(() => {
-    if (!canEdit || !selectedSchedule) return;
+    if (!canManageSchedule || !selectedSchedule) return;
     onScheduleDraftFlush(
       getScheduleCopyDraftKey(selectedSchedule.scheduleId),
       buildScheduleCopyDraft({
@@ -4954,7 +5126,7 @@ const ScheduleTab = ({
       sourceSchedule: selectedSchedule,
     });
   }, [
-    canEdit,
+    canManageSchedule,
     onScheduleDraftFlush,
     scheduleOccurrences,
     selectedSchedule,
@@ -5311,7 +5483,9 @@ const ScheduleTab = ({
   );
 
   const handleActiveSlotMemberSelect = (memberId: string) => {
-    if (!canEdit) return;
+    const activeCell = activeSlot && selectedSchedule?.assignments?.[activeSlot.occurrenceId]?.[activeSlot.columnKey];
+    if (!activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey,
+      assignmentCellHasMembers(activeCell) ? "edit" : "create")) return;
     if (!activeSlot || !activeSlotMeta) return;
     const moveSource = getActiveSlotMoveSource(memberId);
     if (slotPickerMode === "replace") {
@@ -5342,6 +5516,12 @@ const ScheduleTab = ({
     (memberId: string) => {
       if (!activeSlot || !activeSlotMeta) return "Not available";
       const moveSource = getActiveSlotMoveSource(memberId);
+      const currentCell = selectedSchedule?.assignments?.[activeSlot.occurrenceId]?.[activeSlot.columnKey];
+      const targetAction = assignmentCellHasMembers(currentCell) ? "edit" : "create";
+      if (!canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, targetAction) ||
+          (moveSource && !canEditAssignmentCell(moveSource.serviceId, moveSource.positionSlotKey, "remove"))) {
+        return "Not available";
+      }
       if (moveSource) {
         return getManualScheduleAssignmentIssue(getAssignmentIssue(
           memberId,
@@ -5362,8 +5542,10 @@ const ScheduleTab = ({
     [
       activeSlot,
       activeSlotMeta,
+      canEditAssignmentCell,
       getActiveSlotMoveSource,
       getAssignmentIssue,
+      selectedSchedule?.assignments,
     ],
   );
 
@@ -5427,10 +5609,14 @@ const ScheduleTab = ({
           }
           : undefined,
       );
+      const canReplace = canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "edit") &&
+        (!moveSource || canEditAssignmentCell(moveSource.serviceId, moveSource.positionSlotKey, "remove"));
+      const canShadow = canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "shadows") &&
+        canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey);
       return {
-        replace: getManualScheduleAssignmentIssue(issues.replace),
-        shadow: getManualScheduleAssignmentIssue(issues.shadow),
-        reverseShadow: getManualScheduleAssignmentIssue(issues.reverseShadow),
+        replace: !canReplace ? "Not available" : getManualScheduleAssignmentIssue(issues.replace),
+        shadow: !canShadow ? "Not available" : getManualScheduleAssignmentIssue(issues.shadow),
+        reverseShadow: !canShadow ? "Not available" : getManualScheduleAssignmentIssue(issues.reverseShadow),
       };
     },
     [
@@ -5438,6 +5624,7 @@ const ScheduleTab = ({
       activeSlotMeta,
       getActiveSlotMoveSource,
       getAssignmentActionIssues,
+      canEditAssignmentCell,
     ],
   );
 
@@ -5462,7 +5649,7 @@ const ScheduleTab = ({
   };
 
   const handleActiveSlotCreateMember = async (member: ScheduleQuickMemberDraft, existingMemberId?: string) => {
-    if (!canEdit || !activeSlot || !activeSlotMeta) throw new Error("Select an editable schedule cell first.");
+    if (!canManageSchedule || !activeSlot || !activeSlotMeta) throw new Error("Select an editable schedule cell first.");
     return createMemberForCell({
       serviceId: activeSlot.occurrenceId,
       cellKey: activeSlot.columnKey,
@@ -5473,7 +5660,7 @@ const ScheduleTab = ({
   };
 
   const handleActiveSlotClearAssignment = () => {
-    if (!canEdit) return;
+    if (!activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "remove")) return;
     if (!activeSlot || !activeSlotMeta?.currentPrimaryMemberId) return;
     void commitAssignment({
       serviceId: activeSlot.occurrenceId,
@@ -5487,7 +5674,8 @@ const ScheduleTab = ({
     memberId: string,
     shadowKind: TeamScheduleShadowKind,
   ) => {
-    if (!canEdit) return;
+    if (!activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "shadows") ||
+        !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey)) return;
     if (!activeSlot || !activeSlotMeta) return;
     void commitShadowAssignment({
       serviceId: activeSlot.occurrenceId,
@@ -5511,6 +5699,10 @@ const ScheduleTab = ({
       showToast("Swap is no longer available.", "neutral");
       return;
     }
+    if (isGranularLeader && (
+      !canEditAssignmentCell(plan.serviceId, plan.targetCellKey, "edit") ||
+      !canEditAssignmentCell(plan.serviceId, plan.sourceCellKey, "edit")
+    )) return;
 
     const candidateTargetIssue = getAssignmentIssue(
       plan.candidateMemberId,
@@ -5615,6 +5807,7 @@ const ScheduleTab = ({
     );
     clearActiveSlot();
     let historyRecorded = false;
+    const operationId = globalThis.crypto.randomUUID();
     const restore = () => {
       let current = schedulesByOwnerRef.current.get(virtualSchedulePreviewKey(
         mutationSchedule.churchId,
@@ -5651,8 +5844,17 @@ const ScheduleTab = ({
             pendingEdit.sequence === edit.sequence,
           ) || edit,
         );
-        const response = await enqueueAssignmentSave(ensuredSchedule.scheduleId, () =>
-          updateTeamScheduleAssignmentSwap(churchId, ensuredSchedule.scheduleId, {
+        const scopedChanges = changes.map((change) => ({
+          occurrenceId: change.occurrenceId,
+          positionSlotKey: change.cellKey,
+          expectedCell: scopedAssignmentCell(change.before),
+          nextCell: scopedAssignmentCell(change.after),
+        }));
+        const response = await enqueueAssignmentSave(ensuredSchedule.scheduleId, () => persistAssignmentOperations(
+          ensuredSchedule.scheduleId,
+          [{ kind: "swap", changes: scopedChanges }],
+          operationId,
+          () => updateTeamScheduleAssignmentSwap(churchId, ensuredSchedule.scheduleId, {
             serviceId: plan.serviceId,
             targetPositionSlotKey: plan.targetCellKey,
             sourcePositionSlotKey: plan.sourceCellKey,
@@ -5661,7 +5863,8 @@ const ScheduleTab = ({
             serviceDate: plan.serviceDate,
             ...assignmentConflictPayload(fingerprint),
           }),
-        );
+          assignmentConflictPayload(fingerprint),
+        ));
         if (!historyRecorded) {
           historyRecorded = true;
           recordAssignmentChange(
@@ -5706,7 +5909,7 @@ const ScheduleTab = ({
   };
 
   const pendingPickerSubmenu = (() => {
-    if (!canEdit || !pendingCellAssignment || !activeSlot || !activeSlotMeta) return null;
+    if (!canEditAssignmentCell(activeSlot?.occurrenceId || "", activeSlot?.columnKey || "") || !pendingCellAssignment || !activeSlot || !activeSlotMeta) return null;
     if (
       pendingCellAssignment.serviceId !== activeSlot.occurrenceId ||
       pendingCellAssignment.cellKey !== activeSlot.columnKey
@@ -5916,7 +6119,7 @@ const ScheduleTab = ({
       { occurrenceId, columnKey }: { occurrenceId: string; columnKey: string },
       microphoneIds: string[],
     ) => {
-      if (!canEdit || !churchId || !selectedSchedule) return;
+      if (!canManageSchedule || !churchId || !selectedSchedule) return;
       const { optimistic } = stageScheduleCellEdit(
         selectedSchedule,
         "microphoneAssignments",
@@ -5971,7 +6174,7 @@ const ScheduleTab = ({
       }
     },
     [
-      canEdit,
+      canManageSchedule,
       churchId,
       ensureActiveSchedule,
       removeToast,
@@ -5985,7 +6188,7 @@ const ScheduleTab = ({
 
   const saveIemAssignment = useCallback(
     async ({ occurrenceId, columnKey }: { occurrenceId: string; columnKey: string }, iemIds: string[]) => {
-      if (!canEdit || !churchId || !selectedSchedule) return;
+      if (!canManageSchedule || !churchId || !selectedSchedule) return;
       const { optimistic } = stageScheduleCellEdit(
         selectedSchedule,
         "iemAssignments",
@@ -6038,7 +6241,7 @@ const ScheduleTab = ({
         });
       }
     },
-    [canEdit, churchId, ensureActiveSchedule, queueEquipmentCellSave, removeToast, selectedSchedule, showPositionSlotDependencyRetry, showToast, stageScheduleCellEdit],
+    [canManageSchedule, churchId, ensureActiveSchedule, queueEquipmentCellSave, removeToast, selectedSchedule, showPositionSlotDependencyRetry, showToast, stageScheduleCellEdit],
   );
 
   // Grid occurrence headers are sticky (positioned), so the badge anchors to the
@@ -6206,7 +6409,7 @@ const ScheduleTab = ({
 
   const addPositionSlot = useCallback(
     async ({ serviceId, cellKey }: { serviceId: string; cellKey: string }) => {
-      if (!canEdit || !churchId || !selectedSchedule) return;
+      if (!canManageSchedule || !churchId || !selectedSchedule) return;
       let previousSchedule: TeamSchedule;
       try {
         const ensuredSchedule = await ensureActiveSchedule();
@@ -6321,7 +6524,7 @@ const ScheduleTab = ({
       };
       await saveAttempt(initialAttempt);
     },
-    [canEdit, churchId, enqueueAssignmentSave, ensureActiveSchedule, publishScheduleSnapshot, removeToast, resumePendingEquipmentSaves, selectedSchedule, showToast],
+    [canManageSchedule, churchId, enqueueAssignmentSave, ensureActiveSchedule, publishScheduleSnapshot, removeToast, resumePendingEquipmentSaves, selectedSchedule, showToast],
   );
 
   const addAdditionalPosition = useCallback(
@@ -6341,7 +6544,7 @@ const ScheduleTab = ({
 
   const renderAdditionalPositionMenu = (occurrenceId: string) => {
     const options = getAdditionalPositionOptions(occurrenceId);
-    if (!canEdit || options.length === 0) return null;
+    if (!canManageSchedule || options.length === 0) return null;
     return (
       <Menu
         align="end"
@@ -6364,10 +6567,10 @@ const ScheduleTab = ({
 
   const requestRemoveAdditionalPosition = useCallback(
     ({ serviceId, cellKey }: { serviceId: string; cellKey: string }) => {
-      if (!canEdit) return;
+      if (!canManageSchedule) return;
       setPendingAdditionalPositionRemoval({ serviceId, cellKey });
     },
-    [canEdit],
+    [canManageSchedule],
   );
 
   const confirmRemoveAdditionalPosition = useCallback(async () => {
@@ -6535,8 +6738,13 @@ const ScheduleTab = ({
         justFilled: justFilledCellKeys.has(cellKey),
         allMembers: scheduleDisplayMembers,
         duplicateFirstNames: duplicateScheduleFirstNames,
-        canEdit,
-        microphones: selectedTeam?.usesMicrophoneAssignments ? microphones : undefined,
+        canEdit: canEditAssignmentCell(occurrence.occurrenceId, column.columnKey),
+        canManagePosition: canManageSchedule,
+        canEditShadows: !isGranularLeader || (
+          canEditAssignmentCell(occurrence.occurrenceId, column.columnKey, "shadows") &&
+          canEditAssignmentCell(occurrence.occurrenceId, column.columnKey)
+        ),
+        microphones: !isGranularLeader && selectedTeam?.usesMicrophoneAssignments ? microphones : undefined,
         microphoneIds:
           selectedSchedule?.microphoneAssignments?.[occurrence.occurrenceId]?.[
           column.columnKey
@@ -6546,7 +6754,7 @@ const ScheduleTab = ({
           : undefined,
         microphonesLoading: microphoneCatalogStatus === "loading",
         microphonesUnavailable: microphoneCatalogStatus === "error",
-        onMicrophoneChange: selectedTeam?.usesMicrophoneAssignments
+        onMicrophoneChange: !isGranularLeader && selectedTeam?.usesMicrophoneAssignments
           ? (microphoneIds: string[]) => {
             void saveMicrophoneAssignment(
               { occurrenceId: occurrence.occurrenceId, columnKey: column.columnKey },
@@ -6554,21 +6762,23 @@ const ScheduleTab = ({
             );
           }
           : undefined,
-        iems: selectedTeam?.usesIemAssignments ? iems : undefined,
+        iems: !isGranularLeader && selectedTeam?.usesIemAssignments ? iems : undefined,
         iemLoading: iemCatalogStatus === "loading",
         iemUnavailable: iemCatalogStatus === "error",
         iemIds: selectedSchedule?.iemAssignments?.[occurrence.occurrenceId]?.[column.columnKey],
         iemHoldersByIem: selectedTeam?.usesIemAssignments
           ? iemHoldersByOccurrence.get(occurrence.occurrenceId)
           : undefined,
-        onIemChange: selectedTeam?.usesIemAssignments
+        onIemChange: !isGranularLeader && selectedTeam?.usesIemAssignments
           ? (iemIds: string[]) => { void saveIemAssignment({ occurrenceId: occurrence.occurrenceId, columnKey: column.columnKey }, iemIds); }
           : undefined,
       };
     },
     [
       activeSlot,
-      canEdit,
+      canManageSchedule,
+      canEditAssignmentCell,
+      isGranularLeader,
       cellAxisHighlightMap,
       scheduleDisplayMembers,
       duplicateScheduleFirstNames,
@@ -6629,7 +6839,7 @@ const ScheduleTab = ({
           : undefined
       }
       onClearSlot={clearActiveSlot}
-      onSelectMember={canEdit
+      onSelectMember={activeSlot && canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey)
         ? (memberId) => {
           if (drawer) handleMembersPanelOpenChange(false);
           handleActiveSlotMemberSelect(memberId);
@@ -6677,7 +6887,7 @@ const ScheduleTab = ({
       seedSchedules={data.schedules}
       churchId={churchId}
       serviceTimeZone={serviceTimeZone}
-      canEdit={canEdit}
+      canEdit={canManageSchedule}
       onDraftChange={onScheduleDraftChanged}
       onDraftFlush={onScheduleDraftFlush}
       onDraftClear={onScheduleDraftClear}
@@ -6697,7 +6907,7 @@ const ScheduleTab = ({
       exportBusy: scheduleCsvBusy,
       setExportBusy: setScheduleCsvBusy,
     }) : []),
-    ...(canEdit
+    ...(canManageSchedule
       ? [{
         element: (
           <span className="flex items-center gap-2">
@@ -6712,7 +6922,7 @@ const ScheduleTab = ({
       text: "Schedule history",
       onClick: () => setIsBrowsingSchedules(true),
     },
-    ...(canEdit && selectedSchedule && !selectedSchedule.scheduleId.startsWith("virtual:")
+    ...(canManageSchedule && selectedSchedule && !selectedSchedule.scheduleId.startsWith("virtual:")
       ? [
         {
           element: (
@@ -6766,7 +6976,7 @@ const ScheduleTab = ({
       : []),
   ];
 
-  const scheduleAutoFillMenuItem: MenuItemType | undefined = canEdit
+  const scheduleAutoFillMenuItem: MenuItemType | undefined = canManageSchedule
     ? {
       element: (
         <span className="flex items-center gap-2">
@@ -6789,7 +6999,7 @@ const ScheduleTab = ({
       onClick: () => setPdfPreviewOpen(true),
       disabled: !scheduleExportModel,
     },
-    ...(canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId)
+    ...(canManageSchedule && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId)
       ? [{
         element: (
           <span className="flex items-center gap-2">
@@ -6806,7 +7016,7 @@ const ScheduleTab = ({
 
   const schedulePublicationStatus = resolveSchedulePublicationStatus(selectedSchedule);
   const scheduleLifecycleStatus = schedulePublicationStatus || (
-    selectedSchedule?.scheduleId.startsWith("virtual:") ? "virtual" : undefined
+    selectedSchedule?.scheduleId.startsWith("virtual:") && !isGranularLeader ? "virtual" : undefined
   );
   let publishAndCopyButtonLabel = publishAndCopyLink?.published
     ? publishAndCopyLink.publicUrl ? "Copy link" : "Copy view-only link"
@@ -6820,7 +7030,7 @@ const ScheduleTab = ({
       role="group"
       aria-label="Schedule actions"
     >
-      {canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
+      {canManageSchedule && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
         <Popover
           open={isConfirmingSend}
           onOpenChange={(open) => {
@@ -7075,7 +7285,8 @@ const ScheduleTab = ({
                       <span className="hidden sm:inline">Members</span>
                     </Button>
                   ) : null}
-                  canEdit={canEdit}
+                  canEdit={canManageSchedule}
+                  canEditAssignments={canEdit}
                   canUndo={canUndo}
                   canRedo={canRedo}
                   undoBlockedByPendingSave={undoBlockedByPendingSave}
@@ -7086,7 +7297,7 @@ const ScheduleTab = ({
                   undoShortcut={undoShortcut}
                   onUndo={handleUndo}
                   onRedo={handleRedo}
-                  pasteFromExcelControl={SHOW_PASTE_FROM_EXCEL ? (
+                  pasteFromExcelControl={canEdit && (SHOW_PASTE_FROM_EXCEL || isGranularLeader) ? (
                     <Button
                       variant="tertiary"
                       svg={ClipboardPaste}
@@ -7189,7 +7400,7 @@ const ScheduleTab = ({
                     />
                   </div>
 
-              {(occurrencesStale || (canEdit && refreshBlocked)) && !showForm ? (
+              {!isGranularLeader && (occurrencesStale || (canManageSchedule && refreshBlocked)) && !showForm ? (
                 <div className="mt-4 flex shrink-0 flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 sm:flex-row sm:items-center sm:justify-between">
                   <p className="text-sm text-amber-100">
                     {refreshBlocked
@@ -7218,7 +7429,7 @@ const ScheduleTab = ({
                             columns={scheduleColumns}
                             teamName={selectedTeam?.name || ""}
                             timeZone={serviceTimeZone}
-                            canEdit={canEdit}
+                            canEdit={canManageSchedule}
                             nextUpcomingOccurrenceId={nextUpcomingOccurrenceId}
                             fillByOccurrence={fillByOccurrence}
                             isExpanded={isBoardCardExpanded}
@@ -7646,7 +7857,7 @@ const ScheduleTab = ({
                     churchId={churchId}
                     teamId={selectedTeam?.teamId || ""}
                     teamName={selectedTeam?.name || ""}
-                    open={Boolean(canEdit && activeSlot && activeSlotMeta && pickerAnchorEl)}
+                    open={Boolean(activeSlot && activeSlotMeta && pickerAnchorEl && canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey))}
                     anchorEl={pickerAnchorEl}
                     label={`${activeSlotMeta?.occurrenceName || ""} ${activeSlotMeta?.positionLabel || ""}`}
                     positionId={activeSlotMeta?.positionId || ""}
@@ -7669,28 +7880,34 @@ const ScheduleTab = ({
                     getWarning={activeSlotGetWarning}
                     onSelectMember={handleActiveSlotMemberSelect}
                     onAssignmentAction={handleActiveSlotAssignmentAction}
-                    swapRecommendations={activeSlotSwapRecommendations}
+                    swapRecommendations={activeSlotSwapRecommendations.filter((recommendation) =>
+                      !isGranularLeader || (() => {
+                        const plan = activeSlotSwapRecommendations.find((item) => item.swapId === recommendation.swapId);
+                        return Boolean(plan && canEditAssignmentCell(plan.serviceId, plan.targetCellKey, "edit") &&
+                          canEditAssignmentCell(plan.serviceId, plan.sourceCellKey, "edit"));
+                      })(),
+                    )}
                     onApplySwapRecommendation={(recommendation) =>
                       void commitActiveSlotSwapRecommendation(recommendation)
                     }
                     onCreateMember={
-                      slotPickerMode === "replace"
+                      slotPickerMode === "replace" || isGranularLeader
                         ? undefined
                         : handleActiveSlotCreateMember
                     }
-                    recentGuests={recentScheduleGuests}
+                    recentGuests={isGranularLeader ? [] : recentScheduleGuests}
                     editableGuestIds={editableScheduleGuestIds}
                     getGuestWarning={activeSlotGetGuestWarning}
                     onAssignGuest={
-                      slotPickerMode === "replace"
+                      slotPickerMode === "replace" || isGranularLeader
                         ? undefined
                         : commitGuestAssignment
                     }
                     onEditGuest={
-                      slotPickerMode === "replace" ? undefined : commitGuestEdit
+                      slotPickerMode === "replace" || isGranularLeader ? undefined : commitGuestEdit
                     }
                     onRemoveGuest={
-                      slotPickerMode === "replace"
+                      slotPickerMode === "replace" || isGranularLeader
                         ? undefined
                         : (guestId) => {
                           const guest = selectedSchedule?.guests?.find(
@@ -7700,14 +7917,14 @@ const ScheduleTab = ({
                         }
                     }
                     onClearAssignment={
-                      slotPickerMode === "replace"
+                      slotPickerMode === "replace" || !activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "remove")
                         ? undefined
                         : handleActiveSlotClearAssignment
                     }
                     onClose={clearActiveSlot}
                     currentShadows={activeSlotMeta?.currentShadows}
                     onRemoveShadow={
-                      slotPickerMode === "replace"
+                      slotPickerMode === "replace" || !activeSlot || !canEditAssignmentCell(activeSlot.occurrenceId, activeSlot.columnKey, "shadows")
                         ? undefined
                         : handleActiveSlotRemoveShadow
                     }
@@ -7732,7 +7949,7 @@ const ScheduleTab = ({
                   {renderScheduleMembersPanel(true)}
                 </Drawer>
               ) : null}
-              {canEdit && selectedSchedule ? (
+              {canManageSchedule && selectedSchedule ? (
                 <ScheduleMessagesPanel
                   key={`${churchId}:${selectedSchedule.scheduleId}`}
                   open={scheduleMessagesOpen}
@@ -7770,7 +7987,7 @@ const ScheduleTab = ({
                   }}
                 />
               ) : null}
-              {canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
+              {canManageSchedule && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
                 <Drawer
                   key={`${churchId}:${selectedSchedule.scheduleId}:initial-sms`}
                   isOpen={scheduleInitialSmsOpen}

@@ -12,6 +12,9 @@ describe("electron preload API contract", () => {
     const requiredMethods = [
       "getAppVersion",
       "isElectron",
+      "getHumanApiCredential",
+      "setHumanApiCredential",
+      "clearHumanApiCredential",
       "openWindow",
       "closeWindow",
       "focusWindow",

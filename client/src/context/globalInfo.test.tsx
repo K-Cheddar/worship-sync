@@ -138,6 +138,8 @@ jest.mock("../api/auth", () => ({
   updateChurchMemberAccess: jest.fn(),
   authenticatedApiFetch: (path: RequestInfo | URL, options?: RequestInit) =>
     fetch(path, options),
+  authenticatedStreamFetch: (path: RequestInfo | URL, options?: RequestInit) =>
+    fetch(path, options),
   getSharedDataToken: jest.fn(() =>
     Promise.resolve({ success: true, token: "test-token", database: "main" })
   ),
@@ -246,6 +248,7 @@ jest.mock("firebase/database", () => ({
     onError?: (error: unknown) => void,
   ) => onValueMock(target, callback, onError),
   set: (target: unknown, value: unknown) => setMock(target, value),
+  serverTimestamp: () => ({ ".sv": "timestamp" }),
   onDisconnect: jest.fn(() => ({
     remove: jest.fn(),
     cancel: jest.fn(() => Promise.resolve()),
@@ -1491,7 +1494,10 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     expect(
       onValueCallbacks.has("churches/church-1/data/presentation/stream_itemContentBlocked")
     ).toBe(true);
-    expect(onValueCallbacks.has("churches/church-1/data/services")).toBe(true);
+    const protocolPath = "churches/church-1/data/servicePersistence/protocolVersion";
+    await waitFor(() => expect(onValueCallbacks.has(protocolPath)).toBe(true));
+    onValueCallbacks.get(protocolPath)?.(snapshotFor(null));
+    await waitFor(() => expect(onValueCallbacks.has("churches/church-1/data/services")).toBe(true));
 
     mockDispatch.mockClear();
 
@@ -1570,6 +1576,52 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       );
     });
     expect(mockDispatch).not.toHaveBeenCalled();
+  });
+
+  it("uses the operational service projection for a Controller-only operator", async () => {
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("user", "Test User");
+    localStorage.setItem("database", "main");
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue({
+      ...loggedInHumanBootstrap,
+      role: "member",
+      permissions: { teams: "none", services: "none" },
+    });
+
+    renderProvider();
+
+    const protocolPath = "churches/church-1/data/servicePersistence/protocolVersion";
+    await waitFor(() => expect(onValueCallbacks.has(protocolPath)).toBe(true));
+    onValueCallbacks.get(protocolPath)?.(snapshotFor(1));
+    const definitionsPath = "churches/church-1/data/serviceDefinitions";
+    const runtimePath = "churches/church-1/data/serviceRuntime";
+    await waitFor(() => expect(onValueCallbacks.has(definitionsPath)).toBe(true));
+    await waitFor(() => expect(onValueCallbacks.has(runtimePath)).toBe(true));
+    expect(onValueCallbacks.has("churches/church-1/data/servicePlanningDetails")).toBe(false);
+    expect(onValueCallbacks.has("churches/church-1/data/services")).toBe(false);
+
+    mockDispatch.mockClear();
+    onValueCallbacks.get(definitionsPath)?.(snapshotFor({
+      "service-runtime": {
+        id: "service-runtime", name: "Sunday Service", timerType: "countdown",
+        reccurence: "weekly", time: "10:00", revision: 1, generation: 1,
+      },
+    }));
+    onValueCallbacks.get(runtimePath)?.(snapshotFor({
+      "service-runtime": {
+        serviceId: "service-runtime", revision: 1,
+        appearance: { color: "#111111" },
+        timing: { overrideDateTimeISO: "2026-12-07T15:30:00.000Z", definitionGeneration: 1 },
+      },
+    }));
+
+    await waitFor(() => expect(mockDispatch).toHaveBeenCalledWith({
+      type: "debouncedUpdateServiceTimes",
+      payload: [expect.objectContaining({
+        id: "service-runtime", color: "#111111",
+        overrideDateTimeISO: "2026-12-07T15:30:00.000Z",
+      })],
+    }));
   });
 
   it("publishes same-database app clients for recovery and Controller presence for cleanup gating", async () => {
@@ -1666,6 +1718,31 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     );
     expect(isOnlyActiveController(scope, globalHostId)).toBe(false);
     expect(isOnlyActiveContentDatabaseClient(scope, globalHostId)).toBe(false);
+  });
+
+  it("uses the server-bound instance ID for active presence after custom-token sign-in", async () => {
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("user", "Test User");
+    localStorage.setItem("database", "main");
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+    (authApi.getSharedDataToken as jest.Mock).mockResolvedValue({
+      success: true,
+      token: "test-token",
+      database: "main",
+      instanceId: "inst_server_bound_tab",
+    });
+
+    renderProvider();
+
+    await waitFor(() =>
+      expect(refMock).toHaveBeenCalledWith(
+        expect.anything(),
+        "churches/church-1/data/activeInstances/inst_server_bound_tab",
+      ),
+    );
+    expect(authApi.getSharedDataToken).toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: expect.any(String) }),
+    );
   });
 
   it("reattaches presentation listeners after the realtime database reconnects", async () => {

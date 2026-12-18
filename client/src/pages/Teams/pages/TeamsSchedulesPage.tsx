@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import type { TeamRosterMember } from "../../../api/authTypes";
+import { isHydratedSchedule, type TeamRosterMember } from "../../../api/authTypes";
 import ScheduleTab from "../schedule/ScheduleTab";
 import { useTeamsPage } from "../TeamsPageContext";
 import { buildTeamsMemberEditPath } from "../teamsUtils";
@@ -27,6 +27,7 @@ const TeamsSchedulesPage = () => {
     flushScheduleDraft,
     clearScheduleDraft,
     canEditTeams,
+    scheduleAccess,
     canEditAnyTeam,
     canEditTeam,
     editableMemberIds,
@@ -36,17 +37,34 @@ const TeamsSchedulesPage = () => {
   const selectedSchedule = pageData.schedules.find(
     (schedule) => schedule.scheduleId === selectedScheduleId,
   );
-  const canEditSelectedSchedule = selectedSchedule
-    ? canEditTeam(selectedSchedule.teamId)
-    : canEditAnyTeam;
+  const grantAwareReadOnly = scheduleAccess?.authority === "grant-authoritative";
+  const scopedManualTeams = useMemo(() => new Set(
+    scheduleAccess?.scheduleMutationsAvailable
+      ? pageData.schedules.filter(isHydratedSchedule).filter((schedule) =>
+        Object.values(schedule.assignmentCapabilitiesByOccurrenceId || {})
+          .some((byPosition) => Object.values(byPosition).some((capabilities) =>
+            capabilities.create || capabilities.edit || capabilities.remove || capabilities.shadows,
+          )),
+      ).map((schedule) => schedule.teamId)
+      : [],
+  ), [pageData.schedules, scheduleAccess]);
+  const canEditSelectedSchedule = grantAwareReadOnly
+    ? Boolean(scheduleAccess?.scheduleMutationsAvailable && selectedSchedule && scopedManualTeams.has(selectedSchedule.teamId))
+    : selectedSchedule ? canEditTeam(selectedSchedule.teamId) : canEditAnyTeam;
   const editableTeamIds = useMemo(
     () =>
-      new Set(
+      grantAwareReadOnly ? scopedManualTeams : new Set(
         pageData.teams
           .filter((team) => canEditTeam(team.teamId))
           .map((team) => team.teamId),
       ),
-    [pageData.teams, canEditTeam],
+    [grantAwareReadOnly, pageData.teams, canEditTeam, scopedManualTeams],
+  );
+  const viewableTeamIds = useMemo(
+    () => scheduleAccess?.authority === "grant-authoritative"
+      ? new Set(scheduleAccess.teamIds)
+      : editableTeamIds,
+    [editableTeamIds, scheduleAccess],
   );
   const scopedScheduleAvailability = !canEditTeams && editableTeamIds.size > 0;
   const availabilityScopeKey = `${churchId}:${[...editableTeamIds].sort().join("|")}`;
@@ -104,8 +122,8 @@ const TeamsSchedulesPage = () => {
   }, [availabilityByMemberId, pageData, scopedScheduleAvailability]);
   const canEditMember = useCallback(
     (member: TeamRosterMember) =>
-      canEditTeams || editableMemberIds.has(member.memberId),
-    [canEditTeams, editableMemberIds],
+      !grantAwareReadOnly && (canEditTeams || editableMemberIds.has(member.memberId)),
+    [canEditTeams, editableMemberIds, grantAwareReadOnly],
   );
   const handleEditMember = useCallback(
     (memberId: string, returnTo: TeamsReturnTo) => {
@@ -130,9 +148,11 @@ const TeamsSchedulesPage = () => {
       data={scheduleData}
       serviceTimeZone={serviceTimeZone}
       canEdit={canEditTeams || canEditSelectedSchedule}
+      isGranularLeader={Boolean(grantAwareReadOnly)}
       // Drives the default team filter: someone scoped to a single team gets
       // their schedules narrowed for them on first visit.
       editableTeamIds={editableTeamIds}
+      viewableTeamIds={viewableTeamIds}
       canEditMember={canEditMember}
       onEditMember={handleEditMember}
       selectedScheduleId={selectedScheduleId}

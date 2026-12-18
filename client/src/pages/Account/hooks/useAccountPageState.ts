@@ -101,6 +101,9 @@ export const useAccountPageState = () => {
   const [memberTeamScopeDrafts, setMemberTeamScopeDrafts] = useState<
     Record<string, string[]>
   >({});
+  const [memberBoardModerationDrafts, setMemberBoardModerationDrafts] = useState<
+    Record<string, boolean>
+  >({});
   const [inviteAccessDraft, setInviteAccessDraft] = useState<InviteAccessDraft>(
     DEFAULT_INVITE_ACCESS_DRAFT,
   );
@@ -480,6 +483,13 @@ export const useAccountPageState = () => {
     [memberTeamScopeDrafts],
   );
 
+  const getMemberBoardModerationValue = useCallback(
+    (member: Member): boolean =>
+      memberBoardModerationDrafts[member.membershipId] ??
+      (member.permissions?.boards?.moderate === true),
+    [memberBoardModerationDrafts],
+  );
+
   const getInvitePendingAccessValue = useCallback(
     (invite: InviteRecord): InviteAccessDraft =>
       invitePendingAccessDrafts[invite.inviteId] ||
@@ -550,6 +560,7 @@ export const useAccountPageState = () => {
     setMemberTeamsAccessDrafts,
     setMemberServicesAccessDrafts,
     setMemberTeamScopeDrafts,
+    setMemberBoardModerationDrafts,
     setInviteAccessDraft,
     setInvitePendingAccessDrafts,
     setAccessSheetTarget,
@@ -567,6 +578,7 @@ export const useAccountPageState = () => {
     getMemberTeamsAccessValue,
     getMemberServicesAccessValue,
     getMemberTeamScopeValue,
+    getMemberBoardModerationValue,
     getInvitePendingAccessValue,
     toTeamsAccessOption,
     buildTeamScopesPermissions,

@@ -6,6 +6,7 @@ import { BOARD_PANEL_BODY, BOARD_PANEL_CARD, BOARD_PANEL_HEADER } from "./boardP
 import type { DBBoardAlias } from "../types";
 
 export type ManageBoardsPanelBodyProps = {
+  canAdministerBoards: boolean;
   database: string | undefined;
   isActing: boolean;
   runAction: (action: () => Promise<void>) => Promise<void>;
@@ -18,6 +19,7 @@ export type ManageBoardsPanelBodyProps = {
 };
 
 export const ManageBoardsPanelBody = ({
+  canAdministerBoards,
   database,
   isActing,
   runAction,
@@ -29,12 +31,14 @@ export const ManageBoardsPanelBody = ({
   onDeleteAlias,
 }: ManageBoardsPanelBodyProps) => (
   <>
-    <BoardCreateDiscussionForm
-      database={database}
-      isActing={isActing}
-      runAction={runAction}
-      onCreated={onCreated}
-    />
+    {canAdministerBoards ? (
+      <BoardCreateDiscussionForm
+        database={database}
+        isActing={isActing}
+        runAction={runAction}
+        onCreated={onCreated}
+      />
+    ) : null}
     <div className={cn("mt-4", BOARD_PANEL_CARD)}>
       <div className={BOARD_PANEL_HEADER}>
         <h2 className="text-base font-semibold">Discussion Boards</h2>
@@ -42,7 +46,9 @@ export const ManageBoardsPanelBody = ({
       <div className={cn("overflow-x-hidden", BOARD_PANEL_BODY)}>
         {aliases.length === 0 && (
           <p className="px-4 py-4 text-sm text-gray-300">
-            No discussion boards yet.
+            {canAdministerBoards
+              ? "No discussion boards yet."
+              : "No discussion boards are available. Ask a church admin to create one."}
           </p>
         )}
         {aliases.map((alias) => (
@@ -69,7 +75,8 @@ export const ManageBoardsPanelBody = ({
                 {alias.aliasId}
               </span>
             </button>
-            <div className="flex shrink-0 items-center gap-1">
+            {canAdministerBoards ? (
+              <div className="flex shrink-0 items-center gap-1">
               <Button
                 variant="tertiary"
                 svg={Pencil}
@@ -88,7 +95,8 @@ export const ManageBoardsPanelBody = ({
                 onClick={() => onDeleteAlias(alias)}
                 disabled={isActing}
               />
-            </div>
+              </div>
+            ) : null}
           </div>
         ))}
       </div>

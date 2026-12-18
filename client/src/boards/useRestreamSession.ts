@@ -41,6 +41,7 @@ export type UseRestreamSessionResult = {
 
 export const useRestreamSession = (
   churchId: string,
+  enabled = true,
 ): UseRestreamSessionResult => {
   const authContext = useContext(GlobalInfoContext);
   const sessionIdentity = [
@@ -49,6 +50,7 @@ export const useRestreamSession = (
     authContext?.userId || "",
     authContext?.device?.deviceId || "",
     authContext?.access || "",
+    enabled ? "enabled" : "disabled",
   ].join("\u001f");
   const [session, setSession] = useState<RestreamSession | null>(null);
   const [messages, setMessages] = useState<RestreamMessage[]>([]);
@@ -91,6 +93,17 @@ export const useRestreamSession = (
       setMessages([]);
       setIsLoading(false);
       setIsRefreshing(false);
+      hasLoadedOnceRef.current = false;
+      return;
+    }
+    if (!enabled) {
+      setSession(null);
+      setMessages([]);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      setError("");
+      setOauthConfigured(false);
+      setStreamState("unavailable");
       hasLoadedOnceRef.current = false;
       return;
     }
@@ -156,7 +169,7 @@ export const useRestreamSession = (
         });
       }
     }
-  }, [churchId, sessionIdentity]);
+  }, [churchId, enabled, sessionIdentity]);
 
   useEffect(() => {
     loadLatestRef.current = load;
@@ -199,7 +212,10 @@ export const useRestreamSession = (
   }, [load]);
 
   useEffect(() => {
-    if (!churchId) return;
+    if (!churchId || !enabled) {
+      setStreamState("unavailable");
+      return;
+    }
     let disposed = false;
     const close = connectAuthenticatedSse(
       `api/churches/${encodeURIComponent(churchId)}/restream/stream`,
@@ -254,7 +270,7 @@ export const useRestreamSession = (
       close();
       clearInterval(fallbackInterval);
     };
-  }, [churchId, sessionIdentity]);
+  }, [churchId, enabled, sessionIdentity]);
 
   return {
     session,

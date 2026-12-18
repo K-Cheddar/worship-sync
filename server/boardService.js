@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import profanityFilter from "leo-profanity";
 
 export const BOARD_DB_NAME = "worship-sync-boards";
@@ -136,14 +136,20 @@ export const validateBoardPostTextUpdate = ({ text }) => {
   return { ok: true, value: { text: normalizedText } };
 };
 
+export const createBoardPostOwnerCredential = () =>
+  `bpo_${randomBytes(32).toString("base64url")}`;
+
+export const hashBoardPostOwnerCredential = (credential) =>
+  createHash("sha256").update(String(credential)).digest("hex");
+
 /**
- * Ensures the post belongs to this board alias and current session, and that
- * `requestAuthorId` matches the post's stored participant id.
+ * Checks the attendee-facing part of post ownership. The caller must verify
+ * the private, server-stored credential against this post before passing true.
  */
 export const assertAttendeeCanMutateBoardPost = ({
   aliasDoc,
   postDoc,
-  requestAuthorId,
+  ownerCredentialValid,
 }) => {
   if (!postDoc || postDoc.docType !== "board-post") {
     return { ok: false, status: 404, error: "Post not found." };
@@ -161,18 +167,11 @@ export const assertAttendeeCanMutateBoardPost = ({
     };
   }
 
-  const postAuthorId = normalizeBoardParticipantId(postDoc.authorId);
-  const normalizedRequest = normalizeBoardParticipantId(requestAuthorId);
-
-  if (!postAuthorId) {
-    return {
-      ok: false,
-      status: 403,
-      error: "This post cannot be changed from the discussion board.",
-    };
+  if (postDoc.hidden) {
+    return { ok: false, status: 404, error: "Post not found." };
   }
 
-  if (!normalizedRequest || normalizedRequest !== postAuthorId) {
+  if (!ownerCredentialValid) {
     return {
       ok: false,
       status: 403,

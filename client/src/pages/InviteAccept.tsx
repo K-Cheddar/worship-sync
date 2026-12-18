@@ -498,7 +498,7 @@ const InviteAccept = () => {
     clearCredentials();
     if (session.bootstrap) {
       if (isPackagedElectronRenderer() && session.humanApiToken) {
-        setHumanApiToken(session.humanApiToken);
+        await setHumanApiToken(session.humanApiToken);
       }
       await context?.refreshAuthBootstrap();
       const confirmed = await getAuthBootstrap({

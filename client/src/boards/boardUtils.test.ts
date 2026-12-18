@@ -245,7 +245,7 @@ describe("boardUtils", () => {
     ).toBe(2);
   });
 
-  it("includes a hidden post only for the matching participant id", () => {
+  it("never includes hidden posts in the attendee view", () => {
     const posts = [
       createPost({
         _id: "post:board-a:1",
@@ -270,15 +270,10 @@ describe("boardUtils", () => {
     ).toBe(false);
 
     expect(
-      getBoardPostsForAttendeeView(posts, { authorId: "device-a" }).map(
+      getBoardPostsForAttendeeView(posts).map(
         (post) => post.id,
       ),
-    ).toEqual(["1", "3"]);
-    expect(
-      getBoardPostsForAttendeeView(posts, { authorId: "device-b" }).map(
-        (post) => post.id,
-      ),
-    ).toEqual(["2", "3"]);
+    ).toEqual(["3"]);
   });
 
   it("assigns a stable display color class per author key", () => {
@@ -305,9 +300,7 @@ describe("boardUtils", () => {
     ];
 
     expect(
-      getBoardPostsForAttendeeView(posts, { authorId: "any-id" }).map(
-        (post) => post.id,
-      ),
+      getBoardPostsForAttendeeView(posts).map((post) => post.id),
     ).toEqual([]);
   });
 });

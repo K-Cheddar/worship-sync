@@ -1,10 +1,10 @@
 # Feature Contract: Discussion Board Controller
 
-**Contract status:** Confirmed product intent for the responsive redesign; desktop service, data, and permission contracts remain as implemented.
+**Contract status:** Confirmed product intent for the responsive redesign and the 2026-12-03 Board Moderation capability boundary; deployment and CouchDB data-access guarantees remain unverified.
 
 **Approval source:** WorshipSync — Board Controller Mobile UX Redesign request, 2026-10-15; Board Controller Composer and Density Refinement request, 2026-10-16.
 
-**Last reviewed:** 2026-10-16
+**Last reviewed:** 2026-12-03
 
 ## Purpose
 
@@ -64,3 +64,12 @@ Moderators select a board and session, review the unified chronological activity
 ## Technical design notes
 
 Both destination composers remain mounted inside animated zero-height grid rows while inactive, so their local drafts survive destination switches without leaving collapsed content focusable. The posting action row is outside the feed scroll region. The page uses the visual viewport height when available so the flex layout can resize with a virtual keyboard. The existing follow-latest hook remains the authority for feed pinning.
+
+## Board Moderation permission decision (2026-12-03)
+
+- **Approved behavior:** An active church administrator, Full Controller human, eligible paired Full workstation, or human with explicit `permissions.boards.moderate === true` may use routine moderation in the authorized church. Grants are additive; disabling the explicit bit does not remove inherited access. Music or View access, Teams, Services, volunteer or display access alone does not imply moderation.
+- **Capability boundary:** Moderators may read hidden posts, hide/unhide, highlight/unhighlight, and manage the active discussion/presentation queue. Board creation/alias changes, rename, session reset, deletion, persistent configuration and other destructive operations require board-administration authority from an admin, Full Controller, or eligible Full workstation. The explicit moderation grant does not authorize those operations.
+- **Board-only experience:** A board-only human can enter Boards, open `/boards/controller`, refresh the route, manage personal display-name/email-notification settings from the shared user menu, and sign out without starting unrelated Controller managers. Church administration remains admin-only. Browser/Electron end-to-end behavior still needs verification.
+- **Data boundary:** The HTTP API enforces current access and church/database ownership, but direct PouchDB replication remains outside that policy. SEC-001 is Critical and board confidentiality is not complete until that path is contained and tested.
+- **Future migration:** Preserve additive grant semantics and existing Full Controller/workstation inheritance when moving this capability into the centralized evaluator. A future change to narrow inherited access needs separate review.
+- **Approval source/date:** WorshipSync Phase 0B.1 and 0E request, 2026-12-03.

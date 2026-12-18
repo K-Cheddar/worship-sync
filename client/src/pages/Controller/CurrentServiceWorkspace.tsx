@@ -665,6 +665,9 @@ const CurrentServiceWorkspace = () => {
   const roleDataIdentityScopeRef = useRef(identityScopeKey);
   const roleDataEnabledRef = useRef(false);
   const roleDataMountedRef = useRef(false);
+  const roleDataRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const roleDataRefreshPendingRef = useRef(false);
+  const roleDataReloadRef = useRef<() => void>(() => undefined);
   const hasReceivedLiveConnectionRef = useRef(false);
   const [assignmentsIncomplete, setAssignmentsIncomplete] = useState(false);
   const [microphones, setMicrophones] = useState<ServicePlanMicrophone[]>([]);
@@ -782,6 +785,11 @@ const CurrentServiceWorkspace = () => {
     roleDataInFlightChurchIdRef.current = undefined;
     roleDataInFlightIdentityScopeRef.current = "";
     setRoleSelfMemberIdentity({ scopeKey: identityScopeKey, memberId: null });
+    roleDataRefreshPendingRef.current = false;
+    if (roleDataRefreshTimerRef.current) {
+      clearTimeout(roleDataRefreshTimerRef.current);
+      roleDataRefreshTimerRef.current = null;
+    }
   }, [identityScopeKey]);
 
   useEffect(() => {
@@ -792,6 +800,11 @@ const CurrentServiceWorkspace = () => {
       roleDataInFlightRef.current = null;
       roleDataInFlightChurchIdRef.current = undefined;
       roleDataInFlightIdentityScopeRef.current = "";
+      roleDataRefreshPendingRef.current = false;
+      if (roleDataRefreshTimerRef.current) {
+        clearTimeout(roleDataRefreshTimerRef.current);
+        roleDataRefreshTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -818,9 +831,13 @@ const CurrentServiceWorkspace = () => {
   }, [resolvedTab, tab]);
 
   const loadRoleData = useCallback(
-    async ({ preserveOnFailure = true }: { preserveOnFailure?: boolean } = {}) => {
+    async ({
+      preserveOnFailure = true,
+      queueIfInFlight = false,
+    }: { preserveOnFailure?: boolean; queueIfInFlight?: boolean } = {}) => {
       const churchIdAtStart = churchId;
       if (!canLoadRoleData || !churchIdAtStart) {
+        roleDataRefreshPendingRef.current = false;
         if (!preserveOnFailure) {
           setRolePositions([]);
           setRoleTeams([]);
@@ -836,6 +853,7 @@ const CurrentServiceWorkspace = () => {
         roleDataInFlightChurchIdRef.current === churchIdAtStart &&
         roleDataInFlightIdentityScopeRef.current === identityScopeKey
       ) {
+        if (queueIfInFlight) roleDataRefreshPendingRef.current = true;
         return existing;
       }
       roleDataInFlightRef.current = null;
@@ -885,6 +903,14 @@ const CurrentServiceWorkspace = () => {
           roleDataInFlightRef.current = null;
           roleDataInFlightChurchIdRef.current = undefined;
           roleDataInFlightIdentityScopeRef.current = "";
+          if (roleDataRefreshPendingRef.current) {
+            roleDataRefreshPendingRef.current = false;
+            queueMicrotask(() => {
+              if (roleDataMountedRef.current && roleDataEnabledRef.current) {
+                roleDataReloadRef.current();
+              }
+            });
+          }
         }
       });
       roleDataInFlightRef.current = request;
@@ -893,12 +919,31 @@ const CurrentServiceWorkspace = () => {
     [canLoadRoleData, churchId, identityScopeKey],
   );
 
+  roleDataReloadRef.current = () => {
+    void loadRoleData({ preserveOnFailure: true, queueIfInFlight: true });
+  };
+
+  const scheduleRoleDataRefresh = useCallback(() => {
+    if (roleDataRefreshTimerRef.current) {
+      clearTimeout(roleDataRefreshTimerRef.current);
+    }
+    roleDataRefreshTimerRef.current = setTimeout(() => {
+      roleDataRefreshTimerRef.current = null;
+      void loadRoleData({ preserveOnFailure: true, queueIfInFlight: true });
+    }, 300);
+  }, [loadRoleData]);
+
   useEffect(() => {
     if (!canLoadRoleData) {
       roleDataRequestIdRef.current += 1;
       roleDataInFlightRef.current = null;
       roleDataInFlightChurchIdRef.current = undefined;
       roleDataInFlightIdentityScopeRef.current = "";
+      roleDataRefreshPendingRef.current = false;
+      if (roleDataRefreshTimerRef.current) {
+        clearTimeout(roleDataRefreshTimerRef.current);
+        roleDataRefreshTimerRef.current = null;
+      }
       roleScheduleOverridesRef.current.clear();
       setRoleSelfMemberIdentity({ scopeKey: identityScopeKey, memberId: null });
       setRolePositions([]);
@@ -918,6 +963,12 @@ const CurrentServiceWorkspace = () => {
         } else {
           hasReceivedLiveConnectionRef.current = true;
         }
+        return;
+      }
+
+      if (event.type === "teams-data-changed") {
+        const scope = event.scope || "all";
+        if (scope === "teams" || scope === "all") scheduleRoleDataRefresh();
         return;
       }
 
@@ -953,7 +1004,7 @@ const CurrentServiceWorkspace = () => {
         );
       }
     },
-    [loadRoleData],
+    [loadRoleData, scheduleRoleDataRefresh],
   );
 
   useEffect(() => {

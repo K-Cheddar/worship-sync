@@ -57,6 +57,7 @@ describe("ViewAccessBlockedRedirect", () => {
         sessionKind: "human",
         access: "music",
         loginState: "success",
+        canModerateBoards: false,
       },
       "/boards/controller",
       "/boards/controller"

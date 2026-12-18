@@ -1,0 +1,13 @@
+{
+  "database": {
+    "rules": "database.rules.deployed-baseline.json"
+  },
+  "emulators": {
+    "database": {
+      "port": 9100
+    },
+    "ui": {
+      "enabled": false
+    }
+  }
+}

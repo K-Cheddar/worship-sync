@@ -1,9 +1,8 @@
 import { useContext, useEffect, useState } from "react";
-import { onValue, ref } from "firebase/database";
 import { useSelector } from "../hooks";
 import { ControllerInfoContext } from "../context/controllerInfo";
 import { GlobalInfoContext } from "../context/globalInfo";
-import { getChurchDataPath } from "../utils/firebasePaths";
+import { subscribeServiceTimesRealtime } from "../utils/serviceTimesRealtime";
 import type { RootState } from "../store/store";
 import type { DBServices, ServiceTime } from "../types";
 
@@ -44,7 +43,7 @@ export const useAvailableServiceTimes = () => {
           },
     ) => state.undoable?.present?.serviceTimes?.isInitialized ?? false,
   );
-  const { firebaseDb, churchId, loginState } =
+  const { firebaseDb, churchId, loginState, sessionKind, access, permissions, role } =
     useContext(GlobalInfoContext) || {};
   const { db } = useContext(ControllerInfoContext) || {};
   const [fallbackServices, setFallbackServices] = useState<
@@ -61,14 +60,27 @@ export const useAvailableServiceTimes = () => {
     let cancelled = false;
 
     if (firebaseDb && loginState !== "guest" && churchId) {
-      const servicesRef = ref(
-        firebaseDb,
-        getChurchDataPath(churchId, "services"),
-      );
-      const unsubscribe = onValue(servicesRef, (snapshot) => {
-        if (cancelled) return;
-        const data = snapshot.val() as ServiceTime[] | null;
-        setFallbackServices(data ?? []);
+      const hasPlanningAccess = role === "admin" ||
+        permissions?.services === "view" || permissions?.services === "edit";
+      const reader = sessionKind === "display"
+        ? "paired-display"
+        : hasPlanningAccess
+          ? "application"
+          : access && access !== "none"
+            ? "operational"
+            : undefined;
+      if (!reader) {
+        setFallbackServices([]);
+        return;
+      }
+      setFallbackServices(null);
+      const unsubscribe = subscribeServiceTimesRealtime({
+        db: firebaseDb,
+        churchId,
+        reader,
+        onServices: (services) => {
+          if (!cancelled) setFallbackServices(services);
+        },
       });
       return () => {
         cancelled = true;
@@ -97,7 +109,7 @@ export const useAvailableServiceTimes = () => {
     return () => {
       cancelled = true;
     };
-  }, [churchId, db, firebaseDb, loginState, shouldUseReduxServices]);
+  }, [access, churchId, db, firebaseDb, loginState, permissions, role, sessionKind, shouldUseReduxServices]);
 
   return {
     services: shouldUseReduxServices ? reduxServices : (fallbackServices ?? []),

@@ -84,6 +84,7 @@ const WorkstationOperator = () => {
         access: context.access,
         role: context.role,
         permissions: context.permissions,
+        boardAccess: context.boardAccess,
         operatorName: operatorName.trim(),
         displaySurfaceType: context.device?.surfaceType,
         displayOutputId: context.device?.outputId,

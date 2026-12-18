@@ -62,6 +62,7 @@ type ScheduleWorkspaceToolbarProps = {
   staffingSummary: ReactNode;
   membersControl?: ReactNode;
   canEdit: boolean;
+  canEditAssignments?: boolean;
   canUndo: boolean;
   canRedo: boolean;
   undoBlockedByPendingSave: boolean;
@@ -91,6 +92,7 @@ const ScheduleWorkspaceToolbar = ({
   staffingSummary,
   membersControl,
   canEdit,
+  canEditAssignments = canEdit,
   canUndo,
   canRedo,
   undoBlockedByPendingSave,
@@ -191,7 +193,7 @@ const ScheduleWorkspaceToolbar = ({
           className="flex min-w-0 flex-wrap items-center justify-start gap-x-2 gap-y-2 lg:justify-end"
         >
           {membersControl}
-          {canEdit ? (
+          {canEditAssignments ? (
             <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Schedule editing history">
               <Button
                 variant="tertiary"
@@ -225,7 +227,7 @@ const ScheduleWorkspaceToolbar = ({
               />
             </div>
           ) : null}
-          {canEdit ? pasteFromExcelControl : null}
+          {canEditAssignments ? pasteFromExcelControl : null}
           <Menu
             align="end"
             menuItems={[

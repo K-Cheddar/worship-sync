@@ -109,7 +109,7 @@ test("validateBoardPostTextUpdate validates message edits", () => {
   });
 });
 
-test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", () => {
+test("assertAttendeeCanMutateBoardPost requires a verified private credential and active public post", () => {
   const aliasDoc = {
     aliasId: "sunday",
     currentBoardId: "board-a",
@@ -128,7 +128,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     { ok: true },
   );
@@ -137,7 +137,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: "other",
+      ownerCredentialValid: false,
     }),
     {
       ok: false,
@@ -150,7 +150,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: { ...postDoc, boardId: "old-board" },
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     {
       ok: false,
@@ -164,12 +164,12 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: legacyPost,
-      requestAuthorId: "p1",
+      ownerCredentialValid: false,
     }),
     {
       ok: false,
       status: 403,
-      error: "This post cannot be changed from the discussion board.",
+      error: "You can only edit or delete your own posts.",
     },
   );
 
@@ -177,13 +177,22 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: { ...postDoc, deleted: true },
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     {
       ok: false,
       status: 404,
       error: "Post not found.",
     },
+  );
+
+  assert.deepEqual(
+    assertAttendeeCanMutateBoardPost({
+      aliasDoc,
+      postDoc: { ...postDoc, hidden: true },
+      ownerCredentialValid: true,
+    }),
+    { ok: false, status: 404, error: "Post not found." },
   );
 });
 

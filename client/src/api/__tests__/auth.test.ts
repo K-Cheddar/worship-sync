@@ -18,6 +18,7 @@ jest.mock("../../utils/authStorage", () => ({
   setCsrfToken: jest.fn(),
   getDisplayToken: () => "",
   getHumanApiToken: () => humanApiTokenStore.value,
+  loadHumanApiToken: async () => humanApiTokenStore.value,
   getOperatorName: () => "",
   getOrCreateDeviceId: () => "device-1",
   getWorkstationToken: () => workstationTokenStore.value,
@@ -30,10 +31,14 @@ import {
   abandonPreparedAvailabilityBatch,
   apiFetch,
   authenticatedApiFetch,
+  authenticatedStreamFetch,
   dispatchAvailabilityNotificationBatch,
   createHumanSession,
   getAuthBootstrap,
+  getTeamLeadershipAssignments,
+  listTeamLeadershipDirectory,
   logoutSession,
+  mutateTeamLeadershipAssignment,
   removeChurchMember,
   revokeTrustedDevice,
   resendChurchInvite,
@@ -84,7 +89,7 @@ describe("api/auth", () => {
     );
   });
 
-  it("sends Authorization Bearer when packaged Electron has a stored human API token", async () => {
+  it("loads the Electron bearer and identifies the native credential transport", async () => {
     packagedElectron.value = true;
     humanApiTokenStore.value = "wsh_test_token";
     await getAuthBootstrap({});
@@ -96,6 +101,7 @@ describe("api/auth", () => {
         credentials: "include",
         headers: expect.objectContaining({
           Authorization: "Bearer wsh_test_token",
+          "x-worshipsync-client": "electron",
         }),
       }),
     );
@@ -120,7 +126,25 @@ describe("api/auth", () => {
     expect(options.headers["x-workstation-token"]).toBeUndefined();
   });
 
-  it("uses the stored human bearer for packaged Electron SSE requests", async () => {
+  it("marks requests after direct user input and excludes SSE and auth bootstrap", async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    const activity = Date.now();
+    await authenticatedApiFetch("api/churches/church-1/teams");
+    const firstHeaders = (global.fetch as jest.Mock).mock.calls[0][1].headers;
+    expect(Number(firstHeaders["x-worshipsync-human-activity"])).toBeGreaterThanOrEqual(activity - 10);
+    expect(Number(firstHeaders["x-worshipsync-human-activity"])).toBeLessThanOrEqual(Date.now());
+
+    await authenticatedApiFetch("api/churches/church-1/teams/stream", {
+      headers: { Accept: "text/event-stream" },
+    });
+    await getAuthBootstrap({});
+    const sseHeaders = (global.fetch as jest.Mock).mock.calls[1][1].headers;
+    const bootstrapHeaders = (global.fetch as jest.Mock).mock.calls[2][1].headers;
+    expect(sseHeaders["x-worshipsync-human-activity"]).toBeUndefined();
+    expect(bootstrapHeaders["x-worshipsync-human-activity"]).toBeUndefined();
+  });
+
+  it("sends a legacy Electron bearer for SSE until bootstrap replaces it with a cookie", async () => {
     packagedElectron.value = true;
     humanApiTokenStore.value = "human-sse-token";
 
@@ -139,6 +163,8 @@ describe("api/auth", () => {
         }),
       }),
     );
+    const [, options] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(options.headers.Authorization).toBe("Bearer human-sse-token");
   });
 
   it("uses the stored workstation token for packaged Electron SSE requests", async () => {
@@ -240,6 +266,44 @@ describe("api/auth", () => {
           "x-workstation-token": "ws-full-access",
           "x-csrf-token": "csrf-test-token",
         }),
+      }),
+    );
+  });
+
+  it("loads the central leadership index and a selected member's effective access", async () => {
+    const directory = { churchId: "church-1", eligibleMemberships: [], assignments: [] };
+    const details = { membershipId: "church-1_member", permissionsRevision: 3, assignments: [], effectiveAccess: [] };
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(directory) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(details) });
+
+    await expect(listTeamLeadershipDirectory("church-1")).resolves.toMatchObject(directory);
+    await expect(getTeamLeadershipAssignments("church-1", "church-1_member")).resolves.toMatchObject(details);
+
+    expect(global.fetch).toHaveBeenNthCalledWith(1, "http://localhost:5000/api/churches/church-1/team-leadership", expect.objectContaining({ credentials: "include" }));
+    expect(global.fetch).toHaveBeenNthCalledWith(2, "http://localhost:5000/api/churches/church-1/memberships/church-1_member/team-leadership", expect.objectContaining({ credentials: "include" }));
+  });
+
+  it("sends a revision-bound leadership mutation with CSRF protection", async () => {
+    csrfStore.token = "csrf-test-token";
+    const body = {
+      action: "assign" as const,
+      assignmentId: "assign-1",
+      operationId: "operation-1",
+      presetId: "team-leader",
+      scope: { type: "team" as const, id: "team-1" },
+      expectedPermissionRevision: 4,
+    };
+    (global.fetch as jest.Mock).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) });
+
+    await mutateTeamLeadershipAssignment("church-1", "church-1_member", body);
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://localhost:5000/api/churches/church-1/memberships/church-1_member/team-leadership",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ "x-csrf-token": "csrf-test-token" }),
+        body: JSON.stringify(body),
       }),
     );
   });
@@ -515,6 +579,30 @@ describe("api/auth", () => {
 
     expect(recoveryHandler).toHaveBeenCalledTimes(1);
     expect(authErrorHandler).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers a streaming 401 once without consuming the successful body", async () => {
+    setAuthenticatedSessionExpected(true);
+    const recoveryHandler = jest.fn(() => Promise.resolve(true));
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+    const firstBody = { cancel: jest.fn(() => Promise.resolve()) };
+    const streamBody = { getReader: jest.fn() };
+    const retryResponse = { status: 200, ok: true, body: streamBody };
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({ status: 401, ok: false, body: firstBody })
+      .mockResolvedValueOnce(retryResponse);
+
+    try {
+      const response = await authenticatedStreamFetch("api/stream");
+      expect(response).toBe(retryResponse);
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(firstBody.cancel).toHaveBeenCalledTimes(1);
+    expect(streamBody.getReader).not.toHaveBeenCalled();
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -987,5 +1075,34 @@ describe("api/auth", () => {
     }
 
     expect(authErrorHandler).not.toHaveBeenCalled();
+  });
+
+  it("treats an indeterminate authorization response as retryable without prompting for sign-in", async () => {
+    setAuthenticatedSessionExpected(true);
+    const authErrorHandler = jest.fn();
+    const unsubscribeError = registerAuthErrorHandler(authErrorHandler);
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: () => Promise.resolve({
+        code: "AUTHORIZATION_UNAVAILABLE",
+        errorMessage: "Could not verify current access. Try again.",
+      }),
+    });
+
+    try {
+      await expect(removeChurchMember("church-1", "user-7")).rejects.toEqual(
+        expect.objectContaining({
+          status: 503,
+          isReachabilityError: true,
+          code: "AUTHORIZATION_UNAVAILABLE",
+        }),
+      );
+    } finally {
+      unsubscribeError();
+    }
+
+    expect(authErrorHandler).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });

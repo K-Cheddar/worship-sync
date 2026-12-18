@@ -53,6 +53,7 @@ const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"));
 const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"));
 const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"));
 const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"));
+const TeamsLeadershipPage = lazyRoute(() => import("./pages/TeamsLeadershipPage"));
 const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"));
 const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"));
 const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"));
@@ -142,7 +143,14 @@ const TeamsAndServicesIndexRedirect = () => {
 };
 
 const TeamsAndServicesLayout = () => {
-  const { loading, toolbarLogos, churchName, availableNavSections } = useTeamsPage();
+  const {
+    loading,
+    toolbarLogos,
+    churchName,
+    availableNavSections,
+    teamsAuthorizationFresh,
+    servicesAuthorizationFresh,
+  } = useTeamsPage();
   const location = useLocation();
   const pendingNavigation = usePendingTeamsNavigation();
   useTeamsAbandonedReturnCleanup();
@@ -163,6 +171,9 @@ const TeamsAndServicesLayout = () => {
     () => getActiveTeamsNavSection(activePath),
     [activePath],
   );
+  const authorizationFresh = activeSection.domain === "services"
+    ? servicesAuthorizationFresh
+    : teamsAuthorizationFresh;
 
   useLayoutEffect(() => {
     if (pendingPath) {
@@ -230,6 +241,16 @@ const TeamsAndServicesLayout = () => {
           <div className="flex min-h-0 flex-1 flex-col">
             {loading ? (
               getTeamsSectionSkeleton(activeSection.routePath)
+            ) : !authorizationFresh ? (
+              <div className="flex min-h-64 flex-col items-center justify-center gap-3 p-6 text-center" role="alert">
+                <h2 className="text-base font-semibold text-white">Access check needed</h2>
+                <p className="max-w-md text-sm text-gray-300">
+                  This information is hidden until WorshipSync can confirm your access.
+                </p>
+                <Button type="button" onClick={() => window.location.reload()}>
+                  Try again
+                </Button>
+              </div>
             ) : (
               <>
                 <div
@@ -299,6 +320,14 @@ const TeamsAndServicesRoutes = () => (
         element={
           <TeamsSectionRoute routePath="groups">
             <TeamsGroupsPage />
+          </TeamsSectionRoute>
+        }
+      />
+      <Route
+        path="leadership"
+        element={
+          <TeamsSectionRoute routePath="leadership">
+            <TeamsLeadershipPage />
           </TeamsSectionRoute>
         }
       />

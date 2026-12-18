@@ -14,6 +14,9 @@ import express from "express";
 import { chromium } from "@playwright/test";
 import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { createAppSessionGuards } from "./appSessionGuards.js";
+import { createTeamsStreamRouteHandler } from "./teamsStreamRoute.js";
+import { createTeamsSseTransport } from "./teamsSse.js";
 import { registerVolunteerRoutes } from "./volunteerRoutes.js";
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
@@ -27,14 +30,71 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const application = express();
   application.use(express.json());
   const requestPaths = [];
-  application.use((req, _res, next) => { requestPaths.push(req.originalUrl); next(); });
+  const requestResults = [];
+  const authBootstrapSummaries = [];
+  application.use((req, res, next) => {
+    const isApiRequest = req.originalUrl.startsWith("/api/");
+    if (isApiRequest) requestPaths.push(req.originalUrl);
+    const sendJson = res.json;
+    res.json = function sendJsonWithSafeTestDiagnostics(payload) {
+      if (req.path === "/api/auth/me") {
+        authBootstrapSummaries.push({
+          authenticated: payload?.authenticated === true,
+          sessionKind: payload?.sessionKind || null,
+          role: payload?.role || null,
+          hasChurch: Boolean(payload?.churchId),
+          teamsPermission: payload?.permissions?.teams || null,
+          servicesPermission: payload?.permissions?.services || null,
+          teamScopeCount: Object.keys(payload?.permissions?.teamScopes || {}).length,
+          errorCode: payload?.code || null,
+        });
+      }
+      return sendJson.call(this, payload);
+    };
+    if (isApiRequest) {
+      res.on("finish", () => requestResults.push({
+        method: req.method,
+        path: req.originalUrl,
+        status: res.statusCode,
+        hasAuthorizationHeader: Boolean(req.headers.authorization),
+        hasTeamsAuthorizationLease: Boolean(res.getHeader("X-WorshipSync-Authorization-Capability") === "teams" &&
+          res.getHeader("X-WorshipSync-Authorization-Church")),
+      }));
+    }
+    next();
+  });
   const server = createServer({ key: readFileSync("client/local.worshipsync.net-key.pem"), cert: readFileSync("client/local.worshipsync.net.pem") }, application);
   await new Promise((yes) => server.listen(0, "127.0.0.1", yes));
   const base = `https://127.0.0.1:${server.address().port}`;
   process.env.AUTH_APP_BASE_URL = base;
   const secret = `synthetic-local-browser-portal-test-${randomUUID()}`;
   process.env.AUTH_VOLUNTEER_PORTAL_SECRET = secret;
-  const { authHandlers, COLLECTIONS, setServerFirestoreForTests, seedActiveHumanBearerForServerTests } = await import("../authService.js");
+  const {
+    authHandlers,
+    COLLECTIONS,
+    requireBroadTeamsViewSession,
+    resolveRequestBootstrap,
+    assertServerCsrf,
+    setServerFirestoreForTests,
+    seedActiveHumanBearerForServerTests,
+  } = await import("../authService.js");
+  let teamsSseTransport;
+  const { requireAppSession } = createAppSessionGuards({
+    resolveRequestBootstrap,
+    assertRequestCsrf: assertServerCsrf,
+  });
+  // This is the production Teams stream route. The operator UI needs its
+  // server-issued authorization-verified event before it reveals protected
+  // roster data; the bootstrap response itself does not mint that lease.
+  application.get(
+    "/api/churches/:churchId/teams/stream",
+    requireAppSession,
+    createTeamsStreamRouteHandler({
+      requireBroadTeamsViewSession,
+      addTeamsSseClient: (...args) => teamsSseTransport.addTeamsSseClient(...args),
+      removeTeamsSseClient: (...args) => teamsSseTransport.removeTeamsSseClient(...args),
+    }),
+  );
   registerVolunteerRoutes(application, authHandlers);
   // Real operator entry/guards and Teams data for the administrator journey.
   application.get("/api/auth/me", authHandlers.getAuthMe);
@@ -51,6 +111,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const expiredMemberId = `browser_expired_${suffix}`;
   const app = initializeApp({ projectId: "demo-worshipsync" }, `browser-${suffix}`);
   const db = getFirestore(app); setServerFirestoreForTests(db);
+  teamsSseTransport = createTeamsSseTransport({ getFirestore: () => db });
   const refs = [];
   const seed = async (collection, id, data) => {
     const ref = db.collection(collection).doc(id); refs.push(ref); await ref.set(data); return ref;
@@ -129,12 +190,26 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       permissions: ["clipboard-read", "clipboard-write"], viewport: { width: 1440, height: 1000 } });
     await adminContext.route("**/*", (route) => route.request().url().startsWith(base) ? route.continue() : route.abort());
     const adminPage = await adminContext.newPage();
+    const adminBrowserErrors = [];
+    adminPage.on("pageerror", (error) => adminBrowserErrors.push(error.message));
     adminPage.setDefaultTimeout(15_000);
+    const teamsStreamResponsePromise = adminPage.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === `/api/churches/${churchId}/teams/stream`;
+    });
     await adminPage.goto(`${base}/#/teams-and-services/members`);
+    const teamsStreamResponse = await teamsStreamResponsePromise;
+    assert.equal(teamsStreamResponse.status(), 200, "The real Teams stream route should authorize the admin");
+    assert.equal(teamsStreamResponse.headers()["x-worshipsync-authorization-capability"], "teams",
+      "The production authorization stream lease must be present for the built client");
+    assert.equal(teamsStreamResponse.headers()["x-worshipsync-authorization-church"], churchId);
     await adminPage.getByRole("button", { name: /Alex Volunteer/ }).click().catch(async (error) => {
       // This is before any credential is prepared; diagnostics contain no link.
       console.error("Synthetic operator entry:", await adminPage.locator("body").innerText());
       console.error("Synthetic operator paths:", requestPaths);
+      console.error("Synthetic operator responses:", requestResults);
+      console.error("Synthetic operator auth bootstrap:", authBootstrapSummaries);
+      console.error("Synthetic operator browser errors:", adminBrowserErrors);
       throw error;
     });
     await adminPage.getByText("Personal My Schedule access", { exact: true }).click();
