@@ -175,6 +175,10 @@ const songDocument = {
   type: "song",
   name: "Song A",
 } as DBItem;
+const songDocuments = [songDocument];
+const emptyAssignedToHistoryValues: string[] = [];
+const emptyRoleNoteOptions: never[] = [];
+const emptyTeamNoteOptions: never[] = [];
 
 let originalMatchMedia: typeof window.matchMedia;
 
@@ -228,19 +232,23 @@ const renderList = ({
     return (
       <>
         <ServicePlanSectionList
-          sections={sections}
-          canEdit
-          isEditing
-          structureOnly={structureOnly}
-          onSectionsChange={setSections}
-          selection={selection}
-          onSelectionChange={setSelection}
-          microphones={microphoneCatalog}
-          iemEquipment={iemEquipment}
-          allSongDocs={[songDocument]}
-          reviewingElementId={reviewingElementId}
-          isFollowingLive={isFollowingLive}
-          scrollId={scrollId}
+            sections={sections}
+            canEdit
+            isEditing
+            structureOnly={structureOnly}
+            onSectionsChange={setSections}
+            selection={selection}
+            onSelectionChange={setSelection}
+            assignedToHistoryValues={emptyAssignedToHistoryValues}
+            roleNoteOptions={emptyRoleNoteOptions}
+            scheduledPositionOptions={emptyRoleNoteOptions}
+            teamNoteOptions={emptyTeamNoteOptions}
+            microphones={microphoneCatalog}
+            iemEquipment={iemEquipment}
+            allSongDocs={songDocuments}
+            reviewingElementId={reviewingElementId}
+            isFollowingLive={isFollowingLive}
+            scrollId={scrollId}
         />
         <button
           type="button"
