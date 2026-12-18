@@ -965,6 +965,7 @@ const ServicePlanEditor = ({
     setMergeApplying(false);
     setRestoringRecovery(false);
     loadedEditorIdentityRef.current = "";
+    lastNotifiedTimingSignatureRef.current = undefined;
     onPlanTimingChange?.(null);
     setPlan(null);
     setSections(null);
