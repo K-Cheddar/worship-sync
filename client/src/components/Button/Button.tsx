@@ -1,18 +1,11 @@
-import React, {
-  forwardRef,
-  FunctionComponent,
-  ReactNode,
-  useContext,
-  useMemo,
-  useRef,
-} from "react";
-import { FileQuestion } from "lucide-react";
+import React, { forwardRef, FunctionComponent, ReactNode, useRef } from "react";
+import { FileQuestion, LoaderCircle } from "lucide-react";
 import { Link } from "react-router-dom";
 import ShadcnButton, { type ButtonVariantProps } from "@/components/ui/Button";
 import Icon from "../Icon/Icon";
 import { cn } from "@/utils/cnHelper";
 import Spinner from "../Spinner/Spinner";
-import { ControllerInfoContext } from "../../context/controllerInfo";
+import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
 
 export type ButtonProps = Omit<
   React.HTMLProps<HTMLButtonElement | HTMLAnchorElement>,
@@ -38,12 +31,16 @@ export type ButtonProps = Omit<
   truncate?: boolean;
   padding?: string;
   iconSize?: "xs" | "sm" | "md" | "lg" | "xl" | number;
+  /** Default controls are compact; use prominent only for intentionally larger actions. */
+  controlSize?: "compact" | "default" | "prominent";
   type?: "button" | "submit" | "reset" | undefined;
   isLoading?: boolean;
   position?: "relative" | "absolute";
   component?: "button" | "link";
   to?: string;
   state?: unknown;
+  pendingNavigation?: boolean;
+  pendingLabel?: string;
 };
 
 type UiVariant = NonNullable<ButtonVariantProps["variant"]>;
@@ -71,11 +68,12 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       variant = "primary",
       wrap = false,
       iconPosition = "left",
-      gap = "gap-1",
+      gap = "gap-[6px]",
       padding,
       isSelected = false,
       truncate = false,
       iconSize: _iconSize,
+      controlSize = "default",
       type = "button",
       isLoading = false,
       image,
@@ -83,6 +81,8 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       component = "button",
       to,
       state,
+      pendingNavigation = false,
+      pendingLabel,
       onClick,
       disabled = false,
       size: _htmlSize,
@@ -93,24 +93,20 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
     const fallbackRef = useRef<HTMLButtonElement | HTMLAnchorElement>(null);
     const buttonRef = ref || fallbackRef;
 
-    const { isMobile } = useContext(ControllerInfoContext) || {};
-
-    // Prefer explicit iconSize. Default xl when isMobile is for controller touch
-    // targets; that context flag is sticky, so settings pages should pass iconSize.
-    const iconSize = useMemo(() => {
-      if (isMobile) {
-        return _iconSize || "xl";
-      }
-      return _iconSize || "md";
-    }, [isMobile, _iconSize]);
+    const iconSize = _iconSize || "sm";
 
     const iconColor =
       variant === "cta" || variant === "destructive" || variant === "secondary"
         ? (color ?? "#ffffff")
         : color;
 
-    const iconWProps = (
-      <Icon svg={svg || FileQuestion} color={iconColor} size={iconSize} />
+    const renderIcon = (isPending = false) => (
+      <Icon
+        svg={isPending && svg ? LoaderCircle : svg || FileQuestion}
+        color={iconColor}
+        size={iconSize}
+        svgClassName={isPending && svg ? "animate-spin" : undefined}
+      />
     );
 
     const _padding = padding
@@ -130,7 +126,10 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       variant === "textLink" ? "font-normal" : "font-semibold",
       "max-w-full justify-start",
       gap,
-      variant !== "textLink" && "max-md:min-h-[2rem]",
+      variant !== "textLink" && "min-w-[32px] max-md:min-h-[44px] max-md:min-w-[44px]",
+      variant !== "textLink" && controlSize === "compact" && "min-h-7",
+      variant !== "textLink" && controlSize === "default" && "min-h-[32px]",
+      variant !== "textLink" && controlSize === "prominent" && "min-h-[44px]",
       variant !== "textLink" && "disabled:opacity-65",
       disabled && "pointer-events-none cursor-not-allowed opacity-65",
       _padding,
@@ -142,11 +141,11 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       className
     );
 
-    const commonContent = (
+    const commonContent = (isPending = false) => (
       <>
-        {svg && iconPosition === "left" && iconWProps}
+        {svg && iconPosition === "left" && renderIcon(isPending)}
         {children}
-        {svg && iconPosition === "right" && iconWProps}
+        {svg && iconPosition === "right" && renderIcon(isPending)}
         {image && <img src={image} alt={image} />}
         {isLoading && (
           <Spinner
@@ -161,6 +160,42 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
     const refProp = buttonRef as React.Ref<HTMLButtonElement>;
 
     if (component === "link") {
+      const link = pendingNavigation && !disabled ? (
+        <PendingNavigationLink
+          ref={refProp as React.Ref<HTMLAnchorElement>}
+          to={to || "#"}
+          state={state}
+          pendingLabel={pendingLabel || (typeof children === "string" ? children : "this page")}
+          {...rest}
+          aria-label={rest["aria-label"] ?? (typeof children === "string" ? children : pendingLabel)}
+          onClick={onClick as React.MouseEventHandler<HTMLAnchorElement>}
+        >
+          {(isPending) => (
+            <>
+              {isPending && !svg ? <LoaderCircle aria-hidden="true" className="absolute left-2 size-4 animate-spin" /> : null}
+              {commonContent(isPending)}
+            </>
+          )}
+        </PendingNavigationLink>
+      ) : (
+        <Link
+          to={disabled ? "#" : to || "#"}
+          state={state}
+          {...rest}
+          aria-disabled={disabled || undefined}
+          aria-busy={isLoading || rest["aria-busy"] || undefined}
+          tabIndex={disabled ? -1 : rest.tabIndex}
+          onClick={(e) => {
+            if (disabled) {
+              e.preventDefault();
+              return;
+            }
+            onClick?.(e as React.MouseEvent<HTMLAnchorElement>);
+          }}
+        >
+          {commonContent()}
+        </Link>
+      );
       return (
         <ShadcnButton
           ref={refProp}
@@ -169,26 +204,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
           size={uiSize}
           className={layoutClassName}
         >
-          <Link
-            to={disabled ? "#" : to || "#"}
-            state={state}
-            {...rest}
-            aria-disabled={disabled || undefined}
-            aria-busy={isLoading || rest["aria-busy"] || undefined}
-            tabIndex={disabled ? -1 : rest.tabIndex}
-            onClick={(e) => {
-              if (disabled) {
-                e.preventDefault();
-                return;
-              }
-              if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                e.preventDefault();
-              }
-              onClick?.(e as React.MouseEvent<HTMLAnchorElement>);
-            }}
-          >
-            {commonContent}
-          </Link>
+          {link}
         </ShadcnButton>
       );
     }
@@ -205,7 +221,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
         {...rest}
         aria-busy={isLoading || rest["aria-busy"] || undefined}
       >
-        {commonContent}
+        {commonContent()}
       </ShadcnButton>
     );
   }

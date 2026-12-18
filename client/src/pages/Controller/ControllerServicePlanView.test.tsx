@@ -648,7 +648,7 @@ describe("ControllerServicePlanView", () => {
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(store.getState().itemList).toBe(outlineStateBefore);
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", {
       name: "View Song: Same Song (attachment 2 of 2)",
     }));
@@ -687,7 +687,7 @@ describe("ControllerServicePlanView", () => {
     expect(screen.getByRole("heading", { name: "Lyrics — Pending song" })).toBeInTheDocument();
     expect(screen.getByText("Attached pending lyrics")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     const missingElement: ServicePlanElement = {
       id: "missing-song",
       type: "song",

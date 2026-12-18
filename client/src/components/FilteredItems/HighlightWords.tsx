@@ -11,6 +11,7 @@ type HighlightWordsProps = {
   /** Retained for callers; partial matching now follows shared retrieval rules. */
   allowPartial?: boolean;
   preserveLineBreaks?: boolean;
+  inline?: boolean;
 };
 
 const HighlightWords = ({
@@ -20,6 +21,7 @@ const HighlightWords = ({
   highlightWordColor = "text-orange-400",
   nonHighlightWordColor = "text-gray-300",
   preserveLineBreaks = false,
+  inline = false,
 }: HighlightWordsProps) => {
   const text = preserveLineBreaks ? string : string.replace(/\r?\n/g, " ");
   const ranges = useMemo(
@@ -52,8 +54,9 @@ const HighlightWords = ({
     if (start < end) spans.push(renderPart(start, end));
     return spans;
   });
+  const Tag = inline ? "span" : "p";
   return (
-    <p
+    <Tag
       className={cn(
         nonHighlightWordColor,
         preserveLineBreaks && "whitespace-pre-wrap",
@@ -61,7 +64,7 @@ const HighlightWords = ({
       )}
     >
       {parts}
-    </p>
+    </Tag>
   );
 };
 

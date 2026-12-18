@@ -38,6 +38,7 @@ const mockReadMediaItemForDeletion = jest.fn();
 const mockLoadMediaLibrary = jest.fn();
 let mockActivityAvailable = true;
 const mockSweepMediaReferencesBeforeDelete = jest.fn();
+const mockHasMediaReferencesToDeletedRows = jest.fn();
 const mockDeleteCloudinaryMediaAsset = jest.fn();
 const mockDeleteMuxAsset = jest.fn();
 const mockCreateNewFreeForm = jest.fn();
@@ -434,6 +435,14 @@ jest.mock("../MediaModal", () => ({
 jest.mock("../../../utils/mediaReferenceSweep", () => ({
   sweepMediaReferencesBeforeDelete: (...args: unknown[]) =>
     mockSweepMediaReferencesBeforeDelete(...args),
+  hasMediaReferencesToDeletedRows: (...args: unknown[]) =>
+    mockHasMediaReferencesToDeletedRows(...args),
+  hasSupersededMediaReferences: jest.fn().mockResolvedValue(false),
+  replaceMediaReferencesForReplacement: jest.fn().mockResolvedValue({
+    ok: true,
+    failedDocIds: [],
+    rollback: jest.fn().mockResolvedValue("complete"),
+  }),
 }));
 
 jest.mock("../../../utils/controllerMediaRouteFolders", () => ({
@@ -726,6 +735,7 @@ describe("Media", () => {
       failedDocIds: [],
       rollback: jest.fn().mockResolvedValue("complete"),
     });
+    mockHasMediaReferencesToDeletedRows.mockResolvedValue(false);
     mockReadMediaItemForDeletion.mockImplementation(async (_db, id: string) => {
       const item = mockState.media.list.find((row: { id: string }) => row.id === id);
       return item ? {
@@ -1320,6 +1330,32 @@ describe("Media", () => {
         .at(-1);
       expect(activity).toEqual(expect.objectContaining({ type: "Media deletion", status: "complete" }));
     });
+  });
+
+  it("stops Media removal when a saved reference remains after the sweep", async () => {
+    mockState = makeBaseState();
+    mockSelectedMediaIds = new Set(["media-1"]);
+    mockSelectedMedia = { ...mockState.media.list[0], source: "cloudinary" as const };
+    const rollback = jest.fn().mockResolvedValue("complete");
+    mockSweepMediaReferencesBeforeDelete.mockResolvedValue({
+      ok: true,
+      failedDocIds: [],
+      rollback,
+    });
+    mockHasMediaReferencesToDeletedRows.mockResolvedValue(true);
+    await renderMedia();
+
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await userEvent.click(screen.getByRole("button", { name: "confirm-delete" }));
+
+    await waitFor(() => expect(mockHasMediaReferencesToDeletedRows).toHaveBeenCalled());
+    expect(mockDeleteMediaItemAtRevisionFromPouch).not.toHaveBeenCalled();
+    expect(mockDeleteCloudinaryMediaAsset).not.toHaveBeenCalled();
+    expect(mockDispatch).not.toHaveBeenCalledWith({
+      type: "media/removeMediaItemFromRemote",
+      payload: "media-1",
+    });
+    expect(rollback).toHaveBeenCalledTimes(1);
   });
 
   it("stops an item deletion before another mutation after the church session changes", async () => {

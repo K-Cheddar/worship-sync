@@ -1,0 +1,7 @@
+{
+  "id": "display-selection-recovery-2026-12-14",
+  "date": "2026-12-14",
+  "type": "fixed",
+  "title": "More reliable display selection",
+  "description": "Projector, monitor, stream, and board menus now refresh available screens and let you retry when screen discovery fails."
+}

@@ -1,27 +1,28 @@
-import { lazy, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { AlertCircle, Check, Copy } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertCircle, Check, Copy, LoaderCircle } from "lucide-react";
+import { Link } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Icon from "../../components/Icon/Icon";
 import type { EntityIcon } from "../../components/icons/iconTypes";
 import { cn } from "../../utils/cnHelper";
 import { buildShareableHashRouterUrl } from "../../utils/environment";
+import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
 
 export const HOME_NAVIGATION_GRID_CLASS =
   "grid auto-rows-fr grid-cols-2 gap-2 md:grid-cols-3 md:gap-3 lg:grid-cols-4";
 
 export const HOME_TILE_CLASS =
-  "flex h-full min-h-[48px] min-w-0 w-full items-center rounded-2xl border border-gray-600 bg-gray-900 px-0 py-0 text-left text-white transition-colors duration-150 hover:border-gray-500 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 active:translate-y-px max-sm:!min-h-[48px] sm:min-h-[82px]";
+  "flex h-full min-h-[48px] min-w-0 w-full items-center rounded-2xl border border-gray-600 bg-gray-900 px-0 py-0 text-left text-white transition-colors duration-150 hover:border-gray-500 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 active:translate-y-px max-sm:!min-h-[48px] sm:min-h-[56px]";
 
 export const HOME_TILE_DESCRIPTION_SIZE_CLASS =
-  "min-h-[48px] max-sm:!min-h-[48px] sm:min-h-[82px]";
+  "min-h-[48px] max-sm:!min-h-[48px] sm:min-h-[68px]";
 
 export const HOME_TILE_CONTENT_CLASS =
-  "flex w-full min-w-0 items-center px-[8px] sm:px-4";
+  "flex w-full min-w-0 items-center px-[12px]";
 
 export const HOME_TILE_ICON_CLASS =
-  "flex h-12 w-8 shrink-0 items-center justify-center rounded-xl sm:h-14";
+  "flex size-[32px] shrink-0 items-center justify-center rounded-xl";
 
 const LazyWorshipSyncIcon = lazy(() => import("../../components/icons/WorshipSyncIcon"));
 
@@ -36,6 +37,41 @@ type HomeNavigationLinkProps = {
   pending?: boolean;
 };
 
+export const HomeNavigationIcon = ({
+  icon,
+  iconColorClass,
+  iconRef,
+  className = HOME_TILE_ICON_CLASS,
+  size = "xl",
+}: {
+  icon: LucideIcon;
+  iconColorClass: string;
+  iconRef?: EntityIcon;
+  className?: string;
+  size?: "sm" | "md" | "lg" | "xl";
+}) => (
+  <span
+    aria-hidden
+    data-testid="home-navigation-icon"
+    className={cn(className, iconColorClass)}
+  >
+    {iconRef ? (
+      <Suspense fallback={<Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />}>
+        <LazyWorshipSyncIcon
+          icon={iconRef}
+          className={cn(
+            "shrink-0",
+            size === "xl" ? "size-[32px]" : size === "lg" ? "size-[24px]" : size === "sm" ? "size-[16px]" : "size-[20px]",
+          )}
+          fallback={<Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />}
+        />
+      </Suspense>
+    ) : (
+      <Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />
+    )}
+  </span>
+);
+
 export const HomeNavigationLink = ({
   title,
   to,
@@ -46,57 +82,19 @@ export const HomeNavigationLink = ({
   showDescriptions = false,
   pending = false,
 }: HomeNavigationLinkProps) => {
-  const navigate = useNavigate();
-  const navigationTimeoutRef = useRef<number | null>(null);
-  const [isPending, setIsPending] = useState(false);
-
-  useEffect(
-    () => () => {
-      if (navigationTimeoutRef.current !== null) {
-        window.clearTimeout(navigationTimeoutRef.current);
-      }
-    },
-    [],
-  );
-
-  const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      return;
-    }
-    event.preventDefault();
-    setIsPending(true);
-    navigationTimeoutRef.current = window.setTimeout(() => {
-      navigationTimeoutRef.current = null;
-      navigate(to);
-    }, 0);
-  };
-
-  const content = (
-    <span className={cn(HOME_TILE_CONTENT_CLASS, "gap-3 py-[8px] sm:py-0")}>
-      <span
-        aria-hidden
-        data-testid="home-navigation-icon"
-        className={cn(HOME_TILE_ICON_CLASS, iconColorClass)}
-      >
-        {iconRef ? (
-          <Suspense fallback={<Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />}>
-            <LazyWorshipSyncIcon
-              icon={iconRef}
-              className="h-7 w-7"
-              fallback={<Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />}
-            />
-          </Suspense>
-        ) : (
-          <Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />
-        )}
-      </span>
+  const content = (isPending: boolean) => (
+    <span className={cn(HOME_TILE_CONTENT_CLASS, "gap-[8px] py-[8px] sm:py-0")}>
+      {isPending ? (
+        <span aria-hidden className={cn(HOME_TILE_ICON_CLASS, iconColorClass)}>
+          <LoaderCircle className="size-[32px] shrink-0 animate-spin" />
+        </span>
+      ) : (
+        <HomeNavigationIcon
+          icon={icon}
+          iconColorClass={iconColorClass}
+          iconRef={iconRef}
+        />
+      )}
       {showDescriptions && description ? (
         <span className="min-w-0 flex-1">
           <span className="block break-words text-[0.9375rem] font-semibold leading-snug tracking-[-0.01em] sm:text-[1.0625rem]">
@@ -124,28 +122,23 @@ export const HomeNavigationLink = ({
         )}
         aria-disabled="true"
       >
-        {content}
+        {content(false)}
       </div>
     );
   }
 
   return (
-    <Button
-      variant="none"
+    <PendingNavigationLink
       to={to}
-      component="link"
-      aria-busy={isPending}
-      isLoading={isPending}
-      onClick={handleClick}
+      pendingLabel={title}
       className={cn(
         HOME_TILE_CLASS,
         showDescriptions && HOME_TILE_DESCRIPTION_SIZE_CLASS,
-        isPending && "border-cyan-300/70 ring-2 ring-cyan-400/30",
+        "flex-wrap",
       )}
-      wrap
     >
       {content}
-    </Button>
+    </PendingNavigationLink>
   );
 };
 

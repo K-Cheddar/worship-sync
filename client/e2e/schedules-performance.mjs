@@ -2,6 +2,8 @@ import { build, createServer, preview, transformWithEsbuild } from "vite";
 import react from "@vitejs/plugin-react";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 
 // Run from client/. This mounts the production Teams shell and real ScheduleTab
@@ -13,21 +15,24 @@ const root = process.cwd();
 const fixture = [
   'import React, { Profiler } from "react";',
   'import { createRoot } from "react-dom/client";',
+  'import { Provider } from "react-redux";',
+  'import { configureStore } from "@reduxjs/toolkit";',
   'import { HashRouter, Route, Routes } from "react-router-dom";',
   'import TeamsAndServices from "/src/pages/Teams/TeamsAndServices";',
   'import { GlobalInfoContext } from "/src/context/globalInfo";',
   'import { ToastProvider } from "/src/context/toastContext";',
   'import "/src/index.css";',
   'window.__schedulesProfile = { longTasks: [], commits: [], memberDetailsMs: 0, memberDetailsCount: 0 };',
+  'const fixtureStore = configureStore({ reducer: (state = { undoable: { present: { preferences: { scrollbarWidth: "0px" } } }, controllerProfiles: { list: [], isLoaded: true, syncedChurchId: "fixture-church", remoteRevision: 0 } }) => state });',
   'try { new PerformanceObserver((list) => list.getEntries().forEach((entry) => window.__schedulesProfile.longTasks.push({ startTime: entry.startTime, duration: entry.duration }))).observe({ entryTypes: ["longtask"] }); } catch {}',
   'const onRender = (id, phase, actualDuration, baseDuration, startTime, commitTime) => window.__schedulesProfile.commits.push({ id, phase, actualDuration, startTime, commitTime });',
   'createRoot(document.getElementById("root")).render(',
-  '  <GlobalInfoContext.Provider value={{ loginState: "loggedIn", churchId: "fixture-church", churchName: "Fixture Church", role: "admin" }}>',
+  '  <Provider store={fixtureStore}><GlobalInfoContext.Provider value={{ loginState: "loggedIn", churchId: "fixture-church", churchName: "Fixture Church", role: "admin" }}>',
   '    <ToastProvider><Profiler id="teams-shell" onRender={onRender}><HashRouter><Routes>',
   '      <Route path="/teams-and-services/*" element={<TeamsAndServices />} />',
   '      <Route path="/home" element={<div>Home</div>} />',
   '    </Routes></HashRouter></Profiler></ToastProvider>',
-  '  </GlobalInfoContext.Provider>',
+  '  </GlobalInfoContext.Provider></Provider>',
   ');',
 ].join("\n");
 
@@ -112,30 +117,84 @@ const schedulesPerformancePlugin = {
       });
     },
   };
-const fixturePlugins = () => [schedulesPerformancePlugin, react()];
-const server = await createServer({
-  configFile: false,
-  root,
-  plugins: fixturePlugins(),
-  optimizeDeps: {
-    entries: ["src/pages/Teams/TeamsAndServices.tsx"],
-  },
-  resolve: { alias: { "@": resolve(root, "src") } },
-  server: { host: "127.0.0.1", port: 3113, strictPort: true },
+const baselineMode = process.argv.includes("--baseline");
+const baselineSource = (file) => execFileSync("git", ["show", `HEAD:${file}`], {
+  cwd: resolve(root, ".."),
+  encoding: "utf8",
 });
-
-await server.listen();
+const baselineFiles = baselineMode ? {
+  scheduleTab: baselineSource("client/src/pages/Teams/schedule/ScheduleTab.tsx"),
+  scheduleToolbar: baselineSource("client/src/pages/Teams/schedule/ScheduleWorkspaceToolbar.tsx"),
+  staffingSummary: baselineSource("client/src/pages/Teams/schedule/ScheduleStaffingSummary.tsx"),
+  rangeSelector: baselineSource("client/src/pages/Teams/components/RangeSelector.tsx"),
+} : null;
+const baselineSourcePlugin = baselineMode ? {
+  name: "schedule-toolbar-before-source",
+  enforce: "pre",
+  resolveId(source, importer) {
+    if (source === "./ScheduleWorkspaceToolbar" && importer?.replaceAll("\\", "/").endsWith("/schedule/ScheduleTab.tsx")) {
+      return resolve(root, "src/pages/Teams/schedule/ScheduleToolbar.tsx");
+    }
+  },
+  load(id) {
+    const normalized = id.replaceAll("\\", "/");
+    if (normalized.endsWith("/schedule/ScheduleTab.tsx")) return baselineFiles.scheduleTab;
+    if (normalized.endsWith("/schedule/ScheduleToolbar.tsx")) return baselineFiles.scheduleToolbar;
+    if (normalized.endsWith("/schedule/ScheduleStaffingSummary.tsx")) return baselineFiles.staffingSummary;
+    if (normalized.endsWith("/Teams/components/RangeSelector.tsx")) return baselineFiles.rangeSelector;
+  },
+} : null;
+const fixturePlugins = () => [
+  ...(baselineSourcePlugin ? [baselineSourcePlugin] : []),
+  schedulesPerformancePlugin,
+  react(),
+];
+const responsiveOnly = process.argv.includes("--responsive-only");
+const responsiveOutDir = resolve(root, "node_modules/.cache/schedule-toolbar-responsive-" + process.pid);
+let server;
+let previewServer;
+let localOrigin;
+if (responsiveOnly) {
+  await build({
+    configFile: false,
+    root,
+    plugins: fixturePlugins(),
+    resolve: { alias: { "@": resolve(root, "src") } },
+    build: {
+      outDir: responsiveOutDir,
+      emptyOutDir: true,
+      rollupOptions: { input: resolve(root, "e2e/schedules-performance.html") },
+    },
+  });
+  previewServer = await preview({
+    configFile: false,
+    root,
+    build: { outDir: responsiveOutDir },
+    preview: { host: "127.0.0.1", port: 3113, strictPort: true },
+  });
+  localOrigin = "http://127.0.0.1:3113";
+} else {
+  server = await createServer({
+    configFile: false,
+    root,
+    plugins: fixturePlugins(),
+    optimizeDeps: { entries: ["src/pages/Teams/TeamsAndServices.tsx"] },
+    resolve: { alias: { "@": resolve(root, "src") } },
+    server: { host: "127.0.0.1", port: 3113, strictPort: true },
+  });
+  await server.listen();
+  localOrigin = "http://127.0.0.1:3113";
+}
 const browser = await chromium.launch({ headless: true });
 try {
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
-  const localOrigin = "http://127.0.0.1:3113";
   await page.route("**/*", (route) => new URL(route.request().url()).origin === localOrigin
     ? route.continue()
     : route.abort("blockedbyclient"));
-  await page.goto(localOrigin + "/navigation-performance#/teams-and-services/members");
+  await page.goto(localOrigin + (responsiveOnly ? "/e2e/schedules-performance.html" : "/navigation-performance") + "#/teams-and-services/members");
   await page.waitForTimeout(1000);
   if (await page.getByRole("heading", { name: "Fixture section" }).count() === 0) {
     console.error("Browser fixture did not reach Members:", await page.locator("body").innerText(), errors);
@@ -178,33 +237,96 @@ try {
       .filter(({ name }) => /TeamsSchedulesPage|ScheduleTab|teamSchedulePeriod/.test(name))
       .map(({ name, duration, transferSize }) => ({ name, duration, transferSize })),
   }));
-  assert(skeletonSeen, "Schedules skeleton should display while its lazy module is pending");
+  if (!responsiveOnly) assert(skeletonSeen, "Schedules skeleton should display while its lazy module is pending");
   assert.equal(firstVisit.memberDetailsRenderCount, 0, "collapsed member details should not be built on the initial visit");
   assert(firstVisit.url.endsWith("/teams-and-services/schedules"));
   assert.equal(await schedulesLink.getAttribute("aria-current"), "page");
+
+  if (baselineMode) {
+    await mkdir(resolve(root, "../test-results"), { recursive: true });
+    for (const viewport of [
+      { width: 390, height: 844, name: "mobile" },
+      { width: 768, height: 1024, name: "tablet" },
+      { width: 1038, height: 900, name: "narrow-desktop" },
+      { width: 1440, height: 900, name: "desktop" },
+    ]) {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.screenshot({
+        path: resolve(root, `../test-results/schedule-toolbar-before-${viewport.name}.png`),
+        fullPage: true,
+      });
+      await page.getByRole("button", { name: "More schedule options" }).click();
+      await page.getByRole("menu").waitFor({ state: "visible" });
+      await page.waitForTimeout(450);
+      await page.screenshot({
+        path: resolve(root, `../test-results/schedule-toolbar-before-overflow-${viewport.name}.png`),
+        fullPage: true,
+      });
+      await page.keyboard.press("Escape");
+      await page.getByRole("menu").waitFor({ state: "hidden" });
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+      await page.getByRole("button", { name: "More schedule actions" }).click();
+      await page.getByRole("menu").waitFor({ state: "visible" });
+      await page.waitForTimeout(450);
+      await page.screenshot({
+        path: resolve(root, `../test-results/schedule-toolbar-before-workspace-overflow-${viewport.name}.png`),
+        fullPage: true,
+      });
+      await page.keyboard.press("Escape");
+      await page.getByRole("menu").waitFor({ state: "hidden" });
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+    }
+    console.log("PASS captured the pre-refactor two-menu layout at four responsive widths");
+    await browser.close();
+    await previewServer?.close();
+    process.exit(0);
+  }
 
   const staffingSummary = page.getByRole("status", { name: "Schedule staffing summary" });
   await staffingSummary.waitFor({ state: "visible" });
   const lifecycleBanner = page.getByRole("group", { name: "Schedule status banner" });
   await lifecycleBanner.waitFor({ state: "visible" });
-  const scheduleControls = page.getByRole("group", { name: "Team schedule controls" });
-  await scheduleControls.waitFor({ state: "visible" });
+  const scheduleToolbar = page.getByRole("toolbar", { name: "Team schedule toolbar" });
+  await scheduleToolbar.waitFor({ state: "visible" });
   for (const viewport of [
+    { width: 320, height: 720 },
     { width: 390, height: 844 },
     { width: 768, height: 1024 },
+    { width: 1024, height: 900 },
+    { width: 1038, height: 900 },
+    { width: 1100, height: 900 },
+    { width: 1280, height: 900 },
     { width: 1440, height: 900 },
+    { width: 1920, height: 1080 },
   ]) {
     await page.setViewportSize(viewport);
+    await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
     const layout = await page.evaluate(() => {
       const banner = document.querySelector('[aria-label="Schedule status banner"]');
       const summary = document.querySelector('[aria-label="Schedule staffing summary"]');
-      const controls = document.querySelector('[aria-label="Team schedule controls"]');
-      const moreButton = controls?.querySelector('[aria-label="More schedule actions"]');
-      if (!banner || !summary || !controls || !moreButton) return null;
+      const toolbar = document.querySelector('[aria-label="Team schedule toolbar"]');
+      const controls = toolbar?.querySelector('[aria-label="Schedule actions"]');
+      const selection = document.querySelector('[aria-label="Schedule selection"]');
+      const rangeControls = document.querySelector('[data-testid="range-selector-controls"]');
+      const presetButtons = document.querySelector('[data-testid="range-preset-buttons"]');
+      const presetDropdown = rangeControls?.querySelector(':scope > div:nth-child(2)');
+      const title = document.querySelector('[aria-label="Team schedule identity"]');
+      const header = toolbar?.parentElement;
+      const workspace = document.querySelector('[aria-busy]');
+      const moreButton = toolbar?.querySelector('[aria-label="More schedule actions"]');
+      if (!banner || !summary || !toolbar || !controls || !selection || !rangeControls || !presetButtons || !presetDropdown || !title || !moreButton) return null;
       const bannerBounds = banner.getBoundingClientRect();
       const summaryBounds = summary.getBoundingClientRect();
+      const toolbarBounds = toolbar.getBoundingClientRect();
       const controlBounds = controls.getBoundingClientRect();
       const moreBounds = moreButton.getBoundingClientRect();
+      const selectionBounds = selection.getBoundingClientRect();
+      const rangeBounds = rangeControls.getBoundingClientRect();
+      const titleBounds = title.getBoundingClientRect();
+      const headerBounds = header?.getBoundingClientRect();
+      const presetButtonsVisible = getComputedStyle(presetButtons.parentElement).display !== "none";
+      const presetDropdownVisible = getComputedStyle(presetDropdown).display !== "none";
+      const dateSummary = rangeControls.querySelector('[aria-live="polite"]');
       return {
         banner: {
           top: bannerBounds.top,
@@ -214,13 +336,38 @@ try {
           clientWidth: banner.clientWidth,
           scrollWidth: banner.scrollWidth,
         },
+        toolbar: {
+          top: toolbarBounds.top,
+          bottom: toolbarBounds.bottom,
+          left: toolbarBounds.left,
+          right: toolbarBounds.right,
+          clientWidth: toolbar.clientWidth,
+          scrollWidth: toolbar.scrollWidth,
+        },
+        selection: { top: selectionBounds.top, bottom: selectionBounds.bottom, left: selectionBounds.left, right: selectionBounds.right, scrollWidth: selection.scrollWidth, clientWidth: selection.clientWidth },
+        range: {
+          width: rangeBounds.width,
+          presetButtonsVisible,
+          presetDropdownVisible,
+          dateSummary: dateSummary ? {
+            top: dateSummary.getBoundingClientRect().top,
+            height: dateSummary.getBoundingClientRect().height,
+            right: dateSummary.getBoundingClientRect().right,
+            whiteSpace: getComputedStyle(dateSummary).whiteSpace,
+            nextArrowLeft: rangeControls.querySelector('[aria-label="Next period"]')?.getBoundingClientRect().left,
+          } : null,
+        },
+        title: { top: titleBounds.top, bottom: titleBounds.bottom, left: titleBounds.left, right: titleBounds.right },
+        header: headerBounds ? { right: headerBounds.right } : null,
+        workspaceTop: workspace?.getBoundingClientRect().top ?? null,
         summary: {
+          top: summaryBounds.top,
           left: summaryBounds.left,
           right: summaryBounds.right,
           bottom: summaryBounds.bottom,
           clientWidth: summary.clientWidth,
           scrollWidth: summary.scrollWidth,
-          metricTops: Array.from(summary.children).map((child) => child.getBoundingClientRect().top),
+          metricTops: Array.from(summary.children).slice(0, 3).map((child) => child.getBoundingClientRect().top),
         },
         controls: {
           left: controlBounds.left,
@@ -229,7 +376,8 @@ try {
           clientWidth: controls.clientWidth,
           scrollWidth: controls.scrollWidth,
         },
-        moreButton: { left: moreBounds.left, right: moreBounds.right },
+        moreButton: { left: moreBounds.left, right: moreBounds.right, width: moreBounds.width, height: moreBounds.height, className: moreButton.className, minWidth: getComputedStyle(moreButton).minWidth, minHeight: getComputedStyle(moreButton).minHeight, mediaWidth: document.documentElement.clientWidth },
+        moreButtonCount: toolbar.querySelectorAll('[aria-label="More schedule actions"]').length,
         documentScrollWidth: document.documentElement.scrollWidth,
         viewportWidth: window.innerWidth,
       };
@@ -239,38 +387,101 @@ try {
       `lifecycle banner should fit at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.banner.scrollWidth <= layout.banner.clientWidth,
       `lifecycle banner should wrap without horizontal overflow at ${viewport.width}px: ${JSON.stringify(layout.banner)}`);
-    assert(layout.banner.bottom <= layout.summary.top,
-      `lifecycle banner should sit above staffing summary at ${viewport.width}px: ${JSON.stringify(layout)}`);
+    assert(layout.selection.bottom <= layout.banner.top && layout.banner.bottom <= layout.summary.top,
+      `selection, lifecycle banner, and staffing summary should be separate in order at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.summary.left >= 0 && layout.summary.right <= viewport.width,
       `staffing summary should fit the schedule header at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.summary.scrollWidth <= layout.summary.clientWidth,
       `staffing summary content should not overflow at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.controls.left >= 0 && layout.controls.right <= viewport.width,
-      `schedule controls should fit the workspace at ${viewport.width}px: ${JSON.stringify(layout)}`);
+      `schedule actions should fit the header at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.controls.scrollWidth <= layout.controls.clientWidth,
       `schedule controls should wrap without horizontal overflow at ${viewport.width}px: ${JSON.stringify(layout)}`);
+    assert(layout.toolbar.scrollWidth <= layout.toolbar.clientWidth,
+      `schedule toolbar should wrap without horizontal overflow at ${viewport.width}px: ${JSON.stringify(layout.toolbar)}`);
+    if (viewport.width >= 1280) {
+      assert(Math.abs(layout.title.top - layout.toolbar.top) <= 4 && layout.title.right <= layout.toolbar.left,
+        `page title and actions should share a row at ${viewport.width}px: ${JSON.stringify({ title: layout.title, toolbar: layout.toolbar })}`);
+      assert(layout.toolbar.right >= layout.header.right - 4,
+        `action toolbar should align with the header's right edge at ${viewport.width}px: ${JSON.stringify({ toolbar: layout.toolbar, header: layout.header })}`);
+    }
     assert(layout.documentScrollWidth <= layout.viewportWidth,
       `schedule should not overflow horizontally at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.moreButton.left >= 0 && layout.moreButton.right <= viewport.width,
       `More schedule actions should remain visible at ${viewport.width}px: ${JSON.stringify(layout.moreButton)}`);
+    const expectedTouchTarget = viewport.width < 768 ? 44 : 32;
+    assert(layout.moreButton.width >= expectedTouchTarget && layout.moreButton.height >= expectedTouchTarget,
+      `More schedule actions should meet the ${expectedTouchTarget}px control target at ${viewport.width}px: ${JSON.stringify(layout.moreButton)}`);
+    assert.equal(layout.moreButtonCount, 1, `exactly one schedule-wide overflow trigger is mounted at ${viewport.width}px`);
+    assert.equal(layout.range.presetButtonsVisible, layout.range.width >= 576,
+      `range presets should follow available control width at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
+    assert.equal(layout.range.presetDropdownVisible, layout.range.width < 576,
+      `range dropdown should appear before presets become cramped at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
+    assert(layout.range.presetButtonsVisible !== layout.range.presetDropdownVisible,
+      `exactly one range preset presentation should be visible at ${viewport.width}px`);
+    assert(layout.range.dateSummary?.height <= 20 && layout.range.dateSummary?.whiteSpace === "nowrap",
+      `displayed date and navigation should stay on one line at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
+    assert(layout.range.dateSummary.nextArrowLeft - layout.range.dateSummary.right >= 0 && layout.range.dateSummary.nextArrowLeft - layout.range.dateSummary.right <= 12,
+      `next-period arrow should stay beside the date summary at ${viewport.width}px: ${JSON.stringify(layout.range)}`);
+    assert(layout.selection.scrollWidth <= layout.selection.clientWidth,
+      `selection controls should not overflow at ${viewport.width}px: ${JSON.stringify(layout.selection)}`);
     if (viewport.width >= 1024) {
       assert(Math.max(...layout.summary.metricTops.slice(0, 3)) - Math.min(...layout.summary.metricTops.slice(0, 3)) <= 2,
         `desktop metrics should remain on one row at ${viewport.width}px: ${JSON.stringify(layout.summary.metricTops)}`);
-      assert(layout.summary.right <= layout.controls.left,
-        `desktop summary should leave room for schedule controls at ${viewport.width}px: ${JSON.stringify(layout)}`);
     } else if (viewport.width >= 640) {
       assert(Math.max(...layout.summary.metricTops.slice(0, 3)) - Math.min(...layout.summary.metricTops.slice(0, 3)) <= 2,
         `tablet metrics should remain readable at ${viewport.width}px: ${JSON.stringify(layout.summary.metricTops)}`);
-      assert(layout.summary.bottom <= layout.controls.top,
-        `tablet controls should follow the summary without overlap at ${viewport.width}px: ${JSON.stringify(layout)}`);
+      assert(layout.summary.metricTops[0] === layout.summary.metricTops[1] && layout.summary.metricTops[1] === layout.summary.metricTops[2],
+        `tablet summary metrics should use one compact row at ${viewport.width}px: ${JSON.stringify(layout.summary.metricTops)}`);
     } else {
-      assert(Math.abs(layout.summary.metricTops[0] - layout.summary.metricTops[1]) <= 2 && layout.summary.metricTops[2] > layout.summary.metricTops[0],
-        `mobile metrics should wrap into readable rows at ${viewport.width}px: ${JSON.stringify(layout.summary.metricTops)}`);
-      assert(layout.summary.bottom <= layout.controls.top,
-        `mobile controls should follow the summary without overlap at ${viewport.width}px: ${JSON.stringify(layout)}`);
+      assert(Math.max(...layout.summary.metricTops) - Math.min(...layout.summary.metricTops) <= 2,
+        `mobile metrics should use three compact columns at ${viewport.width}px: ${JSON.stringify(layout.summary.metricTops)}`);
+    }
+    if ([390, 768, 1038, 1440].includes(viewport.width)) {
+      await mkdir(resolve(root, "../test-results"), { recursive: true });
+      const label = ({ 390: "mobile", 768: "tablet", 1038: "narrow-desktop", 1440: "desktop" })[viewport.width];
+      await page.screenshot({ path: resolve(root, `../test-results/schedule-toolbar-${label}.png`), fullPage: true });
+      await page.getByRole("button", { name: "More schedule actions" }).click();
+      await page.getByRole("menu").waitFor({ state: "visible" });
+      await page.waitForTimeout(450);
+      assert.equal(await page.locator('[aria-label="More schedule actions"]').count(), 1, "one schedule-wide overflow trigger remains mounted");
+      assert.equal(await page.getByRole("menu").count(), 1, "one schedule-wide overflow menu is open");
+      await page.screenshot({ path: resolve(root, `../test-results/schedule-toolbar-overflow-${label}.png`), fullPage: true });
+      await page.keyboard.press("Escape");
+      await page.getByRole("menu").waitFor({ state: "hidden" });
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
     }
   }
-  console.log("PASS schedule staffing summary and controls fit at mobile, tablet, and desktop widths");
+  for (const width of [320, 390, 768, 1024, 1038, 1100, 1280, 1440, 1920, 1038, 768, 390, 1440]) {
+    await page.setViewportSize({ width, height: width < 400 ? 844 : 900 });
+    await page.waitForTimeout(25);
+    const resizeCheck = await page.evaluate(() => ({
+      width: window.innerWidth,
+      overflow: document.documentElement.scrollWidth > window.innerWidth,
+      dateLines: document.querySelector('[data-testid="range-selector-controls"] [aria-live="polite"]')?.getClientRects().length ?? 0,
+      dateHeight: document.querySelector('[data-testid="range-selector-controls"] [aria-live="polite"]')?.getBoundingClientRect().height ?? 0,
+    }));
+    assert.equal(resizeCheck.overflow, false, `continuous resize should not introduce horizontal overflow at ${width}px`);
+    assert(resizeCheck.dateLines <= 1 && resizeCheck.dateHeight <= 20, `date navigation should remain single-line during resize at ${width}px: ${JSON.stringify(resizeCheck)}`);
+  }
+  await page.keyboard.press("Escape");
+  await page.locator('[role="menu"]').waitFor({ state: "hidden" }).catch(() => {});
+  await page.setViewportSize({ width: 390, height: 844 });
+  const membersToggle = page.locator('[aria-controls="schedule-members-panel"]').first();
+  await membersToggle.waitFor({ state: "visible" });
+  const membersInitiallyExpanded = await membersToggle.getAttribute("aria-expanded");
+  await membersToggle.click();
+  assert.notEqual(await membersToggle.getAttribute("aria-expanded"), membersInitiallyExpanded, "Members panel should toggle at mobile widths");
+  await page.getByRole("button", { name: "Close drawer" }).click();
+  assert.equal(await membersToggle.getAttribute("aria-expanded"), membersInitiallyExpanded, "Members panel should restore its initial state");
+  assert.equal(await membersToggle.evaluate((element) => element === document.activeElement), true, "closing Members should restore focus to its header toggle");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const collapseSections = page.getByRole("button", { name: "Collapse sections" });
+  await collapseSections.click();
+  assert.equal(await page.getByRole("button", { name: "Expand sections" }).count(), 1, "Teams sidebar should collapse without losing schedule controls");
+  assert.equal(await page.locator('[aria-label="More schedule actions"]').count(), 1, "schedule actions remain available when the sidebar is collapsed");
+  await page.getByRole("button", { name: "Expand sections" }).click();
+  console.log("PASS schedule layout and range controls at nine widths plus continuous resize transitions");
   const openLayoutSubmenu = async () => {
     await page.getByRole("button", { name: "More schedule actions" }).click();
     await page.getByRole("menuitem", { name: "Layout" }).hover();
@@ -303,9 +514,9 @@ try {
     "grid",
   );
   console.log("PASS opening does not persist; explicit Grid choice survives resize");
-  if (process.argv.includes("--responsive-only")) {
+  if (responsiveOnly) {
     await browser.close();
-    await server.close();
+    await previewServer?.close();
     process.exit(0);
   }
 
@@ -504,5 +715,6 @@ try {
   }
 } finally {
   await browser.close();
-  await server.close();
+  await server?.close();
+  await previewServer?.close();
 }

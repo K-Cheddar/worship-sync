@@ -236,6 +236,7 @@ import {
 import {
   sameSongV2AuthoredContent,
   SongV2MutationNotAuthorizedError,
+  SongV2WriteError,
 } from "../utils/songV2Writer";
 import {
   isFirebasePermissionDenied,
@@ -319,10 +320,14 @@ const createSongV2MutationGuard = (
 
 const isSongV2MutationNotAuthorizedError = (
   error: unknown,
-): error is SongV2MutationNotAuthorizedError =>
-  error instanceof SongV2MutationNotAuthorizedError ||
-  (typeof error === "object" && error !== null &&
-    "name" in error && error.name === "SongV2MutationNotAuthorizedError");
+): error is SongV2MutationNotAuthorizedError | SongV2WriteError => {
+  const name = (value: unknown) => typeof value === "object" && value !== null &&
+    "name" in value ? value.name : undefined;
+  if (error instanceof SongV2MutationNotAuthorizedError ||
+    name(error) === "SongV2MutationNotAuthorizedError") return true;
+  return name(error) === "SongV2WriteError" &&
+    name((error as SongV2WriteError).cause) === "SongV2MutationNotAuthorizedError";
+};
 
 /** Broadcast credit doc(s) to other tabs. Components that persist credits directly call this after db.put. */
 export function broadcastCreditsUpdate(docs: (DBCredits | DBCredit)[]) {
@@ -1499,9 +1504,9 @@ const clearSongRecoveryCheckpointRetry = (saveKey: string) => {
 const retainInterruptedSongV2Autosave = (
   saveKey: string,
   pending: PendingItemAutosave,
-  error: SongV2MutationNotAuthorizedError,
+  error: SongV2MutationNotAuthorizedError | SongV2WriteError,
 ) => {
-  if (error.recovery || pending.recoveryRecordId) {
+  if ((error instanceof SongV2MutationNotAuthorizedError && error.recovery) || pending.recoveryRecordId) {
     pendingSongV2WriteRecoveries.set(saveKey, pending);
   }
   const latestPending = pendingItemAutosaves.get(saveKey);

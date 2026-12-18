@@ -56,3 +56,16 @@ whole to/from the root document. This branch does not implement or modify v2.
 
 Tests: `songTxtImport.test.ts`, `CreateItem.test.tsx`, and existing section/item and
 Service Plan picker tests cover the parser, decisions, creation and consumers.
+
+## Phase 1 follow-up — 2026-12-04
+
+After TXT metadata is reviewed and applied, song creation saves the final form
+title, artist, and album into the existing metadata fields while retaining the
+import source and supported attribution/licensing fields. An edited form value
+must take precedence over the value extracted from the file. This changes no
+song document schema and does not change parser classification. See the [Song
+Library and song creation safety contract](song-library-ux.md).
+
+Regression evidence: `CreateItem.test.tsx` verifies manual artist/album
+persistence and reviewed TXT values; `songTxtImport.test.ts` continues to cover
+local parsing and explicit apply/replacement behavior.

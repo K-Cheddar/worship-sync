@@ -210,7 +210,7 @@ const LyricBoxes = ({
       ref={listRef}
       className={cn(
         // items-start: avoid stretching every card to the row’s tallest cell (border looked huge vs lyrics).
-        "scrollbar-variable grid h-full items-start gap-2 overflow-y-auto",
+        "scrollbar-variable grid h-full content-start items-start gap-2 overflow-y-auto",
         isMobile ? "grid-cols-1" : sizeMap.get(formattedLyricsPerRow),
       )}
     >

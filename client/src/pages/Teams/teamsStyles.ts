@@ -70,7 +70,7 @@ export const teamsPanelMaxHeightClassName =
 
 /** Schedule tab fills the Teams outlet and stacks the selector above the workspace. */
 export const scheduleTabRootClassName =
-  "flex flex-col gap-4 max-lg:flex-none lg:min-h-0 lg:flex-1";
+  "flex flex-col gap-3 max-lg:flex-none lg:min-h-0 lg:flex-1";
 
 /** Schedule workspace tabs fill remaining height below the selector. */
 export const scheduleWorkspaceTabsClassName =
@@ -82,7 +82,7 @@ export const scheduleWorkspacePanelClassName =
 
 /** Grid + members row inside the team schedule panel. */
 export const scheduleWorkspaceBodyRowClassName =
-  "relative mt-2 flex min-h-0 min-w-0 flex-col gap-4 max-lg:flex-none lg:flex-1 lg:flex-row lg:items-stretch";
+  "relative flex min-h-0 min-w-0 flex-col gap-4 max-lg:flex-none lg:flex-1 lg:flex-row lg:items-stretch";
 
 /** Main column for the schedule grid. */
 export const scheduleWorkspaceMainColumnClassName =

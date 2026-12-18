@@ -97,6 +97,8 @@ export type SongV2WriteProgress = {
   written: string[];
   created: string[];
   deleted: string[];
+  /** A local write was attempted but its durable result was not acknowledged. */
+  uncertain?: string[];
   cleanupErrors: { documentId: string; revision?: string; cause: unknown }[];
 };
 export type SongV2WriteResult = SongV2WriteProgress & {
@@ -124,6 +126,50 @@ export class SongV2WriteError extends Error {
   get progress(): SongV2WriteProgress { return this.state.progress; }
   get remainingDocumentIds(): string[] { return this.state.steps.map(step => step.document._id); }
 }
+
+/** Plain data used only to resume an acknowledged Song V2 write after interruption. */
+export type SongV2WriteResumeRecord = {
+  documentId: string;
+  cause: { status?: number; name?: string; message?: string } | string;
+  state: unknown;
+  progress: SongV2WriteProgress;
+  /** Existing-song editor binding; required before a persisted edit can resume. */
+  editIntentSignature?: string;
+  editBaselineSignature?: string;
+  /** Logical content owner of the interrupted edit. Old recovery rows rely on their outer owner. */
+  ownerIdentity?: string | null;
+};
+
+export const serializeSongV2WriteError = (error: SongV2WriteError): SongV2WriteResumeRecord => {
+  const cause = error.cause;
+  const serializedCause = typeof cause === "object" && cause !== null
+    ? {
+      ...( "status" in cause && typeof cause.status === "number" ? { status: cause.status } : {}),
+      ...( "name" in cause && typeof cause.name === "string" ? { name: cause.name } : {}),
+      ...( "message" in cause && typeof cause.message === "string" ? { message: cause.message } : {}),
+    }
+    : String(cause ?? "Song V2 write interrupted");
+  return {
+    documentId: error.documentId,
+    cause: serializedCause,
+    state: JSON.parse(JSON.stringify(error.state)) as unknown,
+    progress: JSON.parse(JSON.stringify(error.progress)) as SongV2WriteProgress,
+  };
+};
+
+export const restoreSongV2WriteError = (record: SongV2WriteResumeRecord) => {
+  if (!record || typeof record.documentId !== "string" || !record.state ||
+    typeof record.state !== "object" || !record.progress ||
+    !Array.isArray(record.progress.written) || !Array.isArray(record.progress.created) ||
+    !Array.isArray(record.progress.deleted)) {
+    throw new Error("The saved Song V2 write recovery record is incomplete.");
+  }
+  const state = record.state as WriteState;
+  if (!Array.isArray(state.steps) || !state.documents || !state.progress) {
+    throw new Error("The saved Song V2 write recovery record cannot be resumed.");
+  }
+  return new SongV2WriteError(record.documentId, record.cause, state);
+};
 
 const audited = (next: Document, current?: Document): Document => {
   if (current && !current._rev) throw new SongV2DocumentError(`Missing revision for ${current._id}`);
@@ -190,12 +236,37 @@ async function execute(
     progress: {
       written: [...initial.progress.written], created: [...initial.progress.created],
       deleted: [...initial.progress.deleted], cleanupErrors: [...initial.progress.cleanupErrors],
+      ...(initial.progress.uncertain?.length ? { uncertain: [...initial.progress.uncertain] } : {}),
     },
   };
   while (state.steps.length) {
     const step = state.steps[0];
     const doc = step.document;
     try {
+      if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
+      // Revision-checked puts are the normal compare-and-swap boundary. Read a
+      // document first only when a previous put may have committed without an
+      // acknowledgement, so that retry can distinguish completion from a
+      // competing edit without hydrating every document in the mutation.
+      if (step.kind === "put" && state.progress.uncertain?.includes(doc._id)) {
+        const current = await getOptionalWriteDocument(db, doc._id);
+        if (current && sameSongV2DocumentAuthoredContent(current, doc)) {
+          remember(state.documents, current);
+          state.progress.written.push(doc._id);
+          if (step.isNew) state.progress.created.push(doc._id);
+          state.progress.uncertain = state.progress.uncertain.filter(id => id !== doc._id);
+          state.steps.shift();
+          continue;
+        }
+        if (step.isNew ? Boolean(current) : !current || current._rev !== doc._rev) {
+          throw new SongV2ConcurrentEditError(
+            doc.songId,
+            doc._id,
+            getSongV2DocumentKind(doc),
+            current ? (step.isNew ? "already-exists" : "changed") : "missing",
+          );
+        }
+      }
       if (step.kind === "put") {
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
         const response = await db.put(doc);
@@ -203,7 +274,10 @@ async function execute(
         remember(state.documents, { ...doc, _rev: response.rev });
         state.progress.written.push(doc._id);
         if (step.isNew) state.progress.created.push(doc._id);
+        state.progress.uncertain = state.progress.uncertain?.filter(id => id !== doc._id);
       } else {
+        // Child removal is cleanup after the published root no longer refers
+        // to the document. A missing document already satisfies that cleanup.
         if (mutationGuard) assertSongV2MutationAllowed(mutationGuard);
         await db.remove(doc._id, doc._rev!);
         mutationGuard?.onWriteCommitted?.();
@@ -212,19 +286,19 @@ async function execute(
       }
     } catch (cause) {
       if (cause instanceof SongV2MutationNotAuthorizedError) {
-        if (state.progress.written.length || state.progress.deleted.length) {
-          throw new SongV2MutationNotAuthorizedError({
-            progress: {
-              written: [...state.progress.written],
-              created: [...state.progress.created],
-              deleted: [...state.progress.deleted],
-              cleanupErrors: [...state.progress.cleanupErrors],
-            },
-          });
+        if (state.progress.written.length || state.progress.deleted.length || state.progress.uncertain?.length) {
+          // Preserve the exact remaining steps and acknowledged progress so the
+          // authorized owner can resume this original draft after permission is restored.
+          throw new SongV2WriteError(doc._id, cause, state);
         }
         throw cause;
       }
-      if (step.kind === "put") throw new SongV2WriteError(doc._id, cause, state);
+      if (step.kind === "put") {
+        if ((cause as { status?: number } | null)?.status !== 409) {
+          state.progress.uncertain = [...new Set([...(state.progress.uncertain ?? []), doc._id])];
+        }
+        throw new SongV2WriteError(doc._id, cause, state);
+      }
       // All references have already been removed; cleanup is not logical failure.
       state.progress.cleanupErrors.push({ documentId: doc._id, revision: doc._rev, cause });
     }
@@ -233,6 +307,22 @@ async function execute(
   const snapshot = snapshotFromDocuments(state.documents);
   return { ...state.progress, snapshot, song: snapshot.hydrated };
 }
+
+const getOptionalWriteDocument = async (db: PouchDB.Database, id: string): Promise<Document | undefined> => {
+  try {
+    return await db.get<Document>(id);
+  } catch (error) {
+    if ((error as { status?: number })?.status === 404) return undefined;
+    throw error;
+  }
+};
+
+const getSongV2DocumentKind = (document: Document): "root" | "arrangement" | "slide" =>
+  document.docType === "song-v2-root"
+    ? "root"
+    : document.docType === "song-v2-arrangement"
+      ? "arrangement"
+      : "slide";
 
 function buildSteps(plan: SongV2ChangePlan, removeUnreferencedChildren = true): WriteStep[] {
   return [
@@ -308,8 +398,6 @@ export async function saveSongV2FromBaseline(
   const currentSlideDocs = [...current.slides];
   const recoveredArrangementIds = new Set<string>();
   const recoveredSlideIds = new Set<string>();
-  const adoptedArrangements: SongV2ArrangementDocument[] = [];
-  const adoptedSlides: SongV2SlideDocument[] = [];
 
   const checkDeletes = async <T extends Document>(kind: "arrangement" | "slide", deletes: T[], currentDocs: Map<string, T>, baselineDocsById: Map<string, T>) => {
     const classifications = new Map<string, "pending" | "already-applied">();
@@ -372,26 +460,24 @@ export async function saveSongV2FromBaseline(
   };
   await checkCreateIds("arrangement", intent.arrangements.create, currentArrangements, recoveredArrangementIds, doc => {
     currentArrangementDocs.push(doc);
-    adoptedArrangements.push(doc);
   });
   await checkCreateIds("slide", intent.slides.create, currentSlides, recoveredSlideIds, doc => {
     currentSlideDocs.push(doc);
-    adoptedSlides.push(doc);
   });
 
-  const rebase = <T extends Document>(changes: Changes<T>, currentDocs: Map<string, T>, deleteStatus: Map<string, "pending" | "already-applied">, adopted: T[]): Changes<T> => ({
+  const rebase = <T extends Document>(changes: Changes<T>, currentDocs: Map<string, T>, deleteStatus: Map<string, "pending" | "already-applied">): Changes<T> => ({
     create: changes.create.filter(doc => !(doc.docType === "song-v2-arrangement" ? recoveredArrangementIds : recoveredSlideIds).has(doc._id)),
-    update: [
-      ...changes.update.filter(({ next }) => (next.docType === "song-v2-arrangement" ? arrangementUpdateStatus : slideUpdateStatus).get(next._id) === "pending").map(({ next }) => ({ current: currentDocs.get(next._id)!, next })),
-      ...adopted.map(current => ({ current, next: changes.create.find(doc => doc._id === current._id)! })),
-    ],
+    // An exact existing child is already durable. Include it in the assembled
+    // snapshot, but don't write it again; the parent manifest publishes it.
+    update: changes.update.filter(({ next }) => (next.docType === "song-v2-arrangement" ? arrangementUpdateStatus : slideUpdateStatus).get(next._id) === "pending").map(({ next }) => ({ current: currentDocs.get(next._id)!, next })),
     delete: changes.delete.filter(doc => deleteStatus.get(doc._id) === "pending").map(doc => currentDocs.get(doc._id)!),
   });
   const plan: SongV2ChangePlan = {
     ...(intent.root && rootClassification === "pending" ? { root: { current: current.root, next: intent.root.next } } : {}),
-    arrangements: rebase(intent.arrangements, currentArrangements, arrangementDeleteStatus, adoptedArrangements),
-    slides: rebase(intent.slides, currentSlides, slideDeleteStatus, adoptedSlides),
+    arrangements: rebase(intent.arrangements, currentArrangements, arrangementDeleteStatus),
+    slides: rebase(intent.slides, currentSlides, slideDeleteStatus),
   };
+  const recoveredChildWrites = [...recoveredArrangementIds, ...recoveredSlideIds];
   return execute(
     db,
     {
@@ -400,7 +486,9 @@ export async function saveSongV2FromBaseline(
       // can still win after this manifest stops referencing a child, so a
       // child tombstone here could make that winning snapshot unreadable.
       steps: buildSteps(plan, false),
-      progress: emptyProgress(),
+      // Preserve truthful logical progress for exact children that were
+      // durably created by an interrupted attempt, without writing them again.
+      progress: { ...emptyProgress(), written: recoveredChildWrites },
     },
     mutationGuard,
   );
@@ -430,8 +518,12 @@ export async function createSongV2(db: PouchDB.Database, song: DBItem): Promise<
  * A 409 requires caller resolution; this never reloads/merges to bypass it.
  * A lost acknowledgement has unknown outcome and may conflict on retry.
  */
-export async function resumeSongV2Write(db: PouchDB.Database, error: SongV2WriteError): Promise<SongV2WriteResult> {
-  return execute(db, error.state);
+export async function resumeSongV2Write(
+  db: PouchDB.Database,
+  error: SongV2WriteError,
+  mutationGuard?: SongV2MutationGuard,
+): Promise<SongV2WriteResult> {
+  return execute(db, error.state, mutationGuard);
 }
 
 /** Retries only known cleanup failures after confirming the current manifests still orphan them. */

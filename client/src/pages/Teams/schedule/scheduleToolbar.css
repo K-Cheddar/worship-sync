@@ -1,0 +1,21 @@
+/* The narrow Teams workspace scales its content, so use a larger CSS minimum
+   to preserve the required 44px measured touch target after that scale. */
+.schedule-toolbar-icon-target,
+.schedule-toolbar-send-target {
+  min-height: 56px !important;
+}
+
+.schedule-toolbar-icon-target {
+  min-width: 56px !important;
+}
+
+@media (min-width: 768px) {
+  .schedule-toolbar-icon-target,
+  .schedule-toolbar-send-target {
+    min-height: 35px !important;
+  }
+
+  .schedule-toolbar-icon-target {
+    min-width: 35px !important;
+  }
+}

@@ -34,9 +34,9 @@ const renderShell = (collapseMobileHeader = true, nestedScrollOwner = false) => 
 it("collapses on the actual page scrollport and reveals on upward scroll", () => {
   const { scroller } = renderShell();
   fireEvent.scroll(scroller, { target: { scrollTop: 100 } });
-  expect(screen.getByRole("banner")).toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).toHaveClass("max-lg:grid-rows-[0fr]");
   fireEvent.scroll(scroller, { target: { scrollTop: 45 } });
-  expect(screen.getByRole("banner")).not.toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).not.toHaveClass("max-lg:grid-rows-[0fr]");
 });
 
 it("preserves the header while editing or displaying an overlay", () => {
@@ -44,17 +44,17 @@ it("preserves the header while editing or displaying an overlay", () => {
   const editor = screen.getByRole("textbox");
   editor.focus();
   fireEvent.scroll(scroller, { target: { scrollTop: 100 } });
-  expect(screen.getByRole("banner")).not.toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).not.toHaveClass("max-lg:grid-rows-[0fr]");
   editor.blur();
   render(<div role="dialog" aria-label="Page dialog" />);
   fireEvent.scroll(scroller, { target: { scrollTop: 200 } });
-  expect(screen.getByRole("banner")).not.toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).not.toHaveClass("max-lg:grid-rows-[0fr]");
 });
 
 it("lets a pointer action complete before its focus reveals the collapsed header", async () => {
   const { scroller, onAction } = renderShell();
   fireEvent.scroll(scroller, { target: { scrollTop: 100 } });
-  const header = screen.getByRole("banner");
+  const header = screen.getByTestId("workspace-header-region");
   const action = screen.getByRole("button", { name: "Page action" });
 
   fireEvent.pointerDown(action, { pointerId: 1, pointerType: "mouse", isPrimary: true });
@@ -70,21 +70,21 @@ it("lets a pointer action complete before its focus reveals the collapsed header
 it("ignores nested scrollers and waits for a sustained upward scroll to reveal", () => {
   const { scroller, nestedScroller } = renderShell();
   fireEvent.scroll(scroller, { target: { scrollTop: 100 } });
-  expect(screen.getByRole("banner")).toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).toHaveClass("max-lg:grid-rows-[0fr]");
 
   fireEvent.scroll(nestedScroller, { target: { scrollTop: 240 } });
-  expect(screen.getByRole("banner")).toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).toHaveClass("max-lg:grid-rows-[0fr]");
 
   fireEvent.scroll(scroller, { target: { scrollTop: 85 } });
   fireEvent.scroll(scroller, { target: { scrollTop: 68 } });
-  expect(screen.getByRole("banner")).toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).toHaveClass("max-lg:grid-rows-[0fr]");
   fireEvent.scroll(scroller, { target: { scrollTop: 52 } });
-  expect(screen.getByRole("banner")).not.toHaveClass("max-lg:grid-rows-[0fr]");
+  expect(screen.getByTestId("workspace-header-region")).not.toHaveClass("max-lg:grid-rows-[0fr]");
 });
 
 it("tracks an explicitly designated nested page scrollport without treating other nested lists as owners", () => {
   const { scroller, nestedScroller } = renderShell(true, true);
-  const header = screen.getByRole("banner");
+  const header = screen.getByTestId("workspace-header-region");
 
   fireEvent.wheel(screen.getByTestId("nested-scroll-icon"), { deltaY: 100 });
   nestedScroller.scrollTop = 100;
@@ -103,7 +103,7 @@ it("tracks an explicitly designated nested page scrollport without treating othe
 it("leaves other workspace headers fixed", () => {
   const { scroller } = renderShell(false);
   fireEvent.scroll(scroller, { target: { scrollTop: 100 } });
-  expect(screen.getByRole("banner")).toHaveClass("contents");
+  expect(screen.getByTestId("workspace-header-region")).toHaveClass("contents");
 });
 
 it("supports a compact toolbar without hiding the page title from desktop", () => {
@@ -111,13 +111,13 @@ it("supports a compact toolbar without hiding the page title from desktop", () =
     <div>Workspace</div>
   </AppWorkspaceShell></MemoryRouter>);
 
-  const toolbar = screen.getByTestId("app-workspace-toolbar");
+  const toolbar = screen.getByTestId("app-toolbar");
   expect(toolbar).toHaveClass(
-    "h-[48px]",
-    "min-h-[48px]",
+    "h-[calc(48px+env(safe-area-inset-top))]",
+    "min-h-[calc(48px+env(safe-area-inset-top))]",
     "lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]",
   );
-  expect(screen.getByTestId("app-workspace-title")).toHaveClass("hidden", "lg:flex");
+  expect(screen.getByTestId("app-toolbar-title")).toHaveClass("hidden", "lg:flex");
 });
 
 it("uses the configured icon color", () => {
@@ -125,7 +125,7 @@ it("uses the configured icon color", () => {
     <div>Workspace</div>
   </AppWorkspaceShell></MemoryRouter>);
 
-  const titleIcon = screen.getByTestId("app-workspace-title").querySelector("svg");
+  const titleIcon = screen.getByTestId("app-toolbar-title").querySelector("svg");
   expect(titleIcon?.parentElement).toHaveClass("text-cyan-300");
 });
 
@@ -134,6 +134,6 @@ it("keeps its legacy orange icon color when omitted", () => {
     <div>Workspace</div>
   </AppWorkspaceShell></MemoryRouter>);
 
-  const titleIcon = screen.getByTestId("app-workspace-title").querySelector("svg");
+  const titleIcon = screen.getByTestId("app-toolbar-title").querySelector("svg");
   expect(titleIcon?.parentElement).toHaveClass("text-orange-400");
 });

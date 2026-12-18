@@ -83,6 +83,9 @@ const AuxControllerBody = () => {
   const scrollbarWidth = useSelector(
     (state) => state.undoable.present.preferences.scrollbarWidth,
   );
+  const isLyricsEditorOpen = useSelector(
+    (state) => state.undoable.present.item.isLyricsEditorOpen,
+  );
 
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(false);
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
@@ -123,6 +126,7 @@ const AuxControllerBody = () => {
       subscribeToStartupActivity={subscribeToStartupActivity}
       scrollbarWidth={scrollbarWidth}
       toolbarVariant="aux"
+      hideToolbar={isLyricsEditorOpen}
       onRootClick={handleElementClick}
       layoutRef={layoutRef}
     >

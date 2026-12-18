@@ -32,6 +32,69 @@ describe("createDisplayWindow", () => {
     jest.clearAllMocks();
   });
 
+  it.each([
+    ["projector", "/projector-full?output=projector"],
+    ["monitor", "/monitor?output=monitor"],
+    ["discussion board", "/boards/display"],
+    ["custom opaque output", "/projector-full?output=lobby"],
+  ])("uses a black native background for the %s", (_surface, route) => {
+    const bounds = { x: 0, y: 0, width: 1920, height: 1080 };
+    const window = createDisplayWindow({
+      bounds,
+      route,
+      isDev: true,
+      dirname: "C:/app/dist-electron/main",
+    });
+
+    const options = (BrowserWindow as jest.Mock).mock.calls[0][0];
+    expect(options).toEqual(
+      expect.objectContaining({
+        ...bounds,
+        backgroundColor: "#000000",
+        autoHideMenuBar: true,
+        frame: false,
+        show: false,
+        webPreferences: expect.objectContaining({
+          autoplayPolicy: "no-user-gesture-required",
+          backgroundThrottling: false,
+        }),
+      }),
+    );
+    expect(options).not.toHaveProperty("transparent");
+    expect(window.loadURL).toHaveBeenCalledWith(
+      `https://local.worshipsync.net:3000#${route}`,
+    );
+  });
+
+  it("keeps the Stream native background transparent with the existing window options", () => {
+    const bounds = { x: 0, y: 0, width: 1920, height: 1080 };
+    const window = createDisplayWindow({
+      bounds,
+      route: "/stream?output=stream-main",
+      isDev: true,
+      dirname: "C:/app/dist-electron/main",
+    });
+
+    const options = (BrowserWindow as jest.Mock).mock.calls[0][0];
+    expect(options).toEqual(
+      expect.objectContaining({
+        ...bounds,
+        transparent: true,
+        backgroundColor: "#00000000",
+        autoHideMenuBar: true,
+        frame: false,
+        show: false,
+        webPreferences: expect.objectContaining({
+          autoplayPolicy: "no-user-gesture-required",
+          backgroundThrottling: false,
+        }),
+      }),
+    );
+    expect(window.loadURL).toHaveBeenCalledWith(
+      "https://local.worshipsync.net:3000#/stream?output=stream-main",
+    );
+  });
+
   it("keeps media playing with sound when the display is unfocused", () => {
     createDisplayWindow({
       bounds: { x: 0, y: 0, width: 1920, height: 1080 },

@@ -23,6 +23,7 @@ import {
 } from "../types";
 import { isLegacyPreferencesDoc } from "./dbUtils";
 import type { allDocsType } from "../types";
+import { allDocsByRangeBatched, isDatabaseSnapshotCurrent } from "./nativeDatabaseQueries";
 import {
   mediaReferenceMatches,
   replaceMediaReferencesInItem,
@@ -311,7 +312,11 @@ export async function hasSupersededMediaReferences(
       .some(([childKey, child]) => containsOldReference(child, childKey));
   };
 
-  const allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+  const snapshot = await allDocsByRangeBatched(db, { include_docs: true, update_seq: true });
+  if (!snapshot.scan_consistent || !(await isDatabaseSnapshotCurrent(db, snapshot))) {
+    throw new Error("Saved media references changed during the recovery check.");
+  }
+  const allDocs = snapshot as allDocsType;
   return allDocs.rows.some(({ id, doc }) =>
     Boolean(doc) && !isMediaLibraryStorageDoc(doc as Record<string, unknown>, id) && containsOldReference(doc),
   );
@@ -351,6 +356,47 @@ function isMediaLibraryStorageDoc(
     doc.docType === "mediaItem" ||
     doc.docType === "mediaFolders" ||
     doc.docType === "mediaLibraryMeta"
+  );
+}
+
+/** Recheck that no saved document still points at media immediately before removal. */
+export async function hasMediaReferencesToDeletedRows(
+  db: PouchDB.Database,
+  deletedIds: Set<string>,
+  deletedRows: MediaType[],
+): Promise<boolean> {
+  const deletedUrls = buildDeletedUrlSet(deletedRows);
+  const deletedVideoSourceIds = buildDeletedVideoSourceIdSet(deletedRows);
+  const containsDeletedReference = (value: unknown, key = ""): boolean => {
+    if (
+      key === "mediaInfo" && value && typeof value === "object" &&
+      typeof (value as { id?: unknown }).id === "string" &&
+      deletedIds.has((value as { id: string }).id)
+    ) return true;
+    if (
+      (key === "background" || key === "imageUrl") &&
+      typeof value === "string" && deletedUrls.has(stripUrlQuery(value))
+    ) return true;
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some((entry) => containsDeletedReference(entry));
+    const object = value as Record<string, unknown>;
+    if (
+      object.kind === "local-video-input" &&
+      typeof object.sourceId === "string" &&
+      deletedVideoSourceIds.has(object.sourceId)
+    ) return true;
+    return Object.entries(object).some(([childKey, child]) =>
+      containsDeletedReference(child, childKey),
+    );
+  };
+  const snapshot = await allDocsByRangeBatched(db, { include_docs: true, update_seq: true });
+  if (!snapshot.scan_consistent || !(await isDatabaseSnapshotCurrent(db, snapshot))) {
+    throw new Error("Saved media references changed during the deletion check.");
+  }
+  return snapshot.rows.some(({ id, doc }) =>
+    Boolean(doc) &&
+    !isMediaLibraryStorageDoc(doc as Record<string, unknown>, id ?? "") &&
+    containsDeletedReference(doc),
   );
 }
 
@@ -490,7 +536,9 @@ export async function sweepMediaReferencesBeforeDelete(
 
   let allDocs: allDocsType;
   try {
-    allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+    const snapshot = await allDocsByRangeBatched(db, { include_docs: true, update_seq: true });
+    if (!snapshot.scan_consistent) throw new Error("Media reference scan was not consistent.");
+    allDocs = snapshot as allDocsType;
   } catch (error) {
     return {
       ok: false,
@@ -757,7 +805,9 @@ export async function replaceMediaReferencesForReplacement(
 
   let allDocs: allDocsType;
   try {
-    allDocs = (await db.allDocs({ include_docs: true })) as allDocsType;
+    const snapshot = await allDocsByRangeBatched(db, { include_docs: true, update_seq: true });
+    if (!snapshot.scan_consistent) throw new Error("Media reference scan was not consistent.");
+    allDocs = snapshot as allDocsType;
   } catch {
     return {
       ok: false,

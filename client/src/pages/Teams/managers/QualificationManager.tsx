@@ -31,12 +31,13 @@ import {
   type EntityListFilterState,
 } from "../components/EntityListFilters";
 import EntityRow from "../components/EntityRow";
+import TeamOwnershipField from "../components/TeamOwnershipField";
 import TeamsReturnToolbar from "../components/TeamsReturnToolbar";
 import TeamsSectionReturnPrompt from "../components/TeamsSectionReturnPrompt";
 import FormActionButtons from "../components/FormActionButtons";
 import EntityFormDangerActions from "../components/EntityFormDangerActions";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
-import { isActive, qualificationAreaMatchesListQuery } from "../teamsUtils";
+import { isActive, qualificationAreaMatchesListQuery, resolveTeamCreationSelection } from "../teamsUtils";
 import { TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 import { useTeamsReturnNavigation } from "../hooks/useTeamsReturnNavigation";
 import { useTeamsUnsavedChanges } from "../hooks/useTeamsUnsavedChanges";
@@ -77,6 +78,7 @@ const QualificationManager = ({
     [activeTeams, canEditTeam],
   );
   const [selectedTeamId, setSelectedTeamId] = useState("");
+  const [createBaselineTeamId, setCreateBaselineTeamId] = useState("");
   const [editing, setEditing] = useState<TeamQualificationArea | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [deleting, setDeleting] = useState<TeamQualificationArea | null>(null);
@@ -126,10 +128,14 @@ const QualificationManager = ({
     applyTeamId,
   );
 
-  const teamId = selectedTeamId || activeTeams[0]?.teamId || "";
-  const creationTeamId = canEditTeam(teamId)
-    ? teamId
-    : editableTeams[0]?.teamId || "";
+  const defaultCreationTeamId = resolveTeamCreationSelection(
+    selectedTeamId,
+    listFilters.teamIds,
+    editableTeams.map((team) => team.teamId),
+  );
+  const creationTeamId = showCreate
+    ? (editableTeams.some((team) => team.teamId === draft.teamId) ? draft.teamId : "")
+    : defaultCreationTeamId;
   const canEditArea = editing
     ? canEditTeam(editing.teamId)
     : Boolean(creationTeamId && canEditTeam(creationTeamId));
@@ -189,7 +195,8 @@ const QualificationManager = ({
     editingRef.current = null;
     setEditing(null);
     setShowCreate(false);
-    setDraft({ teamId: creationTeamId, name: "", description: "", icon: "" });
+    setDraft({ teamId: "", name: "", description: "", icon: "" });
+    setCreateBaselineTeamId("");
     setLevelDrafts({});
     setNewLevelName("");
     setNewLevelRank("1");
@@ -209,7 +216,6 @@ const QualificationManager = ({
     editingRef.current = area;
     setShowFilters(false);
     setEditing(area);
-    setSelectedTeamId(area.teamId);
     setShowCreate(true);
     setDraft({
       teamId: area.teamId,
@@ -335,7 +341,7 @@ const QualificationManager = ({
       icon: editing.icon || "",
     })
     : JSON.stringify(draft) !==
-    JSON.stringify({ teamId: creationTeamId, name: "", description: "", icon: "" });
+    JSON.stringify({ teamId: createBaselineTeamId, name: "", description: "", icon: "" });
   const pendingAreaSaveDraft = areaSaveSnapshotsRef.current.get(currentEditorKey);
   const hasPendingAreaChanges = areaDraftDiffersFromSaved && !(
     savingIds.has(currentEditorKey) &&
@@ -488,11 +494,17 @@ const QualificationManager = ({
       <CreatePanel
         open={showCreate}
         onOpenCreate={() => {
-          if (!creationTeamId) return;
+          if (!defaultCreationTeamId) return;
           requestDiscardAction(() => {
             setShowFilters(false);
-            setSelectedTeamId(creationTeamId);
-            reset();
+            editorSessionRef.current += 1;
+            setEditing(null);
+            editingRef.current = null;
+            setDraft({ teamId: defaultCreationTeamId, name: "", description: "", icon: "" });
+            setLevelDrafts({});
+            setNewLevelName("");
+            setNewLevelRank("1");
+            setCreateBaselineTeamId(defaultCreationTeamId);
             setShowCreate(true);
           });
         }}
@@ -535,6 +547,9 @@ const QualificationManager = ({
                   <p className="text-sm text-gray-300">
                     No qualification areas match the current filters.
                   </p>
+                ) : null}
+                {editableTeams.length === 0 ? (
+                  <p className="text-sm text-gray-300">You don&apos;t have permission to add qualification areas to any active team.</p>
                 ) : null}
                 {teamAreas.length > 0 && filteredTeamAreas.length === 0 ? (
                   <p className="text-sm text-gray-300">No matches.</p>
@@ -629,14 +644,12 @@ const QualificationManager = ({
           />
         }
       >
-        <p className="text-xs text-gray-400">
-          Adding to{" "}
-          <span className="font-semibold text-gray-200">
-            {activeTeams.find((team) => team.teamId === (editing?.teamId || creationTeamId))?.name ||
-              "a team"}
-          </span>
-          .
-        </p>
+        <TeamOwnershipField
+          teams={editing ? teams.filter((team) => team.teamId === editing.teamId) : editableTeams}
+          value={editing?.teamId || (editableTeams.some((team) => team.teamId === draft.teamId) ? draft.teamId : "")}
+          disabled={Boolean(editing) || isSavingCurrent}
+          onChange={(teamId) => setDraft((current) => ({ ...current, teamId }))}
+        />
         <Input
           label="Area name"
           value={draft.name}

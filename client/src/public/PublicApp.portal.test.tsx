@@ -9,6 +9,7 @@ const assignment = { occurrenceId: "service@2099-11-01", serviceIds: ["service"]
   startsAt: "2099-11-01T14:00:00.000Z", serving: [slot], plan: { planId: "plan", name: "Sunday", published: false,
     sections: [{ name: "Welcome", elements: [{ type: "free", title: "Welcome everyone", startTime: "", durationSeconds: 60 }] }] } };
 const originalFetch = global.fetch;
+const requestPath = (path: string) => new URL(path, window.location.origin).pathname;
 let fetchMock: jest.Mock;
 let accepted: boolean;
 let recovered: boolean;
@@ -27,7 +28,7 @@ beforeEach(() => {
   fetchMock = jest.fn(async (path: string, options: RequestInit = {}) => {
     let result: unknown = { success: true };
     if (path.endsWith("/session")) result = { success: true, csrfToken: "csrf", churchId: "church", memberId: "member", expiresAt: 9e12 };
-    if (path.endsWith("/schedule")) result = { success: true, churchName: "Grace Chapel", serviceTimeZone: "America/New_York",
+    if (requestPath(path).endsWith("/schedule")) result = { success: true, churchName: "Grace Chapel", serviceTimeZone: "America/New_York",
       member: { memberId: "member", firstName: "Alex", lastName: "Volunteer", updatedAt: "stamp", blockoutDates: [] },
       occurrences: [{ ...assignment, serving: [{ ...slot, response: assignmentResponse === "pending" && accepted ? "accepted" : assignmentResponse }] }] };
     if (path.endsWith("/availability") && options.method !== "POST") result = { success: true, requests: [] };
@@ -123,7 +124,7 @@ it.each([401, 403])("protects a conflicted draft through the public transport wh
       conflicted = true;
       return { ok: false, status: 409, json: async () => ({ errorMessage: "Your time off changed elsewhere." }) };
     }
-    if (conflicted && path.endsWith("/schedule")) {
+    if (conflicted && requestPath(path).endsWith("/schedule")) {
       return { ok: false, status, json: async () => ({ errorMessage: "Open your personal link to continue." }) };
     }
     return normal(path, options);
@@ -170,7 +171,7 @@ it("retries initial schedule loading through the dedicated personal session", as
   const normal = fetchMock.getMockImplementation()!;
   let interrupted = true;
   fetchMock.mockImplementation(async (path: string, options: RequestInit) => {
-    if (path.endsWith("/schedule") && interrupted) { interrupted = false;
+    if (requestPath(path).endsWith("/schedule") && interrupted) { interrupted = false;
       return { ok: false, status: 503, json: async () => ({}) };
     }
     return normal(path, options);
@@ -185,7 +186,7 @@ it("keeps time-off self-service available when the volunteer has no assignments"
   const user = userEvent.setup();
   const normal = fetchMock.getMockImplementation()!;
   fetchMock.mockImplementation(async (path: string, options: RequestInit) => {
-    if (path.endsWith("/schedule")) return { ok: true, status: 200, json: async () => ({ success: true,
+    if (requestPath(path).endsWith("/schedule")) return { ok: true, status: 200, json: async () => ({ success: true,
       member: { memberId: "member", updatedAt: "stamp", blockoutDates: [] }, occurrences: [] }) };
     return normal(path, options);
   });
@@ -198,7 +199,7 @@ it("keeps time-off self-service available when the volunteer has no assignments"
 it("gives personal guidance if the member disappears between session and schedule reads", async () => {
   const normal = fetchMock.getMockImplementation()!;
   fetchMock.mockImplementation(async (path: string, options: RequestInit) => {
-    if (path.endsWith("/schedule")) return { ok: true, status: 200,
+    if (requestPath(path).endsWith("/schedule")) return { ok: true, status: 200,
       json: async () => ({ success: true, member: null, occurrences: [] }) };
     return normal(path, options);
   });

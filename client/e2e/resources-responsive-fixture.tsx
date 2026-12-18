@@ -28,7 +28,7 @@ export const resources: ChurchResource[] = [
 resources.push({ id: "link", churchId: "fixture", name: "Worship flow", kind: "other", sourceType: "external", external: { url: "https://example.test", provider: "google-drive", mediaType: "web" }, createdAt: date, createdBy: "fixture", updatedAt: date, updatedBy: "fixture" });
 // Make fixtures available to the API boundary stub without initializing the application server.
 Object.assign(window, { resourceFixtures: resources });
-const state = { allDocs: { allSongDocs: [] }, undoable: { present: { preferences: { scrollbarWidth: 8 } } } };
+const state = { allDocs: { allSongDocs: [], isInitialized: true }, undoable: { present: { preferences: { scrollbarWidth: 8 } } } };
 const store = configureStore({ reducer: () => state });
-const access = new URLSearchParams(location.search).get("access") || "full";
+const access = new URLSearchParams(window.location.search).get("access") || "full";
 createRoot(document.getElementById("root")!).render(<Provider store={store}><HashRouter><TransferProvider><GlobalInfoContext.Provider value={{ churchId: "fixture", churchName: "Fixture Church", access, loginState: "success", sessionKind: "human" } as never}><ControllerInfoContext.Provider value={{ db: {} } as never}><Resources /></ControllerInfoContext.Provider></GlobalInfoContext.Provider></TransferProvider></HashRouter></Provider>);

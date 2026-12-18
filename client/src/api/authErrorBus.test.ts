@@ -5,6 +5,8 @@ import {
   registerAuthRecoveryHandler,
   requestAuthRecovery,
   setAuthenticatedSessionExpected,
+  getAuthenticatedSessionGeneration,
+  invalidateAuthenticatedSessionGeneration,
 } from "./authErrorBus";
 
 describe("authErrorBus", () => {
@@ -81,5 +83,15 @@ describe("authErrorBus", () => {
     expect(handler).toHaveBeenCalledTimes(1);
 
     unsubscribe();
+  });
+
+  it("gives a same-account sign-in a new generation after sign-out", () => {
+    const first = setAuthenticatedSessionExpected(true, "human:u1:church-1:main:device-1");
+    invalidateAuthenticatedSessionGeneration();
+    setAuthenticatedSessionExpected(false);
+    const signedInAgain = setAuthenticatedSessionExpected(true, "human:u1:church-1:main:device-1");
+
+    expect(getAuthenticatedSessionGeneration()).toBe(signedInAgain);
+    expect(signedInAgain).toBeGreaterThan(first);
   });
 });

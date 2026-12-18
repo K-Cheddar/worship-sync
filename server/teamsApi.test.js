@@ -23,6 +23,7 @@ import { isPublicSharePathname } from "../client/src/utils/publicSharePathRedire
 import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
 import { generateScheduleOccurrences } from "../client/src/utils/teamScheduleOccurrences.ts";
 import { oneTimeServiceInstant } from "../shared/teamScheduleOccurrences.ts";
+import { TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION } from "./scheduleAssignmentIndex.js";
 
 import {
   addServicePlanSseClient,
@@ -68,6 +69,7 @@ import { createAppSessionGuards } from "./appSessionGuards.js";
 import {
   runPostCommitSideEffect,
   setTeamSchedulePublicationEventDeliveryForServerTests,
+  createTeamsAuthHandlers,
 } from "./teamsAuthHandlers.js";
 import {
   createFakeSmsProvider,
@@ -12001,6 +12003,53 @@ test("my assignments returns only the caller's own member and slots", async (t) 
   assert.ok(Array.isArray(res.payload.occurrences));
 });
 
+test("My Schedule's unindexed fallback reads the volunteer's teams instead of church-wide schedules", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const adminContext = await createAdminContext("my_assignments_team_fallback");
+  const volunteerUserId = "teams_api_volunteer_my_assignments_team_fallback";
+  const volunteerContext = await createHumanContext("my_assignments_team_fallback_volunteer", {
+    userId: volunteerUserId,
+    churchId: adminContext.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "none" },
+  });
+  const assigned = await seedAssignedSchedule(adminContext, "team_fallback");
+  await publishTestSchedule(adminContext, assigned.scheduleId);
+  await callHandler(authHandlers.unlinkTeamRosterMember, {
+    context: adminContext,
+    params: { memberId: assigned.memberId },
+  });
+  await callHandler(authHandlers.linkTeamRosterMember, {
+    context: adminContext,
+    params: { memberId: assigned.memberId },
+    body: { userId: volunteerUserId },
+  });
+  const reads = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.type === "queryDocs") reads.push(event);
+  });
+  let result;
+  try {
+    result = await callHandler(authHandlers.getMyTeamAssignments, { context: volunteerContext });
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
+
+  assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+  assert.ok(result.payload.occurrences.some((entry) => entry.occurrenceId === assigned.occurrenceId));
+  const scheduleReads = reads.filter((event) => event.collectionName === COLLECTIONS.teamSchedules);
+  assert.ok(scheduleReads.some((event) => event.filters?.some((filter) =>
+    filter.field === "teamId" && filter.op === "in" && filter.value.includes(assigned.media.teamId),
+  )));
+  assert.ok(scheduleReads.some((event) => event.filters?.some((filter) =>
+    filter.field === "assignedMemberIds" && filter.value === assigned.memberId,
+  )));
+  assert.ok(scheduleReads.every((event) =>
+    event.filters?.some((filter) => filter.field === "teamId" || filter.field === "assignedMemberIds"),
+  ), "the fallback must never issue an unscoped church-wide teamSchedules query");
+});
+
 test("my assignments is empty rather than an error when nothing is claimed", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("my_assignments_unlinked");
@@ -12715,6 +12764,7 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
           occurrenceId,
           serviceId: "svc-a",
           serviceIds: ["svc-a", "svc-b"],
+          groupId: "grp-1",
           startsAt: "2026-07-05T10:00:00.000Z",
         },
       ],
@@ -12738,6 +12788,23 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
 
   await publishTestSchedule(context, schedule.payload.schedule.scheduleId);
 
+  const saved = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: occurrenceId },
+    body: {
+      serviceId: "svc-a",
+      serviceIds: ["svc-a", "svc-b"],
+      groupId: "grp-1",
+      date: "2026-07-05",
+      startsAt: "2026-07-05T10:00:00.000Z",
+      sections: [{ name: "Welcome", elements: [{ title: richText("Opening song") }] }],
+    },
+  });
+  assert.equal(saved.statusCode, 200);
+  const docId = `${context.churchId}::${occurrenceId}`;
+  const stored = await getDoc(COLLECTIONS.servicePlans, docId);
+  assert.equal(stored.planId, docId);
+  assert.equal(stored.published, false);
   const res = await callHandler(authHandlers.getMyTeamAssignments, { context });
   assert.equal(res.statusCode, 200);
   const entry = (res.payload.occurrences || [])[0];
@@ -12746,6 +12813,10 @@ test("my assignments attaches the plan for a combined occurrence", async (t) => 
   assert.deepEqual(entry.serviceIds, ["svc-a", "svc-b"]);
   assert.equal(entry.date, "2026-07-05");
   assert.equal(entry.startsAt, "2026-07-05T10:00:00.000Z");
+  assert.deepEqual(entry.plans.map((plan) => plan.planId), [docId]);
+  assert.equal(entry.plan.sections[0].elements[0].title, "Opening song");
+  assert.equal(entry.plan.publicUrls, undefined);
+  assert.deepEqual(await getDoc(COLLECTIONS.servicePlans, docId), stored);
 });
 
 test("my assignments includes occurrence name and published plan share urls", async (t) => {
@@ -12891,29 +12962,48 @@ test("my blockout dates writes only the caller's own record", async (t) => {
     },
   });
   const memberId = mine.payload.member.memberId;
+  const firstAidAreaId = `qualificationArea_${memberId}`;
   await callHandler(authHandlers.linkTeamRosterMember, {
     context,
     params: { memberId },
+  });
+  await setDoc(COLLECTIONS.teamQualificationAreas, firstAidAreaId, {
+    areaId: firstAidAreaId,
+    churchId: context.churchId,
+    teamId: media.teamId,
+    name: "First Aid",
   });
   await setDoc(COLLECTIONS.teamRosterMembers, memberId, {
     email: "self@example.test",
     phoneNumber: "+15555550111",
     roles: ["volunteer"],
-    qualifications: ["First Aid"],
+    qualifications: [{
+      qualificationId: "first-aid",
+      areaId: firstAidAreaId,
+      teamId: media.teamId,
+      status: "completed",
+    }],
     accountLinkMetadata: { source: "admin" },
   }, { merge: true });
+
+  const scheduleReadback = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  assert.equal(scheduleReadback.payload.member?.memberId, memberId, JSON.stringify(scheduleReadback.payload));
+  const expectedUpdatedAt = scheduleReadback.payload.member.updatedAt || "";
+  const storedMember = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+  assert.equal(expectedUpdatedAt, storedMember.updatedAt,
+    `schedule readback should provide the member's current time-off revision: ${JSON.stringify(scheduleReadback.payload.member)}`);
 
   const res = await callHandler(authHandlers.updateMyBlockoutDates, {
     context,
     body: {
-      expectedUpdatedAt: await currentMemberStamp(context),
+      expectedUpdatedAt,
       blockoutDates: [
         { startDate: "2026-09-06", endDate: "2026-09-13", notes: "Away" },
       ],
     },
   });
 
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.payload));
   assert.deepEqual(res.payload.member.blockoutDates, [
     { startDate: "2026-09-06", endDate: "2026-09-13", notes: "Away" },
   ]);
@@ -12925,7 +13015,14 @@ test("my blockout dates writes only the caller's own record", async (t) => {
   assert.equal(res.payload.member.email, "self@example.test");
   assert.equal(res.payload.member.phoneNumber, "+15555550111");
   assert.deepEqual(res.payload.member.roles, ["volunteer"]);
-  assert.deepEqual(res.payload.member.qualifications, ["First Aid"]);
+  assert.deepEqual(res.payload.member.qualifications, [
+    {
+      qualificationId: "first-aid",
+      areaId: firstAidAreaId,
+      teamId: media.teamId,
+      status: "completed",
+    },
+  ]);
   assert.deepEqual(res.payload.member.accountLinkMetadata, { source: "admin" });
 });
 
@@ -23640,6 +23737,9 @@ test("my schedule excludes Draft assignments, teammate joins and legacy response
   const context = await createAdminContext("volunteer_draft_boundary");
   const assigned = await seedPublishedAssignedSchedule(context, "volunteer_draft_boundary");
   const { scheduleId, occurrenceId, cellKey, memberId } = assigned;
+  const indexedSchedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+  assert.deepEqual(indexedSchedule.assignedMemberIds, [memberId]);
+  assert.deepEqual(indexedSchedule.occurrenceIds, [occurrenceId]);
   const draftId = `${scheduleId}_draft`;
   const base = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
   await setDoc(COLLECTIONS.teamSchedules, draftId, {
@@ -23666,11 +23766,93 @@ test("my schedule excludes Draft assignments, teammate joins and legacy response
   assert.equal((await getDoc(COLLECTIONS.teamSchedules, scheduleId)).responses?.[occurrenceId]?.[cellKey], undefined);
 });
 
+test("exact My Schedule reads ignore list dates and still enforce church and member identity", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_exact_occurrence");
+  const assigned = await seedPublishedAssignedSchedule(context, "volunteer_exact_occurrence");
+  const saved = await callHandler(authHandlers.respondToMyAssignment, {
+    context,
+    body: {
+      scheduleId: assigned.scheduleId,
+      occurrenceId: assigned.occurrenceId,
+      cellKey: assigned.cellKey,
+      response: "accepted",
+    },
+  });
+  assert.equal(saved.statusCode, 200);
+
+  const exact = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: {
+      start: "1900-01-01",
+      end: "1900-01-31",
+      occurrenceId: assigned.occurrenceId,
+      scheduleId: assigned.scheduleId,
+      verificationCellKey: assigned.cellKey,
+      detail: "roster",
+    },
+  });
+  assert.equal(exact.statusCode, 200, JSON.stringify(exact.payload));
+  assert.equal(exact.payload.range, null, "an exact occurrence is independent of the current list range");
+  assert.deepEqual(exact.payload.occurrences.map((row) => row.occurrenceId), [assigned.occurrenceId]);
+  assert.equal(exact.payload.assignmentVerification.status, "assigned");
+  assert.equal(exact.payload.assignmentVerification.response, "accepted");
+
+  const unrelatedMember = await createHumanContext("volunteer_exact_unlinked", {
+    userId: "teams_api_volunteer_exact_unlinked",
+    churchId: context.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "none" },
+  });
+  const denied = await callHandler(authHandlers.getMyTeamAssignments, {
+    context: unrelatedMember,
+    query: {
+      occurrenceId: assigned.occurrenceId,
+      scheduleId: assigned.scheduleId,
+      verificationCellKey: assigned.cellKey,
+    },
+  });
+  assert.equal(denied.statusCode, 200);
+  assert.equal(denied.payload.member, null);
+  assert.deepEqual(denied.payload.occurrences, []);
+
+  const otherChurch = await createAdminContext("volunteer_exact_other_church");
+  const foreign = await seedPublishedAssignedSchedule(otherChurch, "volunteer_exact_foreign_schedule");
+  const isolated = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: {
+      occurrenceId: foreign.occurrenceId,
+      scheduleId: foreign.scheduleId,
+      verificationCellKey: foreign.cellKey,
+    },
+  });
+  assert.equal(isolated.statusCode, 200);
+  assert.deepEqual(isolated.payload.occurrences, []);
+});
+
 test("my schedule matches plans by church date across UTC midnight and combined legacy occurrences", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("volunteer_church_date_plans");
+  const readerUserId = "teams_api_volunteer_church_date_plans";
+  const readerContext = await createHumanContext("volunteer_church_date_plans_reader", {
+    userId: readerUserId,
+    churchId: context.churchId,
+    role: "member",
+    appAccess: "view",
+    permissions: { teams: "none" },
+  });
   await setDoc(COLLECTIONS.churches, context.churchId, { serviceTimeZone: "America/New_York" }, { merge: true });
   const assigned = await seedPublishedAssignedSchedule(context, "volunteer_church_date_plans", { serviceDate: "2026-10-31" });
+  await callHandler(authHandlers.unlinkTeamRosterMember, {
+    context,
+    params: { memberId: assigned.memberId },
+  });
+  await callHandler(authHandlers.linkTeamRosterMember, {
+    context,
+    params: { memberId: assigned.memberId },
+    body: { userId: readerUserId },
+  });
   const cases = [
     {
       occurrenceId: "fall-service@2026-10-31",
@@ -23706,7 +23888,41 @@ test("my schedule matches plans by church date across UTC midnight and combined 
     ...originalSchedule,
     occurrences: cases.map(({ plans, decoys, ...occurrence }) => occurrence),
     assignments: Object.fromEntries(cases.map(({ occurrenceId }) => [occurrenceId, { [assigned.cellKey]: cell }])),
+    assignedMemberIds: [assigned.memberId],
+    occurrenceIds: cases.map(({ occurrenceId }) => occurrenceId),
   }, { merge: false });
+
+  const teammateId = "cross_team_occurrence_teammate";
+  const otherTeamId = "cross_team_occurrence_team";
+  const otherPositionId = "cross_team_occurrence_position";
+  await setDoc(COLLECTIONS.teams, otherTeamId, {
+    teamId: otherTeamId,
+    churchId: context.churchId,
+    name: "Other Team",
+  });
+  await setDoc(COLLECTIONS.teamPositions, otherPositionId, {
+    positionId: otherPositionId,
+    churchId: context.churchId,
+    teamId: otherTeamId,
+    name: "Other Team Position",
+  });
+  await setDoc(COLLECTIONS.teamRosterMembers, teammateId, {
+    memberId: teammateId,
+    churchId: context.churchId,
+    firstName: "Teammate",
+    lastName: "Volunteer",
+  });
+  await setDoc(COLLECTIONS.teamSchedules, "cross_team_occurrence_schedule", {
+    scheduleId: "cross_team_occurrence_schedule",
+    churchId: context.churchId,
+    teamId: otherTeamId,
+    published: true,
+    createdAt: "2026-10-01T00:00:00.000Z",
+    occurrences: [{ occurrenceId: cases[0].occurrenceId }],
+    assignments: { [cases[0].occurrenceId]: { [`${otherPositionId}::0`]: teammateId } },
+    assignedMemberIds: [teammateId],
+    occurrenceIds: [cases[0].occurrenceId],
+  });
 
   const expectedByOccurrence = new Map();
   for (const scenario of cases) {
@@ -23727,14 +23943,163 @@ test("my schedule matches plans by church date across UTC midnight and combined 
     expectedByOccurrence.set(scenario.occurrenceId, matching);
   }
 
-  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  // Model a church with substantial unrelated roster and plan history. These
+  // documents are deliberately invisible to this volunteer's assignments.
+  for (let index = 0; index < 60; index += 1) {
+    const memberId = `unrelated_roster_member_${index}`;
+    await setDoc(COLLECTIONS.teamRosterMembers, memberId, {
+      memberId,
+      churchId: context.churchId,
+      firstName: `Unrelated${index}`,
+      lastName: "Volunteer",
+    });
+    const planId = `unrelated_service_${index}@2026-10-31`;
+    await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planId}`, {
+      planId,
+      churchId: context.churchId,
+      serviceId: `unrelated_service_${index}`,
+      date: "2026-10-31",
+      sections: [{ name: "Songs", elements: [{ title: "Unrelated plan" }] }],
+    });
+    const scheduleId = `unrelated_schedule_${index}`;
+    await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+      scheduleId,
+      churchId: context.churchId,
+      teamId: `unrelated_team_${index}`,
+      published: true,
+      assignments: { unrelated: { position: `unrelated_member_${index}` } },
+      assignedMemberIds: [`unrelated_member_${index}`],
+      occurrences: [],
+      occurrenceIds: [],
+    });
+  }
+  await setDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, context.churchId, {
+    status: "ready",
+    version: TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
+  });
+
+  const scheduleQueries = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.type === "queryDocs") scheduleQueries.push(event);
+  });
+  let result;
+  try {
+    result = await callHandler(authHandlers.getMyTeamAssignments, { context: readerContext });
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
   assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+  const assignedScheduleQuery = scheduleQueries.find((event) =>
+    event.collectionName === COLLECTIONS.teamSchedules &&
+    event.filters?.some((filter) => filter.field === "assignedMemberIds"),
+  );
+  assert.deepEqual(assignedScheduleQuery?.filters, [
+    { field: "churchId", value: context.churchId },
+    { field: "assignedMemberIds", op: "array-contains", value: assigned.memberId },
+  ]);
+  const siblingScheduleQuery = scheduleQueries.find((event) =>
+    event.collectionName === COLLECTIONS.teamSchedules &&
+    event.filters?.some((filter) => filter.field === "occurrenceIds"),
+  );
+  assert.deepEqual(siblingScheduleQuery?.filters, [
+    { field: "churchId", value: context.churchId },
+    {
+      field: "occurrenceIds",
+      op: "array-contains-any",
+      value: cases.map(({ occurrenceId }) => occurrenceId),
+    },
+  ]);
+  assert.equal(
+    scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamSchedules).length,
+    2,
+    "a fully backfilled church reads assigned schedules and exact-occurrence teammates",
+  );
+  const rosterQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamRosterMembers);
+  assert.equal(rosterQueries.length, 3);
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) => filter.field === "userId" && filter.value === readerUserId),
+  ));
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) => filter.field === "memberId" && filter.value === assigned.memberId),
+  ));
+  assert.ok(rosterQueries.some((event) =>
+    event.filters?.some((filter) =>
+      filter.field === "memberId" &&
+      filter.op === "in" &&
+      filter.value.includes("cross_team_occurrence_teammate"),
+    ),
+  ));
+  const positionQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teamPositions);
+  assert.equal(positionQueries.length, 1);
+  assert.ok(positionQueries[0].filters.some((filter) =>
+    filter.field === "positionId" && filter.op === "in" &&
+    filter.value.includes(otherPositionId) &&
+    filter.value.includes(assigned.cellKey.split("::")[0]),
+  ));
+  const teamQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.teams);
+  assert.equal(teamQueries.length, 1);
+  assert.ok(teamQueries[0].filters.some((filter) =>
+    filter.field === "teamId" && filter.op === "in" &&
+    filter.value.includes(otherTeamId) &&
+    filter.value.includes(originalSchedule.teamId),
+  ));
+  const planQueries = scheduleQueries.filter((event) => event.collectionName === COLLECTIONS.servicePlans);
+  assert.deepEqual(planQueries.map((query) => query.filters), [[{
+    field: "__name__",
+    op: "in",
+    value: [`${context.churchId}::group:fall-combined@2026-11-01`],
+  }], [{
+    field: "__name__",
+    op: "in",
+    value: [
+      `${context.churchId}::fall-service@2026-10-31`,
+      `${context.churchId}::spring-legacy@2026-03-07`,
+      `${context.churchId}::combined-first@2026-11-01`,
+      `${context.churchId}::combined-second@2026-11-01`,
+    ],
+  }]], "check group documents first, then batch only required individual plans");
+  const rosterDocuments = await queryDocs(COLLECTIONS.teamRosterMembers, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allPlanDocuments = await queryDocs(COLLECTIONS.servicePlans, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allScheduleDocuments = await queryDocs(COLLECTIONS.teamSchedules, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allPositionDocuments = await queryDocs(COLLECTIONS.teamPositions, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const allTeamDocuments = await queryDocs(COLLECTIONS.teams, [
+    { field: "churchId", value: context.churchId },
+  ]);
+  const relevantPlanDocumentIds = new Set(
+    [...expectedByOccurrence.values()].flat().map((planId) => `${context.churchId}::${planId}`),
+  );
+  const relevantPlanDocuments = allPlanDocuments.filter((plan) =>
+    relevantPlanDocumentIds.has(plan.id),
+  );
+  const beforeReadEstimate = rosterDocuments.length * 2 + allPlanDocuments.length +
+    allScheduleDocuments.length + allPositionDocuments.length + allTeamDocuments.length;
+  const afterReadEstimate = 5 + relevantPlanDocuments.length + 2 +
+    allPositionDocuments.length + allTeamDocuments.length;
+  assert.equal(rosterDocuments.length, 62);
+  assert.equal(allPlanDocuments.length, 65);
+  assert.equal(allPositionDocuments.length, 2);
+  assert.equal(allTeamDocuments.length, 2);
+  assert.equal(relevantPlanDocuments.length, 4);
+  assert.equal(allScheduleDocuments.length, 62);
+  assert.equal(beforeReadEstimate - afterReadEstimate, 240);
   assert.equal(result.payload.occurrences.length, cases.length, "combined services remain one occurrence tile");
   const byId = new Map(result.payload.occurrences.map((entry) => [entry.occurrenceId, entry]));
   assert.equal(byId.get(cases[0].occurrenceId).date, "2026-10-31");
   assert.deepEqual(byId.get(cases[0].occurrenceId).plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[0].occurrenceId));
   assert.equal(byId.get(cases[1].occurrenceId).date, "2026-03-07");
   assert.deepEqual(byId.get(cases[1].occurrenceId).plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[1].occurrenceId));
+  assert.ok(byId.get(cases[0].occurrenceId).serving.some((slot) =>
+    slot.name === "Teammate" && slot.isMe === false && slot.memberId === "" &&
+    slot.teamName === "Other Team" && slot.positionName === "Other Team Position",
+  ), "teammate rows from another team remain visible without exposing their member IDs");
   const combined = byId.get(cases[2].occurrenceId);
   assert.equal(combined.date, "2026-11-01");
   assert.deepEqual(combined.plans.map((plan) => plan.planId), expectedByOccurrence.get(cases[2].occurrenceId));
@@ -23742,6 +24107,774 @@ test("my schedule matches plans by church date across UTC midnight and combined 
   assert.equal(combined.plans[0].publicUrls.team.includes("published-token"), true);
   assert.equal(combined.plans[1].publicUrls, undefined, "unpublished plans do not expose private share tokens");
   assert.doesNotMatch(JSON.stringify(result.payload), /private-roster-id|Private roster name|unpublished-token|wrong-date-token/);
+});
+
+test("My Schedule keeps grouped, moved and simultaneous assignments scoped to exact plan documents", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_plan_keys");
+  const { churchId } = context;
+  const date = "2026-12-19";
+  const original = "2026-12-12";
+  const startsAt = `${date}T15:00:00.000Z`;
+  const { scheduleId, memberId, cellKey } = await seedPublishedAssignedSchedule(context, "keys", { serviceDate: date });
+  const grouped = `group:sabbath@${date}`;
+  const occurrences = [
+    // Legacy group ID, without a separate groupId. The two services start together.
+    { occurrenceId: grouped, serviceId: "first", serviceIds: ["first", "second"] },
+    { occurrenceId: `first@${date}`, serviceId: "first" },
+    { occurrenceId: `other@${date}`, serviceId: "other" },
+    { occurrenceId: `moved@${original}`, logicalOccurrenceId: `moved@${original}`,
+      originalServiceDate: original, serviceDate: date, serviceId: "moved" },
+    { occurrenceId: `group:early@${original}`, logicalOccurrenceId: `group:early@${original}`,
+      serviceDate: date, serviceId: "early", groupId: "early", serviceIds: ["early", "late"] },
+    { occurrenceId: `absent@${date}`, serviceId: "absent" },
+    { occurrenceId: `wrong-church@${date}`, serviceId: "wrong-church" },
+    { occurrenceId: `wrong-service@${date}`, serviceId: "wrong-service" },
+    { occurrenceId: `unassigned@${date}`, serviceId: "unassigned" },
+  ].map((row) => ({ ...row, startsAt, name: "Sabbath Service & 2nd service" }));
+  await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+    ...await getDoc(COLLECTIONS.teamSchedules, scheduleId), occurrences,
+    assignments: Object.fromEntries(occurrences.map(({ occurrenceId, serviceId }) =>
+      [occurrenceId, { [cellKey]: serviceId === "unassigned" ? "another" : memberId }])),
+    occurrenceIds: occurrences.map((row) => row.occurrenceId),
+  }, { merge: false });
+  const seedPlan = async (planKey, serviceId, extra = {}) => {
+    const planId = `${churchId}::${planKey}`;
+    await setDoc(COLLECTIONS.servicePlans, planId, {
+      churchId, planId, planKey, serviceId, date, startsAt, name: planKey,
+      published: false, publicLinkToken: "PRIVATE", sections: [], ...extra,
+    });
+  };
+  await seedPlan(grouped, "first", { groupId: "sabbath", serviceIds: ["first", "second"] });
+  await seedPlan(`second@${date}`, "second");
+  await seedPlan(`first@${date}`, "first");
+  await seedPlan(`other@${date}`, "other");
+  await seedPlan(`moved@${original}`, "moved", { date: original, startsAt: `${original}T15:00:00Z` });
+  await seedPlan(`group:early@${original}`, "early", { groupId: "early", serviceIds: ["early", "late"] });
+  await seedPlan(`moved@${date}`, "moved");
+  await seedPlan(`wrong-church@${date}`, "wrong-church", { churchId: "foreign" });
+  await seedPlan(`wrong-service@${date}`, "unassigned");
+  await seedPlan(`unassigned@${date}`, "unassigned");
+  const reads = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.collectionName === COLLECTIONS.servicePlans) reads.push(event);
+  });
+  t.after(() => setAuthReadObserverForServerTests(null));
+  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  assert.equal(result.statusCode, 200);
+  const entries = new Map(result.payload.occurrences.map((row) => [row.occurrenceId, row]));
+  const names = (id) => entries.get(id).plans.map((plan) => plan.name);
+  assert.deepEqual(names(grouped), [grouped], "even an empty combined plan supersedes individual plans");
+  assert.equal(entries.get(grouped).plan.name, grouped);
+  assert.deepEqual(names(`first@${date}`), [`first@${date}`]);
+  assert.deepEqual(names(`other@${date}`), [`other@${date}`]);
+  assert.deepEqual(names(`moved@${original}`), [`moved@${original}`]);
+  assert.equal(entries.get(`moved@${original}`).date, date);
+  assert.deepEqual(names(`group:early@${original}`), [`group:early@${original}`]);
+  for (const id of ["absent", "wrong-church", "wrong-service"]) {
+    assert.deepEqual(names(`${id}@${date}`), []);
+    assert.equal(entries.get(`${id}@${date}`).plan, null);
+  }
+  assert.equal(entries.has(`unassigned@${date}`), false);
+  assert.doesNotMatch(JSON.stringify(result.payload), /PRIVATE|unassigned/);
+  assert.equal(reads.length, 2);
+  const ids = reads.flatMap(({ filters }) => {
+    assert.equal(filters[0].field, "__name__");
+    assert.equal(filters[0].op, "in");
+    return filters[0].value;
+  });
+  assert.deepEqual(ids, [
+    grouped, `group:early@${original}`, `first@${date}`, `other@${date}`, `moved@${original}`,
+    `absent@${date}`, `wrong-church@${date}`, `wrong-service@${date}`,
+  ].map((key) => `${churchId}::${key}`));
+});
+
+test("My Schedule batches group lookups and deduplicates individual fallback across assignments", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_plan_batches");
+  const { churchId } = context;
+  const { scheduleId, memberId, cellKey } = await seedPublishedAssignedSchedule(context, "batches");
+  const occurrences = Array.from({ length: 31 }, (_, index) => {
+    const serviceDate = `2026-12-${String(index + 1).padStart(2, "0")}`;
+    return {
+      occurrenceId: `group:both@${serviceDate}`, serviceDate, startsAt: `${serviceDate}T15:00:00Z`,
+      serviceId: "first", serviceIds: ["first", "second"], groupId: "both",
+    };
+  });
+  const planKey = "second@2026-12-31";
+  occurrences.push({ occurrenceId: planKey, serviceId: "second", startsAt: occurrences.at(-1).startsAt });
+  await setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+    ...await getDoc(COLLECTIONS.teamSchedules, scheduleId), occurrences,
+    assignments: Object.fromEntries(occurrences.map(({ occurrenceId }) => [occurrenceId, { [cellKey]: memberId }])),
+    occurrenceIds: occurrences.map((row) => row.occurrenceId),
+  }, { merge: false });
+  await setDoc(COLLECTIONS.servicePlans, `${churchId}::${planKey}`, {
+    churchId, planKey, serviceId: "second", date: "2026-12-31", sections: [],
+  });
+  const batches = [];
+  setAuthReadObserverForServerTests((event) => {
+    if (event.collectionName === COLLECTIONS.servicePlans) batches.push(event.filters[0].value);
+  });
+  t.after(() => setAuthReadObserverForServerTests(null));
+  const result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(batches.map((batch) => batch.length), [30, 1, 30, 30, 2]);
+  assert.equal(new Set(batches.flat()).size, 93);
+  assert.deepEqual(result.payload.occurrences.filter((row) => row.plan).map((row) => row.occurrenceId).sort(),
+    ["group:both@2026-12-31", planKey]);
+});
+
+test("My Schedule separates range summaries, targeted roster and plan reads, and server search", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("volunteer_summary_detail_search");
+  const assigned = await seedPublishedAssignedSchedule(context, "summary_detail_search");
+  const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  const serviceId = schedule.occurrences[0].serviceId;
+  const planKey = `${serviceId}@${assigned.serviceDate}`;
+  await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`, {
+    churchId: context.churchId,
+    planId: planKey,
+    planKey,
+    serviceId,
+    date: assigned.serviceDate,
+    name: "December plan",
+    sections: [{ name: "Music", elements: [{ type: "song", title: { blocks: [{ spans: [{ text: "Summer Hymn" }] }] } }] }],
+  });
+
+  const summary = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { start: assigned.serviceDate, end: assigned.serviceDate, summary: "true", includePlanAvailability: "true" },
+  });
+  assert.equal(summary.statusCode, 200);
+  assert.equal(summary.payload.occurrences.length, 1);
+  assert.equal(summary.payload.occurrences[0].hasPlan, true);
+  assert.equal(summary.payload.occurrences[0].plan, null);
+  assert.deepEqual(summary.payload.occurrences[0].plans, []);
+  assert.ok(summary.payload.occurrences[0].serving.every((person) => person.isMe));
+  assert.doesNotMatch(JSON.stringify(summary.payload), /Summer Hymn|December plan/);
+
+  const roster = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { occurrenceId: assigned.occurrenceId, detail: "roster" },
+  });
+  assert.equal(roster.statusCode, 200);
+  assert.equal(roster.payload.occurrences[0].serving.some((person) => person.isMe), true);
+  assert.equal(roster.payload.occurrences[0].plan, null, "roster reads do not fetch service-plan content");
+
+  const plan = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { occurrenceId: assigned.occurrenceId, detail: "plan" },
+  });
+  assert.equal(plan.statusCode, 200);
+  assert.equal(plan.payload.occurrences[0].plan.sections[0].elements[0].title, "Summer Hymn");
+  assert.ok(plan.payload.occurrences[0].serving.every((person) => person.isMe), "plan reads do not join other volunteers' rosters");
+
+  const search = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { start: assigned.serviceDate, end: assigned.serviceDate, summary: "true", search: "Summer Hymn" },
+  });
+  assert.equal(search.statusCode, 200);
+  assert.deepEqual(search.payload.occurrences.map((item) => item.occurrenceId), [assigned.occurrenceId]);
+  assert.equal(search.payload.occurrences[0].plan, null, "search returns matching summaries instead of detailed plan content");
+  assert.doesNotMatch(JSON.stringify(search.payload), /Summer Hymn|December plan/);
+
+  const emptySearch = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { start: assigned.serviceDate, end: assigned.serviceDate, summary: "true", search: "not in this plan" },
+  });
+  assert.deepEqual(emptySearch.payload.occurrences, []);
+});
+
+test("schedule queries paginate after ordered date fields and document IDs", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const suffix = randomBytes(6).toString("hex");
+  const churchId = `schedule_cursor_${suffix}`;
+  const earlierDate = calendarDaysFromToday(1);
+  const laterDate = calendarDaysFromToday(2);
+  const docs = [
+    { id: `schedule_cursor_z_${suffix}`, endDate: earlierDate },
+    { id: `schedule_cursor_a_${suffix}`, endDate: laterDate },
+    { id: `schedule_cursor_m_${suffix}`, endDate: laterDate },
+  ];
+  await Promise.all(docs.map(({ id, endDate }) => setDoc(COLLECTIONS.teamSchedules, id, {
+    churchId,
+    endDate,
+  })));
+
+  const ids = [];
+  let startAfterValues = null;
+  let page;
+  do {
+    page = await queryDocs(COLLECTIONS.teamSchedules, [
+      { field: "churchId", value: churchId },
+      { field: "endDate", op: ">=", value: earlierDate },
+    ], {
+      limit: 1,
+      orderByFields: ["endDate"],
+      orderById: true,
+      startAfterValues,
+      includeDocumentId: true,
+    });
+    ids.push(...page.map((row) => row.documentId));
+    const last = page.at(-1);
+    startAfterValues = page.length === 1 ? [last.endDate, last.documentId] : null;
+  } while (startAfterValues);
+
+  assert.deepEqual(ids, docs.map(({ id }) => id));
+});
+
+test("Firestore emulator keeps My Schedule range and targeted detail reads scoped", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+    t.skip("Requires Firestore emulator for the range-query integration path");
+    return;
+  }
+
+  const { initializeApp, deleteApp } = await import("firebase-admin/app");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  const suffix = randomBytes(6).toString("hex");
+  const projectId = `demo-my-schedule-range-${suffix}`;
+  const app = initializeApp({ projectId }, projectId);
+  const db = getFirestore(app);
+  setServerFirestoreForTests(db);
+  t.after(async () => {
+    setServerFirestoreForTests(null);
+    for (const collection of await db.listCollections()) await db.recursiveDelete(collection);
+    await db.terminate();
+    await deleteApp(app);
+  });
+
+  const context = await createAdminContext(`my_schedule_range_firestore_${suffix}`);
+  const assigned = await seedPublishedAssignedSchedule(context, `range_firestore_${suffix}`, {
+    serviceDate: calendarDaysFromToday(14),
+  });
+  const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  const teammateId = `range_firestore_teammate_${suffix}`;
+  await setDoc(COLLECTIONS.teamRosterMembers, teammateId, {
+    memberId: teammateId,
+    churchId: context.churchId,
+    firstName: "Ada",
+    lastName: "Teammate",
+  });
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    ...schedule,
+    assignments: {
+      ...schedule.assignments,
+      [assigned.occurrenceId]: {
+        ...schedule.assignments[assigned.occurrenceId],
+        [assigned.cellKey]: {
+          primaryMemberId: assigned.memberId,
+          shadows: [{ memberId: teammateId, kind: "shadow" }],
+        },
+      },
+    },
+    assignedMemberIds: [assigned.memberId, teammateId],
+  });
+  const historicalDate = "2025-12-01";
+  const historicalOccurrenceId = `range_firestore_history_${suffix}@${historicalDate}`;
+  const historicalScheduleId = `range_firestore_history_${suffix}`;
+  await setDoc(COLLECTIONS.teamSchedules, historicalScheduleId, {
+    scheduleId: historicalScheduleId,
+    churchId: context.churchId,
+    teamId: assigned.media.teamId,
+    published: true,
+    startDate: historicalDate,
+    endDate: historicalDate,
+    assignments: { [historicalOccurrenceId]: { [assigned.cellKey]: assigned.memberId } },
+    assignedMemberIds: [assigned.memberId],
+    occurrences: [{
+      occurrenceId: historicalOccurrenceId,
+      serviceId: `range_firestore_history_${suffix}`,
+      serviceIds: [`range_firestore_history_${suffix}`],
+      serviceDate: historicalDate,
+      name: "Historical service",
+      startsAt: `${historicalDate}T14:00:00.000Z`,
+    }],
+    occurrenceIds: [historicalOccurrenceId],
+  });
+  const futureWithoutOccurrenceDate = calendarDaysFromToday(3);
+  const futureWithoutOccurrenceId = `range_firestore_legacy_${suffix}@${futureWithoutOccurrenceDate}`;
+  await setDoc(COLLECTIONS.teamSchedules, `range_firestore_legacy_${suffix}`, {
+    scheduleId: `range_firestore_legacy_${suffix}`,
+    churchId: context.churchId,
+    teamId: assigned.media.teamId,
+    published: true,
+    startDate: futureWithoutOccurrenceDate,
+    endDate: futureWithoutOccurrenceDate,
+    assignments: { [futureWithoutOccurrenceId]: { [assigned.cellKey]: assigned.memberId } },
+    assignedMemberIds: [assigned.memberId],
+    occurrences: [],
+    occurrenceIds: [],
+  });
+  await setDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, context.churchId, {
+    status: "ready",
+    version: TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
+  });
+  const serviceId = schedule.occurrences[0].serviceId;
+  const planKey = `${serviceId}@${assigned.serviceDate}`;
+  await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`, {
+    churchId: context.churchId,
+    planId: planKey,
+    planKey,
+    serviceId,
+    date: assigned.serviceDate,
+    name: "Emulator plan",
+    sections: [{ name: "Music", elements: [{ type: "song", title: { blocks: [{ spans: [{ text: "Emulator hymn" }] }] } }] }],
+  });
+
+  const summary = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: {
+      start: assigned.serviceDate,
+      end: assigned.serviceDate,
+      summary: "true",
+      includePlanAvailability: "true",
+    },
+  });
+  assert.equal(summary.statusCode, 200, JSON.stringify(summary.payload));
+  assert.deepEqual(summary.payload.occurrences.map((row) => row.occurrenceId), [assigned.occurrenceId]);
+  assert.equal(summary.payload.occurrences[0].hasPlan, true);
+  assert.equal(summary.payload.occurrences[0].plan, null);
+  assert.ok(summary.payload.occurrences[0].serving.every((person) => person.isMe));
+
+  const upcoming = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { upcoming: "true", summary: "true" },
+  });
+  assert.equal(upcoming.statusCode, 200, JSON.stringify(upcoming.payload));
+  assert.deepEqual(
+    upcoming.payload.occurrences.map((row) => row.occurrenceId).sort(),
+    [assigned.occurrenceId, futureWithoutOccurrenceId].sort(),
+    "upcoming discovery keeps a future assignment whose legacy schedule lacks an occurrence record",
+  );
+
+  const rangeFilters = [
+    { field: "churchId", value: context.churchId },
+    { field: "assignedMemberIds", op: "array-contains", value: assigned.memberId },
+    { field: "startDate", op: "<=", value: assigned.serviceDate },
+    { field: "endDate", op: ">=", value: historicalDate },
+  ];
+  const firstPage = await queryDocs(COLLECTIONS.teamSchedules, rangeFilters, {
+    limit: 1,
+    orderByFields: ["startDate", "endDate"],
+    orderById: true,
+    includeDocumentId: true,
+  });
+  assert.equal(firstPage.length, 1);
+  const firstCursor = firstPage[0];
+  const secondPage = await queryDocs(COLLECTIONS.teamSchedules, rangeFilters, {
+    limit: 1,
+    orderByFields: ["startDate", "endDate"],
+    orderById: true,
+    startAfterValues: [firstCursor.startDate, firstCursor.endDate, firstCursor.documentId],
+    includeDocumentId: true,
+  });
+  assert.equal(secondPage.length, 1);
+  assert.notEqual(secondPage[0].documentId, firstCursor.documentId);
+
+  const roster = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { occurrenceId: assigned.occurrenceId, detail: "roster" },
+  });
+  assert.equal(roster.statusCode, 200, JSON.stringify(roster.payload));
+  assert.ok(
+    roster.payload.occurrences[0].serving.some((person) => person.name === "Ada" && !person.isMe),
+    "targeted roster reads preserve the first-name-only teammate projection",
+  );
+  assert.equal(roster.payload.occurrences[0].plan, null);
+
+  const plan = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { occurrenceId: assigned.occurrenceId, detail: "plan" },
+  });
+  assert.equal(plan.statusCode, 200, JSON.stringify(plan.payload));
+  assert.equal(plan.payload.occurrences[0].plan.sections[0].elements[0].title, "Emulator hymn");
+  assert.ok(plan.payload.occurrences[0].serving.every((person) => person.isMe));
+});
+
+test("My Schedule read counts stay tied to assigned records across synthetic church sizes", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const measurements = [];
+  for (const { label, decoyCount } of [
+    { label: "small", decoyCount: 10 },
+    { label: "medium", decoyCount: 60 },
+    { label: "large", decoyCount: 600 },
+  ]) {
+    const context = await createAdminContext(`my_schedule_read_scale_${label}`);
+    const assigned = await seedPublishedAssignedSchedule(context, `read_scale_${label}`);
+    const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+    const serviceId = schedule.occurrences[0].serviceId;
+    const serviceDate = assigned.serviceDate;
+    const planKey = `${serviceId}@${serviceDate}`;
+    const teammateId = `read_scale_${label}_teammate`;
+    await setDoc(COLLECTIONS.teamRosterMembers, teammateId, {
+      memberId: teammateId,
+      churchId: context.churchId,
+      firstName: "Range",
+      lastName: "Teammate",
+    });
+    const occurrenceAssignments = {
+      ...(schedule.assignments || {}),
+      [assigned.occurrenceId]: {
+        ...(schedule.assignments?.[assigned.occurrenceId] || {}),
+        [assigned.cellKey]: {
+          primaryMemberId: assigned.memberId,
+          shadows: [{ memberId: teammateId, kind: "shadow" }],
+        },
+      },
+    };
+    await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+      ...schedule,
+      assignments: occurrenceAssignments,
+      assignedMemberIds: [...new Set([...(schedule.assignedMemberIds || []), teammateId])],
+    });
+    for (let historyIndex = 1; historyIndex <= 24; historyIndex += 1) {
+      const historyDate = new Date(Date.parse(`${serviceDate}T00:00:00Z`) - historyIndex * 21 * 86400000)
+        .toISOString().slice(0, 10);
+      const historyId = `read_scale_${label}_history_${String(historyIndex).padStart(2, "0")}`;
+      const occurrenceId = `history_service_${historyIndex}@${historyDate}`;
+      await setDoc(COLLECTIONS.teamSchedules, historyId, {
+        scheduleId: historyId,
+        churchId: context.churchId,
+        teamId: assigned.media.teamId,
+        published: true,
+        startDate: historyDate,
+        endDate: historyDate,
+        assignments: { [occurrenceId]: { [assigned.cellKey]: assigned.memberId } },
+        assignedMemberIds: [assigned.memberId],
+        occurrences: [{ occurrenceId, serviceId: `history_service_${historyIndex}`, serviceIds: [`history_service_${historyIndex}`], serviceDate: historyDate, name: "Historical service", startsAt: `${historyDate}T14:00:00.000Z` }],
+        occurrenceIds: [occurrenceId],
+      });
+    }
+    const futureHomeDate = calendarDaysFromToday(75);
+    const futureHomeScheduleId = `read_scale_${label}_home_future`;
+    const futureHomeOccurrenceId = `home_future_${label}@${futureHomeDate}`;
+    await setDoc(COLLECTIONS.teamSchedules, futureHomeScheduleId, {
+      scheduleId: futureHomeScheduleId,
+      churchId: context.churchId,
+      teamId: assigned.media.teamId,
+      published: true,
+      startDate: futureHomeDate,
+      endDate: futureHomeDate,
+      assignments: { [futureHomeOccurrenceId]: { [assigned.cellKey]: assigned.memberId } },
+      assignedMemberIds: [assigned.memberId],
+      occurrences: [{
+        occurrenceId: futureHomeOccurrenceId,
+        serviceId: `home_future_${label}`,
+        serviceIds: [`home_future_${label}`],
+        serviceDate: futureHomeDate,
+        name: "Future Home Assignment",
+        startsAt: `${futureHomeDate}T14:00:00.000Z`,
+      }],
+      occurrenceIds: [futureHomeOccurrenceId],
+    });
+    await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`, {
+      churchId: context.churchId,
+      planId: planKey,
+      planKey,
+      serviceId,
+      date: serviceDate,
+      sections: Array.from({ length: 10 }, (_, sectionIndex) => ({
+        name: `Worship section ${sectionIndex + 1}`,
+        elements: Array.from({ length: 8 }, (_, elementIndex) => ({
+          type: "free",
+          title: `Prepared service plan item ${sectionIndex + 1}-${elementIndex + 1} with realistic rehearsal and presentation notes.`,
+        })),
+      })),
+    });
+    for (let index = 0; index < decoyCount; index += 1) {
+      const suffix = String(index).padStart(4, "0");
+      const memberId = `read_scale_${label}_member_${suffix}`;
+      const teamId = `read_scale_${label}_team_${suffix}`;
+      const positionId = `read_scale_${label}_position_${suffix}`;
+      const decoyServiceId = `read_scale_${label}_service_${suffix}`;
+      const decoyPlanKey = `${decoyServiceId}@2026-12-31`;
+      const scheduleId = `read_scale_${label}_schedule_${suffix}`;
+      await Promise.all([
+        setDoc(COLLECTIONS.teamRosterMembers, memberId, {
+          memberId,
+          churchId: context.churchId,
+          firstName: `Unrelated${suffix}`,
+          lastName: "Volunteer",
+        }),
+        setDoc(COLLECTIONS.teams, teamId, {
+          teamId,
+          churchId: context.churchId,
+          name: `Unrelated Team ${suffix}`,
+        }),
+        setDoc(COLLECTIONS.teamPositions, positionId, {
+          positionId,
+          churchId: context.churchId,
+          teamId,
+          name: `Unrelated Position ${suffix}`,
+        }),
+        setDoc(COLLECTIONS.teamSchedules, scheduleId, {
+          scheduleId,
+          churchId: context.churchId,
+          teamId,
+          published: true,
+          assignments: { unrelated: { [`${positionId}::0`]: memberId } },
+          assignedMemberIds: [memberId],
+          occurrences: [],
+          occurrenceIds: [],
+        }),
+        setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${decoyPlanKey}`, {
+          churchId: context.churchId,
+          planId: decoyPlanKey,
+          planKey: decoyPlanKey,
+          serviceId: decoyServiceId,
+          date: "2026-12-31",
+          sections: [],
+        }),
+      ]);
+    }
+    await setDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, context.churchId, {
+      status: "ready",
+      version: TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
+    });
+
+    const observedReads = [];
+    setAuthReadObserverForServerTests((event) => observedReads.push(event));
+    let result;
+    const fullStartedAt = performance.now();
+    try {
+      result = await callHandler(authHandlers.getMyTeamAssignments, { context });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    const fullDurationMs = performance.now() - fullStartedAt;
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.payload.occurrences.length, 26);
+
+    const relevantCollections = new Set([
+      COLLECTIONS.teamRosterMembers,
+      COLLECTIONS.teamSchedules,
+      COLLECTIONS.teamPositions,
+      COLLECTIONS.teams,
+      COLLECTIONS.servicePlans,
+      COLLECTIONS.teamScheduleAssignmentIndexCoverage,
+    ]);
+    const countObservedReads = async (events) => {
+      let count = events.filter((event) =>
+        event.type === "getDoc" && relevantCollections.has(event.collectionName),
+      ).length;
+      const scheduleDocumentIds = new Set(events
+        .filter((event) => event.type === "getDoc" && event.collectionName === COLLECTIONS.teamSchedules)
+        .map((event) => event.id));
+      const planDocumentIds = new Set(events
+        .filter((event) => event.type === "getDoc" && event.collectionName === COLLECTIONS.servicePlans)
+        .map((event) => event.id));
+      for (const event of events) {
+        if (event.type !== "queryDocs" || !relevantCollections.has(event.collectionName)) continue;
+        const rows = await queryDocs(event.collectionName, event.filters, { limit: 0 });
+        count += rows.length;
+        if (event.collectionName === COLLECTIONS.teamSchedules) {
+          rows.forEach((row) => scheduleDocumentIds.add(row.documentId || row.id));
+        }
+        if (event.collectionName === COLLECTIONS.servicePlans) {
+          rows.forEach((row) => planDocumentIds.add(row.documentId || row.id));
+        }
+      }
+      return {
+        count,
+        queryCount: events.filter((event) => event.type === "queryDocs").length,
+        scheduleDocumentCount: scheduleDocumentIds.size,
+        planDocumentCount: planDocumentIds.size,
+      };
+    };
+    const fullReadStats = await countObservedReads(observedReads);
+    const afterReadCount = fullReadStats.count;
+
+    let beforeReadCount = 0;
+    for (const collectionName of [
+      COLLECTIONS.teamRosterMembers,
+      COLLECTIONS.teamSchedules,
+      COLLECTIONS.teamPositions,
+      COLLECTIONS.teams,
+      COLLECTIONS.servicePlans,
+    ]) {
+      const rows = await queryDocs(collectionName, [
+        { field: "churchId", value: context.churchId },
+      ], { limit: 0 });
+      beforeReadCount += rows.length * (
+        collectionName === COLLECTIONS.teamRosterMembers ? 2 : 1
+      );
+    }
+    measurements.push({ label, beforeReadCount, afterReadCount });
+
+    const rangeReads = [];
+    setAuthReadObserverForServerTests((event) => rangeReads.push(event));
+    const rangeStartedAt = performance.now();
+    let rangedResult;
+    try {
+      rangedResult = await callHandler(authHandlers.getMyTeamAssignments, {
+        context,
+        query: { start: serviceDate, end: serviceDate },
+      });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    const rangeDurationMs = performance.now() - rangeStartedAt;
+    assert.equal(rangedResult.statusCode, 200);
+    assert.equal(rangedResult.payload.occurrences.length, 1);
+    const rangeResponseBytes = Buffer.byteLength(JSON.stringify(rangedResult.payload));
+    const fullResponseBytes = Buffer.byteLength(JSON.stringify(result.payload));
+    const rangeReadStats = await countObservedReads(rangeReads);
+    const rangeReadCount = rangeReadStats.count;
+    assert.ok(rangeResponseBytes < fullResponseBytes);
+    assert.ok(rangeReadCount < afterReadCount);
+    assert.ok(rangeDurationMs >= 0);
+
+    const summaryReads = [];
+    setAuthReadObserverForServerTests((event) => summaryReads.push(event));
+    const summaryStartedAt = performance.now();
+    let summaryResult;
+    try {
+      summaryResult = await callHandler(authHandlers.getMyTeamAssignments, {
+        context,
+        query: { start: serviceDate, end: serviceDate, summary: "true", includePlanAvailability: "true" },
+      });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    const summaryDurationMs = performance.now() - summaryStartedAt;
+    const summaryReadStats = await countObservedReads(summaryReads);
+    const summaryReadCount = summaryReadStats.count;
+    const summaryResponseBytes = Buffer.byteLength(JSON.stringify(summaryResult.payload));
+    assert.equal(summaryResult.statusCode, 200);
+    assert.equal(summaryResult.payload.occurrences.length, 1);
+    assert.equal(summaryResult.payload.occurrences[0].hasPlan, true);
+    assert.ok(summaryResult.payload.occurrences[0].serving.every((person) => person.isMe));
+    assert.ok(summaryResponseBytes < rangeResponseBytes);
+    assert.ok(summaryReadCount < rangeReadCount, "summary does not read teammate roster documents");
+
+    const loadObservedDetail = async (detail) => {
+      const events = [];
+      setAuthReadObserverForServerTests((event) => events.push(event));
+      const startedAt = performance.now();
+      let response;
+      try {
+        response = await callHandler(authHandlers.getMyTeamAssignments, {
+          context,
+          query: { occurrenceId: assigned.occurrenceId, detail },
+        });
+      } finally {
+        setAuthReadObserverForServerTests(null);
+      }
+      return {
+        response,
+        durationMs: performance.now() - startedAt,
+        responseBytes: Buffer.byteLength(JSON.stringify(response.payload)),
+        readStats: await countObservedReads(events),
+      };
+    };
+    const rosterDetail = await loadObservedDetail("roster");
+    const planDetail = await loadObservedDetail("plan");
+    assert.equal(rosterDetail.response.statusCode, 200);
+    assert.ok(rosterDetail.response.payload.occurrences[0].serving.some((person) => !person.isMe),
+      "selected roster detail should include the co-serving teammate");
+    assert.equal(rosterDetail.readStats.planDocumentCount, 0,
+      "selected roster detail should not read the service plan");
+    assert.equal(planDetail.response.statusCode, 200);
+    assert.equal(planDetail.response.payload.occurrences[0].plan.sections.length, 10,
+      "selected plan detail should return the complete large service plan");
+    assert.ok(planDetail.response.payload.occurrences[0].serving.every((person) => person.isMe),
+      "selected plan detail should not return the co-serving roster");
+    assert.equal(planDetail.readStats.planDocumentCount, 1,
+      "selected plan detail should read only its associated plan document");
+
+    const homeReads = [];
+    setAuthReadObserverForServerTests((event) => homeReads.push(event));
+    const homeStartedAt = performance.now();
+    let homeResult;
+    try {
+      homeResult = await callHandler(authHandlers.getMyTeamAssignments, {
+        context,
+        query: { upcoming: "true", summary: "true" },
+      });
+    } finally {
+      setAuthReadObserverForServerTests(null);
+    }
+    const homeDurationMs = performance.now() - homeStartedAt;
+    const homeReadStats = await countObservedReads(homeReads);
+    const homeResponseBytes = Buffer.byteLength(JSON.stringify(homeResult.payload));
+    assert.equal(homeResult.statusCode, 200);
+    assert.equal(homeResult.payload.occurrences.length, 2,
+      "Home should show both near-term and later future assignments without historical assignments");
+    assert.deepEqual(
+      homeResult.payload.occurrences.map((occurrence) => occurrence.date).sort(),
+      [serviceDate, futureHomeDate].sort(),
+      "Home future discovery should remain independent of the initial My Schedule month",
+    );
+    assert.ok(homeResult.payload.occurrences[0].serving.every((person) => person.isMe),
+      "Home summary should not load co-serving volunteers");
+    assert.ok(homeResult.payload.occurrences.some((occurrence) =>
+      occurrence.serving.some((person) => person.isMe && person.response === "pending"),
+    ), "Home future discovery should retain outstanding assignment responses");
+    assert.equal(homeReadStats.scheduleDocumentCount, 2,
+      "Home upcoming query should read only the assigned future schedule documents");
+    assert.equal(homeReadStats.planDocumentCount, 0,
+      "Home upcoming summary should not read service-plan documents");
+    assert.ok(homeResponseBytes < fullResponseBytes);
+    assert.ok(homeDurationMs >= 0);
+    Object.assign(measurements.at(-1), {
+      historyOccurrences: 24,
+      fullResponseBytes,
+      fullDurationMs,
+      rangeResponseBytes,
+      summaryResponseBytes,
+      fullReadCount: afterReadCount,
+      fullQueryCount: fullReadStats.queryCount,
+      fullScheduleDocumentCount: fullReadStats.scheduleDocumentCount,
+      fullPlanDocumentCount: fullReadStats.planDocumentCount,
+      rangeReadCount,
+      rangeQueryCount: rangeReadStats.queryCount,
+      rangeScheduleDocumentCount: rangeReadStats.scheduleDocumentCount,
+      rangePlanDocumentCount: rangeReadStats.planDocumentCount,
+      summaryReadCount,
+      summaryQueryCount: summaryReadStats.queryCount,
+      summaryScheduleDocumentCount: summaryReadStats.scheduleDocumentCount,
+      summaryPlanDocumentCount: summaryReadStats.planDocumentCount,
+      rangeDurationMs,
+      summaryDurationMs,
+      rosterDetailDurationMs: rosterDetail.durationMs,
+      rosterDetailResponseBytes: rosterDetail.responseBytes,
+      rosterDetailReadCount: rosterDetail.readStats.count,
+      rosterDetailQueryCount: rosterDetail.readStats.queryCount,
+      rosterDetailScheduleDocumentCount: rosterDetail.readStats.scheduleDocumentCount,
+      rosterDetailPlanDocumentCount: rosterDetail.readStats.planDocumentCount,
+      planDetailDurationMs: planDetail.durationMs,
+      planDetailResponseBytes: planDetail.responseBytes,
+      planDetailReadCount: planDetail.readStats.count,
+      planDetailQueryCount: planDetail.readStats.queryCount,
+      planDetailScheduleDocumentCount: planDetail.readStats.scheduleDocumentCount,
+      planDetailPlanDocumentCount: planDetail.readStats.planDocumentCount,
+      homeResponseBytes,
+      homeReadCount: homeReadStats.count,
+      homeQueryCount: homeReadStats.queryCount,
+      homeScheduleDocumentCount: homeReadStats.scheduleDocumentCount,
+      homePlanDocumentCount: homeReadStats.planDocumentCount,
+      homeDurationMs,
+    });
+  }
+
+  console.log("Synthetic My Schedule and Home measurements:", JSON.stringify(measurements.map(({ label, fullDurationMs, rangeDurationMs, summaryDurationMs, rosterDetailDurationMs, rosterDetailResponseBytes, rosterDetailReadCount, planDetailDurationMs, planDetailResponseBytes, planDetailReadCount, homeResponseBytes, homeReadCount, homeQueryCount, homeScheduleDocumentCount, homePlanDocumentCount, homeDurationMs }) => ({
+    label, homeResponseBytes, homeReadCount, homeQueryCount, homeScheduleDocumentCount, homePlanDocumentCount,
+    rosterDetailResponseBytes, rosterDetailReadCount, planDetailResponseBytes, planDetailReadCount,
+    rangeDurationMs: Math.round(rangeDurationMs * 100) / 100,
+    summaryDurationMs: Math.round(summaryDurationMs * 100) / 100,
+    rosterDetailDurationMs: Math.round(rosterDetailDurationMs * 100) / 100,
+    planDetailDurationMs: Math.round(planDetailDurationMs * 100) / 100,
+    homeDurationMs: Math.round(homeDurationMs * 100) / 100,
+    fullDurationMs: Math.round(fullDurationMs * 100) / 100,
+  }))));
+  assert.deepEqual(measurements.map(({ label, beforeReadCount, afterReadCount, historyOccurrences, fullReadCount, fullQueryCount, fullScheduleDocumentCount, fullPlanDocumentCount, rangeReadCount, rangeQueryCount, rangeScheduleDocumentCount, rangePlanDocumentCount, summaryReadCount, summaryQueryCount, summaryScheduleDocumentCount, summaryPlanDocumentCount, homeReadCount, homeQueryCount, homeScheduleDocumentCount, homePlanDocumentCount }) => ({
+    label, beforeReadCount, afterReadCount, historyOccurrences, fullReadCount, fullQueryCount, fullScheduleDocumentCount, fullPlanDocumentCount, rangeReadCount, rangeQueryCount, rangeScheduleDocumentCount, rangePlanDocumentCount, summaryReadCount, summaryQueryCount, summaryScheduleDocumentCount, summaryPlanDocumentCount, homeReadCount, homeQueryCount, homeScheduleDocumentCount, homePlanDocumentCount,
+  })), [
+    { label: "small", beforeReadCount: 93, afterReadCount: 60, historyOccurrences: 24, fullReadCount: 60, fullQueryCount: 9, fullScheduleDocumentCount: 26, fullPlanDocumentCount: 1, rangeReadCount: 10, rangeQueryCount: 9, rangeScheduleDocumentCount: 1, rangePlanDocumentCount: 1, summaryReadCount: 8, summaryQueryCount: 7, summaryScheduleDocumentCount: 1, summaryPlanDocumentCount: 1, homeReadCount: 8, homeQueryCount: 6, homeScheduleDocumentCount: 2, homePlanDocumentCount: 0 },
+    { label: "medium", beforeReadCount: 393, afterReadCount: 60, historyOccurrences: 24, fullReadCount: 60, fullQueryCount: 9, fullScheduleDocumentCount: 26, fullPlanDocumentCount: 1, rangeReadCount: 10, rangeQueryCount: 9, rangeScheduleDocumentCount: 1, rangePlanDocumentCount: 1, summaryReadCount: 8, summaryQueryCount: 7, summaryScheduleDocumentCount: 1, summaryPlanDocumentCount: 1, homeReadCount: 8, homeQueryCount: 6, homeScheduleDocumentCount: 2, homePlanDocumentCount: 0 },
+    { label: "large", beforeReadCount: 3633, afterReadCount: 60, historyOccurrences: 24, fullReadCount: 60, fullQueryCount: 9, fullScheduleDocumentCount: 26, fullPlanDocumentCount: 1, rangeReadCount: 10, rangeQueryCount: 9, rangeScheduleDocumentCount: 1, rangePlanDocumentCount: 1, summaryReadCount: 8, summaryQueryCount: 7, summaryScheduleDocumentCount: 1, summaryPlanDocumentCount: 1, homeReadCount: 8, homeQueryCount: 6, homeScheduleDocumentCount: 2, homePlanDocumentCount: 0 },
+  ]);
 });
 
 test("accept all unanswered preserves answers, ignores forged identity and safely retries partial success", async (t) => {
@@ -24387,4 +25520,179 @@ test("service plan import contract retains source types, ownership and review de
       assert.equal(updated.payload.servicePlan.sourceImport.planningCenterPlanId, "plan-1");
     }
   }
+});
+
+test("quick attachment cannot recreate a deleted or replacement service plan, and still accepts legacy revision zero", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("quick_attach_plan_destination");
+  const planKey = "quick-attach-destination@2026-12-20";
+  const planBody = {
+    serviceId: "svc1",
+    date: "2026-12-20",
+    name: "Quick attach destination",
+    sections: [{ id: "music", name: "Music", elements: [] }],
+  };
+  const created = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: { ...planBody, baseRevision: 0 },
+  });
+  assert.equal(created.statusCode, 200, JSON.stringify(created.payload));
+  assert.equal(created.payload.servicePlan.revision, 1);
+  const original = created.payload.servicePlan;
+  assert.ok(original.planInstanceId);
+
+  const deleted = await callHandler(authHandlers.deleteServicePlan, {
+    context,
+    params: { planKey },
+  });
+  assert.equal(deleted.statusCode, 200);
+  const staleAfterDelete = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: {
+      ...planBody,
+      baseRevision: 1,
+      expectedPlanInstanceId: original.planInstanceId,
+      expectedPlanCreatedAt: original.createdAt,
+      saveOperationId: "attach-deleted-plan-0001",
+    },
+  });
+  assert.equal(staleAfterDelete.statusCode, 404);
+  assert.equal(staleAfterDelete.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(await getDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`), null);
+
+  const replacementCreated = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: { ...planBody, name: "Replacement plan", baseRevision: 0 },
+  });
+  assert.equal(replacementCreated.statusCode, 200);
+  const replacement = replacementCreated.payload.servicePlan;
+  assert.notEqual(replacement.planInstanceId, original.planInstanceId);
+  const staleAfterReplacement = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey },
+    body: {
+      ...planBody,
+      name: "Stale attachment",
+      baseRevision: 1,
+      expectedPlanInstanceId: original.planInstanceId,
+      expectedPlanCreatedAt: original.createdAt,
+      saveOperationId: "attach-replaced-plan-0001",
+    },
+  });
+  assert.equal(staleAfterReplacement.statusCode, 409);
+  assert.equal(staleAfterReplacement.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  const preservedReplacement = await getDoc(COLLECTIONS.servicePlans, `${context.churchId}::${planKey}`);
+  assert.equal(preservedReplacement.name, "Replacement plan");
+  assert.equal(preservedReplacement.revision, 1);
+
+  const legacyKey = "quick-attach-legacy@2026-12-20";
+  const legacyCreated = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: legacyKey },
+    body: { ...planBody, baseRevision: 0 },
+  });
+  assert.equal(legacyCreated.statusCode, 200);
+  const legacy = legacyCreated.payload.servicePlan;
+  await setDoc(COLLECTIONS.servicePlans, `${context.churchId}::${legacyKey}`, {
+    planInstanceId: null,
+    revision: 0,
+  }, { merge: true });
+  const legacyAttach = await callHandler(authHandlers.saveServicePlan, {
+    context,
+    params: { planKey: legacyKey },
+    body: {
+      ...planBody,
+      baseRevision: 0,
+      expectedPlanInstanceId: null,
+      expectedPlanCreatedAt: legacy.createdAt,
+      saveOperationId: "attach-legacy-plan-0001",
+    },
+  });
+  assert.equal(legacyAttach.statusCode, 200, JSON.stringify(legacyAttach.payload));
+  assert.equal(legacyAttach.payload.servicePlan.revision, 1);
+  assert.equal(legacyAttach.payload.servicePlan.planInstanceId, null);
+});
+
+test("quick attachment rechecks deletion and same-key replacement inside the Firestore transaction", async () => {
+  const churchId = "quick_attach_transaction_church";
+  const planKey = "quick-attach-transaction@2026-12-20";
+  const docId = `${churchId}::${planKey}`;
+  const original = {
+    churchId,
+    planKey,
+    planId: docId,
+    serviceId: "svc1",
+    date: "2026-12-20",
+    name: "Selected plan",
+    sections: [{ id: "music", name: "Music", elements: [] }],
+    revision: 1,
+    planInstanceId: "instance-original",
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+  const requestBody = {
+    serviceId: original.serviceId,
+    date: original.date,
+    name: original.name,
+    sections: [{ id: "music", name: "Music", elements: [{ id: "song-item", type: "song", title: "Saved song" }] }],
+    baseRevision: 1,
+    expectedPlanInstanceId: original.planInstanceId,
+    expectedPlanCreatedAt: original.createdAt,
+    saveOperationId: "tx-attach-operation-0001",
+  };
+
+  const runScenario = async (commitSnapshot) => {
+    const records = new Map([[docId, structuredClone(original)]]);
+    let transactionWrites = 0;
+    const fakeFirestore = {
+      collection: (collectionName) => ({ doc: (id) => ({ collectionName, id }) }),
+      runTransaction: async (operation) => operation({
+        get: async (ref) => {
+          commitSnapshot(records, ref.id);
+          const value = records.get(ref.id);
+          return { exists: Boolean(value), id: ref.id, data: () => value && structuredClone(value) };
+        },
+        set: (ref, value, options) => {
+          transactionWrites += 1;
+          records.set(ref.id, options?.merge ? { ...records.get(ref.id), ...structuredClone(value) } : structuredClone(value));
+        },
+      }),
+    };
+    const handlers = createTeamsAuthHandlers({
+      COLLECTIONS,
+      assertCsrf: async () => {},
+      requireServicesEditSession: async () => ({ user: { uid: "admin" } }),
+      getDoc: async (_collection, id) => records.has(id) ? structuredClone(records.get(id)) : null,
+      setDoc: async () => { throw new Error("The transactional path must not use the fallback writer."); },
+      requireFirestore: () => fakeFirestore,
+      nowIso: () => "2026-12-16T12:00:00.000Z",
+      httpError: (statusCode, message) => Object.assign(new Error(message), { statusCode }),
+    });
+    const response = await callHandler(handlers.saveServicePlan, {
+      context: { churchId, headers: {}, session: {} },
+      params: { planKey },
+      body: requestBody,
+    });
+    return { response, records, transactionWrites };
+  };
+
+  const deleted = await runScenario((records, id) => records.delete(id));
+  assert.equal(deleted.response.statusCode, 404);
+  assert.equal(deleted.response.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(deleted.records.has(docId), false);
+  assert.equal(deleted.transactionWrites, 0);
+
+  const replacement = {
+    ...original,
+    name: "Replacement plan",
+    planInstanceId: "instance-replacement",
+    createdAt: "2026-12-02T00:00:00.000Z",
+  };
+  const replaced = await runScenario((records, id) => records.set(id, structuredClone(replacement)));
+  assert.equal(replaced.response.statusCode, 409);
+  assert.equal(replaced.response.payload.code, "SERVICE_PLAN_DESTINATION_INVALIDATED");
+  assert.equal(replaced.records.get(docId).name, "Replacement plan");
+  assert.equal(replaced.transactionWrites, 0);
 });

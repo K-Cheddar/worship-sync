@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ChevronLeft, ChevronRight, ListChecks } from "lucide-react";
+import { ChevronLeft, ChevronRight, Home as HomeIcon, ListChecks } from "lucide-react";
 import {
   Navigate,
   Outlet,
@@ -31,6 +31,7 @@ import { TeamsPageProvider, useTeamsPage } from "./TeamsPageContext";
 import {
   TeamsNavigationGuardProvider,
   usePendingTeamsNavigation,
+  useTeamsNavigationGuard,
 } from "./TeamsNavigationGuardContext";
 import { getTeamsSectionSkeleton } from "./teamsPageSkeletons";
 import { teamsSectionScrollClassName } from "./teamsStyles";
@@ -40,6 +41,7 @@ import { getPageTitle } from "../../utils/pageTitles";
 import {
   getActiveTeamsNavSection,
   getFirstAvailableTeamsNavPath,
+  getAvailableTeamsNavGroups,
   isTeamsNavPathAvailable,
 } from "./teamsNavSections";
 import {
@@ -145,6 +147,7 @@ const TeamsAndServicesLayout = () => {
   const { loading, toolbarLogos, churchName, availableNavSections } = useTeamsPage();
   const location = useLocation();
   const pendingNavigation = usePendingTeamsNavigation();
+  const { requestNavigation } = useTeamsNavigationGuard();
   useTeamsAbandonedReturnCleanup();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const storedRoute = getStoredTeamsAndServicesRoute();
@@ -163,6 +166,35 @@ const TeamsAndServicesLayout = () => {
     () => getActiveTeamsNavSection(activePath),
     [activePath],
   );
+  const contextualPrimaryNavigation = useMemo(() => {
+    const groups = getAvailableTeamsNavGroups(availableNavSections);
+    return {
+      destinations: [
+        {
+          id: "home",
+          label: "Home",
+          path: "/home",
+          activePaths: ["/home"],
+          icon: HomeIcon,
+        },
+        ...groups.map((group) => ({
+          id: group.label.toLowerCase().replace(/\s+/g, "-"),
+          label: group.label,
+          path: group.sections[0].path,
+          activePaths: group.sections.flatMap((section) => [
+            section.path,
+            ...(section.routePath === "services"
+              ? ["/teams-and-services/plans"]
+              : []),
+          ]),
+          icon: group.icon,
+        })),
+      ],
+      activePath,
+      pendingPath: pendingPath,
+      onNavigate: requestNavigation,
+    };
+  }, [activePath, availableNavSections, pendingPath, requestNavigation]);
 
   useLayoutEffect(() => {
     if (pendingPath) {
@@ -189,7 +221,8 @@ const TeamsAndServicesLayout = () => {
       toolbarLogos={toolbarLogos}
       churchName={churchName}
       compactMobileToolbar
-      className="[--teams-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)] lg:[--teams-bottom-navigation-height:0px]"
+      showPrimaryNavigation
+      contextualPrimaryNavigation={contextualPrimaryNavigation}
       workspaceNavigation={
         (menuItems, updateReady) => <TeamsMobileNavigation menuItems={menuItems} updateReady={updateReady} />
       }
@@ -250,7 +283,6 @@ const TeamsAndServicesLayout = () => {
         </div>
       </section>
       </TeamsMobileShortcuts>
-      <TeamsMobileShortcuts />
     </AppWorkspaceShell>
   );
 };

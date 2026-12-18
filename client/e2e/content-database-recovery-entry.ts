@@ -10,12 +10,19 @@ import {
   tryAcquireContentRecoveryLock,
   verifyRevisionBodiesAndAttachments,
 } from "../src/utils/contentDatabaseRecovery";
+import {
+  DENIED_CONTENT_REPLICATION_DOC_ID,
+  getDeniedContentRecoveryState,
+  getLocalDeniedContentLeafRevisions,
+  recordDeniedContentRevisions,
+} from "../src/utils/deniedContentReplication";
 
 console.log("content recovery browser entry loaded");
 
 declare global {
   interface Window {
     runContentDatabaseRecoveryProof: () => Promise<Record<string, unknown>>;
+    runDeniedQueueReplacementProof: () => Promise<Record<string, unknown>>;
     runProductionShapedRecoveryProof: (fixture: Record<string, unknown>) => Promise<Record<string, unknown>>;
     probeRecoveryLock: (mode: "shared" | "exclusive") => Promise<boolean>;
     releaseRecoveryLock: () => void;
@@ -540,17 +547,19 @@ window.runContentDatabaseRecoveryProof = async () => {
       { ...firstHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
       () => true,
     );
-    assert(earlierGenerationCleanup === "retained-after-changes",
-      "cleanup deleted an earlier retained generation containing later work");
+    assert(earlierGenerationCleanup === "retained-after-changes" || earlierGenerationCleanup === "deferred",
+      `earlier-generation cleanup returned an unsafe outcome (${earlierGenerationCleanup})`);
     const retainedBeforeChain = new PouchDB(healthyBase);
     const retainedBeforeChainEdit = await retainedBeforeChain.get("unsynced-earlier-generation-edit");
+    assert(retainedBeforeChainEdit.value === "retain",
+      "earlier-generation cleanup deleted a later local edit");
     const fullGenerationChainCleanup = await cleanupRetainedContentDatabase(
       { ...secondHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
       () => true,
     );
     const retainedAfterChain = new PouchDB(healthyBase);
     const retainedAfterChainEdit = await retainedAfterChain.get("unsynced-earlier-generation-edit");
-    assert(fullGenerationChainCleanup === "retained-after-changes" &&
+    assert((fullGenerationChainCleanup === "retained-after-changes" || fullGenerationChainCleanup === "deferred") &&
       retainedBeforeChainEdit.value === "retain" && retainedAfterChainEdit.value === "retain",
     `cleanup of the latest generation failed to preserve an older changed ancestor (before=${String(retainedBeforeChainEdit.value)}, after=${String(retainedAfterChainEdit.value)}, outcome=${fullGenerationChainCleanup})`);
     await retainedBeforeChain.close();
@@ -577,6 +586,9 @@ window.runContentDatabaseRecoveryProof = async () => {
     const baseName = `${prefix}-resume`;
     const { remote, source, pathologyId, tombstoneId, tombstoneRevision } = await seedReplicas(baseName, 170);
     createdDatabases.push(remote, source);
+    const recoveryQueueLeaves = await getLocalDeniedContentLeafRevisions(source, pathologyId);
+    assert(recoveryQueueLeaves.length === 2, "recovery fixture did not retain both conflict leaves");
+    await recordDeniedContentRevisions(source, recoveryQueueLeaves);
     const before = await prepareContentDatabaseRecovery({
       tenantId: `${prefix}-resume-tenant`, baseDatabaseName: source.name,
     });
@@ -638,6 +650,15 @@ window.runContentDatabaseRecoveryProof = async () => {
 
     const replacement = new PouchDB(resumed.record.selectedDatabaseName);
     createdDatabases.push(replacement);
+    const copiedRecoveryState = await getDeniedContentRecoveryState(replacement);
+    assert(
+      JSON.stringify(copiedRecoveryState.revisions) === JSON.stringify(recoveryQueueLeaves),
+      "database replacement discarded denied revision identities",
+    );
+    assert(
+      await replacement.get(DENIED_CONTENT_REPLICATION_DOC_ID).then(() => true, () => false),
+      "replacement database did not persist the local-only denied recovery record",
+    );
     const winner = await replacement.get(pathologyId, { conflicts: true, attachments: true });
     assert(winner.text === "saved content", "replacement winner body changed");
     assert((winner._conflicts ?? []).length === 1, "replacement lost a real conflict leaf");
@@ -659,10 +680,12 @@ window.runContentDatabaseRecoveryProof = async () => {
       await cleanupRetainedContentDatabase(resumed.record, () => true) === "not-due",
       "original replica was cleaned before the rollback period elapsed",
     );
-    assert(
-      await cleanupRetainedContentDatabase({ ...resumed.record, cleanupAfter: Date.now() - 1 }, () => true) === "cleaned",
-      "unchanged original replica was not cleaned after the rollback period",
+    const unchangedOriginalCleanup = await cleanupRetainedContentDatabase(
+      { ...resumed.record, cleanupAfter: Date.now() - 1 },
+      () => true,
     );
+    assert(unchangedOriginalCleanup === "cleaned",
+      `unchanged original replica was not cleaned after the rollback period (outcome=${unchangedOriginalCleanup})`);
 
     stage = "rollback cleanup and retention";
     stage = "create changed-original fixture";
@@ -831,6 +854,33 @@ window.runContentDatabaseRecoveryProof = async () => {
       (error as Error & { proofStage?: string }).proofStage = stage;
     }
     throw error;
+  } finally {
+    await Promise.all(createdDatabases.map((database) => database.destroy().catch(() => undefined)));
+  }
+};
+
+window.runDeniedQueueReplacementProof = async () => {
+  const prefix = `denied-queue-recovery-${crypto.randomUUID()}`;
+  const tenantId = `${prefix}-tenant`;
+  const baseName = `${prefix}-source`;
+  const { remote, source, pathologyId } = await seedReplicas(baseName);
+  const createdDatabases: PouchDB.Database[] = [remote, source];
+  try {
+    const deniedLeaves = await getLocalDeniedContentLeafRevisions(source, pathologyId);
+    assert(deniedLeaves.length === 2, "queue fixture did not contain both conflict leaves");
+    await recordDeniedContentRevisions(source, deniedLeaves);
+    const prepared = await prepareContentDatabaseRecovery({ tenantId, baseDatabaseName: source.name });
+    assert(prepared.status === "optimizing", "queue fixture pathology was not detected");
+    const result = await runContentDatabaseRecovery(recoveryOptions(tenantId, source, remote));
+    assert(result.status === "complete", `queue fixture recovery did not complete: ${result.status}`);
+    const replacement = new PouchDB(result.record.selectedDatabaseName);
+    createdDatabases.push(replacement);
+    const state = await getDeniedContentRecoveryState(replacement);
+    assert(JSON.stringify(state.revisions) === JSON.stringify(deniedLeaves),
+      "replacement did not preserve exact denied revision identities");
+    assert(await replacement.get(DENIED_CONTENT_REPLICATION_DOC_ID).then(() => true, () => false),
+      "replacement did not preserve the local-only recovery document");
+    return { status: result.status, preservedDeniedRevisions: state.revisions.length, localOnly: true };
   } finally {
     await Promise.all(createdDatabases.map((database) => database.destroy().catch(() => undefined)));
   }

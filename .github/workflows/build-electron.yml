@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VITE_COUCHDB_AUTH_MODE: legacy
+
 jobs:
   build:
     name: Build Electron (${{ matrix.platform }})

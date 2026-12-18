@@ -3,6 +3,8 @@ import type { DBItem } from "../../../types";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import LyricsEditor from "../LyricsEditor";
 import * as persistence from "../../../utils/songPersistence";
+import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
+import type { ItemContentOwner } from "../../../types";
 
 jest.mock("../../../hooks", () => ({
   useDispatch: () => jest.fn(),
@@ -28,14 +30,28 @@ const projection = (id = "song-1") => {
   const docs = persistence.serializeSongToV2Documents(fullSong(id));
   return persistence.buildSongV2LibraryProjection(docs.root, docs.arrangements);
 };
-const editor = (db: PouchDB.Database, song: DBItem, save?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void>) => (
+const testOwner: ItemContentOwner = { scopeId: "lyrics-test/account-a", databaseKey: "lyrics-test", churchId: "church-test", accountId: "account-a" };
+const ownerFor = (accountId: string): ItemContentOwner => ({ ...testOwner, scopeId: `lyrics-test/${accountId}`, accountId });
+const editor = (
+  db: PouchDB.Database,
+  song: DBItem,
+  save?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void>,
+  owner = testOwner,
+  onClose = jest.fn(),
+) => {
+  setActiveContentDatabase(owner, db);
+  return (
   <ControllerInfoContext.Provider value={{ db } as never}>
-    <LyricsEditor song={song} isOpen onClose={jest.fn()} onSaveLyrics={save} />
+    <LyricsEditor song={song} isOpen onClose={onClose} onSaveLyrics={save} />
   </ControllerInfoContext.Provider>
-);
+  );
+};
 
 describe("library lyrics editor exact v2 hydration", () => {
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    setActiveContentDatabase(null);
+    jest.restoreAllMocks();
+  });
 
   it("loads slides before initializing the draft and passes that exact song as the save baseline", async () => {
     const docs = persistence.serializeSongToV2Documents(fullSong());
@@ -73,6 +89,36 @@ describe("library lyrics editor exact v2 hydration", () => {
     expect(screen.getByText("new: 1 authored slides")).toBeInTheDocument();
   });
 
+  it("does not carry a loaded editor across database owners for the same song id", async () => {
+    const dbA = {} as PouchDB.Database;
+    const dbB = {} as PouchDB.Database;
+    const songA = { ...fullSong("shared-song"), name: "Account A version", docType: "song-v2-root" as const };
+    const songB = { ...fullSong("shared-song"), name: "Account B version", docType: "song-v2-root" as const };
+    const loadSong = jest.spyOn(persistence, "loadSong").mockImplementation(async (db) => db === dbA ? songA : songB);
+    const save = jest.fn().mockResolvedValue(undefined);
+    const view = render(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    await screen.findByText("Account A version: 1 authored slides");
+
+    view.rerender(editor(dbB, projection("shared-song"), save, ownerFor("account-b")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("song library changed while this editor was open");
+    expect(screen.queryByText("Account B version: 1 authored slides")).not.toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+
+    view.rerender(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    expect(await screen.findByText("Account A version: 1 authored slides")).toBeInTheDocument();
+
+    const ownerChurchB = { ...ownerFor("account-a"), churchId: "church-b", scopeId: "lyrics-test/church-b/account-a" };
+    view.rerender(editor(dbB, projection("shared-song"), save, ownerChurchB));
+    expect(await screen.findByRole("alert")).toHaveTextContent("song library changed while this editor was open");
+    expect(loadSong).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+
+    view.rerender(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    expect(await screen.findByText("Account A version: 1 authored slides")).toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(3);
+  });
+
   it("can close during loading and ignores that request after reopening the same song", async () => {
     let resolveOld!: (song: DBItem) => void;
     const pending = new Promise<DBItem>((resolve) => { resolveOld = resolve; });
@@ -81,7 +127,7 @@ describe("library lyrics editor exact v2 hydration", () => {
     const db = {} as PouchDB.Database;
     const librarySong = projection();
     const onClose = jest.fn();
-    const view = render(<ControllerInfoContext.Provider value={{ db } as never}><LyricsEditor song={librarySong} isOpen onClose={onClose} /></ControllerInfoContext.Provider>);
+    const view = render(editor(db, librarySong, undefined, testOwner, onClose));
     expect(screen.getByRole("status")).toHaveTextContent("Loading lyrics editor");
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);

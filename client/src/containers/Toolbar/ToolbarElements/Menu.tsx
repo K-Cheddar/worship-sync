@@ -41,6 +41,8 @@ import {
 import { isViewOnlyAccess } from "../../../utils/accessTiers";
 import { toolbarTabClassName } from "./ToolbarButton";
 import cn from "classnames";
+import { getPlatformCapabilities } from "../../../utils/platformCapabilities";
+import { shouldExposeDisplayLaunchActions } from "./displayMenuCapabilities";
 
 const ToolbarMenu = ({
   variant = "default",
@@ -60,7 +62,9 @@ const ToolbarMenu = ({
   const {
     isElectron,
     displays,
+    displayDiscoveryStatus,
     windowStates,
+    refreshDisplays,
     openWindow,
     closeWindow,
     focusWindow,
@@ -100,11 +104,15 @@ const ToolbarMenu = ({
     "board",
   );
 
-  // Whether the operator can open presentation surfaces at all (mirrors the gate
-  // on the monitor/projector/board menu items below). Used to avoid fetching
-  // board data for viewers/guests who can't open a board anyway.
+  // Native controllers can publish remote state while local display launch
+  // remains disabled. Keep the toolbar's projector/monitor/stream and board
+  // launch actions behind the display-output capability.
+  const canExposeDisplayLaunchActions = shouldExposeDisplayLaunchActions(
+    getPlatformCapabilities(),
+    variant,
+  );
   const canManageDisplays =
-    variant !== "overlay" &&
+    canExposeDisplayLaunchActions &&
     !isViewOnlyAccess(access) &&
     access !== "music" &&
     !isGuest;
@@ -225,7 +233,7 @@ const ToolbarMenu = ({
             await closeWindow(output.id);
           },
         }
-        : isElectron && displays.length > 0
+        : isElectron
           ? { subItems: buildDisplaySubItems(output.id, output.type) }
           : {
             onClick: async () => {
@@ -235,22 +243,35 @@ const ToolbarMenu = ({
     };
   };
 
-  const buildDisplaySubItems = (windowType: WindowType, surface?: string) => [
-    {
+  const buildDisplaySubItems = (windowType: WindowType, surface?: string) => {
+    const lastUsedDisplay = {
       text: "Last Used Display",
       onClick: () => openWindowOnLastUsedDisplay(windowType, surface),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplayForWindow?.(windowType, generation);
       }),
-    },
-    ...displays.map((display, index) => ({
+    };
+    if (displayDiscoveryStatus === "loading") {
+      return [lastUsedDisplay, { text: "Finding displays…", disabled: true }];
+    }
+    if (displayDiscoveryStatus === "error") {
+      return [
+        lastUsedDisplay,
+        { text: "Could not find displays", disabled: true },
+        { text: "Try again", onClick: () => void refreshDisplays() },
+      ];
+    }
+    return [
+      lastUsedDisplay,
+      ...displays.map((display, index) => ({
       text: getDisplayLabel(display, index),
       onClick: () => openWindowOnDisplay(windowType, display.id, surface),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplay?.(display.id, generation);
       }),
-    })),
-  ];
+      })),
+    ];
+  };
 
   const menuItems: MenuItemType[] = [
     {
@@ -299,7 +320,7 @@ const ToolbarMenu = ({
         },
       ]
       : []),
-    ...(variant === "overlay" || isViewOnlyAccess(access) || access === "music" || isGuest
+    ...(!canManageDisplays
       ? []
       : [
         ...openableOutputs.map((output) => buildDisplayMenuItem(output)),
@@ -324,7 +345,7 @@ const ToolbarMenu = ({
               ? {
                 disabled: true,
               }
-              : isElectron && displays.length > 0
+              : isElectron
                 ? {
                   subItems: buildDisplaySubItems("board"),
                 }
@@ -346,6 +367,7 @@ const ToolbarMenu = ({
         menuItems={menuItems}
         align="start"
         onOpenChange={(open) => {
+          if (open && isElectron) void refreshDisplays();
           if (!open) cancelIdentifyHover();
         }}
         TriggeringButton={

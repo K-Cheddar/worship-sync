@@ -687,6 +687,8 @@ export type ServicePlan = {
   pushedToOutlineAt?: string | null;
   /** Incremented by the server on each content save for conflict detection. */
   revision?: number;
+  /** Server-issued identity for this plan incarnation at its deterministic key. */
+  planInstanceId?: string | null;
   /** Opaque last-save correlation id used only for autosave recovery. */
   lastSaveOperationId?: string | null;
   createdAt?: string;
@@ -706,6 +708,9 @@ export type ServicePlanPayload = {
   clonedFromPlanKey?: string;
   /** Revision this complete-document save was based on; never persisted. */
   baseRevision?: number;
+  /** Quick-attach guard; accepted only to prove the selected saved plan still exists. */
+  expectedPlanInstanceId?: string | null;
+  expectedPlanCreatedAt?: string | null;
 };
 
 /** Lightweight projection for the Plans list view — enough to show "does this

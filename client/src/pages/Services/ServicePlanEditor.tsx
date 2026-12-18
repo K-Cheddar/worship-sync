@@ -4536,6 +4536,7 @@ const ServicePlanEditor = ({
           >
             <ServicePlanSectionList
               sections={sections}
+              attachmentScopeKey={`${churchId}:${userId}:${planKey}`}
               canEdit={canEdit}
               isEditing={isEditing}
               sectionLabelColor={churchBranding?.colors?.[1]?.value}

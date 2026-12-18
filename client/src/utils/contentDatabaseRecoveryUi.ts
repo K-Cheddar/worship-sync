@@ -100,8 +100,16 @@ export const getContentDatabaseRecoveryCopy = (
     };
   }
 
+  if (reason === "recovery-state-changed") {
+    return {
+      title: "Sync status changed",
+      message: "The saved recovery state changed while you were preparing to retry. Save unfinished work, then refresh WorshipSync to load the current saved database. Contact support before clearing local content if changes are still waiting to sync.",
+    };
+  }
+
   if (
     reason === "replacement-missing-after-cutover" ||
+    reason === "recovery-unsupported" ||
     terminalRecoveryFailure
   ) {
     return {

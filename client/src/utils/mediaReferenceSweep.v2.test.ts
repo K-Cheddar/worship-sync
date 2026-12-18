@@ -33,7 +33,8 @@ const dbWith = (docs: Record<string, any>[]) => {
   const db = {
     get: jest.fn(async (id: string) => byId.get(id) ?? Promise.reject(Object.assign(new Error("missing"), { status: 404 }))),
     put,
-    allDocs: jest.fn(async () => ({ rows: [...byId.values()].map(doc => ({ id: doc._id, doc })) })),
+    allDocs: jest.fn(async () => ({ rows: [...byId.values()].map(doc => ({ id: doc._id, doc })), update_seq: 1 })),
+    info: jest.fn(async () => ({ update_seq: 1 })),
   } as unknown as PouchDB.Database;
   return { db, put, byId };
 };

@@ -480,7 +480,7 @@ const ContentPreviewDialog = ({ resource, onClose, dialogLabel, metadata, second
     >
       {actionError ? <p className="border-b border-amber-800/60 bg-amber-950/30 px-4 py-2 text-xs text-amber-200" role="alert">{actionError}</p> : null}
       {copyState === "error" ? <p className="border-b border-amber-800/60 bg-amber-950/30 px-4 py-2 text-xs text-amber-200" role="alert">The link could not be copied.</p> : null}
-      <div className="flex min-h-8 w-full shrink-0 flex-wrap items-center gap-x-2 border-b border-gray-700 px-4 pb-1 pt-0 text-xs leading-5 text-gray-400">
+      <div className="flex min-h-[32px] w-full shrink-0 flex-wrap items-center gap-x-2 border-b border-gray-700 px-4 pb-1 pt-0 text-xs leading-5 text-gray-400">
         {metadataLabel ? <span>{metadataLabel}</span> : null}
         {metadata ? <span>· {metadata}</span> : null}
       </div>

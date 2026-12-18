@@ -46,6 +46,50 @@ try {
 
   const initial = await sample();
   assert.equal(initial.serviceItems, 120, "the demo fixture should render every service item");
+  for (const width of [390, 768, 1280, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    const readingBounds = await page.getByTestId("service-public-reading-width").boundingBox();
+    assert.ok(readingBounds, `public reading column should render at ${width}px`);
+    assert.ok(Math.abs(readingBounds.x + readingBounds.width / 2 - width / 2) <= 1,
+      `public reading width should be centered at ${width}px: ${JSON.stringify(readingBounds)}`);
+    assert.ok(readingBounds.x + readingBounds.width <= width + 1,
+      `public reading column should not overflow at ${width}px`);
+    if (width >= 1280) {
+      assert.ok(readingBounds.width <= 780,
+        `standalone no-team view should retain a purposeful reading width at ${width}px`);
+    }
+  }
+  await page.setViewportSize({ width: 1100, height: 900 });
+  for (const path of ["/viewer-teams", "/embedded"]) {
+    for (const width of [390, 768, 1280, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((nextPath) => window.setServicePublicFixtureRoute?.(nextPath), path);
+      if (path === "/embedded") {
+        await page.getByRole("heading", { name: "Parent service page" }).waitFor();
+      } else {
+        await page.getByRole("complementary", { name: "Equipment assignments" }).waitFor();
+      }
+      await page.getByTestId("service-public-reading-width").waitFor();
+      const reading = page.getByTestId("service-public-reading-width");
+      const readingBounds = await reading.boundingBox();
+      assert.ok(readingBounds && readingBounds.x >= 0 && readingBounds.x + readingBounds.width <= width + 1,
+        `${path} reading layout should fit at ${width}px`);
+      assert.ok(Math.abs(readingBounds.x + readingBounds.width / 2 - width / 2) <= 1,
+        `${path} reading width should be centered at ${width}px`);
+      if (path === "/embedded") {
+        assert.equal(await page.getByRole("heading", { name: "Efficiency Demo Service" }).count(), 0,
+          "embedded service view should not repeat identity already shown by its parent");
+        assert.equal(await page.getByRole("button", { name: /Switch to/i }).count(), 1,
+          "embedded service view should retain theme controls");
+      } else {
+        assert.equal(await page.getByRole("complementary", { name: "Equipment assignments" }).count(), 1,
+          "team plans should retain the serving-team panel");
+      }
+    }
+  }
+  await page.evaluate(() => window.setServicePublicFixtureRoute?.("/viewer"));
+  await page.getByRole("heading", { name: "Efficiency Demo Service" }).waitFor();
+  await page.setViewportSize({ width: 1100, height: 900 });
 
   const resourceButton = page.getByRole("button", { name: "View Notes: Call sheet 1", exact: true });
   await resourceButton.click();

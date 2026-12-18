@@ -8,6 +8,7 @@ import { ToastContext } from "../../../context/toastContext";
 import { PresentationControllerModeProvider } from "../../../context/presentationControllerMode";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import { GlobalInfoContext } from "../../../context/globalInfo";
+import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
 import {
   createMockControllerContext,
   createMockGlobalContext,
@@ -515,6 +516,11 @@ describe("SlideEditor", () => {
     mockRemoveToast = jest.fn();
   });
 
+  afterEach(() => {
+    setActiveContentDatabase(null);
+    jest.restoreAllMocks();
+  });
+
   it("switches panels, keeps the view across slides, and resets it for each item", async () => {
     const user = userEvent.setup();
     const { rerender } = render(<SlideEditor access="full" />);
@@ -579,7 +585,25 @@ describe("SlideEditor", () => {
   });
 
   it.each(["song", "church", "unmount"])("keeps a deferred MP3 upload on its original database after %s changes", async (transition) => {
-    const original = { ...makeBaseState().undoable.present.item, _id: "song-A", type: "song", _rev: "1-original" };
+    const ownerA = {
+      scopeId: "church-a/account-a/content-db-a",
+      databaseKey: "content-db-a",
+      churchId: "church-a",
+      accountId: "account-a",
+    };
+    const ownerB = {
+      scopeId: "church-b/account-a/content-db-b",
+      databaseKey: "content-db-b",
+      churchId: "church-b",
+      accountId: "account-a",
+    };
+    const original = {
+      ...makeBaseState().undoable.present.item,
+      _id: "song-A",
+      type: "song",
+      _rev: "1-original",
+      contentOwner: ownerA,
+    };
     mockState = makeStateWithItem(original);
     const dbA = createMockPouchDB({
       get: jest.fn(async (id: string) => {
@@ -588,10 +612,13 @@ describe("SlideEditor", () => {
       }),
       put: jest.fn().mockResolvedValue({ rev: "2-audio" }),
     });
+    const dbAPut = dbA.put as unknown as jest.Mock;
     const dbB = createMockPouchDB();
+    setActiveContentDatabase(ownerA, dbA as never);
     let resolveUpload!: (value: Awaited<ReturnType<typeof authApi.uploadSongAudio>>) => void;
     const upload = new Promise<Awaited<ReturnType<typeof authApi.uploadSongAudio>>>((resolve) => { resolveUpload = resolve; });
     const uploadMock = jest.spyOn(authApi, "uploadSongAudio").mockReturnValue(upload);
+    const cleanupMock = jest.spyOn(authApi, "deleteSongAudioWithRetry").mockResolvedValue(undefined as never);
     const view = (churchId: string, db: typeof dbA) => (
       <ControllerInfoContext.Provider value={createMockControllerContext({ db }) as never}>
         <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId, access: "full" }) as never}>
@@ -610,19 +637,34 @@ describe("SlideEditor", () => {
       mockState = makeStateWithItem({ ...original, _id: "song-B" });
       rerender(view("church-a", dbA));
     }
-    if (transition === "church") rerender(view("church-b", dbB));
+    if (transition === "church") {
+      setActiveContentDatabase(ownerB, dbB as never);
+      rerender(view("church-b", dbB));
+    }
     mockDispatch.mockClear();
     await act(async () => {
       resolveUpload({ id: "audio", key: "churches/church-a/songs/song-A/audio.mp3", contentType: "audio/mpeg", fileName: "reference.mp3", sizeBytes: 3, uploadedAt: "2026-10-14T00:00:00Z" });
     });
     expect(dbA.get).toHaveBeenCalledWith("song-A");
-    expect(dbA.put).toHaveBeenCalledWith(expect.objectContaining({ _id: "song-A", name: original.name, _rev: "1-original" }));
+    expect(dbAPut).toHaveBeenCalledTimes(transition === "church" ? 0 : 1);
+    expect(dbAPut.mock.calls[0]?.[0]).toEqual(
+      transition === "church"
+        ? undefined
+        : expect.objectContaining({ _id: "song-A", name: original.name, _rev: "1-original" }),
+    );
+    expect(cleanupMock).toHaveBeenCalledTimes(transition === "church" ? 1 : 0);
+    expect(cleanupMock.mock.calls[0]?.[0]).toEqual(
+      transition === "church"
+        ? expect.objectContaining({ churchId: "church-a", songId: "song-A" })
+        : undefined,
+    );
     expect(dbB.get).not.toHaveBeenCalled();
     expect(dbB.put).not.toHaveBeenCalled();
     expect(mockDispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "item/applyPersistedSongAudio" }));
     const publicationCount = transition === "song" ? 1 : 0;
     expect(broadcastItemUpdate).toHaveBeenCalledTimes(publicationCount);
     uploadMock.mockRestore();
+    cleanupMock.mockRestore();
   });
 
   it("uses the larger present preview without an outer gray border", () => {

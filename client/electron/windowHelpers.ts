@@ -206,7 +206,7 @@ export const createDisplayWindow = (config: WindowConfig): BrowserWindow => {
     ...config.bounds,
     ...(isTransparentSurface
       ? { transparent: true, backgroundColor: "#00000000" }
-      : {}),
+      : { backgroundColor: "#000000" }),
     webPreferences: {
       ...createAppWindowWebPreferences(config.dirname, "audience-output"),
       // Dedicated outputs receive presentation changes without a local click.

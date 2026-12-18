@@ -30,14 +30,33 @@ const createMemoryFixture = ({ failScheduleId = "", maxScheduleGroupsPerRequest 
   };
   const queryDocs = async (collection, filters = [], options = {}) => {
     if (collection === COLLECTIONS.teamSchedules) scheduleQueries.push(options);
+    const compare = (left, right) => left === right ? 0 : left < right ? -1 : 1;
+    const compareIds = (left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right));
     const rows = [...collections.get(collection).entries()]
       .map(([id, value]) => ({ id, ...value, ...(options.includeDocumentId ? { documentId: id } : {}) }))
-      .filter((row) => filters.every(({ field, value }) => row[field] === value))
-      .filter((row) => !options.startAfterId ||
-        Buffer.compare(Buffer.from(row.id), Buffer.from(options.startAfterId)) > 0);
-    if (options.orderById) {
-      rows.sort((left, right) => Buffer.compare(Buffer.from(left.id), Buffer.from(right.id)));
-    }
+      .filter((row) => filters.every(({ field, op, value }) => {
+        if (!op) return row[field] === value;
+        if (op === "<=") return row[field] <= value;
+        if (op === ">=") return row[field] >= value;
+        return false;
+      }))
+      .filter((row) => {
+        if (options.startAfterValues?.length) {
+          for (let index = 0; index < options.orderByFields.length; index += 1) {
+            const compared = compare(row[options.orderByFields[index]], options.startAfterValues[index]);
+            if (compared) return compared > 0;
+          }
+          return compareIds(row.id, options.startAfterValues[options.orderByFields.length]) > 0;
+        }
+        return !options.startAfterId || compareIds(row.id, options.startAfterId) > 0;
+      });
+    rows.sort((left, right) => {
+      for (const field of options.orderByFields || []) {
+        const compared = compare(left[field], right[field]);
+        if (compared) return compared;
+      }
+      return options.orderById ? compareIds(left.id, right.id) : 0;
+    });
     return rows.slice(0, options.limit || undefined);
   };
   const updateDocFields = async (collection, id, fields) => {
@@ -145,6 +164,45 @@ test("accept pending processes each published schedule and preserves existing or
   assert.equal(collections.get(COLLECTIONS.teamSchedules).get("archived").updatedAt, "before");
 });
 
+test("date-scoped bulk acceptance changes only unanswered assignments inside the server range", async () => {
+  const { COLLECTIONS, collections, identity, operations, addSchedule, scheduleQueries } = createMemoryFixture();
+  addSchedule("in-range", {
+    startDate: "2026-11-01", endDate: "2026-11-30",
+    occurrences: [
+      { occurrenceId: "in", serviceDate: "2026-11-20", startsAt: "2026-11-20T15:00:00.000Z" },
+      { occurrenceId: "out", serviceDate: "2026-12-02", startsAt: "2026-12-02T15:00:00.000Z" },
+    ],
+    assignments: { in: { slot: "member-a" }, out: { slot: "member-a" } },
+  });
+  addSchedule("outside-period", {
+    startDate: "2026-12-01", endDate: "2026-12-31",
+    assignments: { future: { pending: "member-a" } },
+  });
+
+  const result = await operations.acceptPendingAssignments({
+    ...identity,
+    dateRange: { start: "2026-11-01", end: "2026-11-30" },
+  });
+
+  assert.equal(result.newlyAccepted, 1);
+  assert.equal(collections.get(COLLECTIONS.teamSchedules).get("in-range").responses.in.slot.response, "accepted");
+  assert.equal(collections.get(COLLECTIONS.teamSchedules).get("in-range").responses.out, undefined);
+  assert.equal(collections.get(COLLECTIONS.teamSchedules).get("outside-period").responses.future, undefined);
+  assert.equal(scheduleQueries[0].limit, 100);
+});
+
+test("date-scoped bulk acceptance rejects invalid and oversized client ranges", async () => {
+  const { identity, operations } = createMemoryFixture();
+  await assert.rejects(
+    operations.acceptPendingAssignments({ ...identity, dateRange: { start: "2026-02-30", end: "2026-03-01" } }),
+    (error) => error.statusCode === 400,
+  );
+  await assert.rejects(
+    operations.acceptPendingAssignments({ ...identity, dateRange: { start: "2026-01-01", end: "2027-01-02" } }),
+    (error) => error.statusCode === 400,
+  );
+});
+
 test("repeating and simultaneous accept-pending operations never rewrite an existing answer", async () => {
   const { COLLECTIONS, collections, identity, operations, addSchedule } = createMemoryFixture();
   addSchedule("schedule-a");
@@ -208,6 +266,31 @@ test("accept-pending schedule pages resume from the last processed group", async
   assert.equal(firstPage.nextCursor, "schedule-B");
   assert.equal(secondPage.schedules[0].scheduleId, "schedule-a");
   assert.equal(secondPage.hasMore, false);
+});
+
+test("date-range accept pages use a stable composite schedule cursor", async () => {
+  const { identity, operations, addSchedule, scheduleQueries } = createMemoryFixture({
+    maxScheduleGroupsPerRequest: 1,
+  });
+  addSchedule("schedule-Z", { startDate: "2026-11-01", endDate: "2026-11-30" });
+  addSchedule("schedule-B", { startDate: "2026-11-05", endDate: "2026-11-25" });
+  addSchedule("schedule-A", { startDate: "2026-11-05", endDate: "2026-11-25" });
+  const options = { ...identity, dateRange: { start: "2026-11-01", end: "2026-11-30" } };
+
+  const firstPage = await operations.acceptPendingAssignments(options);
+  const secondPage = await operations.acceptPendingAssignments({ ...options, afterScheduleId: firstPage.nextCursor });
+  const thirdPage = await operations.acceptPendingAssignments({ ...options, afterScheduleId: secondPage.nextCursor });
+
+  assert.deepEqual([
+    firstPage.schedules[0].scheduleId,
+    secondPage.schedules[0].scheduleId,
+    thirdPage.schedules[0].scheduleId,
+  ], ["schedule-Z", "schedule-A", "schedule-B"]);
+  assert.ok(firstPage.nextCursor.startsWith("range-v1:"));
+  assert.deepEqual(scheduleQueries[0].orderByFields, ["startDate", "endDate"]);
+  assert.deepEqual(scheduleQueries[1].startAfterValues, ["2026-11-01", "2026-11-30", "schedule-Z"]);
+  assert.deepEqual(scheduleQueries[2].startAfterValues, ["2026-11-05", "2026-11-25", "schedule-A"]);
+  assert.equal(thirdPage.hasMore, false);
 });
 
 test("schedule discovery is bounded and resumes after a page with no eligible groups", async () => {

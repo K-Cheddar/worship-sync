@@ -16,6 +16,7 @@ describe("electron preload API contract", () => {
       "closeWindow",
       "focusWindow",
       "getDisplays",
+      "onDisplaysChanged",
       "getWindowStates",
       "onWindowStateChanged",
       "downloadMedia",

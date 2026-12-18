@@ -12,6 +12,7 @@ import {
   DropdownMenuSub,
   DropdownMenuSubTrigger,
   DropdownMenuSubContent,
+  DropdownMenuSeparator,
 } from "@/components/ui/DropdownMenu";
 import { MenuItemType } from "../../types";
 import { ButtonProps } from "../Button/Button";
@@ -67,6 +68,9 @@ const Menu = ({
             },
             index
           ) => {
+            if (menuItems[index].separator) {
+              return <DropdownMenuSeparator key={`separator-${index}`} />;
+            }
             const content = element || text;
 
             let handleItemSelect: ((e: Event) => void) | undefined;
@@ -100,6 +104,7 @@ const Menu = ({
                     {subItems.map((sub, subIndex) => (
                       <DropdownMenuItem
                         key={subIndex}
+                        disabled={sub.disabled}
                         onSelect={() => {
                           sub.onClick?.();
                         }}

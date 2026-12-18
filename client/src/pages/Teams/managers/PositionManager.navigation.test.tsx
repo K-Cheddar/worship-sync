@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import PositionManager from "./PositionManager";
@@ -7,14 +7,16 @@ import { GlobalInfoContext } from "../../../context/globalInfo";
 import { TeamsNavigationGuardProvider } from "../TeamsNavigationGuardContext";
 import {
   createTeamPosition,
+  getServiceEquipment,
   getServicePlanMicrophones,
   updateTeamPosition,
 } from "../../../api/auth";
-import type { TeamPosition, TeamRecord } from "../../../api/authTypes";
+import type { TeamPosition, TeamQualificationArea, TeamRecord } from "../../../api/authTypes";
 import type { TeamsData } from "../types";
 import { buildGroupsReturnTo, TEAMS_POSITION_EDIT_SEARCH_PARAM, TEAMS_RETURN_STORAGE_KEY, TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 
 jest.mock("../../../api/auth", () => ({
+  AuthApiError: class AuthApiError extends Error {},
   archiveTeamPosition: jest.fn(),
   createTeamPosition: jest.fn(),
   deleteTeamPosition: jest.fn(),
@@ -57,14 +59,16 @@ const renderScopedManager = (
   positions: TeamPosition[],
   teams: TeamRecord[],
   initialEntry: string = TEAMS_SECTION_PATHS.positions,
+  editableTeamIds: string[] = [team.teamId],
+  qualificationAreas: TeamQualificationArea[] = [],
 ) => render(
   <MemoryRouter initialEntries={[initialEntry]}>
     <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
       <ToastProvider>
         <TeamsNavigationGuardProvider>
           <PositionManager
-            positions={positions} teams={teams} data={{ ...data, positions, teams }}
-            canEditTeam={(teamId) => teamId === team.teamId}
+            positions={positions} teams={teams} data={{ ...data, positions, teams, qualificationAreas }}
+            canEditTeam={(teamId) => editableTeamIds.includes(teamId)}
             onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} onReordered={jest.fn()}
           />
         </TeamsNavigationGuardProvider>
@@ -196,6 +200,8 @@ describe("PositionManager return navigation", () => {
     await user.click(screen.getAllByRole("button", { name: "Create position" })[1]);
     await waitFor(() => expect(createTeamPosition).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("heading", { name: "Edit position" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Team:" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("Worship");
     expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
 
     await user.clear(screen.getByLabelText(/^Name:?$/));
@@ -245,6 +251,195 @@ describe("PositionManager return navigation", () => {
     await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
 
     await waitFor(() => expect(createTeamPosition).toHaveBeenCalledWith("church-1", expect.objectContaining({ teamId: team.teamId })));
+  });
+
+  it("requires a team choice when multiple teams are manageable without context", async () => {
+    const user = userEvent.setup();
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("Select a team");
+    expect(screen.getAllByRole("button", { name: "Create position" }).at(-1)).toBeDisabled();
+  });
+
+  it("uses an explicitly scoped team and submits the selected team ID", async () => {
+    const user = userEvent.setup();
+    jest.mocked(createTeamPosition).mockResolvedValue({
+      success: true,
+      position: { ...avPosition, positionId: "position-new-av", name: "Camera Op" },
+    } as never);
+    renderScopedManager(
+      [position, avPosition],
+      [team, avTeam],
+      `${TEAMS_SECTION_PATHS.positions}?teamId=${avTeam.teamId}`,
+      [team.teamId, avTeam.teamId],
+    );
+
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("AV");
+    await user.type(screen.getByLabelText(/^Name:?$/), "Camera Op");
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    await waitFor(() => expect(createTeamPosition).toHaveBeenCalledWith(
+      "church-1",
+      expect.objectContaining({ teamId: avTeam.teamId, name: "Camera Op" }),
+    ));
+  });
+
+  it("uses the only team selected in the Positions list filter", async () => {
+    const user = userEvent.setup();
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getByRole("button", { name: "Filter positions" }));
+    await user.click(screen.getByRole("checkbox", { name: "AV" }));
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("AV");
+  });
+
+  it("requires a choice when the list filter has multiple teams selected", async () => {
+    const user = userEvent.setup();
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getByRole("button", { name: "Filter positions" }));
+    await user.click(screen.getByRole("checkbox", { name: "Worship" }));
+    await user.click(screen.getByRole("checkbox", { name: "AV" }));
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("Select a team");
+  });
+
+  it("keeps list filters unchanged and explains when a created position is filtered out", async () => {
+    const user = userEvent.setup();
+    jest.mocked(createTeamPosition).mockResolvedValue({
+      success: true,
+      position: { ...avPosition, positionId: "position-hidden", name: "Camera Op" },
+    } as never);
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getByRole("button", { name: "Filter positions" }));
+    await user.click(screen.getByRole("checkbox", { name: "Worship" }));
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "Camera Op");
+    await user.click(screen.getByRole("combobox", { name: "Team:" }));
+    await user.click(screen.getByRole("option", { name: "AV" }));
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    expect(await screen.findByText("Position created, but hidden by the current filters.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filter positions, 1 selected" })).toBeInTheDocument();
+  });
+
+  it("preserves draft text and changes the creation team through the selector", async () => {
+    const user = userEvent.setup();
+    jest.mocked(createTeamPosition).mockResolvedValue({
+      success: true,
+      position: { ...avPosition, positionId: "position-new-av", name: "Camera Op" },
+    } as never);
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "Camera Op");
+    await user.click(screen.getByRole("combobox", { name: "Team:" }));
+    await user.click(screen.getByRole("option", { name: "AV" }));
+    expect(screen.getByLabelText(/^Name:?$/)).toHaveValue("Camera Op");
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    await waitFor(() => expect(createTeamPosition).toHaveBeenCalledWith(
+      "church-1",
+      expect.objectContaining({ teamId: avTeam.teamId, name: "Camera Op" }),
+    ));
+  });
+
+  it("keeps the selected team and draft after a failed save so the user can retry", async () => {
+    const user = userEvent.setup();
+    jest.mocked(createTeamPosition)
+      .mockRejectedValueOnce(new Error("Temporary failure"))
+      .mockResolvedValueOnce({
+        success: true,
+        position: { ...avPosition, positionId: "position-retry", name: "Camera Op" },
+      } as never);
+    renderScopedManager([position, avPosition], [team, avTeam], TEAMS_SECTION_PATHS.positions, [team.teamId, avTeam.teamId]);
+
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "Camera Op");
+    await user.click(screen.getByRole("combobox", { name: "Team:" }));
+    await user.click(screen.getByRole("option", { name: "AV" }));
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("AV"));
+    expect(screen.getByLabelText(/^Name:?$/)).toHaveValue("Camera Op");
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    await waitFor(() => expect(createTeamPosition).toHaveBeenCalledTimes(2));
+    expect(createTeamPosition).toHaveBeenLastCalledWith(
+      "church-1",
+      expect.objectContaining({ teamId: avTeam.teamId, name: "Camera Op" }),
+    );
+  });
+
+  it("clears team-specific qualification and equipment defaults while preserving other draft fields", async () => {
+    const user = userEvent.setup();
+    const worshipWithEquipment = {
+      ...team,
+      usesMicrophoneAssignments: true,
+      usesIemAssignments: true,
+    };
+    const vocalArea: TeamQualificationArea = {
+      churchId: "church-1", teamId: team.teamId, areaId: "area-vocal", name: "Lead vocal",
+    };
+    jest.mocked(getServicePlanMicrophones).mockResolvedValue({
+      microphones: [{ id: "mic-1", name: "Orange", type: "handheld", color: "#ff8800" }],
+    } as never);
+    jest.mocked(getServiceEquipment).mockResolvedValue({
+      equipment: [{ id: "iem-1", category: "iem", name: "Worship IEM" }],
+    } as never);
+    jest.mocked(createTeamPosition).mockResolvedValue({
+      success: true,
+      position: { ...avPosition, positionId: "position-switched", name: "Camera Op" },
+    } as never);
+    renderScopedManager(
+      [position, avPosition],
+      [worshipWithEquipment, avTeam],
+      TEAMS_SECTION_PATHS.positions,
+      [team.teamId, avTeam.teamId],
+      [vocalArea],
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await user.click(screen.getAllByRole("button", { name: "Create position" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "Camera Op");
+    await user.type(screen.getByLabelText(/^Description:?$/), "Keeps the stage cues tidy");
+    await user.click(screen.getByRole("combobox", { name: "Team:" }));
+    await user.click(screen.getByRole("option", { name: "Worship" }));
+    await user.click(screen.getByRole("combobox", { name: "Qualification area (optional):" }));
+    await user.click(screen.getByRole("option", { name: "Lead vocal" }));
+    await user.click(screen.getByRole("combobox", { name: /Default microphone/ }));
+    await user.click(await screen.findByRole("option", { name: "Orange" }));
+    await user.click(screen.getByRole("combobox", { name: "Default IEM" }));
+    await user.click(await screen.findByRole("option", { name: /Worship IEM/ }));
+
+    await user.click(screen.getByRole("combobox", { name: "Team:" }));
+    await user.click(screen.getByRole("option", { name: "AV" }));
+
+    expect(screen.getByLabelText(/^Name:?$/)).toHaveValue("Camera Op");
+    expect(screen.getByLabelText(/^Description:?$/)).toHaveValue("Keeps the stage cues tidy");
+    expect(screen.queryByRole("combobox", { name: /Default microphone/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Default IEM" })).not.toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "Create position" }).at(-1)!);
+
+    await waitFor(() => expect(createTeamPosition).toHaveBeenCalledWith(
+      "church-1",
+      expect.objectContaining({ teamId: avTeam.teamId, name: "Camera Op" }),
+    ));
+    expect(createTeamPosition).toHaveBeenLastCalledWith("church-1", expect.not.objectContaining({
+      qualificationAreaId: vocalArea.areaId,
+      defaultMicrophoneId: "mic-1",
+      defaultIemId: "iem-1",
+    }));
   });
 
   it("does not open a read-only AV position from an edit deep link", async () => {
