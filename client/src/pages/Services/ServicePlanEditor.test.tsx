@@ -310,6 +310,7 @@ type RenderEditorProps = {
   teams?: TeamRecord[];
   canEdit?: boolean;
   initialEditing?: boolean;
+  hideIdleViewFooter?: boolean;
   onBack?: () => void;
   planNavigation?: {
     onPrevious?: () => void;
@@ -348,6 +349,7 @@ const editorTree = ({
   teams = [],
   canEdit = true,
   initialEditing = false,
+  hideIdleViewFooter = false,
   onBack,
   planNavigation,
   occurrenceSwitcher,
@@ -389,6 +391,7 @@ const editorTree = ({
             teams={teams}
             canEdit={canEdit}
             initialEditing={initialEditing}
+            hideIdleViewFooter={hideIdleViewFooter}
             onBack={onBack}
             planNavigation={planNavigation}
             occurrenceSwitcher={occurrenceSwitcher}
@@ -4317,6 +4320,47 @@ SMC Worship Experience
     expect(planList.scrollTop).toBe(80);
   });
 
+  it("reclaims the idle workspace footer but preserves edit controls and pending saves", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    let finishSave!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+    mockSaveServicePlan.mockImplementationOnce(async (_churchId, planKey, body) => {
+      await gate;
+      return {
+        success: true,
+        servicePlan: { ...planWithTwoSections, planKey, ...body },
+      };
+    });
+
+    const user = userEvent.setup();
+    renderEditor({ hideIdleViewFooter: true });
+    const planList = await screen.findByRole("region", { name: "Service plan" });
+    expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("button", { name: "Add section" })).toBeInTheDocument();
+    expect(screen.getByText("Synced")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add section" }));
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+
+    try {
+      expect(await screen.findByText("Saving…", undefined, { timeout: 2_500 })).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "Plan controls" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Add section" })).not.toBeInTheDocument();
+    } finally {
+      await act(async () => finishSave());
+    }
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("region", { name: "Service plan" })).toBe(planList);
+  });
+
   it("opens in edit mode when the entry point requests it", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
@@ -5881,7 +5925,7 @@ SMC Worship Experience
     const layout = mockPlanLayout();
     const user = userEvent.setup();
 
-    renderEditor({ occurrence: todayOccurrence });
+    renderEditor({ occurrence: todayOccurrence, hideIdleViewFooter: true });
     await waitFor(() => expect(keepInView).toHaveBeenCalled());
     expect(keepInView.mock.calls[0][0].parent).toHaveAttribute(
       "id",
@@ -5903,6 +5947,8 @@ SMC Worship Experience
     expect(
       screen.queryByRole("button", { name: /Follow live/i }),
     ).not.toBeInTheDocument();
+
+    expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument();
 
     const resumedCallCount = keepInView.mock.calls.length;
     await user.click(screen.getByRole("button", { name: /^Edit$/i }));

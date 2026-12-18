@@ -498,6 +498,8 @@ type ServicePlanEditorProps = {
   canEdit: boolean;
   /** Current-service controller surfaces already show live status elsewhere. */
   showSummary?: boolean;
+  /** Reclaim running-order space in the live workspace when no footer action is needed. */
+  hideIdleViewFooter?: boolean;
   /** When set, renders a shared editor chrome with back control + title. */
   onBack?: () => void;
   backLabel?: string;
@@ -559,6 +561,7 @@ const ServicePlanEditor = ({
   teamEquipment,
   canEdit: canEditPermission,
   showSummary = true,
+  hideIdleViewFooter = false,
   onBack,
   backLabel = "Back to Plans",
   planNavigation,
@@ -4453,16 +4456,19 @@ const ServicePlanEditor = ({
   );
 
   /**
-   * Add section plus the plan's save state. It stays in the footer chrome
-   * (not inside the running order) so edit ↔ view does not shift the list,
-   * and a failed or conflicted save is never hidden behind another tab.
+   * Keep edit actions, pending saves, save recovery and Follow live reachable
+   * across tabs. In the live workspace, omit the idle view-mode footer entirely.
    */
   const planAddTarget = sections
     ? resolveServicePlanAddTarget(sections, selectedPlanTarget)
     : null;
+  const showFollowLiveAction =
+    Boolean(liveElementId) && !isEditing && activeTab === "plan" && !isFollowingLive;
+  const showPlanFooter =
+    !hideIdleViewFooter || isEditing || autosave.state !== "saved" || showFollowLiveAction;
   const planToolbar =
-    hasSections && sections ? (
-      <div className="flex min-h-9 shrink-0 flex-wrap gap-2">
+    hasSections && sections && showPlanFooter ? (
+      <div className="flex min-h-9 shrink-0 flex-wrap gap-2" role="group" aria-label="Plan controls">
         {canEdit && isEditing && activeTab === "plan" ? (
           <>
             <Button
@@ -4546,10 +4552,7 @@ const ServicePlanEditor = ({
             </Button>
           ) : null}
         </div>
-        {liveElementId &&
-          !isEditing &&
-          activeTab === "plan" &&
-          !isFollowingLive ? (
+        {showFollowLiveAction ? (
           <Button
             type="button"
             variant="cta"

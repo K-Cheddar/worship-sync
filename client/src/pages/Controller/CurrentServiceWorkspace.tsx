@@ -1367,6 +1367,7 @@ const CurrentServiceWorkspace = () => {
         }
         canEdit={Boolean(canEditServices ?? canEditTeams)}
         showSummary={false}
+        hideIdleViewFooter
         occurrenceSwitcher={occurrenceSwitcher}
       />
     </CurrentMemberIdentityProvider>
