@@ -1,6 +1,6 @@
-import { useContext, useMemo, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
-import { CircleAlert, Home as HomeIcon, LogOut, Menu as MenuIcon } from "lucide-react";
+import { CircleAlert, Home as HomeIcon, LogOut, Maximize2, Menu as MenuIcon, Minimize2 } from "lucide-react";
 import Button from "../Button/Button";
 import Icon from "../Icon/Icon";
 import Menu from "../Menu/Menu";
@@ -68,12 +68,43 @@ const HomeToolbarMenu = ({
     };
   }, [exitGuestMode, isGuest]);
 
+  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement));
+  useEffect(() => {
+    const updateFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", updateFullscreen);
+    return () => document.removeEventListener("fullscreenchange", updateFullscreen);
+  }, []);
+
+  const canFullscreen = Boolean(
+    document.fullscreenEnabled &&
+    typeof document.documentElement.requestFullscreen === "function" &&
+    typeof document.exitFullscreen === "function"
+  );
+  const fullscreenMenuItem = useMemo((): MenuItemType | null => {
+    if (!canFullscreen && !isFullscreen) return null;
+    return {
+      element: (
+        <div className="flex items-center gap-2 max-md:min-h-12">
+          <Icon svg={isFullscreen ? Minimize2 : Maximize2} color="#d1d5dc" />
+          {isFullscreen ? "Exit full screen" : "Enter full screen"}
+        </div>
+      ),
+      onClick: () => {
+        const transition = document.fullscreenElement
+          ? document.exitFullscreen()
+          : document.documentElement.requestFullscreen();
+        void transition.catch(() => undefined);
+      },
+    };
+  }, [canFullscreen, isFullscreen]);
+
   const menuItems = useMemo(() => {
     const trailing = [
       ...(exitDemoMenuItem ? [exitDemoMenuItem] : []),
       ...(extraMenuItems ?? []),
       ...aboutChangelogMenuItems,
       interfaceZoomMenuItem,
+      ...(fullscreenMenuItem ? [fullscreenMenuItem] : []),
     ];
     if (hideHomeMenuItem) {
       return trailing;
@@ -83,6 +114,7 @@ const HomeToolbarMenu = ({
     aboutChangelogMenuItems,
     exitDemoMenuItem,
     extraMenuItems,
+    fullscreenMenuItem,
     hideHomeMenuItem,
     homeMenuItem,
   ]);
