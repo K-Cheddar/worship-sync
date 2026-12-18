@@ -1,3 +1,15 @@
+## [2.57.2](https://github.com/K-Cheddar/worship-sync/compare/v2.57.1...v2.57.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* review fixes ([a42a6be](https://github.com/K-Cheddar/worship-sync/commit/a42a6befec37d00d4b66a8138f7429e2aadf024e))
+
+
+### Performance Improvements
+
+* reduce service plan render fan-out ([6969665](https://github.com/K-Cheddar/worship-sync/commit/696966560ffd5c80c1c74973a54e4c601f6a6842))
+
 ## [2.57.1](https://github.com/K-Cheddar/worship-sync/compare/v2.57.0...v2.57.1) (2026-12-11)
 
 
