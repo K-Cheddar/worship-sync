@@ -1,4 +1,6 @@
 import {
+  createContext,
+  memo,
   useContext,
   useEffect,
   useMemo,
@@ -1166,6 +1168,37 @@ type ServicePlanElementRowProps = {
   isReviewing?: boolean;
 };
 
+type ServicePlanSortableBindings = Pick<
+  ReturnType<typeof useSortable>,
+  "attributes" | "listeners" | "setActivatorNodeRef"
+>;
+
+const ServicePlanSortableBindingsContext =
+  createContext<ServicePlanSortableBindings | null>(null);
+
+const ServicePlanElementDragHandle = memo(({ className }: { className: string }) => {
+  const sortable = useContext(ServicePlanSortableBindingsContext);
+  if (!sortable) return null;
+  return (
+    <Button
+      ref={sortable.setActivatorNodeRef}
+      type="button"
+      variant="tertiary"
+      iconSize="sm"
+      className={className}
+      svg={GripVertical}
+      aria-label="Drag to reorder"
+      {...sortable.attributes}
+      {...sortable.listeners}
+    />
+  );
+});
+
+type ServicePlanElementRowContentProps = ServicePlanElementRowProps & {
+  sortableNodeRef: ReturnType<typeof useSortable>["setNodeRef"];
+  isDragging: boolean;
+};
+
 /**
  * One line per element for timing/title/assignee. Song, scripture, notes, and
  * team notes attach from a single Add menu (each option has its own color and
@@ -1175,7 +1208,7 @@ type ServicePlanElementRowProps = {
  * attaching a song or scripture is what gives it a kind (see
  * getServicePlanElementType).
  */
-const ServicePlanElementRow = ({
+const ServicePlanElementRowContent = ({
   element,
   canEdit,
   onRemove,
@@ -1223,7 +1256,9 @@ const ServicePlanElementRow = ({
   onOpenSongDetails,
   onReviewImportAmbiguity,
   isReviewing = false,
-}: ServicePlanElementRowProps) => {
+  sortableNodeRef,
+  isDragging,
+}: ServicePlanElementRowContentProps) => {
   const globalInfo = useContext(GlobalInfoContext);
   const churchId = globalInfo?.churchId || "";
   const hasNotes = !isRichTextEmpty(element.notes);
@@ -1270,17 +1305,6 @@ const ServicePlanElementRow = ({
     SERVICE_PLAN_INLINE_EDITOR_CLASS,
     !allowEdit && "opacity-100",
   );
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    setActivatorNodeRef,
-    isDragging,
-  } = useSortable({
-    id: elementDndId(element.id),
-    disabled: !allowEdit,
-    animateLayoutChanges: () => false,
-  });
 
   const scopedNotes = element.teamNotes || [];
   const assignees = getServicePlanElementAssignees(element);
@@ -2599,7 +2623,7 @@ const ServicePlanElementRow = ({
     <div
       id={servicePlanElementDomId(element.id)}
       data-testid={servicePlanElementDomId(element.id)}
-      ref={setNodeRef}
+      ref={sortableNodeRef}
       style={{
         opacity: isDragging ? 0.6 : undefined,
       }}
@@ -2619,19 +2643,11 @@ const ServicePlanElementRow = ({
             "items-start py-2 pb-1 max-md:flex-wrap md:items-center md:py-1.5 md:pb-1.5",
           )}
         >
-          <Button
-            ref={setActivatorNodeRef}
-            type="button"
-            variant="tertiary"
-            iconSize="sm"
+          <ServicePlanElementDragHandle
             className={cn(
               SERVICE_PLAN_COL.drag,
               "mt-0.5 touch-none max-md:min-h-0 md:mt-0",
             )}
-            svg={GripVertical}
-            aria-label="Drag to reorder"
-            {...attributes}
-            {...listeners}
           />
 
           {/* Mobile: stack timing → title → assignee. Desktop: shared column widths. */}
@@ -2980,6 +2996,33 @@ const ServicePlanElementRow = ({
         onClose={() => setPreviewCustomDocument(null)}
       />
     </div>
+  );
+};
+
+const MemoizedServicePlanElementRowContent = memo(ServicePlanElementRowContent);
+
+const ServicePlanElementRow = (props: ServicePlanElementRowProps) => {
+  const sortable = useSortable({
+    id: elementDndId(props.element.id),
+    disabled: !(props.canEdit && props.isEditing),
+    animateLayoutChanges: () => false,
+  });
+  const sortableBindings = useMemo<ServicePlanSortableBindings>(
+    () => ({
+      attributes: sortable.attributes,
+      listeners: sortable.listeners,
+      setActivatorNodeRef: sortable.setActivatorNodeRef,
+    }),
+    [sortable.attributes, sortable.listeners, sortable.setActivatorNodeRef],
+  );
+  return (
+    <ServicePlanSortableBindingsContext.Provider value={sortableBindings}>
+      <MemoizedServicePlanElementRowContent
+        {...props}
+        sortableNodeRef={sortable.setNodeRef}
+        isDragging={sortable.isDragging}
+      />
+    </ServicePlanSortableBindingsContext.Provider>
   );
 };
 

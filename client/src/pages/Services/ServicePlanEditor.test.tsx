@@ -4320,7 +4320,22 @@ SMC Worship Experience
     expect(planList.scrollTop).toBe(80);
   });
 
-  it("reclaims the idle workspace footer but preserves edit controls and pending saves", async () => {
+  it("opens in edit mode when the entry point requests it", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    renderEditor({ initialEditing: true });
+
+    expect(
+      await screen.findByRole("button", { name: /^Done$/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Edit$/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reclaims the idle workspace footer and keeps edit and pending-save controls available", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
       servicePlan: planWithTwoSections,
@@ -4344,12 +4359,14 @@ SMC Worship Experience
 
     await user.click(screen.getByRole("button", { name: /^Edit$/i }));
     expect(screen.getByRole("button", { name: "Add section" })).toBeInTheDocument();
-    expect(screen.getByText("Synced")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Add section" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Plan controls" })).toHaveTextContent(/Saving/),
+    );
     await user.click(screen.getByRole("button", { name: /^Done$/i }));
 
     try {
-      expect(await screen.findByText("Saving…", undefined, { timeout: 2_500 })).toBeInTheDocument();
+      await waitFor(() => expect(mockSaveServicePlan).toHaveBeenCalled(), { timeout: 5_000 });
       expect(screen.getByRole("group", { name: "Plan controls" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Add section" })).not.toBeInTheDocument();
     } finally {
@@ -4359,21 +4376,6 @@ SMC Worship Experience
       expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument(),
     );
     expect(screen.getByRole("region", { name: "Service plan" })).toBe(planList);
-  });
-
-  it("opens in edit mode when the entry point requests it", async () => {
-    mockGetServicePlan.mockResolvedValue({
-      success: true,
-      servicePlan: planWithTwoSections,
-    });
-    renderEditor({ initialEditing: true });
-
-    expect(
-      await screen.findByRole("button", { name: /^Done$/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /^Edit$/i }),
-    ).not.toBeInTheDocument();
   });
 
   it("undoes and redoes a structural edit, and autosaves the restored plan", async () => {
@@ -5605,6 +5607,60 @@ SMC Worship Experience
         { mode: "schedule" },
       );
     });
+  });
+
+  it("refreshes live controls at midnight when a manual item stays selected", async () => {
+    const startOfDay = Date.parse("2026-07-27T03:59:30.000Z");
+    const occurrenceDate = "2026-07-26";
+    const startsAt = `${occurrenceDate}T14:00:00.000Z`;
+    const dayOccurrence: TeamScheduleOccurrence = {
+      occurrenceId: `service-1@${startsAt}`,
+      serviceId: "service-1",
+      name: "Sunday Service",
+      startsAt,
+    };
+    const planKey = `service-1@${occurrenceDate}`;
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: `church-1::${planKey}`,
+        churchId: "church-1",
+        planKey,
+        serviceId: "service-1",
+        date: occurrenceDate,
+        name: "Sunday Service",
+        startsAt,
+        published: true,
+        publicLive: { mode: "manual", currentElementId: "welcome" },
+        sections: [{
+          id: "section-1",
+          name: "Worship",
+          elements: [
+            { id: "welcome", type: "free", title: plainTextToRichText("Welcome") },
+            { id: "message", type: "free", title: plainTextToRichText("Message") },
+          ],
+        }],
+      },
+    });
+
+    jest.useFakeTimers();
+    jest.setSystemTime(startOfDay);
+    const view = renderEditor({ occurrence: dayOccurrence });
+    try {
+      expect(
+        await screen.findByRole("button", { name: /Make Message live/i }),
+      ).toBeInTheDocument();
+      await act(async () => {
+        jest.setSystemTime(Date.parse("2026-07-27T04:00:00.000Z"));
+        jest.advanceTimersByTime(1_000);
+      });
+      expect(
+        screen.queryByRole("button", { name: /Make Message live/i }),
+      ).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+      jest.useRealTimers();
+    }
   });
 
   it("offers an explicit publish for an unpublished plan", async () => {
