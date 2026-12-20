@@ -8,6 +8,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+process.on("unhandledRejection", (reason) => {
+  const detail = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  console.error(`Unhandled rejection in CouchDB integration harness:\n${detail}`);
+  setImmediate(() => { throw reason; });
+});
+
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const composeFile = path.join(scriptDirectory, "couchdb-test", "docker-compose.yml");
 const dockerCommand = process.env.DOCKER_PATH || (process.platform === "win32" ? "docker.exe" : "docker");
