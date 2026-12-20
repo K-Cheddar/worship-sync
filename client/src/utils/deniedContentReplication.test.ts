@@ -41,6 +41,19 @@ describe("denied content replication recovery queue", () => {
       reason: "validation failed",
     })).toEqual({ direction: undefined, documentId: "one-way-doc", revisionId: undefined, status: 403, errorName: "forbidden" });
     expect(parseDeniedContentReplicationEvent({
+      id: "couchdb-bulk-denial",
+      rev: "1-local-revision",
+      status: 500,
+      name: "forbidden",
+      error: "forbidden",
+    })).toEqual({
+      direction: undefined,
+      documentId: "couchdb-bulk-denial",
+      revisionId: "1-local-revision",
+      status: 500,
+      errorName: "forbidden",
+    });
+    expect(parseDeniedContentReplicationEvent({
       direction: "push",
       doc: { id: "push-doc", status: 401, rev: "3-push" },
     })).toEqual({ direction: "push", documentId: "push-doc", revisionId: "3-push", status: 401, errorName: undefined });

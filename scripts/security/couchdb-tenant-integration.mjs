@@ -1380,6 +1380,10 @@ export const runCouchDbTenantIntegration = async ({
       "Music replication must report denied non-song writes",
     );
     const deniedIds = ["music-replication-denied-retry", "music-replication-denied-retry-b"];
+    const deniedRevisions = new Map([
+      [deniedIds[0], deniedMusicWrite.rev],
+      [deniedIds[1], deniedMusicWriteB.rev],
+    ]);
     for (const id of deniedIds) {
       const event = musicDeniedEvents.find((candidate) => candidate?.id === id);
       assert.ok(event, `PouchDB must identify rejected document ${id}`);
@@ -1393,7 +1397,11 @@ export const runCouchDbTenantIntegration = async ({
         event.status === undefined || [401, 403, 500].includes(event.status),
         `${id}: unexpected per-document denial status ${event.status}`,
       );
-      assert.equal(event.rev ?? event._rev, undefined, `${id}: PouchDB's denied event has no revision identity`);
+      assert.equal(
+        event.rev ?? event._rev,
+        deniedRevisions.get(id),
+        `${id}: PouchDB preserves the exact denied revision identity`,
+      );
     }
     assert.equal(await deniedMusicLocal.get("music-replication-denied-retry").then(() => true, () => false), true);
     assert.equal(await musicDb.get("music-replication-denied-retry").then(() => true, () => false), false);
@@ -1432,7 +1440,7 @@ export const runCouchDbTenantIntegration = async ({
     const syncDeniedLocal = new PouchDB(localNames[19]);
     localDbs.push(syncDeniedLocal);
     const syncDeniedId = "music-sync-wrapper-denied";
-    await syncDeniedLocal.put({
+    const syncDeniedWrite = await syncDeniedLocal.put({
       _id: syncDeniedId,
       type: "free",
       docType: "item",
@@ -1455,7 +1463,11 @@ export const runCouchDbTenantIntegration = async ({
       deniedSyncEvent?.doc?.status === undefined || [401, 403, 500].includes(deniedSyncEvent.doc.status),
       "sync preserves the CouchDB per-document denial status without using the outer HTTP 201 status",
     );
-    assert.equal(deniedSyncEvent?.doc?.rev ?? deniedSyncEvent?.doc?._rev, undefined, "sync does not add a rejected revision identity");
+    assert.equal(
+      deniedSyncEvent?.doc?.rev ?? deniedSyncEvent?.doc?._rev,
+      syncDeniedWrite.rev,
+      "sync preserves the exact denied revision identity in the nested event",
+    );
     assert.equal(deniedSyncResult.push?.doc_write_failures, 1, "sync completion reports the rejected write in its push result");
 
     const fullRetryCredential = getCredential(`church-${suffix}-a`, churchAKey, `full-retry-${suffix}`, "full");
