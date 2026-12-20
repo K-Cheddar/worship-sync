@@ -79,7 +79,15 @@ const createPouchTransport = (baseOrigin, tokenProvider, trace = [], fetchImpl =
     acquireCredential: () => tokenProvider.current(),
     fetchImpl: async (request) => {
       trace.push(`${request.method} ${new URL(request.url).pathname}`);
-      const response = await fetchImpl(request);
+      let response;
+      try {
+        response = await fetchImpl(request);
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          console.error(`PouchDB transport aborted ${request.method} ${new URL(request.url).pathname}.`);
+        }
+        throw error;
+      }
       // PouchDB's Node HTTP adapter looks for node-fetch's .buffer() method
       // before falling back to response.blob(). Native Node fetch has no
       // .buffer(), and handing its Blob to PouchDB's LevelDB adapter breaks
@@ -611,6 +619,7 @@ export const runCouchDbTenantIntegration = async ({
     const bibleTrace = [];
     remoteBibleA = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenA, bibleTrace) });
     remoteBibleB = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenB) });
+    console.log("PouchDB integration: scoped CouchDB clients created.");
 
     const tokenAResponse = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(credentialsA.token) });
     const tokenBResponse = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(credentialsB.token) });
@@ -875,6 +884,7 @@ export const runCouchDbTenantIntegration = async ({
       remoteBibleA.replicate.to(bibleLocal, { retry: false }),
       remoteBoardA.replicate.to(localBoardA, { retry: false, selector: { database: churchAKey } }),
     ]);
+    console.log("PouchDB integration: initial scoped pulls completed.");
     assert.equal((await localPull.get("legacy-song")).name, "Synthetic hymn");
     assert.ok(traceA.some((entry) => entry.includes("/_local/")), "replication should create CouchDB checkpoints");
     assert.ok(traceA.some((entry) => entry.includes("/_changes")), "PouchDB should use CouchDB changes feed");
@@ -1367,6 +1377,7 @@ export const runCouchDbTenantIntegration = async ({
       name: "Authorized song in a partially denied batch",
       lyrics: "This song should sync while the other changes are denied.",
     });
+    console.log("PouchDB integration: testing denied Music writes and recovery.");
     const deniedBatchTraceStart = musicTrace.length;
     const deniedMusicPush = deniedMusicLocal.replicate.to(musicDb, { retry: false });
     const musicDeniedEvents = [];
