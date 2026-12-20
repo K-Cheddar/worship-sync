@@ -99,7 +99,7 @@ try {
     contentType: "application/json",
     body: JSON.stringify({ success: true, servicePlans: [{ planKey: `service-1@${serviceDate}`, serviceId: "service-1", date: serviceDate, name: "Sunday Worship", startsAt }] }),
   }));
-  await page.route("**/api/churches/home-launcher-smoke-church/my-team-assignments", (route) => route.fulfill({
+  await page.route("**/api/churches/home-launcher-smoke-church/my-team-assignments**", (route) => route.fulfill({
     status: 200,
     contentType: "application/json",
     body: JSON.stringify({
@@ -127,12 +127,12 @@ try {
     console.error("[home launcher] page errors:", pageErrors);
     throw error;
   }
-  await page.getByRole("heading", { name: /^Needs attention/ }).waitFor();
+  await page.getByRole("heading", { name: "What's happening" }).waitFor();
   const serviceCard = page.getByRole("heading", { name: "Sunday Worship" }).locator("xpath=ancestor::section");
   assert.equal(await page.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment information should share one card");
   assert.equal(await serviceCard.getByText("Keys").count(), 1);
   assert.equal(await page.getByText("Awaiting response").count(), 1);
-  await page.getByRole("link", { name: /Assignment response needed/ }).waitFor();
+  await page.getByRole("button", { name: "Accept Keys" }).waitFor();
   const defaultShortcuts = page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a");
   assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
     "Resources",
@@ -194,7 +194,6 @@ try {
         navHeight: nav?.getBoundingClientRect().height ?? 0,
         quickAccessColumns: getComputedStyle(document.querySelector("[data-testid='home-quick-access-grid']")).gridTemplateColumns.split(" ").length,
         happening: (() => { const rect = document.querySelector("section[aria-labelledby='home-happening-heading']")?.getBoundingClientRect(); return rect ? { x: rect.x, width: rect.width } : null; })(),
-        attention: (() => { const rect = document.querySelector("section[aria-labelledby='home-attention-heading']")?.getBoundingClientRect(); return rect ? { x: rect.x, width: rect.width } : null; })(),
         serviceActions: Array.from(document.querySelectorAll("section[aria-labelledby='home-happening-heading'] a")).filter((button) => ["Open plan", "My assignment"].includes(button.textContent.trim())).map((button) => { const rect = button.getBoundingClientRect(); return { x: rect.x, width: rect.width, height: rect.height }; }),
         active: nav?.querySelector('[aria-current="page"]')?.textContent?.trim(),
         links,
@@ -214,7 +213,7 @@ try {
       assert.ok(await page.getByRole("link", { name: "All tools" }).isVisible());
       assert.ok(measurements.quickAccessColumns >= 3 && measurements.quickAccessColumns <= 4, `Quick access should use balanced desktop columns at ${width}px`);
       assert.equal(await page.getByRole("heading", { name: "Management" }).count(), 0, "Home should not render the full tool directory");
-      assert.ok(measurements.happening && measurements.attention && measurements.attention.x > measurements.happening.x, `dashboard sections should use side-by-side columns when attention tasks exist at ${width}px`);
+      assert.ok(measurements.happening, `What's happening should fill the dashboard content area at ${width}px`);
       const maxServiceActionHeight = width === 1024 ? 44 : 40;
       assert.ok(measurements.serviceActions.every((button) => button.height >= 30 && button.height <= maxServiceActionHeight && button.width < 180), `desktop service actions should remain compact at ${width}px: ${JSON.stringify(measurements.serviceActions)}`);
     }
@@ -306,11 +305,11 @@ try {
   await restoreNavigationDialog.getByRole("button", { name: "Save" }).click();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Services", "Songs", "My Schedule", "More"]);
   await page.setViewportSize({ width: 390, height: 500 });
-  const lastAttentionLink = page.getByRole("region", { name: /^Needs attention/ }).getByRole("link").last();
-  await lastAttentionLink.scrollIntoViewIfNeeded();
+  const lastAssignmentAction = page.getByRole("button", { name: "Accept Keys" });
+  await lastAssignmentAction.scrollIntoViewIfNeeded();
   const scrollMetrics = await page.evaluate(() => {
     const scrollArea = document.querySelector("[data-testid='home-content']");
-    const lastTask = document.querySelector("section[aria-labelledby='home-attention-heading'] a:last-of-type");
+    const lastTask = document.querySelector("section[aria-labelledby='home-happening-heading'] button[aria-label='Accept Keys']");
     const navigation = document.querySelector("[data-testid='primary-navigation']");
     return {
       scrollTop: scrollArea?.scrollTop ?? 0,
@@ -323,7 +322,7 @@ try {
   });
   assert.ok(scrollMetrics.scrollHeight > scrollMetrics.clientHeight, "the Home content region should own scrolling when dashboard content exceeds the viewport");
   assert.ok(scrollMetrics.scrollTop > 0, `the last shortcut should scroll inside Home: ${JSON.stringify(scrollMetrics)}`);
-  assert.ok(scrollMetrics.lastTaskBottom <= scrollMetrics.navigationTop + 1, "the last task should scroll fully above bottom navigation");
+  assert.ok(scrollMetrics.lastTaskBottom <= scrollMetrics.navigationTop + 1, "assignment actions should scroll fully above bottom navigation");
   assert.equal(scrollMetrics.pageScrollTop, 0, "compact Home should scroll inside its content region");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-shortcut-overflow-390x500.png"), animations: "disabled" });
   await page.reload();
@@ -445,7 +444,7 @@ try {
       body: JSON.stringify({ success: true, servicePlans: [{ planKey: `service-1@${serviceDate}`, serviceId: "service-1", date: serviceDate, name: "Sunday Worship", startsAt }] }),
     });
   });
-  await delayedPage.route("**/api/churches/home-launcher-smoke-church/my-team-assignments", async (route) => {
+  await delayedPage.route("**/api/churches/home-launcher-smoke-church/my-team-assignments**", async (route) => {
     delayedAssignmentsStarted.resolve();
     await delayedAssignmentGate.promise;
     await route.fulfill({
@@ -513,8 +512,7 @@ try {
   const afterPlanResponse = await measureQuickAccess();
   assert.deepEqual(afterPlanResponse.section, beforeDashboardResponses.section, "plan details should not move Quick access");
   delayedAssignmentGate.resolve();
-  await delayedPage.getByRole("link", { name: /Assignment response needed/ }).waitFor();
-  await delayedPage.getByRole("heading", { name: /^Needs attention/ }).waitFor();
+  await delayedPage.getByRole("button", { name: "Accept Keys" }).waitFor();
   const afterDashboardResponses = await measureQuickAccess();
   assert.deepEqual(afterDashboardResponses.section, beforeDashboardResponses.section, "service and assignment cards should not move Quick access");
   assert.deepEqual(afterDashboardResponses.resources, beforeDashboardResponses.resources, "dashboard responses should not move the customized Resources shortcut");

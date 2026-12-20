@@ -31,8 +31,6 @@ import {
 } from "../../utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../../utils/displayOutputs";
 import type { ServiceTime } from "../../types";
-import { initialCreateItemState } from "../../store/createItemSlice";
-import { resolveCreateItemDraftOwner, saveCreateItemDraft } from "../../utils/createItemDraftPersistence";
 import { calendarDateInTimeZone } from "../../utils/teamScheduleOccurrences";
 import { getHomeNavigationCacheKey, readHomeNavigationMetadata, writeHomeNavigationMetadata } from "../home/homeNavigationCache";
 import * as platformCapabilities from "../../utils/platformCapabilities";
@@ -347,49 +345,54 @@ describe("Home", () => {
     }
   });
 
-  it("puts an unfinished song draft in Needs attention with the existing resume route", async () => {
+  it("does not request personal assignments for shared workstation sessions", () => {
     setHomeViewport(390);
-    const context = createMockGlobalContext();
-    const draftOwner = resolveCreateItemDraftOwner({
-      churchId: context.churchId,
-      userId: context.userId,
-      hostId: context.hostId,
-      sessionKind: context.sessionKind,
-      loginState: context.loginState,
-      databaseKey: context.database,
-      context: "song-library",
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      occurrences: [],
     });
-    expect(saveCreateItemDraft(draftOwner, {
-      ...initialCreateItemState,
-      name: "Saved draft",
-      text: "Unfinished lyrics",
-    })).toBe(true);
-    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
-    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
     try {
-      renderHomeWithGlobalOverrides(context);
-      const attention = await screen.findByRole("region", { name: /^Needs attention/ });
-      expect(within(attention).getByText("Continue song draft")).toBeInTheDocument();
-      expect(within(attention).getByRole("link", { name: /Continue song draft/ })).toHaveAttribute("href", "/song-library/create");
-      expect(within(attention).getByText("Saved on this device")).toBeInTheDocument();
+      renderHomeWithGlobalOverrides({
+        loginState: "success",
+        sessionKind: "workstation",
+        permissions: { teams: "none", services: "view", teamScopes: {} },
+        canViewTeams: false,
+        canViewServices: true,
+        canEditServices: false,
+      });
+
+      expect(assignmentsRequest).not.toHaveBeenCalled();
+      expect(screen.queryByText(/assignment information/i)).not.toBeInTheDocument();
     } finally {
-      plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
     }
   });
 
-  it("counts every outstanding response and expands a long Needs attention list accessibly", async () => {
+  it("keeps upcoming unanswered assignments discoverable in What's happening", async () => {
     setHomeViewport(390);
     const user = userEvent.setup();
     const assignments = Array.from({ length: 5 }, (_, index) => {
-      const startsAt = new Date(Date.now() + (index + 1) * 24 * 60 * 60 * 1000).toISOString();
+      const startsAt = new Date(Date.now() + (45 + index * 30) * 24 * 60 * 60 * 1000).toISOString();
       return {
         occurrenceId: `pending-${index}`,
         name: `Service ${index + 1}`,
         serviceIds: [`service-${index}`],
         date: calendarDateInTimeZone(new Date(startsAt), "America/New_York"),
         startsAt,
-        serving: [{ isMe: true, isPrimary: true, response: "pending" as const, positionName: `Position ${index + 1}` }],
+        serving: [{
+          memberId: "me",
+          name: "Volunteer",
+          isMe: true,
+          isPrimary: true,
+          response: "pending" as const,
+          scheduleId: `schedule-${index}`,
+          teamId: "worship",
+          teamName: "Worship",
+          positionId: `position-${index}`,
+          positionName: `Position ${index + 1}`,
+          columnKey: `column-${index}`,
+        }],
         plan: null,
       };
     });
@@ -400,23 +403,84 @@ describe("Home", () => {
       serviceTimeZone: "America/New_York",
       occurrences: assignments as never,
     });
+    const responseRequest = jest.spyOn(authApi, "respondToMyAssignment").mockResolvedValue({ success: true, response: "accepted" });
     try {
       renderHomeWithGlobalOverrides({ permissions: { teams: "view", services: "view", teamScopes: {} } });
-      const attention = await screen.findByRole("region", { name: /^Needs attention/ });
-      expect(within(attention).getByRole("heading", { name: "Needs attention" })).toBeInTheDocument();
-      expect(within(attention).getByText("5")).toBeInTheDocument();
-      expect(within(attention).getAllByRole("link", { name: /Assignment response needed/ })).toHaveLength(3);
-      const viewAll = within(attention).getByRole("button", { name: "View all 5 tasks" });
-      expect(viewAll).toHaveAttribute("aria-expanded", "false");
-      await user.click(viewAll);
-      expect(within(attention).getAllByRole("link", { name: /Assignment response needed/ })).toHaveLength(5);
-      expect(within(attention).getByRole("button", { name: "Show fewer" })).toHaveAttribute("aria-expanded", "true");
+      expect(await screen.findByRole("heading", { name: "What's happening" })).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Needs attention" })).not.toBeInTheDocument();
+      expect(await screen.findAllByRole("button", { name: /Accept Position/ })).toHaveLength(3);
+      expect(screen.getAllByRole("button", { name: /Decline Position/ })).toHaveLength(3);
+      expect(screen.getByText("2 more assignments need a response.")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "View my schedule" })).toHaveAttribute("href", "/my-schedule");
+      expect(screen.getByRole("link", { name: "Open Service 1 in My Schedule" })).toBeInTheDocument();
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole("button", { name: /Accept Position 1/ }));
+      expect(responseRequest).toHaveBeenCalledTimes(1);
+      expect(responseRequest).toHaveBeenCalledWith("church-1", {
+        scheduleId: "schedule-0",
+        occurrenceId: "pending-0",
+        cellKey: "column-0",
+        response: "accepted",
+      });
+      expect(await screen.findByText("Accepted")).toBeInTheDocument();
+      expect(assignmentsRequest).toHaveBeenCalledTimes(1);
     } finally {
       plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
+      responseRequest.mockRestore();
     }
   });
 
+  it("checks an uncertain response without submitting it again and offers a read-only retry", async () => {
+    setHomeViewport(390);
+    const user = userEvent.setup();
+    const startsAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+    const occurrence = {
+      occurrenceId: "schedule-occurrence",
+      name: "Sunday worship",
+      serviceIds: ["sunday"],
+      date: calendarDateInTimeZone(new Date(startsAt), "America/New_York"),
+      startsAt,
+      serving: [{
+        memberId: "me", name: "Volunteer", isMe: true, isPrimary: true, response: "pending" as const,
+        scheduleId: "schedule-1", teamId: "worship", teamName: "Worship", positionId: "keys",
+        positionName: "Keys", columnKey: "keys-cell",
+      }],
+      plan: null,
+    };
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments")
+      .mockResolvedValueOnce({ success: true, member: null, occurrences: [occurrence] as never })
+      .mockResolvedValueOnce({ success: true, member: null, occurrences: [], assignmentVerification: { status: "unavailable" } })
+      .mockResolvedValueOnce({
+        success: true,
+        member: null,
+        occurrences: [{ ...occurrence, serving: [{ ...occurrence.serving[0], response: "accepted" as const }] }] as never,
+        assignmentVerification: { status: "assigned", response: "accepted", scheduleId: "schedule-1" },
+      });
+    const responseRequest = jest.spyOn(authApi, "respondToMyAssignment").mockRejectedValue(new Error("connection closed"));
+    try {
+      renderHomeWithGlobalOverrides({ permissions: { teams: "none", services: "view", teamScopes: {} }, canViewTeams: false });
+      await user.click(await screen.findByRole("button", { name: /Accept Keys/ }));
+      expect(await screen.findByText("Couldn't confirm your response. It will not be submitted again automatically.")).toBeInTheDocument();
+      expect(assignmentsRequest).toHaveBeenCalledTimes(2);
+      expect(assignmentsRequest).toHaveBeenLastCalledWith("church-1", {
+        occurrenceId: "schedule-occurrence", scheduleId: "schedule-1", verificationCellKey: "keys-cell", summary: true,
+      });
+      expect(responseRequest).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole("button", { name: /Retry refresh for your response to Keys/ }));
+      expect(await screen.findByText("Accepted")).toBeInTheDocument();
+      expect(screen.queryByText("Couldn't confirm your response. It will not be submitted again automatically.")).not.toBeInTheDocument();
+      expect(assignmentsRequest).toHaveBeenCalledTimes(3);
+      expect(responseRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+      responseRequest.mockRestore();
+    }
+  });
   it("shows the nearest plan and the user's own assignment, then removes the plan card after service access is reduced", async () => {
     setHomeViewport(390);
     const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
@@ -562,7 +626,7 @@ describe("Home", () => {
     }
   });
 
-  it("combines a matching combined service with the user's own pending, accepted, and shadow responsibilities", async () => {
+  it("combines a service with the user's own pending, accepted, declined, and shadow responsibilities", async () => {
     setHomeViewport(390);
     const user = userEvent.setup();
     const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
@@ -587,11 +651,13 @@ describe("Home", () => {
         serving: [
           { memberId: "me", name: "Me", isMe: true, isPrimary: true, response: "pending", scheduleId: "schedule", teamId: "worship", teamName: "Worship", positionId: "keys", positionName: "Keys", columnKey: "keys" },
           { memberId: "me", name: "Me", isMe: true, isPrimary: true, response: "accepted", scheduleId: "schedule", teamId: "worship", teamName: "Worship", positionId: "vocals", positionName: "Vocals", columnKey: "vocals" },
+          { memberId: "me", name: "Me", isMe: true, isPrimary: true, response: "declined", scheduleId: "schedule", teamId: "media", teamName: "Media", positionId: "audio", positionName: "Audio", columnKey: "audio" },
           { memberId: "me", name: "Me", isMe: true, isPrimary: false, scheduleId: "schedule", teamId: "media", teamName: "Media", positionId: "monitor", positionName: "Monitor", columnKey: "monitor" },
           { memberId: "other", name: "Teammate", isMe: false, isPrimary: true, scheduleId: "schedule", teamId: "media", teamName: "Media", positionId: "stream", positionName: "Stream", columnKey: "stream", response: "declined" },
         ],
       }] as never,
     });
+    const responseRequest = jest.spyOn(authApi, "respondToMyAssignment").mockResolvedValue({ success: true, response: "accepted" });
     try {
       render(homeWithGlobalContext(createMockGlobalContext({
         permissions: { teams: "view", services: "view", teamScopes: {} },
@@ -613,11 +679,20 @@ describe("Home", () => {
       expect(within(serviceCard!).getByText("Awaiting response")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Vocals")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Accepted")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Audio")).toBeInTheDocument();
+      expect(within(serviceCard!).getByText("Declined")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Monitor")).toBeInTheDocument();
       expect(within(serviceCard!).getByText("Shadow assignment")).toBeInTheDocument();
       expect(within(serviceCard!).queryByText("Stream")).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Open Early Service & Late Service in My Schedule/ })).not.toBeInTheDocument();
       expect(within(serviceCard!).getByRole("link", { name: "Open plan" })).toHaveAttribute("href", "/teams-and-services/services");
       expect(within(serviceCard!).getByRole("link", { name: "My assignment" })).toHaveAttribute("href", "/my-schedule");
+
+      await user.click(within(serviceCard!).getByRole("button", { name: /Accept Keys/ }));
+      expect(responseRequest).toHaveBeenCalledWith("church-1", {
+        scheduleId: "schedule", occurrenceId: assignmentId, cellKey: "keys", response: "accepted",
+      });
+      expect(within(serviceCard!).getAllByText("Accepted")).toHaveLength(2);
 
       await user.click(within(serviceCard!).getByRole("link", { name: "My assignment" }));
       await waitFor(() => expect(screen.getByTestId("home-location-state")).toHaveTextContent(JSON.stringify({
@@ -630,6 +705,7 @@ describe("Home", () => {
     } finally {
       plansRequest.mockRestore();
       assignmentsRequest.mockRestore();
+      responseRequest.mockRestore();
     }
   });
 
@@ -650,7 +726,23 @@ describe("Home", () => {
       plan: null,
       snapshot: { service: { live: { mode } } } as never,
     });
-    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      occurrences: [{
+        occurrenceId: "current-assignment",
+        name: "Current service",
+        serviceIds: ["active-service"],
+        date,
+        startsAt,
+        plan: null,
+        serving: [{
+          memberId: "me", name: "Volunteer", isMe: true, isPrimary: true, response: "pending",
+          scheduleId: "current-schedule", teamId: "worship", teamName: "Worship", positionId: "keys",
+          positionName: "Keys", columnKey: "current-keys",
+        }],
+      }] as never,
+    });
     try {
       render(homeWithGlobalContext(createMockGlobalContext({
         role: "member",
@@ -671,6 +763,8 @@ describe("Home", () => {
       const viewerDestination = screen.queryByRole("link", { name: "Open Viewer" })?.getAttribute("href") ?? null;
       expect(Boolean(activeServiceStatus)).toBe(expectedLive);
       expect(viewerDestination).toBe(expectedLive ? "/current-service/view" : null);
+      expect(screen.getByText("Keys")).toBeInTheDocument();
+      expect(screen.getByText("Awaiting response")).toBeInTheDocument();
       expect(viewerRequest).toHaveBeenCalledTimes(1);
       expect(plansRequest).toHaveBeenCalledTimes(1);
       expect(assignmentsRequest).toHaveBeenCalledTimes(1);

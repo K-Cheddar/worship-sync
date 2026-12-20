@@ -3,17 +3,18 @@ import type { ServiceTime } from "../../types";
 import type { ServicePlanSummary } from "../../types/servicePlan";
 import {
   formatHomeServiceDate,
+  getAdditionalHomeAssignments,
   getCurrentServiceCandidate,
   getCurrentServiceWorkspaceCandidate,
+  getHomePendingAssignmentKeys,
+  getHomeServiceAssignments,
   getHomeDashboardOwnerKey,
-  getNextUserAssignment,
-  getNextUserAssignmentSlots,
-  getPendingUserAssignments,
   getPlanForOccurrence,
   homeOccurrenceMatches,
   isServicePlanMarkedLive,
   getUpcomingServicePlan,
 } from "./homeDashboard";
+import { getMyAssignmentIdentityKey } from "../../utils/myAssignmentIdentity";
 
 const assignment = (
   occurrenceId: string,
@@ -66,40 +67,6 @@ describe("Home dashboard selectors", () => {
     expect(formatHomeServiceDate("2026-12-05", "Pacific/Auckland")).toContain("Dec 5");
   });
 
-  it("shows only the next future assignment explicitly marked as belonging to the user", () => {
-    const now = new Date("2026-12-06T12:00:00.000Z");
-    const occurrences = [
-      assignment("someone-first", "2026-12-07T12:00:00.000Z", false),
-      assignment("mine-next", "2026-12-08T12:00:00.000Z", true),
-      assignment("mine-past", "2026-12-05T12:00:00.000Z", true),
-      assignment("mine-later", "2026-12-09T12:00:00.000Z", true),
-    ];
-
-    expect(getNextUserAssignment(occurrences, now)?.occurrenceId).toBe("mine-next");
-  });
-
-  it("ignores declined primary slots while retaining shadow and other own positions", () => {
-    const now = new Date("2026-12-06T12:00:00.000Z");
-    const multiPosition = {
-      ...assignment("mine-next", "2026-12-08T12:00:00.000Z", true),
-      serving: [
-        { ...assignment("declined", "2026-12-08T12:00:00.000Z", true).serving[0], isPrimary: true, response: "declined" as const },
-        { ...assignment("shadow", "2026-12-08T12:00:00.000Z", true).serving[0], isPrimary: false },
-        { ...assignment("pending", "2026-12-08T12:00:00.000Z", true).serving[0], positionName: "Keys", isPrimary: true, response: "pending" as const },
-        { ...assignment("accepted", "2026-12-08T12:00:00.000Z", true).serving[0], positionName: "Vocals", isPrimary: true, response: "accepted" as const },
-        { ...assignment("another-person", "2026-12-08T12:00:00.000Z", false).serving[0], response: undefined },
-      ],
-    };
-
-    expect(getNextUserAssignment([multiPosition], now)?.occurrenceId).toBe("mine-next");
-    expect(getNextUserAssignmentSlots(multiPosition).map((slot) => [slot.positionName, slot.isPrimary, slot.response])).toEqual([
-      ["Singer", false, undefined],
-      ["Keys", true, "pending"],
-      ["Vocals", true, "accepted"],
-    ]);
-    expect(getPendingUserAssignments([multiPosition], now)).toHaveLength(1);
-  });
-
   it("matches a combined service by date and stable service identities, never by its name", () => {
     const service = {
       occurrenceId: "generated-combined-occurrence",
@@ -122,6 +89,73 @@ describe("Home dashboard selectors", () => {
     ], service)?.planKey).toBe("group:combined@2026-12-13");
     expect(homeOccurrenceMatches(service, { ...assignmentOccurrence, date: "2026-12-14" })).toBe(false);
     expect(homeOccurrenceMatches(service, { ...assignmentOccurrence, serviceIds: ["different"] })).toBe(false);
+    expect(homeOccurrenceMatches(service, { ...assignmentOccurrence, occurrenceId: service.occurrenceId, date: "2026-12-14" })).toBe(true);
+  });
+
+  it("deduplicates displayed assignment cells and prioritizes pending assignments beyond the current month", () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const service = {
+      occurrenceId: "service-occurrence",
+      logicalOccurrenceId: "group:combined@2026-12-27",
+      serviceId: "early",
+      serviceIds: ["early", "late"],
+      name: "Early and late services",
+      startsAt: "2026-12-27T14:00:00.000Z",
+      serviceDate: "2026-12-27",
+    };
+    const combined = {
+      ...assignment("schedule-combined", "2026-12-27T14:00:00.000Z", true),
+      name: "Early & late",
+      serviceIds: ["late", "early"],
+      date: "2026-12-27",
+      serving: [
+        { ...assignment("schedule-combined", "2026-12-27T14:00:00.000Z", true).serving[0], scheduleId: "schedule-a", columnKey: "keys", positionName: "Keys", response: "pending" as const },
+        { ...assignment("schedule-combined", "2026-12-27T14:00:00.000Z", true).serving[0], scheduleId: "schedule-a", columnKey: "vocals", positionName: "Vocals", response: "accepted" as const },
+      ],
+    };
+    const duplicate = { ...combined, serving: [{ ...combined.serving[0] }] };
+    const nearerAccepted = {
+      ...assignment("nearer-accepted", "2027-01-05T14:00:00.000Z", true),
+      serviceIds: ["later-service"],
+      serving: [{ ...assignment("nearer-accepted", "2027-01-05T14:00:00.000Z", true).serving[0], response: "accepted" as const }],
+    };
+    const laterPending = {
+      ...assignment("later-pending", "2027-03-15T14:00:00.000Z", true),
+      serviceIds: ["other-service"],
+      serving: [{ ...assignment("later-pending", "2027-03-15T14:00:00.000Z", true).serving[0], scheduleId: "schedule-pending", columnKey: "keys-later", response: "pending" as const }],
+    };
+    const serviceAssignments = getHomeServiceAssignments(service, [combined, duplicate]);
+    const represented = new Set(serviceAssignments.flatMap((row) =>
+      row.slots.map((slot) => getMyAssignmentIdentityKey(row.occurrence.occurrenceId, slot)),
+    ));
+    const additional = getAdditionalHomeAssignments([nearerAccepted, laterPending, combined, duplicate], represented, now);
+
+    expect(serviceAssignments).toHaveLength(1);
+    expect(serviceAssignments[0]?.slots.map((slot) => slot.positionName)).toEqual(["Keys", "Vocals"]);
+    expect(additional.map((row) => row.occurrence.occurrenceId)).toEqual(["later-pending", "nearer-accepted"]);
+    expect(additional[0]?.occurrence.startsAt).toBe("2027-03-15T14:00:00.000Z");
+  });
+
+  it("keeps a just-answered assignment visible until the next authoritative summary refresh", () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const pending = {
+      ...assignment("recently-answered", "2027-01-05T14:00:00.000Z", true),
+      serving: [{ ...assignment("recently-answered", "2027-01-05T14:00:00.000Z", true).serving[0], response: "pending" as const }],
+    };
+    const laterPending = {
+      ...assignment("later-pending", "2027-03-15T14:00:00.000Z", true),
+      serving: [{ ...assignment("later-pending", "2027-03-15T14:00:00.000Z", true).serving[0], response: "pending" as const }],
+    };
+    const pendingPriority = getHomePendingAssignmentKeys([pending, laterPending]);
+    const accepted = {
+      ...pending,
+      serving: pending.serving.map((slot) => ({ ...slot, response: "accepted" as const })),
+    };
+
+    const rows = getAdditionalHomeAssignments([accepted, laterPending], new Set(), now, pendingPriority);
+
+    expect(rows.map((row) => row.occurrence.occurrenceId)).toEqual(["recently-answered", "later-pending"]);
+    expect(rows[0]?.slots[0]?.response).toBe("accepted");
   });
 
   it("requires explicit runtime live state instead of treating schedule timing as active", () => {

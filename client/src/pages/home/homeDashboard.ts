@@ -2,6 +2,7 @@ import type { MyScheduleOccurrence, MyScheduleServing } from "../../api/auth";
 import type { TeamScheduleOccurrence } from "../../api/authTypes";
 import type { ServiceTime } from "../../types";
 import type { ServicePlanSummary } from "../../types/servicePlan";
+import { getMyAssignmentIdentityKey } from "../../utils/myAssignmentIdentity";
 import { calendarDateInTimeZone, getOccurrenceDate } from "../../utils/teamScheduleOccurrences";
 import { getServicePlanKey } from "../../utils/servicePlanKeys";
 import {
@@ -21,35 +22,73 @@ const getLocalDateKey = (now: Date, timeZone?: string | null) => {
   }
 };
 
-export const getNextUserAssignmentSlots = (
-  occurrence: MyScheduleOccurrence,
-): MyScheduleServing[] => occurrence.serving.filter((slot) =>
-  slot.isMe && (slot.isPrimary !== true || slot.response !== "declined"),
+export type HomeAssignmentRow = {
+  occurrence: MyScheduleOccurrence;
+  slots: MyScheduleServing[];
+};
+
+export const getHomePendingAssignmentKeys = (occurrences: MyScheduleOccurrence[]) => new Set(
+  occurrences.flatMap((occurrence) => occurrence.serving
+    .filter((slot) => slot.isMe && slot.isPrimary && slot.response === "pending")
+    .map((slot) => getMyAssignmentIdentityKey(occurrence.occurrenceId, slot))),
 );
 
-export const getNextUserAssignment = (
+export const getHomeServiceAssignments = (
+  service: TeamScheduleOccurrence,
   occurrences: MyScheduleOccurrence[],
-  now = new Date(),
-): MyScheduleOccurrence | null => occurrences
-  .filter((occurrence) =>
-    getNextUserAssignmentSlots(occurrence).length > 0 &&
-    Number.isFinite(Date.parse(occurrence.startsAt)) &&
-    Date.parse(occurrence.startsAt) > now.getTime(),
-  )
-  .sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt))[0] ?? null;
+): HomeAssignmentRow[] => {
+  const rows = new Map<string, HomeAssignmentRow>();
+  const seenAssignments = new Set<string>();
+  occurrences.forEach((occurrence) => {
+    if (!homeOccurrenceMatches(service, occurrence)) return;
+    const slots = occurrence.serving.filter((slot) => slot.isMe);
+    if (!slots.length) return;
+    const row = rows.get(occurrence.occurrenceId) ?? { occurrence, slots: [] };
+    slots.forEach((slot) => {
+      const identity = getMyAssignmentIdentityKey(occurrence.occurrenceId, slot);
+      if (seenAssignments.has(identity)) return;
+      seenAssignments.add(identity);
+      row.slots.push(slot);
+    });
+    rows.set(occurrence.occurrenceId, row);
+  });
+  return [...rows.values()];
+};
 
-export const getPendingUserAssignments = (
+export const getAdditionalHomeAssignments = (
   occurrences: MyScheduleOccurrence[],
+  representedAssignmentKeys: ReadonlySet<string>,
   now = new Date(),
-): MyScheduleOccurrence[] => occurrences
-  .filter((occurrence) =>
-    Number.isFinite(Date.parse(occurrence.startsAt)) &&
-    Date.parse(occurrence.startsAt) > now.getTime() &&
-    occurrence.serving.some((slot) =>
-      slot.isMe && slot.isPrimary && slot.response === "pending",
-    ),
-  )
-  .sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt));
+  pendingPriorityKeys?: ReadonlySet<string>,
+): HomeAssignmentRow[] => {
+  const rows = new Map<string, HomeAssignmentRow>();
+  const seenAssignments = new Set<string>();
+  occurrences.forEach((occurrence) => {
+    const startsAt = Date.parse(occurrence.startsAt);
+    if (!Number.isFinite(startsAt) || startsAt <= now.getTime()) return;
+    const eligibleSlots = occurrence.serving.filter((slot) => slot.isMe);
+    if (!eligibleSlots.length) return;
+    const row = rows.get(occurrence.occurrenceId) ?? { occurrence, slots: [] };
+    eligibleSlots.forEach((slot) => {
+      const identity = getMyAssignmentIdentityKey(occurrence.occurrenceId, slot);
+      if (representedAssignmentKeys.has(identity) || seenAssignments.has(identity)) return;
+      seenAssignments.add(identity);
+      row.slots.push(slot);
+    });
+    if (row.slots.length) rows.set(occurrence.occurrenceId, row);
+  });
+  return [...rows.values()].sort((left, right) => {
+    const isPendingPriority = (row: HomeAssignmentRow) => row.slots.some((slot) => slot.isPrimary && (
+      pendingPriorityKeys
+        ? pendingPriorityKeys.has(getMyAssignmentIdentityKey(row.occurrence.occurrenceId, slot))
+        : slot.response === "pending"
+    ));
+    const leftPending = isPendingPriority(left);
+    const rightPending = isPendingPriority(right);
+    return Number(rightPending) - Number(leftPending) ||
+      Date.parse(left.occurrence.startsAt) - Date.parse(right.occurrence.startsAt);
+  });
+};
 
 export const getUpcomingScheduledService = (
   services: ServiceTime[],
@@ -132,8 +171,8 @@ export const homeOccurrenceMatches = (
   service: TeamScheduleOccurrence,
   assignment: Pick<MyScheduleOccurrence, "occurrenceId" | "serviceIds" | "date">,
 ) => {
-  if (!assignment.date || getOccurrenceDate(service) !== assignment.date) return false;
   if (service.occurrenceId && service.occurrenceId === assignment.occurrenceId) return true;
+  if (!assignment.date || getOccurrenceDate(service) !== assignment.date) return false;
   return serviceIdsMatch(
     service.serviceIds?.length ? service.serviceIds : [service.serviceId],
     assignment.serviceIds,

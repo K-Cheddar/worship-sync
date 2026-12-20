@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
 } from "react";
-import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
@@ -21,9 +20,9 @@ import {
   MoreHorizontal,
   Printer,
   TriangleAlert,
-  X,
 } from "lucide-react";
 import AppPageShell from "../components/AppPageShell/AppPageShell";
+import AssignmentResponseRow from "../components/AssignmentResponseRow";
 import ServiceOccurrenceCard, {
   getServiceOccurrenceCardDateParts,
   SERVICE_OCCURRENCE_GRID_CLASS_NAME,
@@ -40,6 +39,12 @@ import { GlobalInfoContext } from "../context/globalInfo";
 import { useToast } from "../context/toastContext";
 import { getApiErrorMessage, getApiErrorStatus } from "../utils/apiErrorToast";
 import { useSyncOnReconnect } from "../hooks/useSyncOnReconnect";
+import { getMyAssignmentIdentityKey } from "../utils/myAssignmentIdentity";
+import {
+  useMyAssignmentResponses,
+  type AssignmentResponseAttempt,
+  type AssignmentResponseVerification,
+} from "../hooks/useMyAssignmentResponses";
 import {
   acceptPendingMyAssignments,
   getMyTeamAssignments,
@@ -88,6 +93,28 @@ import { calendarDateInTimeZone, isOccurrenceToday } from "../utils/teamSchedule
 import RangeSelector from "./Teams/components/RangeSelector";
 import { calendarMonthRange, formatResolvedDateRange, resolveRangePreset, shiftRange, useRangeSelection } from "./Teams/rangeSelection";
 import { serverDate } from "../utils/serverTime";
+
+type MyScheduleLoadResult =
+  | {
+    status: "applied";
+    member: MyScheduleMember | null;
+    occurrences: MyScheduleOccurrence[];
+    assignmentVerification?: Awaited<ReturnType<MyScheduleOperations["load"]>>["assignmentVerification"];
+  }
+  | { status: "failed" | "stale" };
+
+type LazyOccurrenceDetail = {
+  rosterStatus: "idle" | "pending" | "ready" | "failed";
+  roster?: MyScheduleOccurrence;
+  planStatus: "idle" | "pending" | "ready" | "failed";
+  plan?: MyScheduleOccurrence;
+};
+
+type MyScheduleRangeSearch = {
+  key: string;
+  status: "pending" | "ready" | "failed";
+  occurrences: MyScheduleOccurrence[];
+};
 
 /**
  * A volunteer's own services: when they serve, in what capacity, who is on with
@@ -430,217 +457,6 @@ const myRoleLabel = (occurrence: MyScheduleOccurrence): string => {
     .join("  |  ");
 };
 
-type AssignmentResponse = "pending" | "accepted" | "declined";
-
-const RESPONSE_CHIP: Record<
-  Exclude<AssignmentResponse, "pending">,
-  { label: string; className: string; icon: typeof Check }
-> = {
-  accepted: {
-    label: "Accepted",
-    className: "bg-emerald-500/10 text-emerald-200",
-    icon: Check,
-  },
-  declined: {
-    label: "Declined",
-    className: "bg-red-700 text-white",
-    icon: X,
-  },
-};
-
-type AssignmentResponseAttempt = {
-  response: "accepted" | "declined";
-  status: "saving" | "checking" | "unverified";
-  outcome?: "different" | "removed" | "reassigned" | "unavailable";
-  currentResponse?: "pending" | "accepted" | "declined";
-};
-
-type MyScheduleLoadResult =
-  | { status: "applied"; member: MyScheduleMember | null; occurrences: MyScheduleOccurrence[]; assignmentVerification?: Awaited<ReturnType<MyScheduleOperations["load"]>>["assignmentVerification"] }
-  | { status: "failed" | "stale" };
-
-type LazyOccurrenceDetail = {
-  rosterStatus: "idle" | "pending" | "ready" | "failed";
-  roster?: MyScheduleOccurrence;
-  planStatus: "idle" | "pending" | "ready" | "failed";
-  plan?: MyScheduleOccurrence;
-};
-type MyScheduleRangeSearch = {
-  key: string;
-  status: "pending" | "ready" | "failed";
-  occurrences: MyScheduleOccurrence[];
-};
-
-/**
- * Accept / decline for one slot this person holds.
- *
- * Two states, because the emphasis differs. Unanswered, the job is to answer:
- * both choices sit in front of the reader. Once answered, the job is done and
- * the row states plainly what they said — changing it is still possible, but
- * leaving two equal buttons there reads as though nothing was recorded.
- *
- * Changing an answer stays one click away rather than being hidden: the
- * alternative is emailing the worship leader, which is the back-and-forth this
- * whole thing replaces.
- */
-const AssignmentResponseRow = ({
-  slot,
-  disabled,
-  isPast = false,
-  stacked = false,
-  responseAttempt,
-  onRespond,
-  onRetryResponse,
-}: {
-  slot: MyScheduleServing;
-  disabled: boolean;
-  isPast?: boolean;
-  stacked?: boolean;
-  responseAttempt?: AssignmentResponseAttempt;
-  onRespond?: (
-    slot: MyScheduleServing,
-    response: "accepted" | "declined",
-  ) => Promise<boolean>;
-  onRetryResponse?: () => Promise<boolean>;
-}) => {
-  const response: AssignmentResponse = slot.response || "pending";
-  const answered = response !== "pending";
-  const chip = answered ? RESPONSE_CHIP[response] : null;
-  const role = [slot.positionName, slot.teamName].filter(Boolean).join(" · ");
-  const [changing, setChanging] = useState(false);
-  const showChoices = Boolean(onRespond) && !responseAttempt && slot.isPrimary && ((!answered && !isPast) || changing);
-  const attemptedVerb = responseAttempt?.response === "accepted" ? "accept" : "decline";
-  const currentResponseLabel = responseAttempt?.currentResponse === "accepted" ? "Accepted"
-    : responseAttempt?.currentResponse === "declined" ? "Declined" : "Awaiting response";
-
-  let answerStatus: ReactNode = null;
-  if (slot.isPrimary && chip) {
-    answerStatus = (
-      <span className={cn("inline-flex w-fit shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium", chip.className)}>
-        <Icon svg={chip.icon} size="xs" />
-        {chip.label}
-      </span>
-    );
-  } else if (slot.isPrimary && isPast) {
-    answerStatus = <span className="shrink-0 text-[11px] text-gray-400">No response recorded</span>;
-  } else if (slot.isPrimary) {
-    answerStatus = <span className="shrink-0 text-[11px] font-medium text-amber-200">Awaiting response</span>;
-  } else if (!slot.isPrimary) {
-    answerStatus = <span className="shrink-0 text-[11px] text-gray-400">Shadow assignment</span>;
-  }
-
-  const choose = async (next: "accepted" | "declined") => {
-    if (!onRespond) return;
-    setChanging(true);
-    if (await onRespond(slot, next)) setChanging(false);
-  };
-
-  return (
-      <div className={cn(
-        "grid min-w-0 gap-1.5 rounded-lg border border-gray-700/60 bg-gray-950/25 p-2.5 md:px-3",
-        stacked ? "grid-cols-1" : "md:grid-cols-[minmax(0,1fr)_auto] md:items-center",
-      )}>
-      <div className="min-w-0">
-        {slot.teamName ? (
-          <span
-            className="block truncate text-[10px] font-medium leading-tight text-gray-400"
-            title={slot.teamName}
-          >
-            {slot.teamName}
-          </span>
-        ) : null}
-        <span
-          className="block min-w-0 whitespace-normal break-words text-[13px] font-medium leading-snug text-gray-100 sm:text-sm"
-          title={slot.positionName || role}
-        >
-          {slot.positionName || "Your assignment"}
-        </span>
-      </div>
-
-      <div className={cn(
-        "flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5",
-        !stacked && "md:justify-start",
-      )}>
-        {answerStatus}
-        {responseAttempt?.status === "saving" ? (
-          <span role="status" className="ml-auto shrink-0 text-xs text-gray-300">Saving…</span>
-        ) : responseAttempt?.status === "checking" ? (
-          <span role="status" className="ml-auto shrink-0 text-xs text-gray-300">Checking saved response…</span>
-        ) : showChoices ? (
-          <div className={cn(
-            "ml-auto grid w-full grid-cols-2 gap-2",
-            !stacked && "max-md:ml-0 md:ml-0 md:flex md:w-auto md:shrink-0",
-            stacked && "ml-0",
-          )}>
-            <Button
-              type="button"
-              variant="none"
-              svg={Check}
-              iconSize="sm"
-              className="min-h-[32px] min-w-0 w-full justify-center rounded-md bg-emerald-700 px-2.5 text-xs font-semibold text-white hover:bg-emerald-600 max-md:!min-h-[44px] md:w-auto"
-              disabled={disabled}
-              aria-label={`Accept ${role || "this assignment"}`}
-              onClick={() => choose("accepted")}
-            >
-              Accept
-            </Button>
-            <Button
-              type="button"
-              variant="none"
-              svg={X}
-              iconSize="sm"
-              className="min-h-[32px] min-w-0 w-full justify-center rounded-md bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-600 max-md:!min-h-[44px] md:w-auto"
-              disabled={disabled}
-              aria-label={`Decline ${role || "this assignment"}`}
-              onClick={() => choose("declined")}
-            >
-              Decline
-            </Button>
-          </div>
-        ) : responseAttempt?.status !== "unverified" && answered && !isPast && onRespond ? (
-          <Button
-            type="button"
-            variant="textLink"
-            className="ml-auto inline-flex min-h-[32px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-gray-300 underline underline-offset-2 hover:text-white sm:px-0 sm:py-0"
-            disabled={disabled}
-            aria-label={`Change your response for ${role || "this assignment"}`}
-            onClick={() => setChanging(true)}
-          >
-            Change response
-          </Button>
-        ) : null}
-      </div>
-
-      {responseAttempt?.status === "unverified" ? (
-        <div className="mt-1 flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-gray-700/70 pt-1.5">
-          <p className="min-w-0 flex-1 text-xs text-amber-200" role="status" aria-live="polite">
-            {responseAttempt.outcome === "different" && responseAttempt.currentResponse
-              ? `Your response is currently ${currentResponseLabel}. We did not change it to ${attemptedVerb}.`
-              : responseAttempt.outcome === "removed"
-                ? "This assignment was removed. Your response was not confirmed."
-                : responseAttempt.outcome === "reassigned"
-                  ? "This assignment moved to another schedule. Your response was not confirmed."
-                  : "Couldn't confirm your response. It will not be submitted again automatically."}
-          </p>
-          <Button
-            type="button"
-            variant="textLink"
-            className="ml-auto inline-flex min-h-[32px] max-md:min-h-[44px] shrink-0 items-center px-1 py-1 text-xs text-amber-200 underline underline-offset-2 hover:text-white sm:py-0"
-            disabled={disabled}
-            aria-label={`Retry refresh for your response to ${role || "this assignment"}`}
-            onClick={async () => {
-              const confirmed = await onRetryResponse?.();
-              if (confirmed) setChanging(false);
-            }}
-          >
-            Retry refresh
-          </Button>
-        </div>
-      ) : null}
-    </div>
-  );
-};
-
 const ShareViewActions = ({
   label,
   url,
@@ -745,7 +561,7 @@ const OccurrenceTile = ({
       {myAssignments.length > 0 || isBlockedOut ? (
         <div className="space-y-2">
           {myAssignments.map((slot) => {
-            const key = `${slot.scheduleId}\u0000${occurrence.occurrenceId}\u0000${slot.columnKey}`;
+            const key = getMyAssignmentIdentityKey(occurrence.occurrenceId, slot);
             const responseAttempt = responseAttempts.get(key);
             return (
               <AssignmentResponseRow
@@ -902,7 +718,7 @@ const OccurrenceDetail = ({
             <span className="sm:hidden">Back</span>
             <span className="hidden sm:inline">Back to My Schedule</span>
           </Button>
-          <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Service navigation">
+          <div className="ml-auto flex shrink-0 items-center gap-1" role="group" aria-label="Service navigation">
             <Button
               type="button"
               variant="secondary"
@@ -1003,13 +819,14 @@ const OccurrenceDetail = ({
             {myAssignments.length ? (
               <div className="space-y-2">
                 {myAssignments.map((slot) => {
-                  const key = `${slot.scheduleId}\u0000${occurrence.occurrenceId}\u0000${slot.columnKey}`;
+                  const key = getMyAssignmentIdentityKey(occurrence.occurrenceId, slot);
                   const responseAttempt = responseAttempts.get(key);
                   return (
                     <AssignmentResponseRow
                       key={key}
                       slot={slot}
                       disabled={acceptingPending || responseAttempt?.status === "saving" || responseAttempt?.status === "checking"}
+                      stacked
                       isPast={!onRespond}
                       responseAttempt={responseAttempt}
                       onRespond={onRespond}
@@ -1289,7 +1106,6 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const acceptPendingOperationRef = useRef<{ churchId: string; listOwnerKey: string } | null>(null);
   /** Set by the Time off editor; a refresh must never discard an open edit. */
   const timeOffDirtyRef = useRef(false);
-  const assignmentResponsesInFlightRef = useRef(new Set<string>());
   const detailRequestTokensRef = useRef(new Map<string, number>());
   const fullRosterRequestRef = useRef(0);
   const upcomingFallbackAttemptedRef = useRef(false);
@@ -1577,15 +1393,73 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     );
   }, [load]);
 
-  const [responseAttempts, setResponseAttempts] = useState<Map<string, AssignmentResponseAttempt>>(new Map());
-  const setResponseAttempt = useCallback((key: string, attempt?: AssignmentResponseAttempt) => {
-    setResponseAttempts((current) => {
-      const next = new Map(current);
-      if (attempt) next.set(key, attempt);
-      else next.delete(key);
-      return next;
+  const applyResponseReadback = useCallback((occurrenceId: string, slot: MyScheduleServing, response: "pending" | "accepted" | "declined", detail?: MyScheduleOccurrence) => {
+    const patchOccurrence = (occurrence: MyScheduleOccurrence) => ({
+      ...occurrence,
+      serving: occurrence.serving.map((person) =>
+        person.isMe && person.isPrimary && person.scheduleId === slot.scheduleId && person.columnKey === slot.columnKey
+          ? { ...person, response }
+          : person,
+      ),
     });
+    setOccurrences((current) => current.map((occurrence) =>
+      occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
+    ));
+    setDeepLinkedOccurrence((current) => current?.occurrenceId === occurrenceId
+      ? patchOccurrence(current)
+      : detail || current);
+    if (detail) {
+      setLazyDetails((current) => ({
+        ...current,
+        [occurrenceId]: {
+          rosterStatus: "ready",
+          roster: patchOccurrence(detail),
+          planStatus: current[occurrenceId]?.planStatus || "idle",
+          ...(current[occurrenceId]?.plan ? { plan: current[occurrenceId].plan } : {}),
+        },
+      }));
+    }
   }, []);
+
+  const reconcileAssignmentResponse = useCallback(async (
+    occurrenceId: string,
+    slot: MyScheduleServing,
+    response: "accepted" | "declined",
+  ): Promise<AssignmentResponseVerification> => {
+    const result = await load({
+      showLoading: false,
+      reportFailure: false,
+      occurrenceId,
+      scheduleId: slot.scheduleId,
+      verificationCellKey: slot.columnKey,
+    });
+    if (result.status !== "applied") return { status: "unavailable" };
+    const verification = result.assignmentVerification;
+    const current = result.occurrences.find((item) => item.occurrenceId === occurrenceId);
+    if (verification?.status === "assigned" && verification.response) {
+      return {
+        status: verification.response === response ? "requested" : "different",
+        currentResponse: verification.response,
+        ...(current ? { detail: current } : {}),
+      };
+    }
+    if (verification?.status === "removed" || verification?.status === "reassigned") return { status: verification.status };
+    return { status: "unavailable" };
+  }, [load]);
+
+  const {
+    responseAttempts,
+    respondToAssignment,
+    retryResponseRefresh,
+  } = useMyAssignmentResponses({
+    ownerKey: listOwnerKey,
+    churchId,
+    respond: operations.respond,
+    reconcile: reconcileAssignmentResponse,
+    onReadback: applyResponseReadback,
+    refreshPending: refreshPendingList,
+    refreshCurrent: async () => (await refreshCurrentList()).status === "applied",
+  });
   const [acceptingPending, setAcceptingPending] = useState(false);
   const [acceptPendingFeedback, setAcceptPendingFeedback] = useState("");
 
@@ -1718,153 +1592,6 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       setAcceptingPending(false);
     }
   }, [access, churchId, listOwnerKey, operations, refreshCurrentList, requestRange, responseAttempts.size]);
-
-  const applyResponseReadback = useCallback((occurrenceId: string, slot: MyScheduleServing, response: "pending" | "accepted" | "declined", detail?: MyScheduleOccurrence) => {
-    const patchOccurrence = (occurrence: MyScheduleOccurrence) => ({
-      ...occurrence,
-      serving: occurrence.serving.map((person) =>
-        person.isMe && person.isPrimary && person.scheduleId === slot.scheduleId && person.columnKey === slot.columnKey
-          ? { ...person, response }
-          : person,
-      ),
-    });
-    setOccurrences((current) => current.map((occurrence) =>
-      occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
-    ));
-    setDeepLinkedOccurrence((current) => current?.occurrenceId === occurrenceId
-      ? patchOccurrence(current)
-      : detail || current);
-    if (detail) {
-      setLazyDetails((current) => ({
-        ...current,
-        [occurrenceId]: {
-          rosterStatus: "ready",
-          roster: patchOccurrence(detail),
-          planStatus: current[occurrenceId]?.planStatus || "idle",
-          ...(current[occurrenceId]?.plan ? { plan: current[occurrenceId].plan } : {}),
-        },
-      }));
-    }
-  }, []);
-
-  const reconcileAssignmentResponse = useCallback(async (
-    occurrenceId: string,
-    slot: MyScheduleServing,
-    response: "accepted" | "declined",
-  ): Promise<{ status: "requested" | "different" | "removed" | "reassigned" | "unavailable"; currentResponse?: "pending" | "accepted" | "declined" }> => {
-    const result = await load({
-      showLoading: false,
-      reportFailure: false,
-      occurrenceId,
-      scheduleId: slot.scheduleId,
-      verificationCellKey: slot.columnKey,
-    });
-    if (result.status !== "applied") return { status: "unavailable" };
-    const verification = result.assignmentVerification;
-    const current = result.occurrences.find((item) => item.occurrenceId === occurrenceId);
-    if (verification?.status === "assigned" && verification.response) {
-      const exactSlot = current?.serving.find((person) =>
-        person.isMe && person.isPrimary && person.scheduleId === slot.scheduleId && person.columnKey === slot.columnKey,
-      );
-      if (exactSlot) applyResponseReadback(occurrenceId, slot, verification.response, current);
-      return { status: verification.response === response ? "requested" : "different", currentResponse: verification.response };
-    }
-    if (verification?.status === "removed" || verification?.status === "reassigned") return { status: verification.status };
-    return { status: "unavailable" };
-  }, [applyResponseReadback, load]);
-
-  /** A successful echo is authoritative. Lost responses use an exact read and are never re-submitted. */
-  const respondToAssignment = useCallback(
-    async (occurrenceId: string, slot: MyScheduleServing, response: "accepted" | "declined"): Promise<boolean> => {
-      const key = `${slot.scheduleId}\u0000${occurrenceId}\u0000${slot.columnKey}`;
-      if (assignmentResponsesInFlightRef.current.has(key)) return false;
-      assignmentResponsesInFlightRef.current.add(key);
-      setResponseAttempt(key, { response, status: "saving" });
-      try {
-        let confirmed = false;
-        try {
-          const saved = await operations.respond({
-            scheduleId: slot.scheduleId,
-            occurrenceId,
-            cellKey: slot.columnKey,
-            response,
-          });
-          if (!mountedRef.current || churchIdRef.current !== churchId) return false;
-          confirmed = saved?.success === true && saved.response === response;
-        } catch {
-          // The request may have committed. Verify its exact cell without replaying the write.
-        }
-
-        if (!mountedRef.current || churchIdRef.current !== churchId) return false;
-        if (confirmed) {
-          applyResponseReadback(occurrenceId, slot, response);
-          setResponseAttempt(key);
-          void refreshPendingList();
-          return true;
-        }
-
-        setResponseAttempt(key, { response, status: "checking" });
-        const reconciliation = await reconcileAssignmentResponse(occurrenceId, slot, response);
-        const outcome = reconciliation.status;
-        if (!mountedRef.current || churchIdRef.current !== churchId) return false;
-        if (outcome === "requested") {
-          setResponseAttempt(key);
-          void refreshPendingList();
-          return true;
-        }
-        if (outcome === "different") void refreshPendingList();
-        setResponseAttempt(key, {
-          response,
-          status: "unverified",
-          ...(outcome === "different" ? { outcome, currentResponse: reconciliation.currentResponse } : {}),
-          ...(outcome === "removed" || outcome === "reassigned" || outcome === "unavailable" ? { outcome } : {}),
-        });
-        if (outcome === "removed" || outcome === "reassigned") void refreshCurrentList();
-        return false;
-      } finally {
-        assignmentResponsesInFlightRef.current.delete(key);
-      }
-    },
-    [applyResponseReadback, churchId, operations, reconcileAssignmentResponse, refreshPendingList, refreshCurrentList, setResponseAttempt],
-  );
-
-  /** Retry only the exact read that checks a saved response; this never submits it again. */
-  const retryResponseRefresh = useCallback(
-    async (occurrenceId: string, slot: MyScheduleServing): Promise<boolean> => {
-      const key = `${slot.scheduleId}\u0000${occurrenceId}\u0000${slot.columnKey}`;
-      const attempt = responseAttempts.get(key);
-      if (!attempt || attempt.status !== "unverified" || assignmentResponsesInFlightRef.current.has(key)) return false;
-      assignmentResponsesInFlightRef.current.add(key);
-      setResponseAttempt(key, { ...attempt, status: "checking" });
-      try {
-        const reconciliation = await reconcileAssignmentResponse(occurrenceId, slot, attempt.response);
-        const outcome = reconciliation.status;
-        if (!mountedRef.current || churchIdRef.current !== churchId) return false;
-        if (outcome === "requested") {
-          setResponseAttempt(key);
-          void refreshPendingList();
-          return true;
-        }
-        if (outcome === "different") {
-          setResponseAttempt(key);
-          void refreshPendingList();
-          return true;
-        }
-        if (outcome === "removed" || outcome === "reassigned") {
-          const refreshed = await refreshCurrentList();
-          if (refreshed.status === "applied") {
-            setResponseAttempt(key);
-            return true;
-          }
-        }
-        setResponseAttempt(key, { ...attempt, status: "unverified", outcome: "unavailable" });
-        return false;
-      } finally {
-        assignmentResponsesInFlightRef.current.delete(key);
-      }
-    },
-    [churchId, reconcileAssignmentResponse, refreshCurrentList, refreshPendingList, responseAttempts, setResponseAttempt],
-  );
 
   const datedOccurrences = useMemo(
     () => occurrences.filter(hasDatedOccurrence),

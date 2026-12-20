@@ -1,9 +1,10 @@
-import { useContext, useEffect, useId, useMemo, useState } from "react";
-import { ArrowUpRight, ChevronDown, ChevronUp, ClipboardCheck, ClipboardList, Grid2X2, LoaderCircle, Pencil } from "lucide-react";
-import { getMyTeamAssignments, getServicePlanViewer, listServicePlans } from "../../api/auth";
-import type { MyScheduleOccurrence } from "../../api/auth";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, ClipboardCheck, ClipboardList, Grid2X2, LoaderCircle, Pencil } from "lucide-react";
+import { getMyTeamAssignments, getServicePlanViewer, listServicePlans, respondToMyAssignment } from "../../api/auth";
+import type { MyScheduleOccurrence, MyScheduleServing } from "../../api/auth";
 import type { ServicePlanSummary } from "../../types/servicePlan";
 import type { TeamScheduleOccurrence } from "../../api/authTypes";
+import AssignmentResponseRow from "../../components/AssignmentResponseRow";
 import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
@@ -13,30 +14,31 @@ import {
   selectControllerProfilesChurchId,
   selectControllerProfilesLoaded,
 } from "../../store/controllerProfilesSlice";
-import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
-import type { ItemContentOwner, ServiceTime } from "../../types";
-import { canEditSongContent } from "../../utils/accessTiers";
+import type { ServiceTime } from "../../types";
 import { getCurrentServiceResolutionRecheckAtMs } from "../../utils/currentServiceResolution";
 import { listCurrentServiceOccurrences } from "../../utils/currentServiceResolution";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import { isNavigationPathEligible } from "../../utils/navigationEligibility";
 import { serverDate } from "../../utils/serverTime";
-import { listSongLibraryEditRecoveriesForOwner } from "../../utils/songLibraryEditRecovery";
-import { listSongV2AutosaveRecoveries } from "../../utils/songV2AutosaveRecovery";
-import { resolveCreateItemDraftOwner, readCreateItemDraft } from "../../utils/createItemDraftPersistence";
+import { getMyAssignmentIdentityKey } from "../../utils/myAssignmentIdentity";
+import {
+  useMyAssignmentResponses,
+  type AssignmentResponseAttempt,
+  type AssignmentResponseVerification,
+} from "../../hooks/useMyAssignmentResponses";
 import {
   formatHomeServiceDate,
   formatHomeServiceTime,
+  getAdditionalHomeAssignments,
+  getHomePendingAssignmentKeys,
   getCurrentServiceCandidate,
   getCurrentServiceWorkspaceCandidate,
+  getHomeServiceAssignments,
   getHomeDashboardOwnerKey,
-  getNextUserAssignment,
-  getNextUserAssignmentSlots,
-  getPendingUserAssignments,
   getPlanForOccurrence,
   getUpcomingServicePlan,
   getUpcomingScheduledService,
-  homeOccurrenceMatches,
+  type HomeAssignmentRow,
   isServicePlanMarkedLive,
 } from "./homeDashboard";
 import {
@@ -66,8 +68,8 @@ type RequestState<T> = {
 };
 
 const EMPTY_SERVICES: ServiceTime[] = [];
+const HOME_ASSIGNMENT_ROW_LIMIT = 3;
 
-type RecoveryTask = { itemId: string; title: string; kind: "edit" | "save" };
 type ShortcutSlot = { id: string; entry: HomeShortcutCatalogEntry } | { id: string; loading: true };
 
 const firstNameFromDisplay = (displayName?: string) => {
@@ -91,21 +93,6 @@ const scheduleLabel = (occurrence: TeamScheduleOccurrence | MyScheduleOccurrence
   const date = serviceDate ? formatHomeServiceDate(serviceDate) : formatHomeServiceDate(startsAt, timeZone);
   const time = timeZone ? formatHomeServiceTime(startsAt, timeZone) : "";
   return `${date}${time ? ` · ${time}` : ""}`;
-};
-
-const assignmentStatus = (slot: MyScheduleOccurrence["serving"][number]) => {
-  if (!slot.isPrimary) return "Shadow assignment";
-  if (slot.response === "pending") return "Awaiting response";
-  if (slot.response === "accepted") return "Accepted";
-  return "Primary assignment";
-};
-
-const assignmentResponsibilities = (occurrence: MyScheduleOccurrence) => {
-  const ownSlots = getNextUserAssignmentSlots(occurrence);
-  return ownSlots.map((slot) => ({
-    label: slot.positionName,
-    status: assignmentStatus(slot),
-  }));
 };
 
 const ShortcutTile = ({ entry }: { entry: HomeShortcutCatalogEntry }) => (
@@ -140,7 +127,7 @@ const HomeServiceCard = ({
   title,
   label,
   occurrence,
-  assignment,
+  assignments,
   plan,
   timeZone,
   churchId,
@@ -149,11 +136,14 @@ const HomeServiceCard = ({
   live = false,
   noPlan = false,
   planStatus,
+  responseAttempts,
+  onRespond,
+  onRetryResponse,
 }: {
   title: string;
   label: string;
   occurrence: TeamScheduleOccurrence | MyScheduleOccurrence;
-  assignment?: MyScheduleOccurrence | null;
+  assignments?: HomeAssignmentRow[];
   plan?: ServicePlanSummary | null;
   timeZone?: string | null;
   churchId: string;
@@ -162,17 +152,21 @@ const HomeServiceCard = ({
   live?: boolean;
   noPlan?: boolean;
   planStatus?: "loading" | "error";
+  responseAttempts: Map<string, AssignmentResponseAttempt>;
+  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined") => Promise<boolean>;
+  onRetryResponse: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number]) => Promise<boolean>;
 }) => {
   const headingId = useId();
   const dateTime = scheduleLabel(occurrence, timeZone);
-  const responsibilities = assignment ? assignmentResponsibilities(assignment) : [];
+  const assignedRows = assignments ?? [];
   const planTo = plan && churchId
     ? "/teams-and-services/services"
     : null;
   const planState = plan && churchId ? { openServicePlan: { churchId, planKey: plan.planKey } } : undefined;
-  const assignmentScheduleId = assignment?.serving.find((slot) => slot.isMe)?.scheduleId;
-  const assignmentState = assignment ? {
-    openOccurrenceId: assignment.occurrenceId,
+  const firstAssignment = assignedRows[0];
+  const assignmentScheduleId = firstAssignment?.slots[0]?.scheduleId;
+  const assignmentState = firstAssignment ? {
+    openOccurrenceId: firstAssignment.occurrence.occurrenceId,
     ...(assignmentScheduleId ? { openScheduleId: assignmentScheduleId } : {}),
   } : undefined;
 
@@ -195,26 +189,94 @@ const HomeServiceCard = ({
           ) : planTo ? (
             <Button component="link" pendingNavigation pendingLabel={`Open plan for ${title}`} to={planTo} state={planState} variant="secondary" svg={ClipboardList} className="home-service-action flex-1 justify-center px-3 py-1 text-sm min-[1024px]:flex-none">Open plan</Button>
           ) : null}
-          {assignment ? <Button component="link" pendingNavigation pendingLabel={`My assignment for ${title}`} to="/my-schedule" state={assignmentState} variant="tertiary" svg={ClipboardCheck} className="home-service-action flex-1 justify-center px-3 py-1 text-sm min-[1024px]:flex-none">My assignment</Button> : null}
+          {firstAssignment ? <Button component="link" pendingNavigation pendingLabel={`My assignment for ${title}`} to="/my-schedule" state={assignmentState} variant="tertiary" svg={ClipboardCheck} className="home-service-action flex-1 justify-center px-3 py-1 text-sm min-[1024px]:flex-none">My assignment</Button> : null}
         </div>
       </div>
-      {assignment && responsibilities.length ? (
+      {assignedRows.length ? (
         <div className="mt-3 border-t border-white/10 pt-2.5">
           <p className="text-xs font-semibold text-gray-200">Your responsibilities</p>
-          <ul className="mt-1 space-y-1">
-            {responsibilities.map((responsibility, index) => (
-              <li key={`${responsibility.label}-${index}`} className="flex flex-wrap justify-between gap-x-4 text-sm">
-                <span className="text-gray-100">{responsibility.label}</span>
-                <span className={responsibility.status === "Awaiting response" ? "text-amber-200" : "text-gray-300"}>{responsibility.status}</span>
-              </li>
-            ))}
-          </ul>
+          <div className="mt-1 space-y-1">
+            {assignedRows.flatMap(({ occurrence: assignmentOccurrence, slots }) => slots.map((slot) => {
+              const responseAttempt = responseAttempts.get(getMyAssignmentIdentityKey(assignmentOccurrence.occurrenceId, slot));
+              return (
+                <AssignmentResponseRow
+                  key={getMyAssignmentIdentityKey(assignmentOccurrence.occurrenceId, slot)}
+                  slot={slot}
+                  compact
+                  disabled={responseAttempt?.status === "saving" || responseAttempt?.status === "checking"}
+                  contextLabel={`${assignmentOccurrence.name || title}, ${scheduleLabel(assignmentOccurrence, timeZone)}`}
+                  responseAttempt={responseAttempt}
+                  onRespond={(selectedSlot, response) => onRespond(assignmentOccurrence.occurrenceId, selectedSlot, response)}
+                  onRetryResponse={() => onRetryResponse(assignmentOccurrence.occurrenceId, slot)}
+                />
+              );
+            }))}
+          </div>
         </div>
       ) : null}
       {planStatus === "loading" && !live ? <p role="status" className="mt-2 text-xs text-gray-400">Checking plan details…</p> : null}
       {planStatus === "error" && !live ? <p role="status" className="mt-2 text-xs text-amber-200">Plan details are temporarily unavailable.</p> : null}
       {noPlan && !live ? <p className="mt-2 text-xs text-gray-400">No service plan has been saved for this service yet.</p> : null}
     </section>
+  );
+};
+
+const HomeAssignmentSummaryRow = ({
+  row,
+  timeZone,
+  responseAttempts,
+  onRespond,
+  onRetryResponse,
+}: {
+  row: HomeAssignmentRow;
+  timeZone?: string | null;
+  responseAttempts: Map<string, AssignmentResponseAttempt>;
+  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined") => Promise<boolean>;
+  onRetryResponse: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number]) => Promise<boolean>;
+}) => {
+  const { occurrence, slots } = row;
+  const assignmentScheduleId = slots[0]?.scheduleId;
+  const assignmentState = {
+    openOccurrenceId: occurrence.occurrenceId,
+    ...(assignmentScheduleId ? { openScheduleId: assignmentScheduleId } : {}),
+  };
+  const title = occurrence.name || "Scheduled service";
+
+  return (
+    <article className="rounded-lg border border-gray-700/80 bg-gray-900/35 px-2.5 py-2">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-cyan-100">Upcoming assignment</p>
+          <PendingNavigationLink
+            to="/my-schedule"
+            state={assignmentState}
+            pendingLabel={`My assignment for ${title}`}
+            aria-label={`Open ${title} in My Schedule`}
+            className="mt-0.5 inline-flex min-h-8 max-w-full items-center text-sm font-semibold text-white underline decoration-gray-500 underline-offset-2 hover:decoration-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 max-[1023px]:min-h-[44px]"
+          >
+            {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="mr-1.5 size-3.5 animate-spin" /> : null}<span className="break-words">{title}</span></>}
+          </PendingNavigationLink>
+          <p className="text-xs text-gray-300">{scheduleLabel(occurrence, timeZone)}</p>
+        </div>
+      </div>
+      <div className="mt-1 space-y-1">
+        {slots.map((slot) => {
+          const responseAttempt = responseAttempts.get(getMyAssignmentIdentityKey(occurrence.occurrenceId, slot));
+          return (
+            <AssignmentResponseRow
+              key={getMyAssignmentIdentityKey(occurrence.occurrenceId, slot)}
+              slot={slot}
+              compact
+              disabled={responseAttempt?.status === "saving" || responseAttempt?.status === "checking"}
+              contextLabel={`${title}, ${scheduleLabel(occurrence, timeZone)}`}
+              responseAttempt={responseAttempt}
+              onRespond={(selectedSlot, response) => onRespond(occurrence.occurrenceId, selectedSlot, response)}
+              onRetryResponse={() => onRetryResponse(occurrence.occurrenceId, slot)}
+            />
+          );
+        })}
+      </div>
+    </article>
   );
 };
 
@@ -229,10 +291,8 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const controllerProfilesChurchId = useSelector(selectControllerProfilesChurchId);
   const services = useSelector((state) => state?.undoable?.present?.serviceTimes?.list ?? EMPTY_SERVICES);
   const servicesInitialized = useSelector((state) => state?.undoable?.present?.serviceTimes?.isInitialized ?? false);
-  const isHuman = info?.loginState === "success" && info?.sessionKind === "human" && Boolean(info.userId);
   const canViewServiceDirectory = isNavigationPathEligible("/teams-and-services/services", accessContext, capabilities);
   const canViewSchedule = isNavigationPathEligible("/my-schedule", accessContext, capabilities);
-  const canViewSongLibrary = isNavigationPathEligible("/song-library", accessContext, capabilities);
   const canViewWorkspace = isNavigationPathEligible("/current-service", accessContext, capabilities);
   const canViewServiceViewer = isNavigationPathEligible("/current-service/view", accessContext, capabilities);
   const controllerRegistryReady = !capabilities.presentationController || (
@@ -280,10 +340,12 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const controllerShortcutsLoading = !controllerRegistryReady && info?.sessionKind === "workstation" &&
     !preference.initialized && recommendedIds.length === 0;
   const [customizeOpen, setCustomizeOpen] = useState(false);
-  const [attentionExpanded, setAttentionExpanded] = useState(false);
   const [plansState, setPlansState] = useState<RequestState<ServicePlanSummary[]> | null>(null);
-  const [assignmentsState, setAssignmentsState] = useState<RequestState<{ occurrences: MyScheduleOccurrence[]; serviceTimeZone?: string }> | null>(null);
-  const [recoveryState, setRecoveryState] = useState<RequestState<RecoveryTask[]> | null>(null);
+  const [assignmentsState, setAssignmentsState] = useState<RequestState<{
+    occurrences: MyScheduleOccurrence[];
+    serviceTimeZone?: string;
+    pendingPriorityKeys: ReadonlySet<string>;
+  }> | null>(null);
   const [liveState, setLiveState] = useState<{ ownerKey: string; planKey: string; live: boolean; unavailable: boolean } | null>(null);
   const [serviceClockRevision, setServiceClockRevision] = useState(0);
   const dashboardOwnerKey = getHomeDashboardOwnerKey({
@@ -300,6 +362,108 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     canViewServices: info?.canViewServices,
     canEditServices: info?.canEditServices,
     permissions: info?.permissions,
+  });
+  const dashboardOwnerKeyRef = useRef(dashboardOwnerKey);
+  dashboardOwnerKeyRef.current = dashboardOwnerKey;
+
+  const applyAssignmentReadback = useCallback((
+    occurrenceId: string,
+    slot: MyScheduleServing,
+    response: "pending" | "accepted" | "declined",
+    detail?: MyScheduleOccurrence,
+  ) => {
+    const assignmentKey = getMyAssignmentIdentityKey(occurrenceId, slot);
+    setAssignmentsState((current) => {
+      if (current?.ownerKey !== dashboardOwnerKey || current.status !== "ready" || !current.value) return current;
+      const existingOccurrence = current.value.occurrences.find((item) => item.occurrenceId === occurrenceId);
+      const readbackOccurrence = detail?.occurrenceId === occurrenceId ? detail : existingOccurrence;
+      if (!existingOccurrence && !readbackOccurrence) return current;
+      let found = false;
+      const serving = (existingOccurrence?.serving ?? []).map((person) => {
+        if (getMyAssignmentIdentityKey(occurrenceId, person) !== assignmentKey) return person;
+        found = true;
+        return { ...person, response };
+      });
+      if (!found) {
+        const verifiedSlot = readbackOccurrence?.serving.find((person) =>
+          person.isMe && person.isPrimary && getMyAssignmentIdentityKey(occurrenceId, person) === assignmentKey,
+        );
+        if (verifiedSlot) serving.push({ ...verifiedSlot, response });
+      }
+      const nextOccurrence = { ...(existingOccurrence ?? readbackOccurrence!), serving };
+      const occurrences = existingOccurrence
+        ? current.value.occurrences.map((item) => item.occurrenceId === occurrenceId ? nextOccurrence : item)
+        : [...current.value.occurrences, nextOccurrence];
+      return { ...current, value: { ...current.value, occurrences } };
+    });
+  }, [dashboardOwnerKey]);
+
+  const reconcileHomeAssignmentResponse = useCallback(async (
+    occurrenceId: string,
+    slot: MyScheduleServing,
+    response: "accepted" | "declined",
+  ): Promise<AssignmentResponseVerification> => {
+    const result = await getMyTeamAssignments(churchId, {
+      occurrenceId,
+      scheduleId: slot.scheduleId,
+      verificationCellKey: slot.columnKey,
+      summary: true,
+    });
+    const verification = result.assignmentVerification;
+    if (verification?.status === "assigned" && verification.response &&
+        (!verification.scheduleId || verification.scheduleId === slot.scheduleId)) {
+      const detail = result.occurrences.find((item) => item.occurrenceId === occurrenceId);
+      const exactSlot = detail?.serving.find((person) =>
+        person.isMe && person.isPrimary && person.scheduleId === slot.scheduleId && person.columnKey === slot.columnKey,
+      );
+      if (exactSlot) {
+        return {
+          status: verification.response === response ? "requested" : "different",
+          currentResponse: verification.response,
+          detail,
+        };
+      }
+    }
+    if (verification?.status === "removed" || verification?.status === "reassigned") return { status: verification.status };
+    return { status: "unavailable" };
+  }, [churchId]);
+
+  const submitAssignmentResponse = useCallback((payload: {
+    scheduleId: string;
+    occurrenceId: string;
+    cellKey: string;
+    response: "accepted" | "declined";
+  }) => respondToMyAssignment(churchId, payload), [churchId]);
+
+  const refreshCurrentAssignments = useCallback(async () => {
+    const requestOwnerKey = dashboardOwnerKey;
+    const response = await getMyTeamAssignments(churchId, { upcoming: true, summary: true });
+    if (!response.success || dashboardOwnerKeyRef.current !== requestOwnerKey) return false;
+    setAssignmentsState((current) => current?.ownerKey === requestOwnerKey
+      ? {
+        ownerKey: requestOwnerKey,
+        status: "ready",
+        value: {
+          occurrences: response.occurrences,
+          serviceTimeZone: response.serviceTimeZone,
+          pendingPriorityKeys: getHomePendingAssignmentKeys(response.occurrences),
+        },
+      }
+      : current);
+    return true;
+  }, [churchId, dashboardOwnerKey]);
+
+  const {
+    responseAttempts,
+    respondToAssignment,
+    retryResponseRefresh,
+  } = useMyAssignmentResponses({
+    ownerKey: dashboardOwnerKey,
+    churchId,
+    respond: submitAssignmentResponse,
+    reconcile: reconcileHomeAssignmentResponse,
+    onReadback: applyAssignmentReadback,
+    refreshCurrent: refreshCurrentAssignments,
   });
 
   useEffect(() => {
@@ -328,65 +492,17 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
       if (!cancelled) setAssignmentsState({
         ownerKey: dashboardOwnerKey,
         status: "ready",
-        value: { occurrences: response.occurrences, serviceTimeZone: response.serviceTimeZone },
+        value: {
+          occurrences: response.occurrences,
+          serviceTimeZone: response.serviceTimeZone,
+          pendingPriorityKeys: getHomePendingAssignmentKeys(response.occurrences),
+        },
       });
     }).catch(() => {
       if (!cancelled) setAssignmentsState({ ownerKey: dashboardOwnerKey, status: "error" });
     });
     return () => { cancelled = true; };
   }, [capabilities.scheduling, canViewSchedule, churchId, dashboardOwnerKey]);
-
-  const canOfferSongRecovery = Boolean(isHuman && canViewSongLibrary && canEditSongContent(info?.access));
-  const contentOwner = getActiveContentDatabaseOwner();
-  const matchedContentOwner: ItemContentOwner | null = contentOwner && isHuman &&
-    contentOwner.churchId === churchId && contentOwner.accountId === info?.userId
-    ? contentOwner
-    : null;
-  const recoveryOwnerKey = matchedContentOwner
-    ? JSON.stringify([matchedContentOwner.scopeId, matchedContentOwner.databaseKey, matchedContentOwner.churchId, matchedContentOwner.accountId])
-    : "";
-  const createDraftOwner = useMemo(() => resolveCreateItemDraftOwner({
-    churchId,
-    userId: info?.userId,
-    hostId: info?.hostId,
-    sessionKind: info?.sessionKind,
-    loginState: info?.loginState,
-    databaseKey: info?.database,
-    context: "song-library",
-  }), [churchId, info?.database, info?.hostId, info?.loginState, info?.sessionKind, info?.userId]);
-  const hasSongDraft = canOfferSongRecovery && Boolean(readCreateItemDraft(createDraftOwner));
-
-  useEffect(() => {
-    if (!canOfferSongRecovery || !matchedContentOwner) {
-      setRecoveryState(null);
-      return undefined;
-    }
-    let cancelled = false;
-    setRecoveryState((current) => current?.ownerKey === recoveryOwnerKey ? current : { ownerKey: recoveryOwnerKey, status: "loading" });
-    void Promise.all([
-      listSongLibraryEditRecoveriesForOwner(matchedContentOwner),
-      listSongV2AutosaveRecoveries(matchedContentOwner),
-    ]).then(([edits, saves]) => {
-      if (cancelled) return;
-      const taskByItem = new Map<string, RecoveryTask>();
-      edits.forEach((edit) => taskByItem.set(edit.itemId, {
-        itemId: edit.itemId,
-        title: edit.baselineSong.name || "Existing song",
-        kind: "edit",
-      }));
-      saves.filter((save) => save.status !== "discarded").forEach((save) => {
-        if (!taskByItem.has(save.itemId)) taskByItem.set(save.itemId, {
-          itemId: save.itemId,
-          title: save.baseline.name || "Existing song",
-          kind: "save",
-        });
-      });
-      setRecoveryState({ ownerKey: recoveryOwnerKey, status: "ready", value: [...taskByItem.values()] });
-    }).catch(() => {
-      if (!cancelled) setRecoveryState({ ownerKey: recoveryOwnerKey, status: "error" });
-    });
-    return () => { cancelled = true; };
-  }, [canOfferSongRecovery, matchedContentOwner, recoveryOwnerKey]);
 
   const timeZone = timeZoneStatus === "ready" ? contextTimeZone || "UTC" : "";
   const now = serverDate();
@@ -408,12 +524,6 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const futurePlanFallback = !scheduledService && timeZone && plansState?.status === "ready"
     ? getUpcomingServicePlan(plans, now, timeZone)
     : null;
-  const scheduledAssignment = assignmentsState?.ownerKey === dashboardOwnerKey && assignmentsState.status === "ready"
-    ? getNextUserAssignment(assignmentsState.value?.occurrences ?? [], now)
-    : null;
-  const pendingAssignments = assignmentsState?.ownerKey === dashboardOwnerKey && assignmentsState.status === "ready"
-    ? getPendingUserAssignments(assignmentsState.value?.occurrences ?? [], now)
-    : [];
   const currentAssignmentState = assignmentsState?.ownerKey === dashboardOwnerKey ? assignmentsState : null;
   const currentPlanState = plansState?.ownerKey === dashboardOwnerKey ? plansState : null;
 
@@ -468,9 +578,6 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   }, [activeOccurrenceId, activePlanKey, canViewServiceDirectory, churchId, dashboardOwnerKey]);
 
   const liveConfirmed = Boolean(liveState?.ownerKey === dashboardOwnerKey && liveState.planKey === activePlanKey && liveState.live);
-  const activeAssignment = activeCandidate && scheduledAssignment && homeOccurrenceMatches(activeCandidate, scheduledAssignment)
-    ? scheduledAssignment
-    : null;
   const serviceOccurrencesReady = Boolean(timeZone && servicesInitialized && canViewServiceDirectory);
   const scheduledServiceTitle = scheduledService?.name ?? futurePlanFallback?.name ?? "";
   const upcomingOccurrence = scheduledService ?? (futurePlanFallback ? {
@@ -482,11 +589,29 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     startsAt: futurePlanFallback.startsAt || `${futurePlanFallback.date}T12:00:00.000Z`,
     serviceDate: futurePlanFallback.date,
   } satisfies TeamScheduleOccurrence : null);
-  const upcomingMatchingAssignment = upcomingOccurrence && scheduledAssignment && homeOccurrenceMatches(upcomingOccurrence, scheduledAssignment)
-    ? scheduledAssignment
-    : null;
+  const assignmentOccurrences = currentAssignmentState?.status === "ready"
+    ? currentAssignmentState.value?.occurrences ?? []
+    : [];
+  const activeAssignments = activeCandidate ? getHomeServiceAssignments(activeCandidate, assignmentOccurrences) : [];
+  const upcomingAssignments = upcomingOccurrence ? getHomeServiceAssignments(upcomingOccurrence, assignmentOccurrences) : [];
+  const representedAssignmentKeys = new Set(
+    [...activeAssignments, ...upcomingAssignments].flatMap((row) =>
+      row.slots.map((slot) => getMyAssignmentIdentityKey(row.occurrence.occurrenceId, slot)),
+    ),
+  );
+  const additionalAssignmentRows = getAdditionalHomeAssignments(
+    assignmentOccurrences,
+    representedAssignmentKeys,
+    now,
+    currentAssignmentState?.status === "ready" ? currentAssignmentState.value?.pendingPriorityKeys : undefined,
+  );
+  const visibleAssignmentRows = additionalAssignmentRows.slice(0, HOME_ASSIGNMENT_ROW_LIMIT);
+  const hiddenAssignmentRows = additionalAssignmentRows.slice(HOME_ASSIGNMENT_ROW_LIMIT);
+  const hiddenPendingAssignmentCount = hiddenAssignmentRows.reduce((count, row) =>
+    count + row.slots.filter((slot) => slot.isPrimary && slot.response === "pending").length,
+  0);
+  const hiddenAssignmentCount = hiddenAssignmentRows.reduce((count, row) => count + row.slots.length, 0);
   const upcomingServicePlan = scheduledService ? upcomingPlan : futurePlanFallback;
-  const independentAssignment = upcomingMatchingAssignment ? null : scheduledAssignment;
 
   const canSaveShortcuts = Boolean(preferenceKey);
   const saveShortcuts = (visibleSelectedIds: string[], visibleNavigationIds: string[], resetShortcuts: boolean, resetNavigation: boolean) => {
@@ -502,52 +627,11 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     return saved;
   };
 
-  const recoveryTasks = recoveryState?.ownerKey === recoveryOwnerKey && recoveryState.status === "ready"
-    ? recoveryState.value ?? []
-    : [];
-  const unresolvedDraft = hasSongDraft;
-  const pendingAssignmentTasks = pendingAssignments.flatMap((occurrence) => {
-    const positions = occurrence.serving
-      .filter((slot) => slot.isMe && slot.isPrimary && slot.response === "pending")
-      .map((slot) => slot.positionName);
-    if (!positions.length) return [];
-    return [{
-      id: `assignment-${occurrence.occurrenceId}`,
-      title: "Assignment response needed",
-      detail: `${positions.join(", ")} · ${scheduleLabel(occurrence, timeZone || assignmentsState?.value?.serviceTimeZone)}`,
-      to: "/my-schedule",
-      state: {
-        openOccurrenceId: occurrence.occurrenceId,
-        ...(occurrence.serving.find((slot) => slot.isMe)?.scheduleId
-          ? { openScheduleId: occurrence.serving.find((slot) => slot.isMe)?.scheduleId }
-          : {}),
-      },
-    }];
-  });
-  const attentionItems = [
-    ...pendingAssignmentTasks,
-    ...(unresolvedDraft ? [{
-      id: "song-draft",
-      title: "Continue song draft",
-      detail: "Saved on this device",
-      to: "/song-library/create",
-      state: undefined,
-    }] : []),
-    ...recoveryTasks.map((task) => ({
-      id: `${task.kind}-${task.itemId}`,
-      title: task.kind === "edit" ? "Recover song edits" : "Review saved song changes",
-      detail: task.title,
-      to: "/song-library",
-      state: { openSongId: task.itemId },
-    })),
-  ];
   const assignmentRequestFailed = currentAssignmentState?.status === "error";
   const occurrencePlanLoading = canViewServiceDirectory && (!currentPlanState || currentPlanState.status === "loading");
   const occurrencePlanError = currentPlanState?.status === "error";
   const upcomingServiceMissing = serviceOccurrencesReady && currentPlanState?.status === "ready" && !scheduledService && !futurePlanFallback;
   const upcomingPlanUnavailable = serviceOccurrencesReady && occurrencePlanError && !scheduledService;
-  const recoveryRequestFailed = recoveryState?.ownerKey === recoveryOwnerKey && recoveryState.status === "error";
-  const visibleAttentionItems = attentionExpanded ? attentionItems : attentionItems.slice(0, 3);
   const assignmentRequestLoading = canViewSchedule && (currentAssignmentState?.status ?? "loading") === "loading";
   const desktopShortcutColumns = selectedShortcutSlots.length <= 4
     ? Math.max(1, selectedShortcutSlots.length)
@@ -610,7 +694,6 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
         ) : null}
       </section>
 
-      <div className="grid items-start gap-4 lg:grid-cols-2">
       {canViewServiceDirectory || canViewSchedule ? (
         <section aria-labelledby="home-happening-heading" className="space-y-2">
           <h2 id="home-happening-heading" className="text-sm font-semibold text-white">What's happening</h2>
@@ -630,7 +713,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
                       title={activeCandidate.name}
                       label={liveConfirmed ? "Service in progress" : liveState?.unavailable ? "Live status unavailable" : liveState?.planKey ? "Service not marked live" : "Checking service status"}
                       occurrence={activeCandidate}
-                      assignment={activeAssignment}
+                      assignments={activeAssignments}
                       plan={activePlan}
                       timeZone={timeZone || "UTC"}
                       churchId={churchId}
@@ -639,6 +722,9 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
                       live={liveConfirmed}
                       planStatus={!activePlan && occurrencePlanLoading ? "loading" : !activePlan && occurrencePlanError ? "error" : undefined}
                       noPlan={!activePlan && currentPlanState?.status === "ready"}
+                      responseAttempts={responseAttempts}
+                      onRespond={respondToAssignment}
+                      onRetryResponse={retryResponseRefresh}
                     />
                   ) : null}
                   {scheduledService || futurePlanFallback ? (
@@ -646,7 +732,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
                       title={scheduledServiceTitle}
                       label="Upcoming service"
                       occurrence={upcomingOccurrence!}
-                      assignment={upcomingMatchingAssignment}
+                      assignments={upcomingAssignments}
                       plan={upcomingServicePlan}
                       timeZone={timeZone || "UTC"}
                       churchId={churchId}
@@ -654,6 +740,9 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
                       viewerEligible={canViewServiceViewer}
                       noPlan={!upcomingServicePlan && currentPlanState?.status === "ready"}
                       planStatus={!upcomingServicePlan && occurrencePlanLoading ? "loading" : !upcomingServicePlan && occurrencePlanError ? "error" : undefined}
+                      responseAttempts={responseAttempts}
+                      onRespond={respondToAssignment}
+                      onRetryResponse={retryResponseRefresh}
                     />
                   ) : upcomingPlanUnavailable ? (
                     <p role="status" className="rounded-lg border border-gray-700 bg-gray-900/55 px-3 py-2 text-sm text-gray-300">Upcoming service information is temporarily unavailable.</p>
@@ -672,18 +761,25 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
               )
             ) : null}
 
-            {independentAssignment ? (
-              <HomeServiceCard
-                title={independentAssignment.name || "Scheduled service"}
-                label="Your upcoming assignment"
-                occurrence={independentAssignment}
-                assignment={independentAssignment}
-                timeZone={timeZone || assignmentsState?.value?.serviceTimeZone}
-                churchId={churchId}
-                workspaceEligible={canViewWorkspace}
-                viewerEligible={canViewServiceViewer}
-                noPlan={false}
+            {visibleAssignmentRows.map((row) => (
+              <HomeAssignmentSummaryRow
+                key={row.occurrence.occurrenceId}
+                row={row}
+                timeZone={timeZone || currentAssignmentState?.value?.serviceTimeZone}
+                responseAttempts={responseAttempts}
+                onRespond={respondToAssignment}
+                onRetryResponse={retryResponseRefresh}
               />
+            ))}
+            {hiddenAssignmentRows.length ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-700/70 bg-gray-900/25 px-2.5 py-2">
+                <p className="text-xs text-gray-300">
+                  {hiddenPendingAssignmentCount > 0
+                    ? `${hiddenPendingAssignmentCount} more assignment${hiddenPendingAssignmentCount === 1 ? " needs" : "s need"} a response.`
+                    : `${hiddenAssignmentCount} more upcoming assignment${hiddenAssignmentCount === 1 ? "" : "s"}.`}
+                </p>
+                <Button component="link" pendingNavigation pendingLabel="My Schedule" to="/my-schedule" variant="tertiary" className="min-h-[44px] px-2 text-xs min-[1024px]:min-h-[32px]">View my schedule</Button>
+              </div>
             ) : null}
             {assignmentRequestLoading ? (
               <div role="status" aria-label="Loading assignment information" className="flex items-center gap-2 px-1 py-1">
@@ -695,60 +791,6 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
           </div>
         </section>
       ) : null}
-
-      {attentionItems.length || recoveryRequestFailed ? (
-        <section aria-labelledby="home-attention-heading" className="space-y-2">
-          <div className="flex min-h-5 items-center gap-2">
-            <h2 id="home-attention-heading" className="text-sm font-semibold text-white">Needs attention</h2>
-            {attentionItems.length ? <span className="rounded-full border border-amber-300/25 bg-amber-400/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-amber-100">{attentionItems.length}</span> : null}
-            {attentionItems.length ? <span className="sr-only">{attentionItems.length} outstanding tasks.</span> : null}
-          </div>
-          <div className="rounded-xl border border-amber-300/25 bg-amber-500/[0.035] p-3">
-          {attentionItems.length ? (
-            <ul className="mt-2 space-y-1.5">
-              {visibleAttentionItems.map((task) => (
-                <li key={task.id}>
-                  <PendingNavigationLink
-                    to={task.to}
-                    state={task.state}
-                    pendingLabel={task.title}
-                    aria-label={`${task.title}: ${task.detail}`}
-                    className="flex min-h-12 w-full items-center gap-2.5 rounded-lg bg-gray-950/40 px-2.5 py-2 text-left text-sm text-white transition-colors hover:bg-gray-900/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
-                  >
-                    {(isPending) => (
-                      <>
-                        <span aria-hidden className="flex size-5 shrink-0 items-center justify-center text-amber-200">
-                          {isPending ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUpRight className="size-4" />}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block break-words font-medium">{task.title}</span>
-                          <span className="mt-0.5 block break-words text-xs text-gray-300">{task.detail}</span>
-                        </span>
-                      </>
-                    )}
-                  </PendingNavigationLink>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {attentionItems.length > 3 ? (
-            <Button
-              type="button"
-              variant="tertiary"
-              aria-expanded={attentionExpanded}
-              className="mt-2 min-h-10 px-2 text-xs"
-              onClick={() => setAttentionExpanded((current) => !current)}
-            >
-              {attentionExpanded ? <ChevronUp aria-hidden className="mr-1.5 size-3.5" /> : <ChevronDown aria-hidden className="mr-1.5 size-3.5" />}
-              {attentionExpanded ? "Show fewer" : `View all ${attentionItems.length} tasks`}
-            </Button>
-          ) : null}
-          {recoveryRequestFailed ? <p role="status" className="mt-2 text-xs text-amber-100/80">Saved song changes are temporarily unavailable.</p> : null}
-          </div>
-        </section>
-      ) : null}
-      </div>
-
       {customizeOpen ? (
         <HomeShortcutCustomizationDialog
           key={preferenceKey ?? "no-owner"}
