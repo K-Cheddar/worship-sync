@@ -4,10 +4,13 @@ import PouchDB from "pouchdb-browser";
 import {
   clearDeniedContentRevisions,
   copyDeniedContentRecoveryState,
+  createDeniedContentRecoveryTarget,
   DENIED_CONTENT_REPLICATION_DOC_ID,
   getLocalDeniedContentChangesPage,
   getDeniedContentRecoveryState,
   getLocalDeniedContentLeafRevisions,
+  recordDeniedContentAuditPage,
+  recordDeniedContentRecoveryNeeded,
   recordDeniedContentRevisions,
 } from "./deniedContentReplication";
 
@@ -94,6 +97,7 @@ describe("denied content recovery queue with PouchDB 9 IndexedDB", () => {
       legacyDocumentIds: ["legacy-outline"],
       needsAudit: true,
       auditSince: 0,
+      auditGeneration: 1,
     });
   });
 
@@ -130,5 +134,216 @@ describe("denied content recovery queue with PouchDB 9 IndexedDB", () => {
     expect(page.results?.find(({ id }) => id === "deleted")?.changes).toEqual([
       { rev: deletion.rev },
     ]);
+  });
+
+  it("writes recovery metadata before PouchDB advances a denied batch checkpoint", async () => {
+    const local = openDatabase();
+    const remote = openDatabase();
+    const blockedA = await local.put({ _id: "blocked-a", type: "item" });
+    const blockedB = await local.put({ _id: "blocked-b", type: "item" });
+    await local.put({ _id: "permitted", type: "song" });
+    const originalRemoteBulkDocs = remote.bulkDocs.bind(remote);
+    const remoteBulkDocs = jest.spyOn(remote, "bulkDocs");
+    remoteBulkDocs.mockImplementation(async (request: any, options: any) => {
+      const docs = Array.isArray(request) ? request : request.docs;
+      const permittedDocs = docs.filter((document: { _id: string }) => document._id === "permitted");
+      const permittedResults = permittedDocs.length
+        ? (await originalRemoteBulkDocs(permittedDocs as any, { ...options, new_edits: false } as any) ?? [])
+        : [];
+      return [
+        { id: "blocked-a", name: "forbidden", error: "forbidden", reason: "validation" },
+        { id: "blocked-b", name: "forbidden", error: "forbidden", reason: "validation" },
+        ...permittedResults,
+      ];
+    });
+
+    let releaseQueueWrite: (() => void) | undefined;
+    let queueWriteStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { queueWriteStarted = resolve; });
+    const originalLocalPut = local.put.bind(local);
+    const localPut = jest.spyOn(local, "put");
+    const localOnlyWrites: string[] = [];
+    let checkpointSawRecoveryQueue = false;
+    localPut.mockImplementation(async (document: any, options: any) => {
+      if (typeof document?._id === "string" && document._id.startsWith("_local/")) {
+        localOnlyWrites.push(document._id);
+        if (document._id !== DENIED_CONTENT_REPLICATION_DOC_ID) {
+          checkpointSawRecoveryQueue = await local.get(DENIED_CONTENT_REPLICATION_DOC_ID)
+            .then(() => true, () => false);
+        }
+      }
+      if (document?._id === DENIED_CONTENT_REPLICATION_DOC_ID) {
+        queueWriteStarted?.();
+        await new Promise<void>((resolve) => { releaseQueueWrite = resolve; });
+      }
+      return originalLocalPut(document, options);
+    });
+
+    const deniedEvents: any[] = [];
+    const replication = local.replicate.to(createDeniedContentRecoveryTarget(remote, local), { retry: false });
+    replication.on("denied", (event) => deniedEvents.push(event));
+    await started;
+    const reopenedWhileCaptureWasPending = new PouchDB(local.name, { adapter: "idb" });
+    databases.push(reopenedWhileCaptureWasPending);
+
+    expect(deniedEvents).toEqual([]);
+    expect(localOnlyWrites).toEqual([DENIED_CONTENT_REPLICATION_DOC_ID]);
+    await expect(remote.get("permitted")).resolves.toMatchObject({ type: "song" });
+
+    releaseQueueWrite?.();
+    const result = await replication;
+
+    expect(result.doc_write_failures).toBe(2);
+    expect(deniedEvents.map(({ id }) => id).sort()).toEqual(["blocked-a", "blocked-b"]);
+    expect(localOnlyWrites.some((id) => id !== DENIED_CONTENT_REPLICATION_DOC_ID)).toBe(true);
+    expect(checkpointSawRecoveryQueue).toBe(true);
+    expect((await getDeniedContentRecoveryState(reopenedWhileCaptureWasPending)).revisions).toEqual([
+      { documentId: "blocked-a", revisionId: blockedA.rev },
+      { documentId: "blocked-b", revisionId: blockedB.rev },
+    ]);
+  });
+
+  it("retains denied changes when replication is cancelled during metadata capture", async () => {
+    const local = openDatabase();
+    const remote = openDatabase();
+    const localRevision = await local.put({ _id: "cancel-during-capture", type: "song" });
+    jest.spyOn(remote, "bulkDocs").mockImplementation(async () => [
+      { id: "cancel-during-capture", name: "forbidden", error: "forbidden", reason: "validation" },
+    ]);
+    let releaseQueueWrite: (() => void) | undefined;
+    let queueWriteStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { queueWriteStarted = resolve; });
+    const originalLocalPut = local.put.bind(local);
+    jest.spyOn(local, "put").mockImplementation(async (document: any, options: any) => {
+      if (document?._id === DENIED_CONTENT_REPLICATION_DOC_ID) {
+        queueWriteStarted?.();
+        await new Promise<void>((resolve) => { releaseQueueWrite = resolve; });
+      }
+      return originalLocalPut(document, options);
+    });
+
+    const replication = local.replicate.to(createDeniedContentRecoveryTarget(remote, local), { retry: false });
+    await started;
+    replication.cancel();
+    releaseQueueWrite?.();
+    await replication;
+
+    expect((await getDeniedContentRecoveryState(local)).revisions).toEqual([
+      { documentId: "cancel-during-capture", revisionId: localRevision.rev },
+    ]);
+    await expect(remote.get("cancel-during-capture")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("reopens after database disposal during metadata capture without losing the denied revision", async () => {
+    const local = openDatabase();
+    const remote = openDatabase();
+    const denied = await local.put({ _id: "dispose-during-capture", type: "song" });
+    const remoteBulkDocs = jest.spyOn(remote, "bulkDocs").mockImplementation(async () => [
+      { id: "dispose-during-capture", name: "forbidden", error: "forbidden", reason: "validation" },
+    ]);
+    let releaseQueueWrite: (() => void) | undefined;
+    let queueWriteStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { queueWriteStarted = resolve; });
+    const checkpointWrites: string[] = [];
+    const originalLocalPut = local.put.bind(local);
+    jest.spyOn(local, "put").mockImplementation(async (document: any, options: any) => {
+      if (typeof document?._id === "string" && document._id.startsWith("_local/") &&
+          document._id !== DENIED_CONTENT_REPLICATION_DOC_ID) checkpointWrites.push(document._id);
+      if (document?._id === DENIED_CONTENT_REPLICATION_DOC_ID) {
+        queueWriteStarted?.();
+        await new Promise<void>((resolve) => { releaseQueueWrite = resolve; });
+      }
+      return originalLocalPut(document, options);
+    });
+
+    const failed = local.replicate.to(createDeniedContentRecoveryTarget(remote, local), { retry: false })
+      .then((result) => ({ result }), (error) => ({ error }));
+    await started;
+    databases.splice(databases.indexOf(local), 1);
+    await local.close();
+    releaseQueueWrite?.();
+    expect("error" in (await failed)).toBe(true);
+
+    const reopened = new PouchDB(local.name, { adapter: "idb" });
+    databases.push(reopened);
+    expect(checkpointWrites).toEqual([]);
+    await expect(reopened.get(DENIED_CONTENT_REPLICATION_DOC_ID)).rejects.toMatchObject({ status: 404 });
+    await expect(remote.get("dispose-during-capture")).rejects.toMatchObject({ status: 404 });
+
+    remoteBulkDocs.mockRestore();
+    const retryResult = await reopened.replicate.to(remote, { retry: false });
+    expect(retryResult.docs_written).toBe(1);
+    expect((await remote.get("dispose-during-capture"))._rev).toBe(denied.rev);
+  });
+
+  it("keeps the ordinary checkpoint unadvanced when metadata capture fails, then retries after reopening", async () => {
+    const local = openDatabase();
+    const remote = openDatabase();
+    const denied = await local.put({ _id: "save-survives-capture-failure", type: "song" });
+    const remoteBulkDocs = jest.spyOn(remote, "bulkDocs");
+    remoteBulkDocs.mockImplementation(async () => [
+      { id: "save-survives-capture-failure", name: "forbidden", error: "forbidden", reason: "validation" },
+    ]);
+    const originalLocalPut = local.put.bind(local);
+    const localPut = jest.spyOn(local, "put");
+    const checkpointWrites: string[] = [];
+    localPut.mockImplementation(async (document: any, options: any) => {
+      if (typeof document?._id === "string" && document._id.startsWith("_local/") &&
+          document._id !== DENIED_CONTENT_REPLICATION_DOC_ID) {
+        checkpointWrites.push(document._id);
+      }
+      if (document?._id === DENIED_CONTENT_REPLICATION_DOC_ID) {
+        throw Object.assign(new Error("storage unavailable"), { status: 500 });
+      }
+      return originalLocalPut(document, options);
+    });
+
+    const failed = await local.replicate.to(createDeniedContentRecoveryTarget(remote, local), { retry: false })
+      .then((result) => ({ result }), (error) => ({ error }));
+    expect("error" in failed).toBe(true);
+    expect(checkpointWrites).toEqual([]);
+    await expect(remote.get("save-survives-capture-failure")).rejects.toMatchObject({ status: 404 });
+    await expect(local.get(DENIED_CONTENT_REPLICATION_DOC_ID)).rejects.toMatchObject({ status: 404 });
+
+    localPut.mockRestore();
+    remoteBulkDocs.mockRestore();
+    const reopened = new PouchDB(local.name, { adapter: "idb" });
+    databases.push(reopened);
+    const retryResult = await reopened.replicate.to(remote, { retry: false });
+
+    expect(retryResult.docs_written).toBe(1);
+    expect((await remote.get("save-survives-capture-failure"))._rev).toBe(denied.rev);
+  });
+
+  it("invalidates a stale audit across independent IndexedDB connections", async () => {
+    const firstInstance = openDatabase();
+    const secondInstance = new PouchDB(firstInstance.name, { adapter: "idb" });
+    databases.push(secondInstance);
+    await recordDeniedContentRecoveryNeeded(firstInstance);
+    const staleAudit = await getDeniedContentRecoveryState(firstInstance);
+    await firstInstance.put({ _id: "pending-new-denial", value: "still local" });
+
+    await Promise.all([
+      recordDeniedContentRecoveryNeeded(secondInstance),
+      recordDeniedContentRevisions(secondInstance, [{ documentId: "pending-new-denial", revisionId: "1-local" }]),
+    ]);
+    const committed = await recordDeniedContentAuditPage(firstInstance, {
+      scannedRevisions: [],
+      missingRevisions: [],
+      nextSince: 20,
+      complete: true,
+      auditGeneration: staleAudit.auditGeneration,
+    });
+
+    expect(committed).toBe(false);
+    expect(await getDeniedContentRecoveryState(secondInstance)).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 1,
+    });
+    expect((await getDeniedContentRecoveryState(firstInstance)).revisions).toContainEqual({
+      documentId: "pending-new-denial",
+      revisionId: "1-local",
+    });
   });
 });

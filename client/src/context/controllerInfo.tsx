@@ -81,6 +81,7 @@ import {
 import { cancelBibleItemCleanupRetry } from "../utils/bibleItemCleanup";
 import {
   clearDeniedContentRevisions,
+  createDeniedContentRecoveryTarget,
   getLocalDeniedContentChangesPage,
   getDeniedContentRecoveryState,
   getLocalDeniedContentLeafRevisions,
@@ -1626,6 +1627,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           while (queueState.needsAudit && auditPages < 10_000) {
             if (!isCurrentSyncGeneration()) return;
             const since = queueState.auditSince ?? 0;
+            const auditGeneration = queueState.auditGeneration;
             const changesPage = getLocalDeniedContentChangesPage(localDb, since, 50) as any;
             deniedContentAuditRef.current = changesPage;
             let page: Awaited<typeof changesPage>;
@@ -1660,15 +1662,17 @@ const cancelInitialContentReplication = useCallback(async () => {
             const localInfo = await localDb.info();
             const complete = rows.length < 50 &&
               JSON.stringify(page.last_seq) === JSON.stringify(localInfo.update_seq);
-            await recordDeniedContentAuditPage(localDb, {
+            const auditPageCommitted = await recordDeniedContentAuditPage(localDb, {
               scannedRevisions,
               missingRevisions,
               nextSince: page.last_seq,
               complete,
+              auditGeneration,
             });
             const priorCursor = JSON.stringify(since);
             queueState = await getDeniedContentRecoveryState(localDb);
             auditPages += 1;
+            if (!auditPageCommitted || queueState.auditGeneration !== auditGeneration) continue;
             if (queueState.needsAudit && JSON.stringify(queueState.auditSince ?? 0) === priorCursor) break;
             if (!rows.length && !complete) {
               if (JSON.stringify(page.last_seq) === priorCursor) throw new Error("Local revision audit did not advance.");
@@ -1693,8 +1697,8 @@ const cancelInitialContentReplication = useCallback(async () => {
             let denialPersistence = Promise.resolve();
             const persistRetryDenial = (error: unknown) => {
               const parsed = parseDeniedContentReplicationEvent(error);
-              if (parsed.status === 401) authenticationExpired = true;
-              if (parsed.status === 403) permissionDenied = true;
+              if (parsed.status === 401 || parsed.errorName === "unauthorized") authenticationExpired = true;
+              if (parsed.status === 403 || parsed.errorName === "forbidden") permissionDenied = true;
               denialPersistence = denialPersistence.then(async () => {
                 if (!isCurrentSyncGeneration()) return;
                 if (!parsed.documentId) {
@@ -1727,6 +1731,7 @@ const cancelInitialContentReplication = useCallback(async () => {
                 retry: false,
                 doc_ids: pendingIds.slice(index, index + retryIdBatchSize),
                 ...retryOptions,
+                checkpoint: false,
               }).on("denied", persistRetryDenial);
               deniedContentRetryRef.current = targetedRetry;
               try {
@@ -1735,8 +1740,8 @@ const cancelInitialContentReplication = useCallback(async () => {
               } catch (error) {
                 retryError = error;
                 const parsed = parseDeniedContentReplicationEvent(error);
-                if (parsed.status === 401) authenticationExpired = true;
-                if (parsed.status === 403) permissionDenied = true;
+                if (parsed.status === 401 || parsed.errorName === "unauthorized") authenticationExpired = true;
+                if (parsed.status === 403 || parsed.errorName === "forbidden") permissionDenied = true;
               } finally {
                 if (deniedContentRetryRef.current === targetedRetry) deniedContentRetryRef.current = null;
               }
@@ -1816,7 +1821,8 @@ const cancelInitialContentReplication = useCallback(async () => {
           });
           contentLiveSyncDiagnosticRunRef.current = diagnosticRun;
           setContentLiveSyncActiveScope(null);
-          const liveSync = localDb.sync(remoteDb, syncOptions);
+          const recoveryGatedRemoteDb = createDeniedContentRecoveryTarget(remoteDb, localDb);
+          const liveSync = localDb.sync(recoveryGatedRemoteDb, syncOptions);
           syncRef.current = liveSync;
           const isCurrentAttempt = () =>
             generation === syncGenerationRef.current &&
@@ -1824,88 +1830,22 @@ const cancelInitialContentReplication = useCallback(async () => {
             syncRef.current === liveSync;
           let unresolvedLocalDenial = false;
           let unresolvedRemoteDenial = false;
-          let denialQueueWriteFailed = false;
-          let denialCaptureScheduled = false;
-          const pendingDeniedIds = new Set<string>();
-          let needsUnattributedAudit = false;
           let denialRequiresAudit = false;
-          let denialRecoveryPersisted = false;
           let authenticationExpired = false;
           let authenticationRecoveryStarted = false;
-          let denialPersistence = Promise.resolve();
-          const pendingDenialMessage = () => denialQueueWriteFailed
-            ? "Some changes are saved on this device, but sync recovery couldn't be saved. Keep WorshipSync open and contact support before signing out or clearing saved content."
-            : !denialRecoveryPersisted
-              ? "Some content couldn't sync. Checking saved changes on this device before retrying."
-              : needsUnattributedAudit || denialRequiresAudit
+          const pendingDenialMessage = () => denialRequiresAudit
               ? "Some changes need checking before sync can be confirmed. Keep WorshipSync open and contact support before signing out or clearing saved content."
               : "Some changes are saved on this device but haven't synced. Check your connection and content access; WorshipSync will try again when sync restarts.";
           const recoverAuthenticationAfterDenialCapture = () => {
-            const persistence = denialPersistence;
-            void persistence.then(() => {
-              if (
-                persistence !== denialPersistence ||
-                !authenticationExpired ||
-                authenticationRecoveryStarted ||
-                denialQueueWriteFailed ||
-                denialCaptureScheduled ||
-                pendingDeniedIds.size > 0 ||
-                needsUnattributedAudit ||
-                !isCurrentAttempt()
-              ) return;
-              authenticationRecoveryStarted = true;
-              void handleSyncError({ status: 401 }, liveSync);
-            });
-          };
-          const persistPendingDenials = () => {
-            denialCaptureScheduled = false;
-            const ids = [...pendingDeniedIds];
-            pendingDeniedIds.clear();
-            const auditNeeded = needsUnattributedAudit;
-            needsUnattributedAudit = false;
-            denialPersistence = denialPersistence.then(async () => {
-              if (!isCurrentAttempt()) return;
-              const revisions: Array<{ documentId: string; revisionId: string }> = [];
-              for (const documentId of ids) {
-                const leaves = await getLocalDeniedContentLeafRevisions(localDb, documentId);
-                if (!leaves.length) {
-                  denialRequiresAudit = true;
-                  await recordDeniedContentRecoveryNeeded(localDb);
-                  continue;
-                }
-                revisions.push(...leaves);
-              }
-              if (auditNeeded) {
-                denialRequiresAudit = true;
-                await recordDeniedContentRecoveryNeeded(localDb);
-              }
-              if (revisions.length) await recordDeniedContentRevisions(localDb, revisions);
-              if (isCurrentAttempt()) {
-                denialRecoveryPersisted = true;
-                setConnectionStatus((current) =>
-                  current.status === "failed" && unresolvedLocalDenial
-                    ? { ...current, message: pendingDenialMessage() }
-                    : current,
-                );
-              }
-            }).catch((error) => {
-              denialQueueWriteFailed = true;
-              if (isCurrentAttempt()) {
-                console.error("Could not save content sync recovery state:", sanitizeStartupDiagnostic(error));
-                setConnectionStatus({
-                  status: "failed",
-                  retryCount: syncRetryRef.current,
-                  failureReason: "replication",
-                  message: pendingDenialMessage(),
-                });
-              }
-            });
-            recoverAuthenticationAfterDenialCapture();
+            if (!authenticationExpired || authenticationRecoveryStarted || !isCurrentAttempt()) return;
+            authenticationRecoveryStarted = true;
+            void handleSyncError({ status: 401 }, liveSync);
           };
           const acceptDeniedEvent = (value: unknown) => {
             if (!isCurrentAttempt()) return;
             const event = parseDeniedContentReplicationEvent(value);
-            if (event.direction === "pull" && event.status === 401) {
+            const unauthorized = event.status === 401 || event.errorName === "unauthorized";
+            if (event.direction === "pull" && unauthorized) {
               authenticationExpired = true;
               recoverAuthenticationAfterDenialCapture();
               return;
@@ -1922,25 +1862,17 @@ const cancelInitialContentReplication = useCallback(async () => {
               return;
             }
             unresolvedLocalDenial = true;
-            denialRecoveryPersisted = false;
-            if (event.status === 401) authenticationExpired = true;
+            if (unauthorized) authenticationExpired = true;
             if (event.direction !== "push" || !event.documentId) {
-              needsUnattributedAudit = true;
               denialRequiresAudit = true;
             }
-            if (event.documentId) pendingDeniedIds.add(event.documentId);
             setConnectionStatus({
               status: "failed",
               retryCount: syncRetryRef.current,
               failureReason: "replication",
               message: pendingDenialMessage(),
             });
-            if (pendingDeniedIds.size || needsUnattributedAudit) {
-              if (!denialCaptureScheduled) {
-                denialCaptureScheduled = true;
-                queueMicrotask(persistPendingDenials);
-              }
-            }
+            recoverAuthenticationAfterDenialCapture();
           };
           liveSync
           .on("change", (event) => {
@@ -2023,11 +1955,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             if (!isCurrentAttempt()) return;
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
-            const persistence = denialPersistence;
-            void persistence.then(() => {
-              if (persistence !== denialPersistence || !isCurrentAttempt()) return;
-              void handleSyncError(error, liveSync);
-            });
+            void handleSyncError(error, liveSync);
           })
           .on("complete", () => {
             if (!isCurrentAttempt()) return;

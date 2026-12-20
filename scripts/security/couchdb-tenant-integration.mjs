@@ -1367,6 +1367,7 @@ export const runCouchDbTenantIntegration = async ({
       name: "Authorized song in a partially denied batch",
       lyrics: "This song should sync while the other changes are denied.",
     });
+    const deniedBatchTraceStart = musicTrace.length;
     const deniedMusicPush = deniedMusicLocal.replicate.to(musicDb, { retry: false });
     const musicDeniedEvents = [];
     deniedMusicPush.on("denied", (error) => musicDeniedEvents.push(error));
@@ -1378,17 +1379,33 @@ export const runCouchDbTenantIntegration = async ({
       musicDeniedEvents.length > 0 || deniedMusicOutcome.error || deniedMusicOutcome.result?.doc_write_failures > 0,
       "Music replication must report denied non-song writes",
     );
-    assert.ok(
-      ["music-replication-denied-retry", "music-replication-denied-retry-b"].every((id) =>
-        musicDeniedEvents.some((event) => event?.id === id && deniedStatus.has(event?.status))),
-      "PouchDB reports every rejected document ID and status from a partially successful batch",
-    );
+    const deniedIds = ["music-replication-denied-retry", "music-replication-denied-retry-b"];
+    for (const id of deniedIds) {
+      const event = musicDeniedEvents.find((candidate) => candidate?.id === id);
+      assert.ok(event, `PouchDB must identify rejected document ${id}`);
+      assert.ok(
+        ["forbidden", "unauthorized"].includes(String(event.name || event.error || "").toLowerCase()),
+        `${id}: PouchDB reports the CouchDB denial name instead of a per-document HTTP status`,
+      );
+      assert.equal(event.status, undefined, `${id}: CouchDB's 201 bulk result has no numeric status field`);
+      assert.equal(event.rev ?? event._rev, undefined, `${id}: PouchDB's denied event has no revision identity`);
+    }
     assert.equal(await deniedMusicLocal.get("music-replication-denied-retry").then(() => true, () => false), true);
     assert.equal(await musicDb.get("music-replication-denied-retry").then(() => true, () => false), false);
     assert.equal(await musicDb.get("music-replication-denied-retry-b").then(() => true, () => false), false);
     assert.equal(await musicDb.get("music-replication-partial-success").then(() => true, () => false), true);
     assert.equal(deniedMusicOutcome.error, undefined, "per-document validation denials do not fail the replication task");
     assert.equal(deniedMusicOutcome.result?.doc_write_failures, 2, "the result counts both denied documents");
+    assert.deepEqual(
+      deniedMusicOutcome.result.errors.map((error) => error.id).sort(),
+      deniedIds,
+      "the completed replication result retains every rejected document ID",
+    );
+    const deniedBatchTrace = musicTrace.slice(deniedBatchTraceStart);
+    const bulkDocsIndex = deniedBatchTrace.findIndex((entry) => entry.includes("/_bulk_docs"));
+    const checkpointIndex = deniedBatchTrace.findIndex((entry) =>
+      /^(PUT|POST) /.test(entry) && entry.includes("/_local/"));
+    assert.ok(bulkDocsIndex >= 0 && checkpointIndex > bulkDocsIndex, "PouchDB writes its checkpoint after the denied bulk response");
     const deniedRevisionState = await musicDb.revsDiff({
       "music-replication-denied-retry": [deniedMusicWrite.rev],
     });
@@ -1422,14 +1439,16 @@ export const runCouchDbTenantIntegration = async ({
       selector: { _id: { $eq: syncDeniedId } },
     });
     deniedSync.on("denied", (event) => syncDeniedEvents.push(event));
-    await withTimeout(deniedSync, 15000, "PouchDB sync with a denied outgoing change");
+    const deniedSyncResult = await withTimeout(deniedSync, 15000, "PouchDB sync with a denied outgoing change");
+    const deniedSyncEvent = syncDeniedEvents.find((event) => event?.direction === "push");
     assert.ok(
-      syncDeniedEvents.some((event) =>
-        event?.direction === "push" &&
-        event?.doc?.id === syncDeniedId &&
-        deniedStatus.has(event?.doc?.status)),
-      "sync wraps a denied push with its direction and nested PouchDB error payload",
+      deniedSyncEvent?.doc?.id === syncDeniedId &&
+      ["forbidden", "unauthorized"].includes(String(deniedSyncEvent?.doc?.name || deniedSyncEvent?.doc?.error || "").toLowerCase()),
+      "sync wraps the denied push with direction and its nested CouchDB denial name",
     );
+    assert.equal(deniedSyncEvent?.doc?.status, undefined, "sync does not add a numeric status to a per-document denial");
+    assert.equal(deniedSyncEvent?.doc?.rev ?? deniedSyncEvent?.doc?._rev, undefined, "sync does not add a rejected revision identity");
+    assert.equal(deniedSyncResult.push?.doc_write_failures, 1, "sync completion reports the rejected write in its push result");
 
     const fullRetryCredential = getCredential(`church-${suffix}-a`, churchAKey, `full-retry-${suffix}`, "full");
     const fullRetryProvider = {
@@ -1442,11 +1461,28 @@ export const runCouchDbTenantIntegration = async ({
     const sameCheckpointRetry = await deniedMusicLocal.replicate.to(fullRetryDb, { retry: false });
     assert.equal(sameCheckpointRetry.docs_written, 0, "the normal checkpoint skips a denied document after permissions change");
     assert.equal(await fullRetryDb.get("music-replication-denied-retry").then(() => true, () => false), false);
+    const deniedTargetedRetry = await deniedMusicLocal.replicate.to(musicDb, {
+      retry: false,
+      doc_ids: deniedIds,
+    });
+    assert.equal(deniedTargetedRetry.doc_write_failures, 2, "a targeted recovery retry reports both denied changes");
+    const repeatedTargetedCheckpoint = await deniedMusicLocal.replicate.to(fullRetryDb, {
+      retry: false,
+      doc_ids: deniedIds,
+    });
+    assert.equal(repeatedTargetedCheckpoint.docs_written, 0, "the advanced targeted checkpoint reproduces the skipped retry");
+    const checkpointIndependentDenial = await deniedMusicLocal.replicate.to(musicDb, {
+      retry: false,
+      doc_ids: deniedIds,
+      checkpoint: false,
+    });
+    assert.equal(checkpointIndependentDenial.doc_write_failures, 2, "checkpoint:false retries the same missing revisions while access is still denied");
     const targetedRetry = await deniedMusicLocal.replicate.to(fullRetryDb, {
       retry: false,
-      doc_ids: ["music-replication-denied-retry", "music-replication-denied-retry-b"],
+      doc_ids: deniedIds,
+      checkpoint: false,
     });
-    assert.equal(targetedRetry.docs_written, 2, "a doc_ids retry uses a fresh checkpoint and resends every preserved local revision");
+    assert.equal(targetedRetry.docs_written, 2, "checkpoint:false resends both revisions after access is restored without a local edit");
     assert.equal((await fullRetryDb.get("music-replication-denied-retry")).text, "pending until authorized");
     assert.equal((await fullRetryDb.get("music-replication-denied-retry-b")).text, "another pending change");
     const recoveredRevisionState = await fullRetryDb.revsDiff({

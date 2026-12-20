@@ -20,6 +20,8 @@ export type DeniedContentRecoveryState = {
   /** Requires an exceptional bounded local revision audit before sync can be called complete. */
   needsAudit: boolean;
   auditSince?: unknown;
+  /** Changes whenever an unidentified denial invalidates an in-flight audit. */
+  auditGeneration: number;
 };
 
 export type LocalDeniedContentLeaf = DeniedContentRevision;
@@ -29,6 +31,7 @@ export type DeniedContentReplicationEvent = {
   documentId?: string;
   revisionId?: string;
   status?: number;
+  errorName?: string;
 };
 
 type DeniedContentQueueDocument = {
@@ -38,6 +41,7 @@ type DeniedContentQueueDocument = {
   documentIds?: string[];
   needsAudit?: boolean;
   auditSince?: unknown;
+  auditGeneration?: number;
   updatedAt?: string;
 };
 
@@ -98,7 +102,15 @@ export const parseDeniedContentReplicationEvent = (
   );
   const statusValue = event.status ?? document.status ?? nestedDocument.status;
   const status = typeof statusValue === "number" ? statusValue : undefined;
-  return { direction, documentId, revisionId, status };
+  const errorName = firstNonEmptyString(
+    event.name,
+    event.error,
+    document.name,
+    document.error,
+    nestedDocument.name,
+    nestedDocument.error,
+  )?.toLowerCase();
+  return { direction, documentId, revisionId, status, errorName };
 };
 
 const readQueue = async (database: LocalOnlyDatabase) => {
@@ -108,12 +120,17 @@ const readQueue = async (database: LocalOnlyDatabase) => {
     const legacyDocumentIds = Array.isArray(document.documentIds)
       ? [...new Set(document.documentIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
       : [];
+    const auditGeneration = typeof document.auditGeneration === "number" &&
+      Number.isSafeInteger(document.auditGeneration) && document.auditGeneration >= 0
+      ? document.auditGeneration
+      : 0;
     return {
       document,
       state: {
         revisions,
         legacyDocumentIds,
         needsAudit: document.needsAudit === true,
+        auditGeneration,
         ...(document.auditSince === undefined ? {} : { auditSince: document.auditSince }),
       } as DeniedContentRecoveryState,
     };
@@ -121,7 +138,7 @@ const readQueue = async (database: LocalOnlyDatabase) => {
     if (isNotFound(error)) {
       return {
         document: null,
-        state: { revisions: [], legacyDocumentIds: [], needsAudit: false } as DeniedContentRecoveryState,
+        state: { revisions: [], legacyDocumentIds: [], needsAudit: false, auditGeneration: 0 } as DeniedContentRecoveryState,
       };
     }
     throw error;
@@ -139,8 +156,12 @@ const mutateQueue = async (
     const legacyDocumentIds = [...new Set(next.legacyDocumentIds)];
     const needsAudit = next.needsAudit || revisions.length > MAX_TRACKED_REVISIONS;
     const boundedRevisions = revisions.slice(0, MAX_TRACKED_REVISIONS);
+    const auditGeneration = Number.isSafeInteger(next.auditGeneration) && next.auditGeneration >= 0
+      ? next.auditGeneration
+      : state.auditGeneration;
     const unchanged =
       needsAudit === state.needsAudit &&
+      auditGeneration === state.auditGeneration &&
       JSON.stringify(next.auditSince) === JSON.stringify(state.auditSince) &&
       boundedRevisions.length === state.revisions.length &&
       boundedRevisions.every((entry, index) =>
@@ -158,6 +179,7 @@ const mutateQueue = async (
         revisions: boundedRevisions,
         documentIds: legacyDocumentIds,
         needsAudit,
+        auditGeneration,
         ...(next.auditSince === undefined ? {} : { auditSince: next.auditSince }),
         updatedAt: new Date().toISOString(),
       };
@@ -184,6 +206,7 @@ export const recordDeniedContentRecoveryNeeded = (database: LocalOnlyDatabase) =
   mutateQueue(database, (state) => ({
     ...state,
     needsAudit: true,
+    auditGeneration: state.auditGeneration + 1,
     // A new unidentified event may refer to any local change, so an older cursor
     // cannot safely bound the audit that will account for it.
     auditSince: 0,
@@ -191,7 +214,18 @@ export const recordDeniedContentRecoveryNeeded = (database: LocalOnlyDatabase) =
 
 export const getDeniedContentRecoveryState = async (
   database: LocalOnlyDatabase,
-): Promise<DeniedContentRecoveryState> => (await readQueue(database)).state;
+): Promise<DeniedContentRecoveryState> => {
+  const { document, state } = await readQueue(database);
+  if (state.needsAudit && !Number.isSafeInteger(document?.auditGeneration)) {
+    // Older queue records cannot prove which audit owns their cursor. Restart at
+    // sequence zero and persist an owner before any page can complete the audit.
+    await mutateQueue(database, (current) => current.needsAudit && current.auditGeneration === 0
+      ? { ...current, auditGeneration: 1, auditSince: 0 }
+      : current);
+    return (await readQueue(database)).state;
+  }
+  return state;
+};
 
 /** Carry local-only recovery metadata into a verified replacement database. */
 export const copyDeniedContentRecoveryState = async (
@@ -216,7 +250,7 @@ export const copyDeniedContentRecoveryState = async (
       ])],
       needsAudit,
       // Sequence values belong to one database generation; audit the new one from its start.
-      ...(needsAudit ? { auditSince: 0 } : {}),
+      ...(needsAudit ? { auditSince: 0, auditGeneration: targetState.auditGeneration + 1 } : {}),
     };
   });
 };
@@ -308,6 +342,62 @@ export const getLocalDeniedContentChangesPage = (
   include_docs: false,
 });
 
+const isDeniedBulkDocsResult = (value: unknown) => {
+  const parsed = parseDeniedContentReplicationEvent(value);
+  return parsed.status === 401 || parsed.status === 403 ||
+    parsed.errorName === "unauthorized" || parsed.errorName === "forbidden";
+};
+
+/** Persist per-document bulk write denials before PouchDB can write its batch checkpoint. */
+export const recordDeniedContentBulkDocsResults = async (
+  database: LocalOnlyDatabase,
+  results: unknown,
+) => {
+  if (!Array.isArray(results)) return;
+  const denied = results.filter(isDeniedBulkDocsResult);
+  if (!denied.length) return;
+
+  const revisions: DeniedContentRevision[] = [];
+  let needsAudit = false;
+  for (const result of denied) {
+    const parsed = parseDeniedContentReplicationEvent(result);
+    if (!parsed.documentId) {
+      needsAudit = true;
+      continue;
+    }
+    if (parsed.revisionId) revisions.push({ documentId: parsed.documentId, revisionId: parsed.revisionId });
+    const leaves = await getLocalDeniedContentLeafRevisions(database, parsed.documentId);
+    if (leaves.length) revisions.push(...leaves);
+    else if (!parsed.revisionId) needsAudit = true;
+  }
+
+  await mutateQueue(database, (state) => ({
+    ...state,
+    revisions: cleanRevisions([...state.revisions, ...revisions]),
+    ...(needsAudit
+      ? { needsAudit: true, auditSince: 0, auditGeneration: state.auditGeneration + 1 }
+      : {}),
+  }));
+};
+
+/** PouchDB awaits target.bulkDocs before it advances the batch checkpoint. */
+export const createDeniedContentRecoveryTarget = <T extends object>(
+  target: T & { bulkDocs: (...args: any[]) => Promise<unknown> },
+  localDatabase: LocalOnlyDatabase,
+): T => {
+  const bulkDocs = target.bulkDocs;
+  return new Proxy(target, {
+    get(current, property, receiver) {
+      if (property !== "bulkDocs") return Reflect.get(current, property, receiver);
+      return async (...args: any[]) => {
+        const result = await bulkDocs.apply(current, args);
+        await recordDeniedContentBulkDocsResults(localDatabase, result);
+        return result;
+      };
+    },
+  }) as T;
+};
+
 /** Commit one audit page atomically with queue changes and its resumable cursor. */
 export const recordDeniedContentAuditPage = (
   database: LocalOnlyDatabase,
@@ -316,11 +406,13 @@ export const recordDeniedContentAuditPage = (
     missingRevisions,
     nextSince,
     complete,
+    auditGeneration,
   }: {
     scannedRevisions: DeniedContentRevision[];
     missingRevisions: DeniedContentRevision[];
     nextSince: unknown;
     complete: boolean;
+    auditGeneration: number;
   },
 ) => {
   const missing = new Set(cleanRevisions(missingRevisions).map(({ documentId, revisionId }) =>
@@ -330,7 +422,13 @@ export const recordDeniedContentAuditPage = (
   const confirmed = new Set(scanned
     .filter(({ documentId, revisionId }) => !missing.has(`${documentId}\u0000${revisionId}`))
     .map(({ documentId, revisionId }) => `${documentId}\u0000${revisionId}`));
+  let committed = false;
   return mutateQueue(database, (state) => {
+    if (!state.needsAudit || state.auditGeneration !== auditGeneration) {
+      committed = false;
+      return state;
+    }
+    committed = true;
     const revisions = cleanRevisions([
       ...state.revisions.filter(({ documentId, revisionId }) => !confirmed.has(`${documentId}\u0000${revisionId}`)),
       ...missingRevisions,
@@ -341,7 +439,8 @@ export const recordDeniedContentAuditPage = (
       revisions,
       legacyDocumentIds: state.legacyDocumentIds.filter((id) => !scannedIds.has(id)),
       needsAudit: !complete || overflow,
+      auditGeneration,
       ...(!complete || overflow ? { auditSince: overflow ? (state.auditSince ?? 0) : nextSince } : {}),
     };
-  });
+  }).then(() => committed);
 };

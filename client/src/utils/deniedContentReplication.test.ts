@@ -39,15 +39,32 @@ describe("denied content replication recovery queue", () => {
       status: 403,
       name: "forbidden",
       reason: "validation failed",
-    })).toEqual({ direction: undefined, documentId: "one-way-doc", revisionId: undefined, status: 403 });
+    })).toEqual({ direction: undefined, documentId: "one-way-doc", revisionId: undefined, status: 403, errorName: "forbidden" });
     expect(parseDeniedContentReplicationEvent({
       direction: "push",
       doc: { id: "push-doc", status: 401, rev: "3-push" },
-    })).toEqual({ direction: "push", documentId: "push-doc", revisionId: "3-push", status: 401 });
+    })).toEqual({ direction: "push", documentId: "push-doc", revisionId: "3-push", status: 401, errorName: undefined });
     expect(parseDeniedContentReplicationEvent({
       direction: "pull",
       doc: { id: "pull-doc", status: 403 },
-    })).toEqual({ direction: "pull", documentId: "pull-doc", revisionId: undefined, status: 403 });
+    })).toEqual({ direction: "pull", documentId: "pull-doc", revisionId: undefined, status: 403, errorName: undefined });
+    expect(parseDeniedContentReplicationEvent({ id: "bulk-denied", error: "forbidden", reason: "validation" })).toEqual({
+      direction: undefined,
+      documentId: "bulk-denied",
+      revisionId: undefined,
+      status: undefined,
+      errorName: "forbidden",
+    });
+    expect(parseDeniedContentReplicationEvent({
+      direction: "push",
+      doc: { id: "sync-denied", error: "unauthorized", reason: "credentials" },
+    })).toEqual({
+      direction: "push",
+      documentId: "sync-denied",
+      revisionId: undefined,
+      status: undefined,
+      errorName: "unauthorized",
+    });
   });
 
   it("keeps unidentified and unexpected denial payloads distinguishable", () => {
@@ -56,11 +73,12 @@ describe("denied content replication recovery queue", () => {
       documentId: undefined,
       revisionId: undefined,
       status: undefined,
+      errorName: undefined,
     });
     expect(parseDeniedContentReplicationEvent({
       direction: "push",
       doc: { doc: { _id: "nested-doc", _rev: "7-nested" } },
-    })).toEqual({ direction: "push", documentId: "nested-doc", revisionId: "7-nested", status: undefined });
+    })).toEqual({ direction: "push", documentId: "nested-doc", revisionId: "7-nested", status: undefined, errorName: undefined });
   });
 
   it("keeps each denied local revision until that exact revision is confirmed remotely", async () => {
@@ -76,6 +94,7 @@ describe("denied content replication recovery queue", () => {
       revisions: [revisionB],
       legacyDocumentIds: [],
       needsAudit: false,
+      auditGeneration: 0,
     });
     expect([...database.documents.keys()]).toEqual([DENIED_CONTENT_REPLICATION_DOC_ID]);
   });
@@ -128,6 +147,7 @@ describe("denied content replication recovery queue", () => {
       revisions: [{ documentId: "new-song", revisionId: "1-new" }],
       legacyDocumentIds: ["old-song", "old-outline"],
       needsAudit: false,
+      auditGeneration: 0,
     });
   });
 
@@ -141,30 +161,37 @@ describe("denied content replication recovery queue", () => {
       legacyDocumentIds: [],
       needsAudit: true,
       auditSince: 0,
+      auditGeneration: 1,
     });
   });
 
   it("restarts the exceptional audit when a new denial has no identity", async () => {
     const database = createSharedLocalDatabase();
+    await recordDeniedContentRecoveryNeeded(database);
+    const firstRequest = await getDeniedContentRecoveryState(database);
     await recordDeniedContentAuditPage(database, {
       scannedRevisions: [],
       missingRevisions: [],
       nextSince: 42,
       complete: false,
+      auditGeneration: firstRequest.auditGeneration,
     });
     expect(await getDeniedContentRecoveryState(database)).toMatchObject({ auditSince: 42 });
 
+    const previousRequest = await getDeniedContentRecoveryState(database);
     await recordDeniedContentRecoveryNeeded(database);
 
     expect(await getDeniedContentRecoveryState(database)).toMatchObject({
       needsAudit: true,
       auditSince: 0,
+      auditGeneration: previousRequest.auditGeneration + 1,
     });
   });
 
   it("persists bounded audit progress and keeps only revisions confirmed missing remotely", async () => {
     const database = createSharedLocalDatabase();
     await recordDeniedContentRecoveryNeeded(database);
+    const auditGeneration = (await getDeniedContentRecoveryState(database)).auditGeneration;
 
     await recordDeniedContentAuditPage(database, {
       scannedRevisions: [
@@ -174,12 +201,14 @@ describe("denied content replication recovery queue", () => {
       missingRevisions: [{ documentId: "pending", revisionId: "1-missing" }],
       nextSince: 42,
       complete: false,
+      auditGeneration,
     });
     expect(await getDeniedContentRecoveryState(database)).toEqual({
       revisions: [{ documentId: "pending", revisionId: "1-missing" }],
       legacyDocumentIds: [],
       needsAudit: true,
       auditSince: 42,
+      auditGeneration,
     });
 
     await recordDeniedContentAuditPage(database, {
@@ -187,11 +216,56 @@ describe("denied content replication recovery queue", () => {
       missingRevisions: [{ documentId: "pending", revisionId: "1-missing" }],
       nextSince: 43,
       complete: true,
+      auditGeneration,
     });
     expect(await getDeniedContentRecoveryState(database)).toEqual({
       revisions: [{ documentId: "pending", revisionId: "1-missing" }],
       legacyDocumentIds: [],
       needsAudit: false,
+      auditGeneration,
+    });
+  });
+
+  it("rejects stale audit completion after an independent PouchDB instance records a new denial", async () => {
+    const documents = new Map<string, StoredDocument>();
+    const firstInstance = createSharedLocalDatabase(documents);
+    const secondInstance = createSharedLocalDatabase(documents);
+    await recordDeniedContentRecoveryNeeded(firstInstance);
+    const staleAudit = await getDeniedContentRecoveryState(firstInstance);
+    await recordDeniedContentRevisions(secondInstance, [{ documentId: "new-song", revisionId: "4-new" }]);
+    await recordDeniedContentRecoveryNeeded(secondInstance);
+
+    const committed = await recordDeniedContentAuditPage(firstInstance, {
+      scannedRevisions: [{ documentId: "old-song", revisionId: "2-old" }],
+      missingRevisions: [],
+      nextSince: 80,
+      complete: true,
+      auditGeneration: staleAudit.auditGeneration,
+    });
+
+    expect(committed).toBe(false);
+    expect(await getDeniedContentRecoveryState(secondInstance)).toMatchObject({
+      revisions: [{ documentId: "new-song", revisionId: "4-new" }],
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 1,
+    });
+  });
+
+  it("migrates old audit records to a fresh cursor and owner", async () => {
+    const database = createSharedLocalDatabase(new Map([
+      [DENIED_CONTENT_REPLICATION_DOC_ID, {
+        _id: DENIED_CONTENT_REPLICATION_DOC_ID,
+        _rev: "1-legacy",
+        needsAudit: true,
+        auditSince: 51,
+      }],
+    ]));
+
+    expect(await getDeniedContentRecoveryState(database)).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: 1,
     });
   });
 
