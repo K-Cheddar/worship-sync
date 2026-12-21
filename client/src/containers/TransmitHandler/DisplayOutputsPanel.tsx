@@ -313,7 +313,11 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
    * here and risking the two drifting apart.
    */
   const applyAndPersist = useCallback(
-    async (action: Parameters<typeof dispatch>[0], failureMessage: string) => {
+    async (
+      action: Parameters<typeof dispatch>[0],
+      failureMessage: string,
+      ensureRemovedOutput?: DisplayOutput,
+    ) => {
       // Belt and braces with the disabled fieldset: a write from unhydrated
       // state would overwrite the church's registry with shipped defaults.
       if (!isRegistryLoaded || !canConfigureDisplays) return false;
@@ -327,9 +331,20 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       }
       // Captured before the dispatch so the writer can tell a removal from an
       // absence and write per-output keys instead of the whole registry.
-      const previous = pendingPrevious ?? store.getState().displayOutputs.list;
+      let previous = pendingPrevious ?? store.getState().displayOutputs.list;
       dispatch(action);
       const next = store.getState().displayOutputs.list;
+      // The optimistic list may already omit this output after an earlier
+      // registry write failed. Keep the retry observable as an explicit keyed
+      // deletion so writeDisplayOutputs must confirm it remotely before any
+      // live presentation cleanup can run. All unrelated keys come from the
+      // latest local list, preserving concurrent registry and assignment work.
+      if (
+        ensureRemovedOutput &&
+        !previous.some((output) => output.id === ensureRemovedOutput.id)
+      ) {
+        previous = [...previous, ensureRemovedOutput];
+      }
       return queueRegistryWrite(next, previous, failureMessage);
     },
     [canConfigureDisplays, dispatch, isRegistryLoaded, queueRegistryWrite, store],
@@ -500,6 +515,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       const saved = await applyAndPersist(
         removeDisplayOutput(outputId),
         "Couldn't remove that display. Check your connection and try again.",
+        outputBeingDeleted,
       );
       // Only once the registry actually dropped it. Clearing presentation for a
       // display Firebase still lists would blank a screen that is still real.

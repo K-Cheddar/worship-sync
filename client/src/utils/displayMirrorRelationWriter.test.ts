@@ -107,6 +107,72 @@ describe("writeActiveDisplayMirrorRelation", () => {
       },
       projector: { info: { name: "Sermon" }, followingOutputId: "" },
     });
+    expect(mockRunTransaction).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Function),
+      { applyLocally: false },
+    );
+  });
+
+  it("refreshes staged content on transaction retries and stops reading it after a church switch", async () => {
+    values.set(path, { out_tv2: { followingOutputId: "" } });
+    let currentChurch = "church-a";
+    let currentSession = 1;
+    let currentAuthorityRevision = 4;
+    let currentOperation = "operation-a";
+    let stagedInfo: unknown = { name: "Church A staged" };
+    const ownerIsCurrent = () =>
+      currentChurch === "church-a" &&
+      currentSession === 1 &&
+      currentAuthorityRevision === 4 &&
+      currentOperation === "operation-a";
+    const readStagedState = jest.fn(() => ({
+      info: stagedInfo,
+      prevInfo: { name: "Previous staged" },
+    }));
+    mockRunTransaction.mockImplementationOnce(async (target, updateFn, options) => {
+      expect(options).toEqual({ applyLocally: false });
+      const firstAttempt = (updateFn as (current: unknown) => unknown)(values.get((target as { path: string }).path));
+      expect(firstAttempt).toMatchObject({
+        out_tv2: { stagedInfo: { name: "Church A staged" } },
+      });
+
+      // A competing source write makes Firebase retry the callback. The
+      // current session can still supply its newest staged frame here.
+      stagedInfo = { name: "Church A latest staged" };
+      const retry = (updateFn as (current: unknown) => unknown)(values.get((target as { path: string }).path));
+      expect(retry).toMatchObject({
+        out_tv2: { stagedInfo: { name: "Church A latest staged" } },
+      });
+
+      // If another church becomes current before a further attempt, the
+      // updater must abort before the Redux-backed staged reader is invoked.
+      currentChurch = "church-b";
+      currentSession = 2;
+      currentAuthorityRevision = 5;
+      currentOperation = "operation-b";
+      const staleRetry = (updateFn as (current: unknown) => unknown)(values.get((target as { path: string }).path));
+      expect(staleRetry).toBeUndefined();
+      return {
+        committed: false,
+        snapshot: { val: () => values.get((target as { path: string }).path) },
+      };
+    });
+
+    const result = await writeActiveDisplayMirrorRelation(
+      db,
+      "church",
+      "out_tv2",
+      "projector",
+      "",
+      undefined,
+      "Projector",
+      readStagedState,
+      ownerIsCurrent,
+    );
+
+    expect(result.status).toBe("rejected");
+    expect(readStagedState).toHaveBeenCalledTimes(2);
   });
 
   it("rejects self, cross-type, disabled, and unconfigured sources before writing", async () => {

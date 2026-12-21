@@ -8571,10 +8571,17 @@ describe("store module", () => {
     }));
     await waitForListenerDelay(40);
 
-    const publishedOutputKeys = updateMock.mock.calls.flatMap(([, update]) =>
-      Object.keys(update as Record<string, unknown>),
+    const publishedUpdates = updateMock.mock.calls.map(([, update]) =>
+      update as Record<string, unknown>,
+    );
+    const publishedOutputKeys = publishedUpdates.flatMap((update) =>
+      Object.keys(update),
     ).filter((key) => key.startsWith("outputs/out_tv2/"));
     expect(publishedOutputKeys).toEqual([]);
+    expect(publishedUpdates.some((update) =>
+      (update.projectorInfo as { name?: string } | undefined)?.name ===
+        "Main stage advanced while mirror was pending",
+    )).toBe(true);
     expect(store.getState().presentation.outputs.out_tv2.info.name)
       .toBe("Lobby's independent stage");
 
@@ -8589,6 +8596,62 @@ describe("store module", () => {
     expect(store.getState().presentation.outputs.out_tv2.info.name)
       .toBe("Lobby's independent stage");
     expect(globalFireDbInfo.churchId).toBe("church-main");
+
+    // A stop request has the same pending semantics: the last confirmed
+    // relationship keeps rendering until the transaction is confirmed.
+    const activeOutputs = {
+      ...remoteOutputs,
+      out_tv2: {
+        ...remoteOutputs.out_tv2,
+        followingOutputId: "projector",
+        followingOutputName: "Main",
+      },
+    };
+    remoteValues.set(
+      "churches/church-main/data/presentation/outputs",
+      activeOutputs,
+    );
+    store.dispatch(presentationSlice.actions.updateOutputsFromRemote({
+      outputs: activeOutputs,
+      completeSnapshot: true,
+    }));
+    let finishStopTransaction!: (result: {
+      committed: boolean;
+      snapshot: { val: () => unknown };
+    }) => void;
+    const delayedStop = new Promise<{
+      committed: boolean;
+      snapshot: { val: () => unknown };
+    }>((resolve) => { finishStopTransaction = resolve; });
+    runTransactionMock.mockImplementationOnce(async () => delayedStop);
+    store.dispatch(presentationSlice.actions.setOutputFollowing({
+      outputId: "out_tv2",
+      followingOutputId: "",
+      controllerId: "lobby-controller",
+    }));
+    await waitFor(() => expect(runTransactionMock).toHaveBeenCalledTimes(2));
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId)
+      .toBe("projector");
+    expect(store.getState().presentation.pendingMirrorChanges.out_tv2).toBeTruthy();
+
+    store.dispatch(presentationSlice.actions.updateProjector({
+      ...createScreenPresentation("projector", Date.now() + 40_000, {
+        name: "Main stage advanced while stop was pending",
+      }),
+      skipTransmissionCheck: true,
+    }));
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId)
+      .toBe("projector");
+
+    finishStopTransaction({
+      committed: false,
+      snapshot: { val: () => activeOutputs },
+    });
+    await waitFor(() => expect(
+      store.getState().presentation.pendingMirrorChanges.out_tv2,
+    ).toBeUndefined());
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId)
+      .toBe("projector");
   });
 
   it("refreshes a queued presentation delta after a newer remote slide applies", async () => {

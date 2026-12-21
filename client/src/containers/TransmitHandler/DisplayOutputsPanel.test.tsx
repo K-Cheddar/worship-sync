@@ -627,8 +627,53 @@ describe("DisplayOutputsPanel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete display church-wide" }))
       .not.toBeInTheDocument());
+    expect(writeDisplayOutputs).toHaveBeenCalledTimes(2);
+    for (const [, , next, previous] of writeDisplayOutputs.mock.calls) {
+      expect(next).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+      );
+      expect(previous).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+      );
+    }
     expect(mockClearRemoteOutputState).toHaveBeenCalledTimes(2);
     expect(cleanMirrorReferences).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries an unconfirmed registry deletion before clearing live presentation state", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    writeDisplayOutputs
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    renderPanel(store, null, "full", "registry");
+
+    await user.click(screen.getByRole("button", { name: "More options for Unassigned" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete church-wide" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete display church-wide" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining("Couldn't remove that display"),
+      "error",
+    ));
+    expect(store.getState().displayOutputs.list.some((output) => output.id === "out_unassigned"))
+      .toBe(false);
+    expect(mockClearRemoteOutputState).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete display church-wide" }))
+      .not.toBeInTheDocument());
+
+    expect(writeDisplayOutputs).toHaveBeenCalledTimes(2);
+    const [, , retryNext, retryPrevious] = writeDisplayOutputs.mock.calls[1];
+    expect(retryNext).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+    );
+    expect(retryPrevious).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+    );
+    expect(mockClearRemoteOutputState).toHaveBeenCalledTimes(1);
   });
 
   it("drops a pending delete confirmation when the active church session changes", async () => {

@@ -6166,6 +6166,7 @@ listenerMiddleware.startListening({
     mirrorOperationSequence += 1;
     const operationId = `mirror-${mirrorOperationSequence}`;
     const authorityRevision = currentWriteAuthorityRevision();
+    const firebaseSessionRevision = getFirebaseWriteSessionRevision();
     const churchId = globalFireDbInfo.churchId;
     const firebaseDb = globalFireDbInfo.db;
     listenerApi.dispatch(
@@ -6193,6 +6194,16 @@ listenerMiddleware.startListening({
       );
       return;
     }
+    const ownsCurrentOperation = () => {
+      const latestState = listenerApi.getState() as RootState;
+      return (
+        globalFireDbInfo.churchId === churchId &&
+        globalFireDbInfo.db === firebaseDb &&
+        currentWriteAuthorityRevision() === authorityRevision &&
+        getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+        latestState.presentation.pendingMirrorChanges[previous.id] === operationId
+      );
+    };
     let result;
     try {
       result = await writeActiveDisplayMirrorRelation(
@@ -6204,6 +6215,7 @@ listenerMiddleware.startListening({
         action.payload.controllerId,
         action.payload.followingOutputName,
         () => {
+          if (!ownsCurrentOperation()) return undefined;
           const latest = (listenerApi.getState() as RootState)
             .presentation.outputs[previous.id];
           return latest
@@ -6216,6 +6228,7 @@ listenerMiddleware.startListening({
               }
             : undefined;
         },
+        ownsCurrentOperation,
       );
     } catch {
       result = { status: "unconfirmed" as const, operationId };
@@ -6224,15 +6237,6 @@ listenerMiddleware.startListening({
     // An in-flight transaction belongs to the church and Firebase handle that
     // started it. A late result cannot mutate or publish into a newly selected
     // church's Redux session.
-    const ownsCurrentOperation = () => {
-      const latestState = listenerApi.getState() as RootState;
-      return (
-        globalFireDbInfo.churchId === churchId &&
-        globalFireDbInfo.db === firebaseDb &&
-        currentWriteAuthorityRevision() === authorityRevision &&
-        latestState.presentation.pendingMirrorChanges[previous.id] === operationId
-      );
-    };
     if (
       globalFireDbInfo.churchId !== churchId ||
       globalFireDbInfo.db !== firebaseDb
@@ -6247,6 +6251,16 @@ listenerMiddleware.startListening({
       );
       notifyPresentationSyncError(
         "Mirror access changed while the update was in progress. Reconnect and check the display state.",
+      );
+      return;
+    }
+    if (getFirebaseWriteSessionRevision() !== firebaseSessionRevision) {
+      listenerApi.dispatch(
+        presentationSlice.actions.setOutputMirrorPending({
+          outputId: previous.id,
+          pending: false,
+          operationId,
+        }),
       );
       return;
     }
@@ -6307,7 +6321,8 @@ listenerMiddleware.startListening({
     const deliveryStillScoped =
       globalFireDbInfo.churchId === churchId &&
       globalFireDbInfo.db === firebaseDb &&
-      currentWriteAuthorityRevision() === authorityRevision;
+      currentWriteAuthorityRevision() === authorityRevision &&
+      getFirebaseWriteSessionRevision() === firebaseSessionRevision;
     if (!deliveryStillScoped) {
       listenerApi.dispatch(
         presentationSlice.actions.setOutputMirrorPending({
@@ -6328,7 +6343,8 @@ listenerMiddleware.startListening({
       if (
         globalFireDbInfo.churchId !== churchId ||
         globalFireDbInfo.db !== firebaseDb ||
-        currentWriteAuthorityRevision() !== authorityRevision
+        currentWriteAuthorityRevision() !== authorityRevision ||
+        getFirebaseWriteSessionRevision() !== firebaseSessionRevision
       ) {
         listenerApi.dispatch(
           presentationSlice.actions.setOutputMirrorPending({

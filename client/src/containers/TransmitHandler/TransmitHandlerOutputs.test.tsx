@@ -609,6 +609,35 @@ describe("mirror controls on an auxiliary controller", () => {
     return store;
   };
 
+  const createOverlayTwoStreamStore = () => {
+    const store = createAuxStore();
+    const additionalStream = {
+      id: "out_stream2",
+      type: "stream",
+      name: "Second Stream",
+      order: 5,
+    } as const;
+    store.dispatch(setDisplayOutputsFromRemote({
+      ...REGISTRY,
+      out_stream2: additionalStream,
+    }));
+    store.dispatch(setControllerProfilesFromRemote(
+      store.getState().controllerProfiles.list.map((profile) =>
+        profile.id === "overlay"
+          ? { ...profile, outputIds: ["stream", "out_stream2", "out_lobby"] }
+          : profile,
+      ),
+    ));
+    store.dispatch(syncOutputSlots([
+      { id: "projector", type: "projector" },
+      { id: "out_lobby", type: "projector" },
+      { id: "monitor", type: "monitor" },
+      { id: "stream", type: "stream" },
+      { id: "out_stream2", type: "stream" },
+    ]));
+    return store;
+  };
+
   const confirmMirrorRelation = (
     store: ReturnType<typeof createAuxStore> | ReturnType<typeof createStore>,
     outputId: string,
@@ -724,10 +753,10 @@ describe("mirror controls on an auxiliary controller", () => {
     }
   });
 
-  it("limits Overlay Controller Clear All to its visible Stream even when it owns a hidden projector", async () => {
+  it("limits Overlay Controller Clear All to its visible Streams even when it owns a hidden projector", async () => {
     const user = userEvent.setup();
-    const store = createAuxStore();
-    for (const id of ["projector", "monitor", "stream", "out_lobby"]) {
+    const store = createOverlayTwoStreamStore();
+    for (const id of ["projector", "monitor", "stream", "out_stream2", "out_lobby"]) {
       store.dispatch(setOutputTransmitting({ outputId: id, value: true }));
     }
     store.dispatch(
@@ -740,14 +769,16 @@ describe("mirror controls on an auxiliary controller", () => {
           type: "Verse",
           boxes: [{ words: "Welcome", width: 100, height: 100 }],
         },
-        outputIds: ["projector", "monitor", "stream", "out_lobby"],
+        outputIds: ["projector", "monitor", "stream", "out_stream2", "out_lobby"],
       } as never),
     );
     renderOverlayHandler(store);
 
     await user.click(screen.getByRole("button", { name: "Clear All" }));
 
-    expect(store.getState().presentation.outputs.stream.info.name).toBe("");
+    for (const id of ["stream", "out_stream2"]) {
+      expect(store.getState().presentation.outputs[id].info.name).toBe("");
+    }
     for (const id of ["projector", "monitor", "out_lobby"]) {
       expect(store.getState().presentation.outputs[id].info.name).toBe("Shared slide");
     }

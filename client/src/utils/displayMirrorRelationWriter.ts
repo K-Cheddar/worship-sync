@@ -215,6 +215,7 @@ export const writeActiveDisplayMirrorRelation = async (
   controllerId?: string,
   sourceName?: string,
   stagedState?: MirrorOutputStagedState | (() => MirrorOutputStagedState | undefined),
+  isOperationCurrent?: () => boolean,
 ): Promise<ActiveMirrorRelationResult> => {
   const operationId = newOperationId();
   const path = getChurchDataPath(churchId, "presentation", "outputs");
@@ -240,10 +241,18 @@ export const writeActiveDisplayMirrorRelation = async (
       deadline,
       establishedSourceId,
     );
-    if (!allowedBeforeWrite) return { status: "rejected", operationId };
+    if (!allowedBeforeWrite || (isOperationCurrent && !isOperationCurrent())) {
+      return { status: "rejected", operationId };
+    }
 
     const transaction = runTransaction(ref(db, path), (current) => {
-      if (Date.now() >= deadline) return;
+      // Firebase can re-run this updater after a competing write. The staged
+      // callback may read Redux, so revalidate its original owner on every
+      // attempt before consulting it.
+      if (
+        Date.now() >= deadline ||
+        (isOperationCurrent && !isOperationCurrent())
+      ) return;
       const root = isRecord(current) ? current : {};
       const previous = isRecord(root[destinationId])
         ? root[destinationId]
@@ -376,7 +385,7 @@ export const writeActiveDisplayMirrorRelation = async (
         };
       }
       return { ...root, [destinationId]: nextDestination };
-    });
+    }, { applyLocally: false });
 
     let result: Awaited<typeof transaction>;
     try {
@@ -532,7 +541,7 @@ export const writeActiveDisplayMirrorRelation = async (
             followingOperationId: `${operationId}:reconciled`,
           };
           return { ...root, [destinationId]: nextDestination };
-        }),
+        }, { applyLocally: false }),
         compensationDeadline,
       );
       if (compensation.committed) {
@@ -629,7 +638,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
             followingHoldOperationId: operationId,
           },
         };
-      }),
+      }, { applyLocally: false }),
       deadline,
     );
     if (!result.committed) {
@@ -698,7 +707,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
             followingHoldOperationId: `${operationId}:reconciled`,
           },
         };
-      }),
+      }, { applyLocally: false }),
       compensationDeadline,
     );
     return false;
@@ -772,7 +781,7 @@ export const clearRemoteOutputAndHoldFollowers = async (
         }
         delete next[outputId];
         return next;
-      }),
+      }, { applyLocally: false }),
       deadline,
     );
     return result.committed;
