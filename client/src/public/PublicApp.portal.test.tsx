@@ -191,7 +191,7 @@ it("keeps time-off self-service available when the volunteer has no assignments"
     return normal(path, options);
   });
   render(<PublicApp />);
-  expect(await screen.findByText("You are not scheduled for anything coming up.")).toBeInTheDocument();
+  expect(await screen.findByText("No upcoming assignments were found.")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: /Time off/i }));
   expect(screen.getByRole("button", { name: /Add single day/i })).toBeEnabled();
 });

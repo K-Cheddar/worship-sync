@@ -198,9 +198,14 @@ export const useMyAssignmentResponses = ({
         return true;
       }
       if (verification.status === "different") {
-        setAttempt(requestOwner, key, undefined, assignment);
+        setAttempt(requestOwner, key, {
+          response,
+          status: "unverified",
+          outcome: "different",
+          currentResponse: verification.currentResponse,
+        }, assignment);
         refreshPendingSafely();
-        return true;
+        return false;
       }
       if (verification.status === "removed" || verification.status === "reassigned") {
         try {

@@ -19,13 +19,18 @@ const AssignmentResponseRecovery = ({
           const label = assignment?.slot.positionName || "your assignment";
           const service = assignment?.occurrenceName ? ` for ${assignment.occurrenceName}` : "";
           const action = attempt.response === "accepted" ? "acceptance" : "decline";
+          const attemptedVerb = attempt.response === "accepted" ? "accept" : "decline";
+          const currentResponseLabel = attempt.currentResponse === "accepted" ? "Accepted"
+            : attempt.currentResponse === "declined" ? "Declined" : null;
           const pending = attempt.status === "saving" || attempt.status === "checking";
           return (
             <li key={key} className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <p className="min-w-0 text-amber-50">
                 {pending
                   ? `Checking your ${action} for ${label}${service}.`
-                  : `Could not confirm your ${action} for ${label}${service}.`}
+                  : attempt.outcome === "different" && currentResponseLabel
+                    ? `Your saved response for ${label}${service} is ${currentResponseLabel}. We did not change it to ${attemptedVerb}.`
+                    : `Could not confirm your ${action} for ${label}${service}.`}
               </p>
               {!pending && assignment ? (
                 <Button

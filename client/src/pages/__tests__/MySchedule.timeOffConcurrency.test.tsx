@@ -113,12 +113,16 @@ it.each(["human", "personal"] as const)("counts ongoing %s time off using the ch
   jest.useFakeTimers({ now: new Date("2099-01-02T01:00:00Z") });
   try {
     const f = fixture();
-    f.operations.load.mockResolvedValue({ ...snapshot({ ...f.getSaved(), blockoutDates: [
+    const authoritative = { ...snapshot({ ...f.getSaved(), blockoutDates: [
       { startDate: "2098-12-01", endDate: "2098-12-31" },
       { startDate: "2098-12-31", endDate: "2099-01-01" },
       { startDate: "2099-01-03", endDate: "2099-01-03" },
-    ] }), serviceTimeZone: "America/Los_Angeles" });
+    ] }), serviceTimeZone: "America/Los_Angeles" };
+    const initialLoad = deferred<Awaited<ReturnType<MyScheduleOperations["load"]>>>();
+    f.operations.load.mockReturnValueOnce(initialLoad.promise);
     render(page(f.operations, mode));
+    expect(screen.queryByRole("button", { name: /^Time off/i })).not.toBeInTheDocument();
+    await act(async () => { initialLoad.resolve(authoritative); });
     expect(await screen.findByRole("button", { name: /^Time off/i })).toHaveTextContent("2 upcoming");
   } finally {
     jest.useRealTimers();
@@ -272,7 +276,7 @@ it("keeps a dirty draft through disconnect/reconnect and still submits its origi
     f.setSaved(member("revision-b", "Administrator dates", "2099-12-02"));
     clock.mockReturnValue(1_060_000);
     await act(async () => { window.dispatchEvent(new Event("online")); });
-    expect(f.operations.load).toHaveBeenCalledTimes(1);
+    expect(f.operations.load).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("textbox", { name: /Notes/i })).toHaveValue("Volunteer draft");
     await user.click(screen.getByRole("button", { name: "Save time off" }));
     await screen.findByText(/Your saved information changed elsewhere/);

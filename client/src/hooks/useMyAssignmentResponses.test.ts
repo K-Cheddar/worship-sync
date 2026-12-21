@@ -123,4 +123,39 @@ describe("useMyAssignmentResponses", () => {
     expect(respond).toHaveBeenCalledTimes(1);
     expect(reconcile).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps recovery feedback when an authoritative readback differs from the rejected response", async () => {
+    const respond = jest.fn().mockRejectedValue(new Error("The response may not have saved"));
+    const reconcile = jest.fn().mockResolvedValue({
+      status: "different" as const,
+      currentResponse: "accepted" as const,
+    });
+    const onReadback = jest.fn();
+    const { result } = renderHook(() => useMyAssignmentResponses({
+      ownerKey: "different-response-owner",
+      churchId: "different-response-church",
+      respond,
+      reconcile,
+      onReadback,
+    }));
+
+    await act(async () => {
+      await expect(result.current.respondToAssignment("different-response-occurrence", assignment, "declined"))
+        .resolves.toBe(false);
+    });
+    expect(onReadback).toHaveBeenCalledWith("different-response-occurrence", assignment, "accepted", undefined);
+    expect([...result.current.responseAttempts.values()]).toEqual([expect.objectContaining({
+      response: "declined",
+      status: "unverified",
+      outcome: "different",
+      currentResponse: "accepted",
+    })]);
+
+    await act(async () => {
+      await expect(result.current.retryResponseRefresh("different-response-occurrence", assignment)).resolves.toBe(true);
+    });
+    expect(result.current.responseAttempts.size).toBe(0);
+    expect(respond).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
 });

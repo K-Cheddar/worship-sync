@@ -360,6 +360,66 @@ describe("MySchedule", () => {
     expect(screen.queryByRole("button", { name: /^Decline Director/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Change your response/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Range preset: Upcoming" })).not.toBeInTheDocument();
+
+    const resumeStartedAt = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(resumeStartedAt);
+    try {
+      await act(async () => { window.dispatchEvent(new Event("offline")); });
+      clock.mockReturnValue(resumeStartedAt + 11_000);
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+      await waitFor(() => expect(mockGetMyTeamAssignments).toHaveBeenCalledWith("church-1", expect.objectContaining({
+        occurrenceId: pastService.occurrenceId,
+        detail: "roster",
+      })));
+      expect(await screen.findByRole("heading", { name: "Past Service" })).toBeInTheDocument();
+      expect(screen.getByText("Declined")).toBeInTheDocument();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("clears an out-of-range deep link with feedback when refresh finds it removed", async () => {
+    const startsAt = new Date(Date.now() - 60_000).toISOString();
+    const pastService = occurrence({
+      occurrenceId: `removed-service@${startsAt}`,
+      name: "Removed Service",
+      date: startsAt.slice(0, 10),
+      startsAt,
+    });
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => ({
+      success: true,
+      member: { memberId: "m1", updatedAt: STAMP },
+      occurrences: options?.detail === "roster" ? [] : options?.occurrenceId ? [pastService] : [responseOccurrence()],
+    } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>));
+    render(
+      <Provider store={store}>
+        <MemoryRouter initialEntries={[{
+          pathname: "/my-schedule",
+          state: { openOccurrenceId: pastService.occurrenceId, openScheduleId: "sched-1" },
+        }]}>
+          <GlobalInfoContext.Provider value={{ churchId: "church-1", churchName: "Northside", role: "member" } as ContextType<typeof GlobalInfoContext>}>
+            <MySchedule />
+          </GlobalInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "Removed Service" })).toBeInTheDocument();
+    const resumeStartedAt = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(resumeStartedAt);
+    try {
+      await act(async () => { window.dispatchEvent(new Event("offline")); });
+      clock.mockReturnValue(resumeStartedAt + 11_000);
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+      expect(await screen.findByText("That service is no longer available on this schedule.")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Removed Service" })).not.toBeInTheDocument();
+      expect(mockGetMyTeamAssignments).toHaveBeenCalledWith("church-1", expect.objectContaining({
+        occurrenceId: pastService.occurrenceId,
+        detail: "roster",
+      }));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("shows a schedule-shaped skeleton while the initial assignments load", async () => {
@@ -1404,6 +1464,49 @@ describe("MySchedule", () => {
     expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a confirmed response when an older in-flight server search returns", async () => {
+    const user = userEvent.setup();
+    const searchResult = deferred<Awaited<ReturnType<typeof getMyTeamAssignments>>>();
+    const responseWrite = deferred<Awaited<ReturnType<typeof respondToMyAssignment>>>();
+    const capturedBeforeResponse = responseOccurrence();
+    let searchCalls = 0;
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+      if (options?.search) {
+        searchCalls += 1;
+        return searchResult.promise;
+      }
+      return {
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [capturedBeforeResponse],
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+    });
+    mockRespondToMyAssignment.mockReturnValueOnce(responseWrite.promise);
+    renderPage();
+
+    const search = await screen.findByRole("textbox", { name: /Search/i });
+    await user.click(await screen.findByRole("button", { name: /Decline Director . Media/i }));
+    await user.type(search, "director");
+    await waitFor(() => expect(searchCalls).toBe(1));
+
+    await act(async () => {
+      responseWrite.resolve({ success: true, response: "declined" } as Awaited<ReturnType<typeof respondToMyAssignment>>);
+      await responseWrite.promise;
+    });
+    await act(async () => {
+      searchResult.resolve({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [capturedBeforeResponse],
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
+      await searchResult.promise;
+    });
+
+    expect(await screen.findByText("Declined")).toBeInTheDocument();
+    expect(screen.queryByText("You have 1 assignment waiting for a response.")).not.toBeInTheDocument();
+    expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores an older server search response after the selected range changes", async () => {
     const user = userEvent.setup();
     const current = responseOccurrence({ name: "Current month Gathering" });
@@ -1723,10 +1826,53 @@ describe("MySchedule", () => {
 
     await screen.findByRole("button", { name: /Time off/i });
     const retry = await screen.findByRole("button", { name: "Retry upcoming search" });
+    expect(screen.queryByText("You are not scheduled for anything coming up.")).not.toBeInTheDocument();
+    expect(screen.queryByText("No upcoming assignments were found.")).not.toBeInTheDocument();
     await user.click(retry);
     expect(await screen.findByText("No upcoming assignments were found.")).toBeInTheDocument();
+    expect(screen.queryByText("You are not scheduled for anything coming up.")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry upcoming search" })).not.toBeInTheDocument();
     expect(upcomingCalls).toBe(2);
+    jest.useRealTimers();
+  });
+
+  it("rediscovers newly published upcoming assignments after a successful resume refresh", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const next = occurrence({
+      occurrenceId: "october-service@2099-10-06",
+      name: "October Gathering",
+      date: "2099-10-06",
+      startsAt: "2099-10-06T15:00:00.000Z",
+    });
+    const member = { memberId: "m1", firstName: "Kevin", lastName: "Cheddar", churchId: "church-1", blockoutDates: [], updatedAt: STAMP };
+    let assignmentPublished = false;
+    let fallbackCalls = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range, _occurrenceId, options) => {
+        if (options?.upcoming) {
+          fallbackCalls += 1;
+          return { success: true, member, occurrences: assignmentPublished ? [next] : [], serviceTimeZone: "UTC" };
+        }
+        return {
+          success: true,
+          member,
+          occurrences: range?.start === "2099-10-01" ? [next] : [],
+          serviceTimeZone: "UTC",
+        };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    expect(await screen.findByText("No upcoming assignments were found.")).toBeInTheDocument();
+    assignmentPublished = true;
+    await act(async () => { window.dispatchEvent(new Event("offline")); });
+    jest.setSystemTime(new Date("2099-09-01T12:00:11.000Z"));
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+
+    await waitFor(() => expect(fallbackCalls).toBe(2));
+    expect(await screen.findByRole("button", { name: /Open October Gathering/i })).toBeInTheDocument();
     jest.useRealTimers();
   });
 
@@ -1766,6 +1912,7 @@ describe("MySchedule", () => {
     renderPersonalPage(operations);
 
     await screen.findByText("Looking for your next upcoming assignment.");
+    expect(screen.queryByText("You are not scheduled for anything coming up.")).not.toBeInTheDocument();
     expect(fallbackStarted).toBe(true);
     await user.click(screen.getByRole("button", { name: "Next period" }));
     await screen.findByRole("button", { name: /Open October Gathering/i });
@@ -2809,9 +2956,10 @@ describe("MySchedule", () => {
       await user.click(accept);
 
       expect(screen.queryByText("Accepted")).not.toBeInTheDocument();
-      expect(await screen.findByRole("button", { name: /Accept Director . Media/i })).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /Retry refresh for your response/i })).not.toBeInTheDocument();
+      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to accept.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Retry refresh for your response/i })).toBeInTheDocument();
       expect(screen.getByText("You have 1 assignment waiting for a response.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Accept remaining assignments/i })).toBeDisabled();
       expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
     });
@@ -3026,28 +3174,31 @@ describe("MySchedule", () => {
       ).not.toBeInTheDocument();
     });
 
-    it("refetches when the answer is rejected rather than reverting blindly", async () => {
+    it("keeps rejected different readback explicit until a refresh-only retry", async () => {
       const user = userEvent.setup();
-      respond([responseOccurrence()]);
+      const current = responseOccurrence();
+      mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => ({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [current],
+        ...(options?.verificationCellKey
+          ? { assignmentVerification: { status: "assigned", response: "pending", scheduleId: "sched-1" } }
+          : {}),
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>));
       mockRespondToMyAssignment.mockRejectedValue(
         Object.assign(new Error("That assignment changed"), { status: 409 }),
       );
       renderPage();
 
-      await openFirstService(user);
-      mockGetMyTeamAssignments.mockResolvedValueOnce({
-        success: true,
-        member: { memberId: "m1", updatedAt: STAMP },
-        occurrences: [responseOccurrence()],
-        assignmentVerification: { status: "assigned", response: "pending", scheduleId: "sched-1" },
-      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
-      await user.click(screen.getByRole("button", { name: /Decline Director . Media/i }));
+      await user.click(await screen.findByRole("button", { name: /Decline Director . Media/i }));
 
-      // The exact readback says the slot is still pending, so the saved state
-      // remains authoritative and the volunteer can decide what to do next.
-      expect(await screen.findByRole("button", { name: /Decline Director . Media/i })).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: /Retry refresh for your response/i })).not.toBeInTheDocument();
-      expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
+      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to decline.")).toBeInTheDocument();
+      const retry = screen.getByRole("button", { name: /Retry refresh for your response/i });
+      expect(retry).toBeInTheDocument();
+      await user.click(retry);
+      await waitFor(() => expect(screen.queryByRole("button", { name: /Retry refresh for your response/i })).not.toBeInTheDocument());
+      expect(screen.getByRole("button", { name: /Decline Director . Media/i })).toBeInTheDocument();
+      expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(3);
     });
 
     it("does not offer a response on a past service", async () => {

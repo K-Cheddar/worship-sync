@@ -452,18 +452,23 @@ describe("Home", () => {
     const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
     const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments")
       .mockResolvedValueOnce({ success: true, member: null, occurrences: [occurrence] as never })
-      .mockResolvedValueOnce({ success: true, member: null, occurrences: [], assignmentVerification: { status: "unavailable" } })
       .mockResolvedValueOnce({
         success: true,
         member: null,
-        occurrences: [{ ...occurrence, serving: [{ ...occurrence.serving[0], response: "accepted" as const }] }] as never,
-        assignmentVerification: { status: "assigned", response: "accepted", scheduleId: "schedule-1" },
+        occurrences: [{ ...occurrence, serving: [{ ...occurrence.serving[0], response: "declined" as const }] }] as never,
+        assignmentVerification: { status: "assigned", response: "declined", scheduleId: "schedule-1" },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        member: null,
+        occurrences: [{ ...occurrence, serving: [{ ...occurrence.serving[0], response: "declined" as const }] }] as never,
+        assignmentVerification: { status: "assigned", response: "declined", scheduleId: "schedule-1" },
       });
     const responseRequest = jest.spyOn(authApi, "respondToMyAssignment").mockRejectedValue(new Error("connection closed"));
     try {
       renderHomeWithGlobalOverrides({ permissions: { teams: "none", services: "view", teamScopes: {} }, canViewTeams: false });
       await user.click(await screen.findByRole("button", { name: /Accept Keys/ }));
-      expect(await screen.findByText("Couldn't confirm your response. It will not be submitted again automatically.")).toBeInTheDocument();
+      expect(await screen.findByText("Your saved response for Keys for Sunday worship is Declined. We did not change it to accept.")).toBeInTheDocument();
       expect(assignmentsRequest).toHaveBeenCalledTimes(2);
       expect(assignmentsRequest).toHaveBeenLastCalledWith("church-1", {
         occurrenceId: "schedule-occurrence", scheduleId: "schedule-1", verificationCellKey: "keys-cell", summary: true,
@@ -471,8 +476,8 @@ describe("Home", () => {
       expect(responseRequest).toHaveBeenCalledTimes(1);
 
       await user.click(screen.getByRole("button", { name: /Retry refresh for your response to Keys/ }));
-      expect(await screen.findByText("Accepted")).toBeInTheDocument();
-      expect(screen.queryByText("Couldn't confirm your response. It will not be submitted again automatically.")).not.toBeInTheDocument();
+      expect(await screen.findByText("Declined")).toBeInTheDocument();
+      expect(screen.queryByText("Your saved response for Keys for Sunday worship is Declined. We did not change it to accept.")).not.toBeInTheDocument();
       expect(assignmentsRequest).toHaveBeenCalledTimes(3);
       expect(responseRequest).toHaveBeenCalledTimes(1);
     } finally {

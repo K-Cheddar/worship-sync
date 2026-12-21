@@ -1035,6 +1035,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const [personalChurchName, setPersonalChurchName] = useState("");
   const churchName = access?.churchName || personalChurchName || context?.churchName || "";
   const [occurrences, setOccurrences] = useState<MyScheduleOccurrence[]>([]);
+  const occurrencesRef = useRef(occurrences);
+  occurrencesRef.current = occurrences;
   const [loadedListOwnerKey, setLoadedListOwnerKey] = useState("");
   const [listRevision, setListRevision] = useState(0);
   const [serviceTimeZone, setServiceTimeZone] = useState("UTC");
@@ -1076,6 +1078,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const listOwnerKey = `${principalKey}:${requestRange.start}:${requestRange.end}`;
   const upcomingFallbackKey = JSON.stringify([principalKey, initialUpcomingRange.start, initialUpcomingRange.end]);
   const [hasMemberRecord, setHasMemberRecord] = useState(true);
+  const [hasAuthoritativeMemberSnapshot, setHasAuthoritativeMemberSnapshot] = useState(false);
   const [blockoutDates, setBlockoutDates] = useState<TeamBlockoutDateRange[]>(
     [],
   );
@@ -1091,6 +1094,11 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const [serviceFilter, setServiceFilter] = useState(ALL_SERVICES);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [deepLinkedOccurrence, setDeepLinkedOccurrence] = useState<MyScheduleOccurrence | null>(null);
+  const deepLinkedOccurrenceRef = useRef(deepLinkedOccurrence);
+  deepLinkedOccurrenceRef.current = deepLinkedOccurrence;
+  const [deepLinkedNeedsRefresh, setDeepLinkedNeedsRefresh] = useState(false);
+  const [deepLinkedRefreshStatus, setDeepLinkedRefreshStatus] = useState<"pending" | "failed" | "unavailable" | null>(null);
+  const [deepLinkedRefreshAttempt, setDeepLinkedRefreshAttempt] = useState(0);
   const [deepLinkState, setDeepLinkState] = useState<{ key: string; status: "pending" | "failed" | "unavailable"; attempt: number } | null>(null);
   const [deepLinkRetry, setDeepLinkRetry] = useState(0);
   const [lazyDetails, setLazyDetails] = useState<Record<string, LazyOccurrenceDetail>>({});
@@ -1149,12 +1157,14 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       occurrenceId,
       scheduleId,
       verificationCellKey,
+      preserveDirtyTimeOff = false,
     }: {
       showLoading: boolean;
       reportFailure?: boolean;
       occurrenceId?: string;
       scheduleId?: string;
       verificationCellKey?: string;
+      preserveDirtyTimeOff?: boolean;
     }): Promise<MyScheduleLoadResult> => {
       if (!churchId) return Promise.resolve({ status: "failed" });
       if (occurrenceId) {
@@ -1216,15 +1226,21 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         setScheduleError("");
         if (memberRequestRef.current === memberRequest) {
           setSavedDatesLoad({ status: "ready" });
+          setHasAuthoritativeMemberSnapshot(true);
           if (access) setPersonalChurchName(result.churchName || "");
-          setHasMemberRecord(Boolean(result.member));
-          setBlockoutDates(result.member?.blockoutDates || []);
-          setMemberUpdatedAt(result.member?.updatedAt || "");
+          if (!preserveDirtyTimeOff || !timeOffDirtyRef.current) {
+            setHasMemberRecord(Boolean(result.member));
+            setBlockoutDates(result.member?.blockoutDates || []);
+            setMemberUpdatedAt(result.member?.updatedAt || "");
+          }
         }
         const loadedOccurrences = result.occurrences || [];
         const selectedOccurrenceId = selectedIdRef.current;
+        const cachedDeepLink = deepLinkedOccurrenceRef.current;
+        const preserveDeepLinkSelection = Boolean(selectedOccurrenceId && cachedDeepLink?.occurrenceId === selectedOccurrenceId &&
+          !loadedOccurrences.some((item) => item.occurrenceId === selectedOccurrenceId));
         const selectedDetails = selectedOccurrenceId ? lazyDetailsRef.current[selectedOccurrenceId] : undefined;
-        if (selectedOccurrenceId && selectedDetails && selectedDetails.planStatus !== "idle") {
+        if (!preserveDeepLinkSelection && selectedOccurrenceId && selectedDetails && selectedDetails.planStatus !== "idle") {
           setSelectedPlanRefresh({ occurrenceId: selectedOccurrenceId, ownerKey: owner });
         }
         detailRequestTokensRef.current.forEach((token, key) => {
@@ -1234,7 +1250,16 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         setLazyDetails({});
         setFullScheduleOccurrences(null);
         setFullScheduleLoadStatus("idle");
-        setDeepLinkedOccurrence(null);
+        if (preserveDeepLinkSelection) {
+          setDeepLinkedNeedsRefresh(true);
+          setDeepLinkedRefreshStatus("pending");
+          setDeepLinkedRefreshAttempt((attempt) => attempt + 1);
+        } else {
+          setDeepLinkedOccurrence(null);
+          setDeepLinkedNeedsRefresh(false);
+          setDeepLinkedRefreshStatus(null);
+        }
+        occurrencesRef.current = loadedOccurrences;
         setOccurrences(loadedOccurrences);
         setLoadedListOwnerKey(owner);
         setListRevision((revision) => revision + 1);
@@ -1324,6 +1349,57 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     }
   }, [churchId, deepLinkedOccurrence, lazyDetails, occurrences, operations]);
 
+  useEffect(() => {
+    if (status !== "ready" || !deepLinkedNeedsRefresh || !selectedId ||
+        deepLinkedOccurrence?.occurrenceId !== selectedId) return;
+    const occurrenceId = selectedId;
+    const requestKey = `${churchId}\u0000${occurrenceId}\u0000roster`;
+    const token = (detailRequestTokensRef.current.get(requestKey) || 0) + 1;
+    detailRequestTokensRef.current.set(requestKey, token);
+    setDeepLinkedRefreshStatus("pending");
+    setLazyDetails((current) => ({
+      ...current,
+      [occurrenceId]: { rosterStatus: "pending", planStatus: "pending" },
+    }));
+    let active = true;
+    void operations.load(undefined, occurrenceId, { detail: "roster" }).then((result) => {
+      if (!active || !mountedRef.current || churchIdRef.current !== churchId ||
+          principalKeyRef.current !== principalKey || selectedIdRef.current !== occurrenceId ||
+          detailRequestTokensRef.current.get(requestKey) !== token) return;
+      if (!result.success) {
+        setDeepLinkedRefreshStatus("failed");
+        setLazyDetails((current) => ({ ...current, [occurrenceId]: { rosterStatus: "failed", planStatus: "failed" } }));
+        return;
+      }
+      const refreshed = result.occurrences?.find((item) => item.occurrenceId === occurrenceId);
+      if (!refreshed) {
+        setDeepLinkedOccurrence(null);
+        setDeepLinkedNeedsRefresh(false);
+        setDeepLinkedRefreshStatus("unavailable");
+        setLazyDetails((current) => {
+          const next = { ...current };
+          delete next[occurrenceId];
+          return next;
+        });
+        return;
+      }
+      setDeepLinkedOccurrence(refreshed);
+      setDeepLinkedNeedsRefresh(false);
+      setDeepLinkedRefreshStatus(null);
+      setLazyDetails((current) => ({
+        ...current,
+        [occurrenceId]: { rosterStatus: "ready", roster: refreshed, planStatus: "ready", plan: refreshed },
+      }));
+    }).catch(() => {
+      if (!active || !mountedRef.current || churchIdRef.current !== churchId ||
+          principalKeyRef.current !== principalKey || selectedIdRef.current !== occurrenceId ||
+          detailRequestTokensRef.current.get(requestKey) !== token) return;
+      setDeepLinkedRefreshStatus("failed");
+      setLazyDetails((current) => ({ ...current, [occurrenceId]: { rosterStatus: "failed", planStatus: "failed" } }));
+    });
+    return () => { active = false; };
+  }, [churchId, deepLinkedNeedsRefresh, deepLinkedOccurrence, deepLinkedRefreshAttempt, operations, principalKey, selectedId, status]);
+
   const loadFullRangeRoster = useCallback(async (): Promise<boolean> => {
     if (fullScheduleLoadStatus === "ready" && fullScheduleOccurrences) return true;
     if (fullScheduleLoadStatus === "pending") return false;
@@ -1362,7 +1438,15 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
    * request. Being told about a change is Phase 1/2 dispatch, not reactivity.
    */
   const refreshOnReturn = useCallback(() => {
-    return load({ showLoading: false });
+    return load({ showLoading: false, preserveDirtyTimeOff: true }).then((result) => {
+      if (result.status === "applied" && rangePresetRef.current === "upcoming") {
+        ++upcomingFallbackRequestRef.current;
+        upcomingFallbackStateRef.current = { key: "", status: "idle" };
+        setUpcomingFallback({ key: "", status: "idle" });
+        setUpcomingFallbackRetry((retry) => retry + 1);
+      }
+      return result;
+    });
   }, [load]);
 
   useSyncOnReconnect(refreshOnReturn);
@@ -1440,9 +1524,11 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           : person,
       ),
     });
-    setOccurrences((current) => current.map((occurrence) =>
+    const updatedOccurrences = occurrencesRef.current.map((occurrence) =>
       occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
-    ));
+    );
+    occurrencesRef.current = updatedOccurrences;
+    setOccurrences(updatedOccurrences);
     setRangeSearch((current) => current?.status === "ready"
       ? { ...current, occurrences: current.occurrences.map((occurrence) =>
         occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
@@ -1700,6 +1786,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   }, [datedOccurrences, hasMemberRecord, initialUpcomingRange.end, initialUpcomingRange.start, operations, principalKey, rangePreset, selectedRange.end, selectedRange.start, serviceTimeZone, status, upcomingFallbackKey, upcomingRangeOverride, upcomingFallbackRetry]);
 
   const trimmedQuery = query.trim().slice(0, 120);
+  const isInitialUpcomingRange = rangePreset === "upcoming" && !upcomingRangeOverride &&
+    selectedRange.start === initialUpcomingRange.start && selectedRange.end === initialUpcomingRange.end;
   const rangeSearchKey = JSON.stringify([requestRange.start, requestRange.end, trimmedQuery.toLocaleLowerCase(), listRevision]);
   useEffect(() => {
     const term = trimmedQuery;
@@ -1715,7 +1803,23 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       void operations.load(requestRange, undefined, { summary: true, search: term }).then((result) => {
         if (!active || request !== activeSearchRequestRef.current) return;
         if (!result.success) throw new Error("Search failed");
-        setRangeSearch({ key, status: "ready", occurrences: result.occurrences });
+        const confirmedResponses = new Map<string, Pick<MyScheduleServing, "response" | "respondedAt">>();
+        occurrencesRef.current.forEach((occurrence) => occurrence.serving.forEach((person) => {
+          if (!person.isMe || !person.isPrimary) return;
+          confirmedResponses.set(`${occurrence.occurrenceId}\u0000${person.scheduleId}\u0000${person.columnKey}`, {
+            response: person.response,
+            respondedAt: person.respondedAt,
+          });
+        }));
+        const occurrencesWithCurrentResponses = (result.occurrences || []).map((occurrence) => ({
+          ...occurrence,
+          serving: occurrence.serving.map((person) => {
+            if (!person.isMe || !person.isPrimary) return person;
+            const current = confirmedResponses.get(`${occurrence.occurrenceId}\u0000${person.scheduleId}\u0000${person.columnKey}`);
+            return current ? { ...person, ...current } : person;
+          }),
+        }));
+        setRangeSearch({ key, status: "ready", occurrences: occurrencesWithCurrentResponses });
       }).catch(() => {
         if (active && request === activeSearchRequestRef.current) setRangeSearch({ key, status: "failed", occurrences: [] });
       });
@@ -1743,6 +1847,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
 
   useEffect(() => {
     if (status !== "ready" || !selectedId) return;
+    if (deepLinkedNeedsRefresh && deepLinkedOccurrence?.occurrenceId === selectedId) return;
     const cached = lazyDetails[selectedId];
     if (cached?.rosterStatus === "pending" || cached?.rosterStatus === "ready") return;
     const selectedSummary = occurrences.find((item) => item.occurrenceId === selectedId);
@@ -1760,7 +1865,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       return;
     }
     void loadOccurrenceDetail(selectedId, "roster");
-  }, [deepLinkedOccurrence, lazyDetails, loadOccurrenceDetail, occurrences, selectedId, status]);
+  }, [deepLinkedNeedsRefresh, deepLinkedOccurrence, lazyDetails, loadOccurrenceDetail, occurrences, selectedId, status]);
 
   useEffect(() => {
     const state = location.state as { openOccurrenceId?: unknown; openScheduleId?: unknown } | null;
@@ -1775,6 +1880,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     const isVisibleToThisUser = datedOccurrences.some((item) => item.occurrenceId === requestedOccurrenceId);
     if (isVisibleToThisUser) {
       setDeepLinkedOccurrence(null);
+      setDeepLinkedNeedsRefresh(false);
+      setDeepLinkedRefreshStatus(null);
       setDeepLinkState(null);
       setSelectedId(requestedOccurrenceId);
       navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
@@ -1796,6 +1903,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       const occurrence = result.occurrences.find((item) => item.occurrenceId === requestedOccurrenceId);
       if (occurrence) {
         setDeepLinkedOccurrence(occurrence);
+        setDeepLinkedNeedsRefresh(false);
+        setDeepLinkedRefreshStatus(null);
         setLazyDetails((current) => ({ ...current, [requestedOccurrenceId]: {
           rosterStatus: "ready", roster: occurrence, planStatus: "ready", plan: occurrence,
         } }));
@@ -1929,6 +2038,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const selected = useMemo(
     () => {
       if (!selectedId) return null;
+      if (deepLinkedNeedsRefresh && deepLinkedOccurrence?.occurrenceId === selectedId) return null;
       const summary = datedOccurrences.find((item) => item.occurrenceId === selectedId) ||
         (deepLinkedOccurrence?.occurrenceId === selectedId ? deepLinkedOccurrence : null);
       if (!summary) return null;
@@ -1945,7 +2055,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       const plans = details?.planStatus === "ready" ? details.plan?.plans || [] : summary.plans;
       return { ...summary, serving, plan, plans };
     },
-    [datedOccurrences, deepLinkedOccurrence, lazyDetails, selectedId],
+    [datedOccurrences, deepLinkedNeedsRefresh, deepLinkedOccurrence, lazyDetails, selectedId],
   );
 
   const selectedNavIndex = useMemo(() => {
@@ -2015,7 +2125,12 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           acceptingPending={acceptingPending}
           onRespond={respondToAssignment}
           onRetryResponse={retryResponseRefresh}
-          onOpen={() => { setDeepLinkedOccurrence(null); setSelectedId(occurrence.occurrenceId); }}
+          onOpen={() => {
+            setDeepLinkedOccurrence(null);
+            setDeepLinkedNeedsRefresh(false);
+            setDeepLinkedRefreshStatus(null);
+            setSelectedId(occurrence.occurrenceId);
+          }}
         />
       ))}
     </ul>
@@ -2048,7 +2163,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           onRetry={retryResponseRefresh}
         />
 
-        {hasMemberRecord ? (
+        {hasMemberRecord && hasAuthoritativeMemberSnapshot ? (
           <div className={status === "ready" && !selected ? undefined : "hidden"}>
             <MyScheduleBlockouts
               key={churchId}
@@ -2079,6 +2194,32 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                 <Button variant="textLink" onClick={() => {
                   setDeepLinkState(null);
                   navigate(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
+                }}>Return to My Schedule</Button>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+
+        {deepLinkedRefreshStatus ? (
+          <div role={deepLinkedRefreshStatus === "pending" ? "status" : "alert"} className="flex flex-wrap items-center gap-3 text-sm text-amber-200">
+            <p>{deepLinkedRefreshStatus === "pending"
+              ? "Refreshing the selected service detailsâ€¦"
+              : deepLinkedRefreshStatus === "unavailable"
+                ? "That service is no longer available on this schedule."
+                : "Could not confirm that service is still available. Your selected date range is unchanged."}</p>
+            {deepLinkedRefreshStatus !== "pending" ? (
+              <>
+                {deepLinkedRefreshStatus === "failed" ? (
+                  <Button variant="secondary" onClick={() => {
+                    setDeepLinkedRefreshStatus("pending");
+                    setDeepLinkedRefreshAttempt((attempt) => attempt + 1);
+                  }}>Retry service refresh</Button>
+                ) : null}
+                <Button variant="textLink" onClick={() => {
+                  setDeepLinkedOccurrence(null);
+                  setDeepLinkedNeedsRefresh(false);
+                  setDeepLinkedRefreshStatus(null);
+                  setSelectedId(null);
                 }}>Return to My Schedule</Button>
               </>
             ) : null}
@@ -2123,7 +2264,12 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                 ? () => setSelectedId(navigable[selectedNavIndex + 1].occurrenceId)
                 : undefined
             }
-            onBack={() => { setSelectedId(null); setDeepLinkedOccurrence(null); }}
+            onBack={() => {
+              setSelectedId(null);
+              setDeepLinkedOccurrence(null);
+              setDeepLinkedNeedsRefresh(false);
+              setDeepLinkedRefreshStatus(null);
+            }}
             onCopyLink={copyLink}
             onViewLink={viewLink}
             churchName={churchName}
@@ -2282,7 +2428,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                 <Button type="button" variant="secondary" onClick={() => setSearchRetryVersion((version) => version + 1)}>Retry search</Button>
               </div>
             ) : null}
-            {!trimmedQuery || (rangeSearch?.key === rangeSearchKey && rangeSearch.status === "ready") ? upcoming.length === 0 && past.length === 0 ? (
+            {!trimmedQuery || (rangeSearch?.key === rangeSearchKey && rangeSearch.status === "ready") ?
+              upcoming.length === 0 && past.length === 0 && (!isInitialUpcomingRange || hasFilters) ? (
               <p className="text-sm text-gray-300">
                 {hasFilters
                   ? "Nothing matches that search."
@@ -2290,7 +2437,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
               </p>
             ) : null : null}
 
-            {(!trimmedQuery || (rangeSearch?.key === rangeSearchKey && rangeSearch.status === "ready")) && upcoming.length === 0 && past.length > 0 ? (
+            {(!trimmedQuery || (rangeSearch?.key === rangeSearchKey && rangeSearch.status === "ready")) &&
+              upcoming.length === 0 && past.length > 0 && (!isInitialUpcomingRange || hasFilters) ? (
               <p className="text-sm text-gray-300">
                 {hasFilters
                   ? "Nothing upcoming matches that search."
