@@ -477,7 +477,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       return route.fulfill({ response: committed });
     });
     await emptyPage.goto(`${base}/s#${emptyCredential.token}`);
-    await emptyPage.getByText("You are not scheduled for anything coming up.", { exact: true }).waitFor();
+    await emptyPage.getByText("No upcoming assignments were found.", { exact: true }).waitFor();
     assert.equal(await emptyPage.getByRole("button", { name: /Open December service/i }).count(), 0);
     await emptyPage.getByRole("button", { name: /Time off/i }).click();
     await emptyPage.getByRole("button", { name: /Add single day/i }).click();
@@ -507,7 +507,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     assert.equal((await db.collection(COLLECTIONS.teamIntakeForms).doc(formId).get()).data().availabilityOccurrences.length, 2);
     const returning = await emptyContext.newPage();
     await returning.goto(`${base}/s`);
-    await returning.getByText("You are not scheduled for anything coming up.", { exact: true }).waitFor();
+    await returning.getByText("No upcoming assignments were found.", { exact: true }).waitFor();
     await emptyMemberRef.update({ archivedAt: new Date().toISOString() });
     await returning.reload();
     await returning.getByRole("button", { name: "Verify identity", exact: true }).waitFor();
