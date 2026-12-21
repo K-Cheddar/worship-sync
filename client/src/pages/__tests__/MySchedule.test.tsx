@@ -1372,7 +1372,10 @@ describe("MySchedule", () => {
     expect(screen.queryByRole("button", { name: /Open Evening Service/i })).not.toBeInTheDocument();
   });
 
-  it("shows an individual response confirmed while searching", async () => {
+  it.each([
+    ["accepted", "Accept", "Accepted"],
+    ["declined", "Decline", "Declined"],
+  ] as const)("shows an individual %s response confirmed while searching", async (_response, action, expectedStatus) => {
     const user = userEvent.setup();
     let current = responseOccurrence();
     mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
@@ -1394,9 +1397,9 @@ describe("MySchedule", () => {
 
     const search = await screen.findByRole("textbox", { name: /Search/i });
     await user.type(search, "director");
-    await user.click(await screen.findByRole("button", { name: /^Accept Director/i }));
+    await user.click(await screen.findByRole("button", { name: new RegExp(`^${action} Director`, "i") }));
 
-    expect(await screen.findByText("Accepted")).toBeInTheDocument();
+    expect(await screen.findByText(expectedStatus)).toBeInTheDocument();
     expect(screen.queryByText("You have 1 assignment waiting for a response.")).not.toBeInTheDocument();
     expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
   });
