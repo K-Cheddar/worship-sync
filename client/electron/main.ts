@@ -356,7 +356,7 @@ const appShutdownLifecycle = createAppShutdownLifecycle({
     await videoDownloader?.shutdown();
   },
   requestAppQuit: () => app.quit(),
-  onShutdownCommitted: () => {
+  onControllerCloseCommitted: () => {
     isAppClosing = true;
     cancelPendingDisplayRestoration();
     cancelPendingDisplayRestoration = () => undefined;
@@ -1053,6 +1053,7 @@ const createWindow = () => {
     }
     identifyOverlay = null;
     destroyLocalVideoCaptureHost();
+    appShutdownLifecycle.controllerDidClose();
   });
 };
 

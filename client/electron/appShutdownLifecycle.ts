@@ -12,34 +12,38 @@ export const createAppShutdownLifecycle = (options: {
   hasVideoDownloader: () => boolean;
   shutdownVideoDownloader: () => Promise<void>;
   requestAppQuit: () => void;
-  onShutdownCommitted: () => void;
+  onControllerCloseCommitted: () => void;
   onShutdownError?: (error: unknown) => void;
 }) => {
-  let shutdownCommitted = false;
   let controllerCloseRequested = false;
+  let controllerCloseCommitted = false;
   let controllerConfirmationPending = false;
+  let explicitQuitRequested = false;
   let videoDownloaderShutdownPending = false;
   let videoDownloaderShutdownComplete = false;
 
-  const commitShutdown = () => {
-    if (shutdownCommitted) return;
-    shutdownCommitted = true;
+  const commitControllerClose = () => {
+    if (controllerCloseCommitted) return true;
+    controllerCloseCommitted = true;
     controllerCloseRequested = false;
-    options.onShutdownCommitted();
+    options.onControllerCloseCommitted();
+    return true;
   };
 
   const handleBeforeQuit = (event: BeforeQuitEvent) => {
-    if (!shutdownCommitted) {
-      const controller = options.getControllerWindow();
-      if (controller && !controller.isDestroyed()) {
-        event.preventDefault();
-        if (!controllerCloseRequested) {
-          controllerCloseRequested = true;
-          controller.close();
-        }
-        return;
+    explicitQuitRequested = true;
+    const controller = options.getControllerWindow();
+    if (controller && !controller.isDestroyed()) {
+      event.preventDefault();
+      if (
+        !controllerCloseRequested &&
+        !controllerCloseCommitted &&
+        !controllerConfirmationPending
+      ) {
+        controllerCloseRequested = true;
+        controller.close();
       }
-      commitShutdown();
+      return;
     }
 
     if (
@@ -65,10 +69,9 @@ export const createAppShutdownLifecycle = (options: {
   const confirmControllerClose = async (
     confirmClose: () => Promise<boolean>,
   ): Promise<boolean> => {
-    if (shutdownCommitted) return true;
+    if (controllerCloseCommitted) return true;
     if (controllerConfirmationPending) return false;
     controllerConfirmationPending = true;
-    controllerCloseRequested = false;
 
     let accepted = false;
     try {
@@ -78,22 +81,30 @@ export const createAppShutdownLifecycle = (options: {
     } finally {
       controllerConfirmationPending = false;
     }
-    if (!accepted) return false;
+    if (!accepted) {
+      controllerCloseRequested = false;
+      explicitQuitRequested = false;
+      return false;
+    }
 
-    commitShutdown();
-    return true;
+    return commitControllerClose();
   };
 
-  const commitControllerClose = () => {
-    commitShutdown();
-    return true;
+  const controllerDidClose = () => {
+    const shouldResumeQuit = explicitQuitRequested;
+    explicitQuitRequested = false;
+    controllerCloseRequested = false;
+    controllerCloseCommitted = false;
+    controllerConfirmationPending = false;
+    if (shouldResumeQuit) options.requestAppQuit();
   };
 
   return {
     handleBeforeQuit,
     confirmControllerClose,
     commitControllerClose,
-    isShutdownCommitted: () => shutdownCommitted,
+    controllerDidClose,
+    isControllerCloseCommitted: () => controllerCloseCommitted,
     isVideoDownloaderShutdownPending: () => videoDownloaderShutdownPending,
   };
 };
