@@ -12,6 +12,7 @@ import { useDispatch, useSelector } from "../../hooks";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
 import { DISPLAY_OUTPUT_TYPE_LABELS } from "../../utils/displayOutputs";
 import {
+  getOutputMirrorStartBlockReason,
   selectOutputFollowing,
   selectOutputFollowingName,
   selectOutputMirrorPending,
@@ -67,6 +68,15 @@ const MirrorDisplayTile = ({
   const configuredSource = outputs.find(
     (candidate) => candidate.id === sourceOutputId && candidate.enabled,
   );
+  const mirrorStartBlockReason = useSelector((state: RootState) =>
+    configuredSource
+      ? getOutputMirrorStartBlockReason(
+          state.presentation.outputs,
+          outputId,
+          configuredSource.id,
+        )
+      : null,
+  );
   const followingSource = outputs.find((candidate) => candidate.id === followingId);
   const isFollowing = Boolean(followingId);
   const isMirrorPreviewCollapsed = !mirrorPreviewState.expanded;
@@ -87,6 +97,16 @@ const MirrorDisplayTile = ({
     : isFollowing
       ? `Mirroring ${followingSource ? labelForOutput(followingSource) : followingName || followingId}`
       : "";
+  const mirrorStartBlockMessage = mirrorStartBlockReason
+    ? {
+        "missing-destination": "This display is no longer available. Refresh display settings and try again.",
+        "missing-source": "The selected source is not available. Refresh display settings and try again.",
+        self: "This display cannot mirror itself.",
+        "unsupported-type": "This display cannot mirror that screen type.",
+        "source-is-following": `Stop mirroring ${configuredSource?.name ?? "the source"} before using it as a source.`,
+        "destination-has-followers": "Stop the mirrors using this display before it can mirror another display.",
+      }[mirrorStartBlockReason]
+    : "";
 
   const sourcePreviewContent = isValidElement(sourcePreview)
     ? cloneElement(sourcePreview as MirrorPreviewElement, {
@@ -130,9 +150,13 @@ const MirrorDisplayTile = ({
           )}
           aria-label={isFollowing ? "Stop mirroring" : `Mirror ${configuredSource ? labelForOutput(configuredSource) : "display"}`}
           aria-pressed={isFollowing}
-          disabled={isFollowingPending || (!isFollowing && !configuredSource)}
-          title={mirrorStatusMessage || undefined}
-          aria-describedby={mirrorStatusMessage ? mirrorStatusId : undefined}
+          disabled={isFollowingPending || (!isFollowing && (!configuredSource || Boolean(mirrorStartBlockReason)))}
+          title={mirrorStatusMessage || mirrorStartBlockMessage || undefined}
+          aria-describedby={mirrorStatusMessage
+            ? mirrorStatusId
+            : mirrorStartBlockMessage
+              ? `${mirrorStatusId}-restriction`
+              : undefined}
           onClick={() =>
             dispatch(
               setOutputFollowing({
@@ -184,6 +208,16 @@ const MirrorDisplayTile = ({
         >
           {mirrorStatusMessage}
         </span>
+      )}
+      {!isFollowing && mirrorStartBlockMessage && (
+        <p
+          id={`${mirrorStatusId}-restriction`}
+          className="w-full text-xs text-amber-200"
+          role="status"
+          aria-live="polite"
+        >
+          {mirrorStartBlockMessage}
+        </p>
       )}
       {isFollowing && (!followingSource?.enabled || followingId !== sourceOutputId) && (
         <p className="w-full text-xs text-amber-200">

@@ -514,10 +514,10 @@ const TransmitHandler = ({
     );
   }, [dispatch, isTransmitting, visibleOutputs]);
 
-  // Clear All follows this controller's assigned, enabled push displays only.
+  // Clear All follows the same eligible display scope as this panel's Live All.
   const clearableOutputIds = useMemo(
-    () => ownedOutputs.map((output) => output.id),
-    [ownedOutputs],
+    () => visibleOutputs.map((output) => output.id),
+    [visibleOutputs],
   );
 
   const handleClearAll = useCallback(() => {

@@ -97,8 +97,15 @@ const loadStoreWithPresentationSync = (
   let serviceTimesSliceModule: any;
   let timersSliceModule: any;
   let presentationSyncErrorBusModule: any;
+  let displayOutputsSliceModule: any;
+  let controllerProfilesSliceModule: any;
+  let displayMirrorSettingsSliceModule: any;
   const setMock = jest.fn();
   const updateMock = jest.fn();
+  const remoteValues = new Map<string, unknown>();
+  const getMock = jest.fn(async (path: unknown) => ({
+    val: () => remoteValues.get(String(path)) ?? null,
+  }));
   const runTransactionMock = jest.fn(
     async (_path: unknown, update: (current: unknown) => unknown) => {
       const value = update([]);
@@ -144,13 +151,19 @@ const loadStoreWithPresentationSync = (
       runTransaction: runTransactionMock,
       set: setMock,
       update: updateMock,
-      get: jest.fn(),
+      get: getMock,
     }));
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     storeModule = require("./store");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     presentationSliceModule = require("./presentationSlice");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    displayOutputsSliceModule = require("./displayOutputsSlice");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    controllerProfilesSliceModule = require("./controllerProfilesSlice");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    displayMirrorSettingsSliceModule = require("./displayMirrorSettingsSlice");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     serviceTimesSliceModule = require("./serviceTimesSlice");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -164,6 +177,9 @@ const loadStoreWithPresentationSync = (
     writePresentationSnapshotToFirebase:
       storeModule.writePresentationSnapshotToFirebase,
     presentationSlice: presentationSliceModule.presentationSlice,
+    displayOutputsSlice: displayOutputsSliceModule.displayOutputsSlice,
+    controllerProfilesSlice: controllerProfilesSliceModule.controllerProfilesSlice,
+    displayMirrorSettingsSlice: displayMirrorSettingsSliceModule.displayMirrorSettingsSlice,
     serviceTimesSlice: serviceTimesSliceModule.serviceTimesSlice,
     timersSlice: timersSliceModule.timersSlice,
     registerPresentationSyncErrorHandler:
@@ -172,6 +188,8 @@ const loadStoreWithPresentationSync = (
     setMock,
     updateMock,
     refMock,
+    getMock,
+    remoteValues,
     runTransactionMock,
   };
 };
@@ -8433,6 +8451,144 @@ describe("store module", () => {
     await writePresentationSnapshotToFirebase(store.getState());
 
     expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unconfirmed mirror request out of source-triggered publication", async () => {
+    const {
+      store,
+      presentationSlice,
+      displayOutputsSlice,
+      controllerProfilesSlice,
+      displayMirrorSettingsSlice,
+      globalFireDbInfo,
+      updateMock,
+      runTransactionMock,
+      remoteValues,
+    } = loadStoreWithPresentationSync();
+    const destinationPresentation = createScreenPresentation(
+      "projector",
+      Date.now() + 20_000,
+      { name: "Lobby's independent stage" },
+    );
+    const remoteOutputs = {
+      projector: {
+        type: "projector",
+        info: createScreenPresentation("projector", Date.now() + 10_000, {
+          name: "Main stage",
+        }),
+        followingOutputId: "",
+      },
+      out_tv2: {
+        type: "projector",
+        info: destinationPresentation,
+        followingOutputId: "",
+      },
+    };
+    const controllerProfiles = [{
+      id: "lobby-controller",
+      type: "aux-presentation",
+      name: "Lobby Controller",
+      order: 0,
+      enabled: true,
+      outputIds: ["out_tv2"],
+      outputsConfigured: true,
+      defaultSendOutputIds: [],
+      outlineScope: "lobby-controller",
+    }];
+    const displayOutputs = [
+      { id: "projector", type: "projector", name: "Main", order: 0, enabled: true },
+      { id: "out_tv2", type: "projector", name: "Lobby", order: 1, enabled: true },
+    ];
+    remoteValues.set(
+      "churches/church-main/data/displayOutputs",
+      displayOutputs,
+    );
+    remoteValues.set(
+      "churches/church-main/data/controllerProfiles",
+      controllerProfiles,
+    );
+    remoteValues.set(
+      "churches/church-main/data/displayMirrorSettings",
+      {
+        out_tv2: {
+          configured: true,
+          sourceIds: ["projector"],
+          preferredSourceId: "projector",
+        },
+      },
+    );
+    remoteValues.set(
+      "churches/church-main/data/presentation/outputs",
+      remoteOutputs,
+    );
+    store.dispatch(displayOutputsSlice.actions.setDisplayOutputsForChurch({
+      churchId: "church-main",
+      data: displayOutputs,
+    }));
+    store.dispatch(controllerProfilesSlice.actions.setControllerProfilesForChurch({
+      churchId: "church-main",
+      data: controllerProfiles,
+    }));
+    store.dispatch(displayMirrorSettingsSlice.actions.setDisplayMirrorSettingsForChurch({
+      churchId: "church-main",
+      data: {
+        out_tv2: {
+          configured: true,
+          sourceIds: ["projector"],
+          preferredSourceId: "projector",
+        },
+      },
+    }));
+    store.dispatch(presentationSlice.actions.updateOutputsFromRemote({
+      outputs: remoteOutputs,
+      completeSnapshot: true,
+    }));
+
+    let finishTransaction!: (result: {
+      committed: boolean;
+      snapshot: { val: () => unknown };
+    }) => void;
+    const delayedTransaction = new Promise<{
+      committed: boolean;
+      snapshot: { val: () => unknown };
+    }>((resolve) => { finishTransaction = resolve; });
+    runTransactionMock.mockImplementationOnce(async () => delayedTransaction);
+    store.dispatch(presentationSlice.actions.setOutputFollowing({
+      outputId: "out_tv2",
+      followingOutputId: "projector",
+      followingOutputName: "Main",
+      controllerId: "lobby-controller",
+    }));
+    await waitFor(() => expect(runTransactionMock).toHaveBeenCalledTimes(1));
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("");
+    expect(store.getState().presentation.pendingMirrorChanges.out_tv2).toBeTruthy();
+
+    store.dispatch(presentationSlice.actions.updateProjector({
+      ...createScreenPresentation("projector", Date.now() + 30_000, {
+        name: "Main stage advanced while mirror was pending",
+      }),
+      skipTransmissionCheck: true,
+    }));
+    await waitForListenerDelay(40);
+
+    const publishedOutputKeys = updateMock.mock.calls.flatMap(([, update]) =>
+      Object.keys(update as Record<string, unknown>),
+    ).filter((key) => key.startsWith("outputs/out_tv2/"));
+    expect(publishedOutputKeys).toEqual([]);
+    expect(store.getState().presentation.outputs.out_tv2.info.name)
+      .toBe("Lobby's independent stage");
+
+    finishTransaction({
+      committed: false,
+      snapshot: { val: () => remoteOutputs },
+    });
+    await waitFor(() => expect(
+      store.getState().presentation.pendingMirrorChanges.out_tv2,
+    ).toBeUndefined());
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("");
+    expect(store.getState().presentation.outputs.out_tv2.info.name)
+      .toBe("Lobby's independent stage");
+    expect(globalFireDbInfo.churchId).toBe("church-main");
   });
 
   it("refreshes a queued presentation delta after a newer remote slide applies", async () => {

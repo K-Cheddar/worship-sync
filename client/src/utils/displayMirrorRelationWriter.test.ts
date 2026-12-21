@@ -284,6 +284,56 @@ describe("writeActiveDisplayMirrorRelation", () => {
     });
   });
 
+  it("captures the latest remote destination content after a transaction retry", async () => {
+    const initial = {
+      out_tv2: {
+        type: "projector",
+        info: { name: "Older Lobby stage", time: 100 },
+        prevInfo: { name: "Older previous", time: 90 },
+        followingOutputId: "",
+      },
+      projector: { type: "projector", info: { name: "Main" }, followingOutputId: "" },
+    };
+    const latest = {
+      ...initial,
+      out_tv2: {
+        ...initial.out_tv2,
+        info: { name: "Latest Lobby stage", time: 200 },
+        prevInfo: { name: "Latest previous", time: 190 },
+      },
+    };
+    values.set(path, initial);
+    mockRunTransaction.mockImplementationOnce(async (target, updateFn) => {
+      // Firebase may rerun a transaction callback after another controller
+      // updates the destination while the first attempt is in flight.
+      updateFn(values.get(target.path));
+      values.set(target.path, latest);
+      const retried = updateFn(values.get(target.path));
+      values.set(target.path, retried);
+      return { committed: true, snapshot: { val: () => retried } };
+    });
+
+    const result = await writeActiveDisplayMirrorRelation(
+      db,
+      "church",
+      "out_tv2",
+      "projector",
+      "",
+      undefined,
+      "Projector",
+    );
+
+    expect(result).toMatchObject({ status: "committed" });
+    expect(values.get(path)).toMatchObject({
+      out_tv2: {
+        info: { name: "Latest Lobby stage", time: 200 },
+        followingOutputId: "projector",
+        stagedInfo: { name: "Latest Lobby stage", time: 200 },
+        stagedPrevInfo: { name: "Latest previous", time: 190 },
+      },
+    });
+  });
+
   it("rejects a stale local relation instead of overwriting a newer controller change", async () => {
     values.set(path, {
       out_tv2: { type: "projector", followingOutputId: "out_tvs" },

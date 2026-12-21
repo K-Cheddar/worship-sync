@@ -15,9 +15,10 @@ import { setDisplayMirrorSettingsForChurch } from "./displayMirrorSettingsSlice"
 import type { Presentation } from "../types";
 
 const mockWriteActiveMirrorRelation = jest.fn();
+const mockWriteDisplayMirrorHoldSnapshot = jest.fn().mockResolvedValue(true);
 jest.mock("../utils/displayMirrorRelationWriter", () => ({
   writeActiveDisplayMirrorRelation: (...args: unknown[]) => mockWriteActiveMirrorRelation(...args),
-  writeDisplayMirrorHoldSnapshot: jest.fn().mockResolvedValue(true),
+  writeDisplayMirrorHoldSnapshot: (...args: unknown[]) => mockWriteDisplayMirrorHoldSnapshot(...args),
   clearRemoteOutputAndHoldFollowers: jest.fn().mockResolvedValue(true),
   readActiveDisplayMirrorRelation: jest.fn().mockResolvedValue(null),
 }));
@@ -69,10 +70,30 @@ describe("presentation output registry lifecycle", () => {
       serviceRuntime: false,
       serviceManagement: false,
     };
-    mockWriteActiveMirrorRelation.mockReset().mockImplementation(async () => {
+    mockWriteActiveMirrorRelation.mockReset().mockImplementation(async (
+      _db: unknown,
+      _churchId: unknown,
+      destinationId: string,
+      followingOutputId: string,
+      _expectedFollowingOutputId: string,
+      _controllerId: string | undefined,
+      followingOutputName?: string,
+    ) => {
       globalFireDbInfo.writeCapabilities.presentation = false;
-      return { status: "committed", operationId: "test-operation", revision: 1 };
+      return {
+        status: "committed",
+        operationId: "test-operation",
+        revision: 1,
+        outputs: {
+          [destinationId]: {
+            type: "projector",
+            followingOutputId,
+            followingOutputName,
+          },
+        },
+      };
     });
+    mockWriteDisplayMirrorHoldSnapshot.mockReset().mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -352,6 +373,53 @@ describe("presentation output registry lifecycle", () => {
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source live");
   });
 
+  it("keeps held frames and reconciles them from wrapped remote snapshots", async () => {
+    loadRegistry();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_source: {
+        type: "projector",
+        info: { displayType: "projector", name: "Held source frame", type: "song", slide: null, time: 20 },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "Lobby stage", type: "song", slide: null, time: 10 },
+        followingOutputId: "out_source",
+        followingOutputName: "Source",
+      },
+    }));
+    const heldSnapshot = store.getState().presentation.outputs.out_tv2.followingSnapshot;
+    expect(heldSnapshot?.info.name).toBe("Held source frame");
+
+    globalFireDbInfo.writeCapabilities.presentation = true;
+    store.dispatch(updateOutputsFromRemote({
+      outputs: {
+        out_tv2: {
+          type: "projector",
+          followingOutputId: "out_source",
+          followingOutputName: "Source",
+        },
+      },
+      completeSnapshot: true,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot).toEqual(heldSnapshot);
+    expect(mockWriteDisplayMirrorHoldSnapshot).toHaveBeenCalledWith(
+      globalFireDbInfo.db,
+      "church-a",
+      "out_tv2",
+      "out_source",
+      heldSnapshot,
+      "Source",
+    );
+  });
+
   it("captures the current source frame if its configured relationship is removed", async () => {
     const withSource = [
       ...registry,
@@ -539,6 +607,7 @@ describe("presentation output registry lifecycle", () => {
       followingOutputId: "out_source",
       followingOutputName: "Lobby Source",
     }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source frame");
 
     store.dispatch(setDisplayOutputsForChurch({ churchId: "church-a", data: registry }));

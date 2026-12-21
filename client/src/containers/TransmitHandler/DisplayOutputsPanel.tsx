@@ -140,16 +140,25 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const { showToast } = useToast();
-  const { firebaseDb, churchId, access } = useContext(GlobalInfoContext) || {};
+  const { firebaseDb, churchId, userId, access, sharedDataReady } = useContext(GlobalInfoContext) || {};
   const canConfigureDisplays = access === "full" || access === "music";
   const canConfigureDisplaysRef = useRef(canConfigureDisplays);
   canConfigureDisplaysRef.current = canConfigureDisplays;
-  const persistenceOwnerRef = useRef({ firebaseDb, churchId });
-  persistenceOwnerRef.current = { firebaseDb, churchId };
+  const persistenceOwnerRef = useRef({ firebaseDb, churchId, userId, access, sharedDataReady });
+  persistenceOwnerRef.current = { firebaseDb, churchId, userId, access, sharedDataReady };
   const isCurrentPersistenceOwner = useCallback(
-    (owner: { firebaseDb: typeof firebaseDb; churchId: typeof churchId }) =>
+    (owner: {
+      firebaseDb: typeof firebaseDb;
+      churchId: typeof churchId;
+      userId: typeof userId;
+      access: typeof access;
+      sharedDataReady: typeof sharedDataReady;
+    }) =>
       persistenceOwnerRef.current.firebaseDb === owner.firebaseDb &&
-      persistenceOwnerRef.current.churchId === owner.churchId,
+      persistenceOwnerRef.current.churchId === owner.churchId &&
+      persistenceOwnerRef.current.userId === owner.userId &&
+      persistenceOwnerRef.current.access === owner.access &&
+      persistenceOwnerRef.current.sharedDataReady === owner.sharedDataReady,
     [],
   );
 
@@ -162,7 +171,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   const areControllerProfilesLoaded = useSelector(
     (state) => state.controllerProfiles?.isLoaded ?? false,
   );
-  const { assignOutput, isPending } = useControllerOutputAssignment();
+  const { assignOutput, removeDeletedOutputAssignment, isPending } = useControllerOutputAssignment();
   const mirrorSettings = useDisplayMirrorSettings();
   // Before the first remote read, `outputs` is the shipped built-in list rather
   // than this church's registry. Persisting from that state overwrites real
@@ -249,17 +258,20 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   const [existingOutputId, setExistingOutputId] = useState("");
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [addDialogStep, setAddDialogStep] = useState<"choices" | "create" | "existing">("choices");
+  const [isAddingDisplay, setIsAddingDisplay] = useState(false);
+  const [displayPendingRemoval, setDisplayPendingRemoval] =
+    useState<DisplayOutput | null>(null);
+  const pendingRemovalOwnerRef = useRef<typeof persistenceOwnerRef.current | null>(null);
+  const [isRemovingDisplay, setIsRemovingDisplay] = useState(false);
   useEffect(() => {
     setExistingOutputId("");
     setNewName("");
     setNewType(activeControllerProfile.type === "overlay" ? "stream" : "projector");
     setIsAddDialogOpen(false);
     setAddDialogStep("choices");
-  }, [activeControllerId, activeControllerProfile.type, churchId]);
-  const [isAddingDisplay, setIsAddingDisplay] = useState(false);
-  const [displayPendingRemoval, setDisplayPendingRemoval] =
-    useState<DisplayOutput | null>(null);
-  const [isRemovingDisplay, setIsRemovingDisplay] = useState(false);
+    setDisplayPendingRemoval(null);
+    pendingRemovalOwnerRef.current = null;
+  }, [access, activeControllerId, activeControllerProfile.type, churchId, firebaseDb, sharedDataReady, userId]);
   const pendingWrite = useRef<{
     timer: ReturnType<typeof setTimeout>;
     failureMessage: string;
@@ -368,7 +380,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   const handleAdd = useCallback(async () => {
     if ((!isRegistryManager && !hasActiveControllerContext) || !canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return false;
     setIsAddingDisplay(true);
-    const startedFor = { firebaseDb, churchId };
+    const startedFor = { firebaseDb, churchId, userId, access, sharedDataReady };
     const addAction = addDisplayOutput({ type: newType, name: newName });
     const outputId = addAction.payload.id;
     try {
@@ -447,6 +459,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     applyAndPersist,
     activeControllerId,
     activeControllerProfile.name,
+    access,
     areControllerProfilesLoaded,
     assignOutput,
     canConfigureDisplays,
@@ -463,12 +476,18 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     mirrorSettings.ready,
     showToast,
     store,
+    sharedDataReady,
+    userId,
   ]);
 
   const handleRemove = useCallback(
-    async (outputId: string) => {
-      const startedFor = { firebaseDb, churchId };
-      const outputBeingDeleted = store.getState().displayOutputs.list.find(
+    async (outputId: string, retainedOutput?: DisplayOutput) => {
+      const startedFor = { firebaseDb, churchId, userId, access, sharedDataReady };
+      if (
+        pendingRemovalOwnerRef.current &&
+        !isCurrentPersistenceOwner(pendingRemovalOwnerRef.current)
+      ) return false;
+      const outputBeingDeleted = retainedOutput ?? store.getState().displayOutputs.list.find(
         (candidate) => candidate.id === outputId,
       );
       const heldRenderSettings = outputBeingDeleted && isPushOutputType(outputBeingDeleted.type)
@@ -485,7 +504,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       // Only once the registry actually dropped it. Clearing presentation for a
       // display Firebase still lists would blank a screen that is still real.
       if (!saved) return false;
-      if (!isCurrentPersistenceOwner(startedFor)) return true;
+      if (!isCurrentPersistenceOwner(startedFor)) return false;
       let assignmentsCleaned = true;
       const currentProfiles = selectControllerProfiles(store.getState());
       for (const profile of currentProfiles) {
@@ -493,9 +512,9 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           !profile.outputIds.includes(outputId) &&
           !profile.defaultSendOutputIds.includes(outputId)
         ) continue;
-        const cleaned = await assignOutput(profile.id, outputId, false);
+        const cleaned = await removeDeletedOutputAssignment(profile.id, outputId);
         if (!cleaned) assignmentsCleaned = false;
-        if (!isCurrentPersistenceOwner(startedFor)) return true;
+        if (!isCurrentPersistenceOwner(startedFor)) return false;
       }
       if (!assignmentsCleaned) {
         showToast(
@@ -506,8 +525,18 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       // Presentation writes are keyed per output, so a removed display's node
       // has to be cleared explicitly or updateOutputsFromRemote would recreate
       // the slot on other machines.
-      await clearRemoteOutputState(outputId, heldRenderSettings);
-      if (!isCurrentPersistenceOwner(startedFor)) return true;
+      const presentationCleaned = await clearRemoteOutputState(
+        outputId,
+        heldRenderSettings,
+        startedFor,
+      );
+      if (!isCurrentPersistenceOwner(startedFor)) return false;
+      if (!presentationCleaned) {
+        showToast(
+          "Display removed, but its live presentation state could not be cleared. Try cleanup again.",
+          "error",
+        );
+      }
       const mirrorCleaned = await removeDisplayMirrorOutputReferences(
         firebaseDb,
         churchId,
@@ -517,21 +546,44 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       if (!mirrorCleaned) {
         showToast("Display removed, but its saved mirror references could not be cleaned up.", "error");
       }
-      return true;
+      return assignmentsCleaned && presentationCleaned && mirrorCleaned;
     },
-    [applyAndPersist, assignOutput, churchId, firebaseDb, isCurrentPersistenceOwner, legacyMonitorSettings, showToast, store],
+    [
+      access,
+      applyAndPersist,
+      churchId,
+      firebaseDb,
+      isCurrentPersistenceOwner,
+      legacyMonitorSettings,
+      removeDeletedOutputAssignment,
+      sharedDataReady,
+      showToast,
+      store,
+      userId,
+    ],
   );
 
   const handleConfirmRemove = useCallback(async () => {
     if (!displayPendingRemoval) return;
+    if (
+      !pendingRemovalOwnerRef.current ||
+      !isCurrentPersistenceOwner(pendingRemovalOwnerRef.current)
+    ) {
+      pendingRemovalOwnerRef.current = null;
+      setDisplayPendingRemoval(null);
+      return;
+    }
     setIsRemovingDisplay(true);
     try {
-      const removed = await handleRemove(displayPendingRemoval.id);
-      if (removed) setDisplayPendingRemoval(null);
+      const removed = await handleRemove(displayPendingRemoval.id, displayPendingRemoval);
+      if (removed) {
+        pendingRemovalOwnerRef.current = null;
+        setDisplayPendingRemoval(null);
+      }
     } finally {
       setIsRemovingDisplay(false);
     }
-  }, [displayPendingRemoval, handleRemove]);
+  }, [displayPendingRemoval, handleRemove, isCurrentPersistenceOwner]);
 
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
@@ -870,7 +922,10 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                               ? [{
                                   text: "Delete church-wide",
                                   variant: "destructive" as const,
-                                  onClick: () => setDisplayPendingRemoval(output),
+                                  onClick: () => {
+                                    pendingRemovalOwnerRef.current = persistenceOwnerRef.current;
+                                    setDisplayPendingRemoval(output);
+                                  },
                                 }]
                               : []),
                             ...(isControllerView && isPushOutputType(output.type) && controllerOwnsOutput(activeControllerProfile, output.id)
@@ -1210,7 +1265,10 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       {displayPendingRemoval && (
         <DeleteModal
           isOpen
-          onClose={() => setDisplayPendingRemoval(null)}
+          onClose={() => {
+            pendingRemovalOwnerRef.current = null;
+            setDisplayPendingRemoval(null);
+          }}
           onConfirm={() => void handleConfirmRemove()}
           itemName={displayPendingRemoval.name}
           title="Delete display church-wide"

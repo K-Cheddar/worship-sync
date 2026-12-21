@@ -6,11 +6,11 @@ import Stream from "../Stream";
 import {
   fromLegacyPresentationShape,
   presentationSlice,
-  setOutputFollowing,
   selectOutputSlot,
   setStreamItemContentBlocked,
   syncOutputSlots,
   toLegacyPresentationShape,
+  updateOutputsFromRemote,
 } from "../../store/presentationSlice";
 import { timersSlice } from "../../store/timersSlice";
 
@@ -100,7 +100,9 @@ describe("Stream page", () => {
       setStreamItemContentBlocked({ value: false, outputIds: ["out_stream"] }),
     );
     store.dispatch(
-      setOutputFollowing({ outputId: "stream", followingOutputId: "out_stream" }),
+      updateOutputsFromRemote({
+        stream: { type: "stream", followingOutputId: "out_stream" },
+      }),
     );
 
     render(
