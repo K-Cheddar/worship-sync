@@ -5,6 +5,7 @@ import type { MyScheduleOccurrence, MyScheduleServing } from "../../api/auth";
 import type { ServicePlanSummary } from "../../types/servicePlan";
 import type { TeamScheduleOccurrence } from "../../api/authTypes";
 import AssignmentResponseRow from "../../components/AssignmentResponseRow";
+import AssignmentResponseRecovery from "../../components/AssignmentResponseRecovery";
 import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
@@ -23,6 +24,7 @@ import { serverDate } from "../../utils/serverTime";
 import { getMyAssignmentIdentityKey } from "../../utils/myAssignmentIdentity";
 import {
   useMyAssignmentResponses,
+  getMyAssignmentResponseOwnerKey,
   type AssignmentResponseAttempt,
   type AssignmentResponseVerification,
 } from "../../hooks/useMyAssignmentResponses";
@@ -153,7 +155,7 @@ const HomeServiceCard = ({
   noPlan?: boolean;
   planStatus?: "loading" | "error";
   responseAttempts: Map<string, AssignmentResponseAttempt>;
-  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined") => Promise<boolean>;
+  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined", occurrence?: { date?: string; name?: string }) => Promise<boolean>;
   onRetryResponse: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number]) => Promise<boolean>;
 }) => {
   const headingId = useId();
@@ -206,7 +208,7 @@ const HomeServiceCard = ({
                   disabled={responseAttempt?.status === "saving" || responseAttempt?.status === "checking"}
                   contextLabel={`${assignmentOccurrence.name || title}, ${scheduleLabel(assignmentOccurrence, timeZone)}`}
                   responseAttempt={responseAttempt}
-                  onRespond={(selectedSlot, response) => onRespond(assignmentOccurrence.occurrenceId, selectedSlot, response)}
+                  onRespond={(selectedSlot, response) => onRespond(assignmentOccurrence.occurrenceId, selectedSlot, response, { date: assignmentOccurrence.date, name: assignmentOccurrence.name || title })}
                   onRetryResponse={() => onRetryResponse(assignmentOccurrence.occurrenceId, slot)}
                 />
               );
@@ -231,7 +233,7 @@ const HomeAssignmentSummaryRow = ({
   row: HomeAssignmentRow;
   timeZone?: string | null;
   responseAttempts: Map<string, AssignmentResponseAttempt>;
-  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined") => Promise<boolean>;
+  onRespond: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number], response: "accepted" | "declined", occurrence?: { date?: string; name?: string }) => Promise<boolean>;
   onRetryResponse: (occurrenceId: string, slot: MyScheduleOccurrence["serving"][number]) => Promise<boolean>;
 }) => {
   const { occurrence, slots } = row;
@@ -270,7 +272,7 @@ const HomeAssignmentSummaryRow = ({
               disabled={responseAttempt?.status === "saving" || responseAttempt?.status === "checking"}
               contextLabel={`${title}, ${scheduleLabel(occurrence, timeZone)}`}
               responseAttempt={responseAttempt}
-              onRespond={(selectedSlot, response) => onRespond(occurrence.occurrenceId, selectedSlot, response)}
+              onRespond={(selectedSlot, response) => onRespond(occurrence.occurrenceId, selectedSlot, response, { date: occurrence.date, name: title })}
               onRetryResponse={() => onRetryResponse(occurrence.occurrenceId, slot)}
             />
           );
@@ -365,6 +367,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   });
   const dashboardOwnerKeyRef = useRef(dashboardOwnerKey);
   dashboardOwnerKeyRef.current = dashboardOwnerKey;
+  const responseOwnerKey = getMyAssignmentResponseOwnerKey(churchId, info?.userId || "");
 
   const applyAssignmentReadback = useCallback((
     occurrenceId: string,
@@ -458,7 +461,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
     respondToAssignment,
     retryResponseRefresh,
   } = useMyAssignmentResponses({
-    ownerKey: dashboardOwnerKey,
+    ownerKey: responseOwnerKey,
     churchId,
     respond: submitAssignmentResponse,
     reconcile: reconcileHomeAssignmentResponse,
@@ -788,6 +791,10 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
               </div>
             ) : null}
             {canViewSchedule && assignmentRequestFailed ? <p role="status" className="px-1 text-sm text-gray-400">Your assignments are temporarily unavailable.</p> : null}
+            <AssignmentResponseRecovery
+              responseAttempts={responseAttempts}
+              onRetry={retryResponseRefresh}
+            />
           </div>
         </section>
       ) : null}

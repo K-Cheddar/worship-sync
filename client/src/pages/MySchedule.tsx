@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import AppPageShell from "../components/AppPageShell/AppPageShell";
 import AssignmentResponseRow from "../components/AssignmentResponseRow";
+import AssignmentResponseRecovery from "../components/AssignmentResponseRecovery";
 import ServiceOccurrenceCard, {
   getServiceOccurrenceCardDateParts,
   SERVICE_OCCURRENCE_GRID_CLASS_NAME,
@@ -42,6 +43,7 @@ import { useSyncOnReconnect } from "../hooks/useSyncOnReconnect";
 import { getMyAssignmentIdentityKey } from "../utils/myAssignmentIdentity";
 import {
   useMyAssignmentResponses,
+  getMyAssignmentResponseOwnerKey,
   type AssignmentResponseAttempt,
   type AssignmentResponseVerification,
 } from "../hooks/useMyAssignmentResponses";
@@ -509,7 +511,7 @@ type OccurrenceTileProps = {
   onOpen: () => void;
   responseAttempts: Map<string, AssignmentResponseAttempt>;
   acceptingPending: boolean;
-  onRespond: (occurrenceId: string, slot: MyScheduleServing, response: "accepted" | "declined") => Promise<boolean>;
+  onRespond: (occurrenceId: string, slot: MyScheduleServing, response: "accepted" | "declined", occurrence?: { date?: string; name?: string }) => Promise<boolean>;
   onRetryResponse: (occurrenceId: string, slot: MyScheduleServing) => Promise<boolean>;
 };
 
@@ -571,7 +573,7 @@ const OccurrenceTile = ({
                 stacked
                 isPast={isPast}
                 responseAttempt={responseAttempt}
-                onRespond={(selectedSlot, response) => onRespond(occurrence.occurrenceId, selectedSlot, response)}
+                onRespond={(selectedSlot, response) => onRespond(occurrence.occurrenceId, selectedSlot, response, { date: occurrence.date, name: serviceName })}
                 onRetryResponse={() => onRetryResponse(occurrence.occurrenceId, slot)}
               />
             );
@@ -613,6 +615,7 @@ type OccurrenceDetailProps = {
   onRespond?: (
     slot: MyScheduleServing,
     response: "accepted" | "declined",
+    occurrence?: { date?: string; name?: string },
   ) => Promise<boolean>;
   onRetryResponse?: (slot: MyScheduleServing) => Promise<boolean>;
   responseAttempts?: Map<string, AssignmentResponseAttempt>;
@@ -657,6 +660,9 @@ const OccurrenceDetail = ({
     occurrenceId: string;
     planId: string;
   } | null>(null);
+  useEffect(() => {
+    if (fullScheduleLoadStatus !== "ready") setFullScheduleOccurrenceId(null);
+  }, [fullScheduleLoadStatus]);
   const serviceName = occurrenceServiceLabel(occurrence);
   const myAssignments = occurrence.serving.filter((person) => person.isMe);
   const plans = plansForOccurrence(occurrence);
@@ -667,7 +673,7 @@ const OccurrenceDetail = ({
   const teamUrl = plan?.publicUrls?.team;
   const generalUrl = plan?.publicUrls?.general || teamUrl;
   const canShare = Boolean(plan?.published && teamUrl);
-  const showingFullSchedule = fullScheduleOccurrenceId === occurrence.occurrenceId;
+  const showingFullSchedule = fullScheduleOccurrenceId === occurrence.occurrenceId && fullScheduleLoadStatus === "ready";
   const selectedServiceScheduleModel = useMemo(
     () => ({
       ...buildMyScheduleExportModelForOccurrences([occurrence], timeZone),
@@ -869,7 +875,7 @@ const OccurrenceDetail = ({
             </Button>
           </div>
         ) : null}
-        {showingFullSchedule && fullScheduleLoadStatus === "failed" ? (
+        {fullScheduleOccurrenceId === occurrence.occurrenceId && fullScheduleLoadStatus === "failed" ? (
           <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-amber-200">
             <p>Could not load the full schedule for this date range.</p>
             <Button type="button" variant="secondary" onClick={() => void onLoadFullSchedule().then((loaded) => {
@@ -1029,9 +1035,13 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const [personalChurchName, setPersonalChurchName] = useState("");
   const churchName = access?.churchName || personalChurchName || context?.churchName || "";
   const [occurrences, setOccurrences] = useState<MyScheduleOccurrence[]>([]);
+  const [loadedListOwnerKey, setLoadedListOwnerKey] = useState("");
+  const [listRevision, setListRevision] = useState(0);
   const [serviceTimeZone, setServiceTimeZone] = useState("UTC");
   const [rangeReferenceTime, setRangeReferenceTime] = useState(() => serverDate());
   const [upcomingRangeOverride, setUpcomingRangeOverride] = useState<{ start: string; end: string } | null>(null);
+  const [upcomingFallback, setUpcomingFallback] = useState<{ key: string; status: "idle" | "pending" | "failed" | "empty" }>({ key: "", status: "idle" });
+  const [upcomingFallbackRetry, setUpcomingFallbackRetry] = useState(0);
   const {
     preset: rangePreset,
     range: selectedRange,
@@ -1058,8 +1068,13 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     () => ({ start: selectedRange.start, end: selectedRange.end }),
     [selectedRange.start, selectedRange.end],
   );
-  const principalKey = `${churchId}:${access?.memberId || context?.userId || ""}`;
+  const initialUpcomingRange = useMemo(() => {
+    const churchToday = calendarDateInTimeZone(rangeReferenceTime, serviceTimeZone);
+    return calendarMonthRange(new Date(`${churchToday}T12:00:00`));
+  }, [rangeReferenceTime, serviceTimeZone]);
+  const principalKey = getMyAssignmentResponseOwnerKey(churchId, access?.memberId || context?.userId || "");
   const listOwnerKey = `${principalKey}:${requestRange.start}:${requestRange.end}`;
+  const upcomingFallbackKey = JSON.stringify([principalKey, initialUpcomingRange.start, initialUpcomingRange.end]);
   const [hasMemberRecord, setHasMemberRecord] = useState(true);
   const [blockoutDates, setBlockoutDates] = useState<TeamBlockoutDateRange[]>(
     [],
@@ -1079,6 +1094,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const [deepLinkState, setDeepLinkState] = useState<{ key: string; status: "pending" | "failed" | "unavailable"; attempt: number } | null>(null);
   const [deepLinkRetry, setDeepLinkRetry] = useState(0);
   const [lazyDetails, setLazyDetails] = useState<Record<string, LazyOccurrenceDetail>>({});
+  const [selectedPlanRefresh, setSelectedPlanRefresh] = useState<{ occurrenceId: string; ownerKey: string } | null>(null);
   const [fullScheduleOccurrences, setFullScheduleOccurrences] = useState<MyScheduleOccurrence[] | null>(null);
   const [fullScheduleLoadStatus, setFullScheduleLoadStatus] = useState<"idle" | "pending" | "ready" | "failed">("idle");
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
@@ -1098,6 +1114,10 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   listOwnerKeyRef.current = listOwnerKey;
   const principalKeyRef = useRef(principalKey);
   principalKeyRef.current = principalKey;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const lazyDetailsRef = useRef(lazyDetails);
+  lazyDetailsRef.current = lazyDetails;
   const pendingListOwnerRef = useRef<string | null>(null);
   /** Scope async UI work to the church active when it started. */
   const churchIdRef = useRef(churchId);
@@ -1108,7 +1128,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const timeOffDirtyRef = useRef(false);
   const detailRequestTokensRef = useRef(new Map<string, number>());
   const fullRosterRequestRef = useRef(0);
-  const upcomingFallbackAttemptedRef = useRef(false);
+  const upcomingFallbackStateRef = useRef<{ key: string; status: "idle" | "pending" | "failed" | "empty" }>({ key: "", status: "idle" });
+  const upcomingFallbackRequestRef = useRef(0);
   const activeSearchRequestRef = useRef(0);
   const exactRequestTokensRef = useRef(new Map<string, number>());
   const latestListLoadRef = useRef<((options: { showLoading: boolean; reportFailure?: boolean }) => Promise<MyScheduleLoadResult>) | null>(null);
@@ -1201,7 +1222,22 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           setMemberUpdatedAt(result.member?.updatedAt || "");
         }
         const loadedOccurrences = result.occurrences || [];
+        const selectedOccurrenceId = selectedIdRef.current;
+        const selectedDetails = selectedOccurrenceId ? lazyDetailsRef.current[selectedOccurrenceId] : undefined;
+        if (selectedOccurrenceId && selectedDetails && selectedDetails.planStatus !== "idle") {
+          setSelectedPlanRefresh({ occurrenceId: selectedOccurrenceId, ownerKey: owner });
+        }
+        detailRequestTokensRef.current.forEach((token, key) => {
+          detailRequestTokensRef.current.set(key, token + 1);
+        });
+        ++fullRosterRequestRef.current;
+        setLazyDetails({});
+        setFullScheduleOccurrences(null);
+        setFullScheduleLoadStatus("idle");
+        setDeepLinkedOccurrence(null);
         setOccurrences(loadedOccurrences);
+        setLoadedListOwnerKey(owner);
+        setListRevision((revision) => revision + 1);
         setServiceTimeZone(result.serviceTimeZone || "UTC");
         setStatus("ready");
         return { status: "applied", member, occurrences: loadedOccurrences };
@@ -1271,6 +1307,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
           ...(detail === "plan" ? { plan: occurrence } : current[occurrenceId]?.plan ? { plan: current[occurrenceId].plan } : {}),
         },
       }));
+      if (!occurrences.some((item) => item.occurrenceId === occurrenceId)) setDeepLinkedOccurrence(occurrence);
       return true;
     } catch {
       if (!mountedRef.current || churchIdRef.current !== churchId || detailRequestTokensRef.current.get(requestKey) !== token) return false;
@@ -1325,7 +1362,6 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
    * request. Being told about a change is Phase 1/2 dispatch, not reactivity.
    */
   const refreshOnReturn = useCallback(() => {
-    if (timeOffDirtyRef.current) return;
     return load({ showLoading: false });
   }, [load]);
 
@@ -1343,7 +1379,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       if (rangePresetRef.current === "upcoming") {
         setRangeReferenceTime(now);
         setUpcomingRangeOverride(null);
-        upcomingFallbackAttemptedRef.current = false;
+        upcomingFallbackStateRef.current = { key: "", status: "idle" };
+        setUpcomingFallback({ key: "", status: "idle" });
       }
     }
   }, [serviceTimeZone]);
@@ -1357,7 +1394,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       churchMonthRef.current = nextMonth;
       setRangeReferenceTime(now);
       setUpcomingRangeOverride(null);
-      upcomingFallbackAttemptedRef.current = false;
+      upcomingFallbackStateRef.current = { key: "", status: "idle" };
+      setUpcomingFallback({ key: "", status: "idle" });
     };
     window.addEventListener("focus", refreshUpcomingMonth);
     window.addEventListener("pageshow", refreshUpcomingMonth);
@@ -1405,6 +1443,11 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     setOccurrences((current) => current.map((occurrence) =>
       occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
     ));
+    setRangeSearch((current) => current?.status === "ready"
+      ? { ...current, occurrences: current.occurrences.map((occurrence) =>
+        occurrence.occurrenceId === occurrenceId ? patchOccurrence(occurrence) : occurrence,
+      ) }
+      : current);
     setDeepLinkedOccurrence((current) => current?.occurrenceId === occurrenceId
       ? patchOccurrence(current)
       : detail || current);
@@ -1452,7 +1495,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     respondToAssignment,
     retryResponseRefresh,
   } = useMyAssignmentResponses({
-    ownerKey: listOwnerKey,
+    ownerKey: principalKey,
     churchId,
     respond: operations.respond,
     reconcile: reconcileAssignmentResponse,
@@ -1474,7 +1517,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
 
   useEffect(() => {
     setAcceptPendingFeedback("");
-  }, [listOwnerKey]);
+  }, [principalKey]);
 
   const pendingAssignmentCount = useMemo(() => {
     const now = Date.now();
@@ -1602,28 +1645,62 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     const now = Date.now();
     const today = calendarDateInTimeZone(new Date(now), serviceTimeZone);
     const hasUpcomingInRange = datedOccurrences.some((item) => !isOccurrencePast(item, now, today, serviceTimeZone));
-    if (status !== "ready" || rangePreset !== "upcoming" || upcomingRangeOverride || hasUpcomingInRange || upcomingFallbackAttemptedRef.current) return;
-    const churchToday = calendarDateInTimeZone(rangeReferenceTime, serviceTimeZone);
-    const initialRange = calendarMonthRange(new Date(`${churchToday}T12:00:00`));
-    if (selectedRange.start !== initialRange.start || selectedRange.end !== initialRange.end) return;
-    upcomingFallbackAttemptedRef.current = true;
+    if (status !== "ready" || !hasMemberRecord || rangePreset !== "upcoming" || upcomingRangeOverride || hasUpcomingInRange ||
+        selectedRange.start !== initialUpcomingRange.start || selectedRange.end !== initialUpcomingRange.end) return;
+    const previous = upcomingFallbackStateRef.current;
+    if (previous.key === upcomingFallbackKey && previous.status !== "idle") return;
+    const request = ++upcomingFallbackRequestRef.current;
+    upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "pending" };
+    setUpcomingFallback({ key: upcomingFallbackKey, status: "pending" });
     let active = true;
     void operations.load(undefined, undefined, { summary: true, upcoming: true }).then((result) => {
-      if (!active || !result.success || !result.member || rangePreset !== "upcoming" ||
-        selectedRange.start !== initialRange.start || selectedRange.end !== initialRange.end) return;
+      const stillCurrent = active && upcomingFallbackRequestRef.current === request &&
+        principalKeyRef.current === principalKey && rangePresetRef.current === "upcoming" &&
+        selectedRange.start === initialUpcomingRange.start && selectedRange.end === initialUpcomingRange.end;
+      if (!stillCurrent) return;
+      if (!result.success || !result.member) {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "failed" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "failed" });
+        return;
+      }
       const next = [...result.occurrences].filter(hasDatedOccurrence)
         .sort((a, b) => occurrenceSortTime(a, serviceTimeZone) - occurrenceSortTime(b, serviceTimeZone))[0];
-      if (!next) return;
+      if (!next) {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "empty" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "empty" });
+        return;
+      }
       const nextDate = myScheduleOccurrenceDate(next, serviceTimeZone);
-      if (!nextDate) return;
+      if (!nextDate) {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "failed" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "failed" });
+        return;
+      }
       const nextMonth = calendarMonthRange(new Date(`${nextDate}T12:00:00`));
-      if (nextMonth.start !== initialRange.start) setUpcomingRangeOverride(nextMonth);
-    }).catch(() => undefined);
-    return () => { active = false; };
-  }, [datedOccurrences, operations, rangePreset, rangeReferenceTime, selectedRange.end, selectedRange.start, serviceTimeZone, status, upcomingRangeOverride]);
+      if (nextMonth.start !== initialUpcomingRange.start) {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "idle" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "idle" });
+        setUpcomingRangeOverride(nextMonth);
+      } else {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "failed" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "failed" });
+      }
+    }).catch(() => {
+      if (!active || upcomingFallbackRequestRef.current !== request || principalKeyRef.current !== principalKey) return;
+      upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "failed" };
+      setUpcomingFallback({ key: upcomingFallbackKey, status: "failed" });
+    });
+    return () => {
+      active = false;
+      if (upcomingFallbackStateRef.current.status === "pending") {
+        upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "idle" };
+        setUpcomingFallback({ key: upcomingFallbackKey, status: "idle" });
+      }
+    };
+  }, [datedOccurrences, hasMemberRecord, initialUpcomingRange.end, initialUpcomingRange.start, operations, principalKey, rangePreset, selectedRange.end, selectedRange.start, serviceTimeZone, status, upcomingFallbackKey, upcomingRangeOverride, upcomingFallbackRetry]);
 
   const trimmedQuery = query.trim().slice(0, 120);
-  const rangeSearchKey = JSON.stringify([requestRange.start, requestRange.end, trimmedQuery.toLocaleLowerCase()]);
+  const rangeSearchKey = JSON.stringify([requestRange.start, requestRange.end, trimmedQuery.toLocaleLowerCase(), listRevision]);
   useEffect(() => {
     const term = trimmedQuery;
     const request = ++activeSearchRequestRef.current;
@@ -1631,7 +1708,7 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       setRangeSearch(null);
       return;
     }
-    const key = JSON.stringify([requestRange.start, requestRange.end, term.toLocaleLowerCase()]);
+    const key = JSON.stringify([requestRange.start, requestRange.end, term.toLocaleLowerCase(), listRevision]);
     setRangeSearch({ key, status: "pending", occurrences: [] });
     let active = true;
     const timer = window.setTimeout(() => {
@@ -1644,7 +1721,18 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       });
     }, 250);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [operations, requestRange, requestRange.end, requestRange.start, searchRetryVersion, trimmedQuery]);
+  }, [listRevision, operations, requestRange, requestRange.end, requestRange.start, searchRetryVersion, trimmedQuery]);
+
+  useEffect(() => {
+    if (!selectedPlanRefresh) return;
+    if (selectedPlanRefresh.ownerKey !== listOwnerKey || selectedId !== selectedPlanRefresh.occurrenceId) {
+      setSelectedPlanRefresh(null);
+      return;
+    }
+    if (loadedListOwnerKey !== selectedPlanRefresh.ownerKey) return;
+    setSelectedPlanRefresh(null);
+    void loadOccurrenceDetail(selectedPlanRefresh.occurrenceId, "plan", true);
+  }, [listOwnerKey, loadOccurrenceDetail, loadedListOwnerKey, selectedId, selectedPlanRefresh]);
 
   const loadRosterForSelection = useCallback(() => {
     if (selectedId) void loadOccurrenceDetail(selectedId, "roster", true);
@@ -1743,10 +1831,12 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
     return labels;
   }, [blockoutDates, occurrences, serviceTimeZone]);
 
+  const isLoadedListCurrent = status === "ready" && loadedListOwnerKey === listOwnerKey;
+
   /** Team choices come only from this volunteer's own assignments. */
   const teamOptions = useMemo(() => {
     const names = new Map<string, string>();
-    datedOccurrences.forEach((occurrence) =>
+    (isLoadedListCurrent ? datedOccurrences : []).forEach((occurrence) =>
       occurrence.serving
         .filter((person) => person.isMe && person.teamId)
         .forEach((person) => names.set(person.teamId, person.teamName)),
@@ -1758,12 +1848,12 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
         label: label || "Team",
       })),
     ];
-  }, [datedOccurrences]);
+  }, [datedOccurrences, isLoadedListCurrent]);
 
   /** Service options follow each occurrence's saved service identities. */
   const serviceOptions = useMemo(() => {
     const names = new Map<string, string>();
-    datedOccurrences.forEach((occurrence) => {
+    (isLoadedListCurrent ? datedOccurrences : []).forEach((occurrence) => {
       const label = occurrenceServiceLabel(occurrence);
       const key = myScheduleServiceGroupKey(occurrence);
       if (!names.has(key)) names.set(key, label);
@@ -1772,7 +1862,16 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       { value: ALL_SERVICES, label: "All services" },
       ...[...names.entries()].map(([value, label]) => ({ value, label })),
     ];
-  }, [datedOccurrences]);
+  }, [datedOccurrences, isLoadedListCurrent]);
+
+  const availableTeamFilter = teamOptions.some((option) => option.value === teamFilter) ? teamFilter : ALL_TEAMS;
+  const availableServiceFilter = serviceOptions.some((option) => option.value === serviceFilter) ? serviceFilter : ALL_SERVICES;
+
+  useEffect(() => {
+    if (!isLoadedListCurrent) return;
+    if (availableTeamFilter !== teamFilter) setTeamFilter(ALL_TEAMS);
+    if (availableServiceFilter !== serviceFilter) setServiceFilter(ALL_SERVICES);
+  }, [availableServiceFilter, availableTeamFilter, isLoadedListCurrent, serviceFilter, teamFilter]);
 
   const filtered = useMemo(() => {
     const searchItems = trimmedQuery
@@ -1780,18 +1879,18 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
       : datedOccurrences;
     return searchItems.filter((occurrence) => {
       if (
-        teamFilter !== ALL_TEAMS &&
-        !occurrence.serving.some((person) => person.isMe && person.teamId === teamFilter)
+        availableTeamFilter !== ALL_TEAMS &&
+        !occurrence.serving.some((person) => person.isMe && person.teamId === availableTeamFilter)
       ) {
         return false;
       }
-      if (serviceFilter !== ALL_SERVICES) {
+      if (availableServiceFilter !== ALL_SERVICES) {
         const key = myScheduleServiceGroupKey(occurrence);
-        if (key !== serviceFilter) return false;
+        if (key !== availableServiceFilter) return false;
       }
       return true;
     });
-  }, [datedOccurrences, rangeSearch, rangeSearchKey, serviceFilter, teamFilter, trimmedQuery]);
+  }, [availableServiceFilter, availableTeamFilter, datedOccurrences, rangeSearch, rangeSearchKey, trimmedQuery]);
 
   /**
    * Past services are kept but pushed behind a toggle. A schedule that opens on
@@ -1869,8 +1968,8 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
   const nextUpcomingId = upcoming[0]?.occurrenceId ?? null;
   const hasFilters =
     query.trim().length > 0 ||
-    teamFilter !== ALL_TEAMS ||
-    serviceFilter !== ALL_SERVICES;
+    availableTeamFilter !== ALL_TEAMS ||
+    availableServiceFilter !== ALL_SERVICES;
 
   const unlinkedMessage = access
     ? "Your volunteer record is no longer available. Open your personal link again, or contact your church administrator."
@@ -1891,6 +1990,14 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
 
   const canShowTimeline = status === "ready" && hasMemberRecord;
   const canShowSelfService = status === "ready" && hasMemberRecord;
+  const selectedIsPast = selected
+    ? isOccurrencePast(
+      selected,
+      Date.now(),
+      calendarDateInTimeZone(new Date(), serviceTimeZone),
+      serviceTimeZone,
+    )
+    : false;
   const renderTiles = (items: MyScheduleOccurrence[], isPast: boolean) => (
     <ul
       aria-label="My scheduled services"
@@ -1933,6 +2040,29 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
             <Button variant="secondary" disabled={savedDatesLoad.status === "pending"}
               isLoading={savedDatesLoad.status === "pending"}
               onClick={() => void load({ showLoading: status === "error" })}>Retry My Schedule</Button>
+          </div>
+        ) : null}
+
+        <AssignmentResponseRecovery
+          responseAttempts={responseAttempts}
+          onRetry={retryResponseRefresh}
+        />
+
+        {hasMemberRecord ? (
+          <div className={status === "ready" && !selected ? undefined : "hidden"}>
+            <MyScheduleBlockouts
+              key={churchId}
+              churchId={churchId}
+              serviceTimeZone={serviceTimeZone}
+              blockoutDates={blockoutDates}
+              expectedUpdatedAt={memberUpdatedAt}
+              occurrences={occurrences}
+              onSaved={handleBlockoutsSaved}
+              saveBlockouts={operations.saveBlockouts}
+              onDirtyChange={handleTimeOffDirtyChange}
+              onStale={refreshAfterConflict}
+              savedDatesLoad={savedDatesLoad}
+            />
           </div>
         ) : null}
 
@@ -2002,9 +2132,12 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
             }
             // Past services have nothing left to answer, and offering the
             // buttons there would invite pointless writes.
-            onRespond={past.some((item) => item.occurrenceId === selected.occurrenceId)
+            onRespond={selectedIsPast
               ? undefined
-              : (slot, response) => respondToAssignment(selected.occurrenceId, slot, response)}
+              : (slot, response) => respondToAssignment(selected.occurrenceId, slot, response, {
+                date: selected.date,
+                name: occurrenceServiceLabel(selected),
+              })}
             onRetryResponse={(slot) => retryResponseRefresh(selected.occurrenceId, slot)}
             responseAttempts={responseAttempts}
             acceptingPending={acceptingPending}
@@ -2016,19 +2149,6 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
             {canShowSelfService ? (
               <>
                 {access ? <a className="text-sm text-orange-300 underline" href={`/sms-opt-in/${encodeURIComponent(churchId)}`}>SMS preferences</a> : null}
-                <MyScheduleBlockouts
-                  key={churchId}
-                  churchId={churchId}
-                  serviceTimeZone={serviceTimeZone}
-                  blockoutDates={blockoutDates}
-                  expectedUpdatedAt={memberUpdatedAt}
-                  occurrences={occurrences}
-                  onSaved={handleBlockoutsSaved}
-                  saveBlockouts={operations.saveBlockouts}
-                  onDirtyChange={handleTimeOffDirtyChange}
-                  onStale={refreshAfterConflict}
-                  savedDatesLoad={savedDatesLoad}
-                />
               </>
             ) : null}
 
@@ -2039,14 +2159,16 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
                   range={selectedRange}
                   onPresetChange={(preset) => {
                     setUpcomingRangeOverride(null);
-                    upcomingFallbackAttemptedRef.current = preset !== "upcoming";
+                    upcomingFallbackStateRef.current = { key: "", status: "idle" };
+                    setUpcomingFallback({ key: "", status: "idle" });
                     selectRangePreset(preset);
                   }}
                   onCustomRangeChange={selectCustomDateRange}
                   onNavigate={(direction) => {
                     const nextRange = shiftRange(rangePreset, selectedRange, direction);
                     if (rangePreset === "upcoming") {
-                      upcomingFallbackAttemptedRef.current = true;
+                      upcomingFallbackStateRef.current = { key: "", status: "idle" };
+                      setUpcomingFallback({ key: "", status: "idle" });
                       setUpcomingRangeOverride(nextRange);
                     } else setRangeSelection(rangePreset, nextRange);
                   }}
@@ -2129,6 +2251,28 @@ const MyScheduleView = ({ access }: { access?: PersonalScheduleAccess }) => {
             {acceptPendingFeedback ? (
               <p className="text-sm text-gray-300" role="status" aria-live="polite">{acceptPendingFeedback}</p>
             ) : null}
+            {rangePreset === "upcoming" && !upcomingRangeOverride &&
+              selectedRange.start === initialUpcomingRange.start && selectedRange.end === initialUpcomingRange.end &&
+              upcomingFallback.key === upcomingFallbackKey && upcomingFallback.status === "pending" ? (
+                <p className="text-sm text-gray-300" role="status">Looking for your next upcoming assignment.</p>
+              ) : null}
+            {rangePreset === "upcoming" && !upcomingRangeOverride &&
+              selectedRange.start === initialUpcomingRange.start && selectedRange.end === initialUpcomingRange.end &&
+              upcomingFallback.key === upcomingFallbackKey && upcomingFallback.status === "empty" ? (
+                <p className="text-sm text-gray-300" role="status">No upcoming assignments were found.</p>
+              ) : null}
+            {rangePreset === "upcoming" && !upcomingRangeOverride &&
+              selectedRange.start === initialUpcomingRange.start && selectedRange.end === initialUpcomingRange.end &&
+              upcomingFallback.key === upcomingFallbackKey && upcomingFallback.status === "failed" ? (
+                <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-amber-200">
+                  <p>Could not find your next upcoming assignment.</p>
+                  <Button type="button" variant="secondary" onClick={() => {
+                    upcomingFallbackStateRef.current = { key: upcomingFallbackKey, status: "idle" };
+                    setUpcomingFallback({ key: upcomingFallbackKey, status: "idle" });
+                    setUpcomingFallbackRetry((retry) => retry + 1);
+                  }}>Retry upcoming search</Button>
+                </div>
+              ) : null}
             {trimmedQuery && (!rangeSearch || rangeSearch.key !== rangeSearchKey || rangeSearch.status === "pending") ? (
               <p className="text-sm text-gray-300" role="status">Searching {formatResolvedDateRange(selectedRange)}…</p>
             ) : null}

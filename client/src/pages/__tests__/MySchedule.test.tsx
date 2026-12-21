@@ -20,6 +20,7 @@ import {
 } from "../../api/auth";
 import { usePublicServiceFlow } from "../../services/usePublicServiceFlow";
 import { formatBlockoutDateRangeLabel } from "../Teams/teamsUtils";
+import { resetMyAssignmentResponseRegistryForTests } from "../../hooks/useMyAssignmentResponses";
 
 jest.mock("../../api/auth", () => ({
   acceptPendingMyAssignments: jest.fn(),
@@ -213,8 +214,13 @@ const openFirstService = async (user: ReturnType<typeof userEvent.setup>) => {
 };
 
 beforeEach(() => {
+  resetMyAssignmentResponseRegistryForTests();
   localStorage.clear();
   sessionStorage.clear();
+});
+
+afterEach(() => {
+  jest.useRealTimers();
 });
 
 it("retires pending bulk work when church changes with the same member and schedule IDs", async () => {
@@ -319,6 +325,41 @@ describe("MySchedule", () => {
     expect(await screen.findByRole("heading", { name: "My schedule" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Back to My Schedule" })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("my-schedule-location-state")).toHaveTextContent("null"));
+  });
+
+  it("keeps a past-service deep link read-only outside the selected range", async () => {
+    const startsAt = new Date(Date.now() - 60_000).toISOString();
+    const pastService = occurrence({
+      occurrenceId: `past-service@${startsAt}`,
+      name: "Past Service",
+      date: startsAt.slice(0, 10),
+      startsAt,
+      serving: [me({ response: "declined" }), other()],
+    });
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => ({
+      success: true,
+      member: { memberId: "m1", updatedAt: STAMP },
+      occurrences: options?.occurrenceId ? [pastService] : [responseOccurrence()],
+    } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>));
+    render(
+      <Provider store={store}>
+        <MemoryRouter initialEntries={[{
+          pathname: "/my-schedule",
+          state: { openOccurrenceId: pastService.occurrenceId, openScheduleId: "sched-1" },
+        }]}>
+          <GlobalInfoContext.Provider value={{ churchId: "church-1", churchName: "Northside", role: "member" } as ContextType<typeof GlobalInfoContext>}>
+            <MySchedule />
+          </GlobalInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("heading", { name: "Past Service" })).toBeInTheDocument();
+    expect(screen.getByText("Declined")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Accept Director/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Decline Director/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Change your response/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Range preset: Upcoming" })).not.toBeInTheDocument();
   });
 
   it("shows a schedule-shaped skeleton while the initial assignments load", async () => {
@@ -840,19 +881,33 @@ describe("MySchedule", () => {
 
     it("keeps the global action independent of search filters and summarizes partial completion", async () => {
       const user = userEvent.setup();
-      respond([occurrence()]);
-      mockAcceptPendingMyAssignments.mockResolvedValue(result({
-        newlyAccepted: 1,
-        alreadyAccepted: 1,
-        alreadyDeclined: 1,
-        skipped: 1,
-        failedScheduleCount: 1,
-      }) as Awaited<ReturnType<typeof acceptPendingMyAssignments>>);
+      let current = occurrence();
+      mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+        const query = options?.search?.toLowerCase();
+        return {
+          success: true,
+          member: { memberId: "m1", updatedAt: STAMP },
+          occurrences: query
+            ? [current].filter((item) => `${item.name} ${item.serving.map((slot) => slot.positionName).join(" ")}`.toLowerCase().includes(query))
+              .map((item) => ({ ...item, serving: item.serving.filter((slot) => slot.isMe), plan: null, plans: [], hasPlan: false }))
+            : [current],
+        } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+      });
+      mockAcceptPendingMyAssignments.mockImplementation(async () => {
+        current = occurrence({ serving: [me({ response: "accepted" }), other()] });
+        return result({
+          newlyAccepted: 1,
+          alreadyAccepted: 1,
+          alreadyDeclined: 1,
+          skipped: 1,
+          failedScheduleCount: 1,
+        }) as Awaited<ReturnType<typeof acceptPendingMyAssignments>>;
+      });
       renderPage();
 
       expect(await screen.findByText("You have 1 assignment waiting for a response.")).toBeInTheDocument();
-      await user.type(screen.getByLabelText(/Search/i), "not a service");
-      expect(screen.queryByRole("button", { name: /Open Sunday Gathering/i })).not.toBeInTheDocument();
+      await user.type(screen.getByLabelText(/Search/i), "director");
+      expect(await screen.findByRole("button", { name: /Open Sunday Gathering/i })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /Accept remaining assignments/i }));
 
       expect(mockAcceptPendingMyAssignments).toHaveBeenCalledWith("church-1", undefined, expect.objectContaining({
@@ -863,6 +918,7 @@ describe("MySchedule", () => {
       expect(screen.getByRole("status")).toHaveTextContent(/already accepted/i);
       expect(screen.getByRole("status")).toHaveTextContent(/declined and left unchanged/i);
       expect(screen.getByRole("status")).toHaveTextContent(/retry/i);
+      expect(await screen.findByText("Accepted")).toBeInTheDocument();
     });
 
     it("does not show the bulk action for past, answered, or shadow-only slots", async () => {
@@ -1316,6 +1372,90 @@ describe("MySchedule", () => {
     expect(screen.queryByRole("button", { name: /Open Evening Service/i })).not.toBeInTheDocument();
   });
 
+  it("shows an individual response confirmed while searching", async () => {
+    const user = userEvent.setup();
+    let current = responseOccurrence();
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+      const query = options?.search?.toLowerCase();
+      return {
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: query
+          ? [current].filter((item) => `${item.name} ${item.serving.map((slot) => slot.positionName).join(" ")}`.toLowerCase().includes(query))
+            .map((item) => ({ ...item, serving: item.serving.filter((slot) => slot.isMe), plan: null, plans: [], hasPlan: false }))
+          : [current],
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+    });
+    mockRespondToMyAssignment.mockImplementation(async (_churchId, body) => {
+      current = responseOccurrence({ serving: [me({ response: body.response }), other()] });
+      return { success: true, response: body.response } as Awaited<ReturnType<typeof respondToMyAssignment>>;
+    });
+    renderPage();
+
+    const search = await screen.findByRole("textbox", { name: /Search/i });
+    await user.type(search, "director");
+    await user.click(await screen.findByRole("button", { name: /^Accept Director/i }));
+
+    expect(await screen.findByText("Accepted")).toBeInTheDocument();
+    expect(screen.queryByText("You have 1 assignment waiting for a response.")).not.toBeInTheDocument();
+    expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores an older server search response after the selected range changes", async () => {
+    const user = userEvent.setup();
+    const current = responseOccurrence({ name: "Current month Gathering" });
+    const nextMonthDate = new Date();
+    nextMonthDate.setHours(12, 0, 0, 0);
+    nextMonthDate.setDate(1);
+    nextMonthDate.setMonth(nextMonthDate.getMonth() + 1);
+    nextMonthDate.setDate(6);
+    const nextStartsAt = nextMonthDate.toISOString();
+    const nextMonthStart = nextStartsAt.slice(0, 7) + "-01";
+    const next = occurrence({
+      occurrenceId: `next-month@${nextStartsAt}`,
+      name: "Next month Gathering",
+      date: nextStartsAt.slice(0, 10),
+      startsAt: nextStartsAt,
+    });
+    const staleSearch = deferred<Awaited<ReturnType<typeof getMyTeamAssignments>>>();
+    let searchCalls = 0;
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+      const member = { memberId: "m1", updatedAt: STAMP };
+      if (options?.search) {
+        searchCalls += 1;
+        if (searchCalls === 1) return staleSearch.promise;
+        const result = options.start === nextMonthStart ? next : current;
+        return {
+          success: true,
+          member,
+          occurrences: [{ ...result, serving: result.serving.filter((slot) => slot.isMe), plan: null, plans: [], hasPlan: false }],
+        } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+      }
+      const result = options?.start === nextMonthStart ? next : current;
+      return { success: true, member, occurrences: [result] } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+    });
+    renderPage();
+
+    await screen.findByRole("button", { name: /Open Current month Gathering/i });
+    await user.type(screen.getByRole("textbox", { name: /Search/i }), "gathering");
+    await waitFor(() => expect(searchCalls).toBe(1));
+    await user.click(screen.getByRole("button", { name: "Next period" }));
+    expect(await screen.findByRole("button", { name: /Open Next month Gathering/i })).toBeInTheDocument();
+
+    await act(async () => {
+      staleSearch.resolve({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [current],
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
+      await staleSearch.promise;
+    });
+
+    expect(screen.getByRole("button", { name: /Open Next month Gathering/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Current month Gathering/i })).not.toBeInTheDocument();
+    expect(searchCalls).toBeGreaterThanOrEqual(2);
+  });
+
   it("loads a light range summary, then fetches the selected roster and plan separately", async () => {
     const user = userEvent.setup();
     const summary = occurrence({ hasPlan: true, serving: [me()], plan: null, plans: [] });
@@ -1355,6 +1495,194 @@ describe("MySchedule", () => {
     });
   });
 
+  it("discards an in-flight plan read and reloads plan content after a successful range refresh", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    const september = occurrence({
+      occurrenceId: "september-plan@2099-09-06",
+      name: "September Gathering",
+      date: "2099-09-06",
+      startsAt: "2099-09-06T15:00:00.000Z",
+      hasPlan: true,
+      serving: [me()],
+      plan: null,
+      plans: [],
+    });
+    const october = occurrence({
+      occurrenceId: "october-plan@2099-10-06",
+      name: "October Gathering",
+      date: "2099-10-06",
+      startsAt: "2099-10-06T15:00:00.000Z",
+      serving: [me()],
+    });
+    const roster = occurrence({ ...september, serving: [me(), other()] });
+    const freshPlan = occurrence({
+      ...september,
+      plan: { planId: "fresh-plan", name: "Fresh plan", sections: [{ name: "Music", elements: [{ title: "Fresh plan song" }] }] },
+    });
+    const member = { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP };
+    const stalePlanRequest = deferred<Awaited<ReturnType<MyScheduleOperations["load"]>>>();
+    let planReads = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range, _occurrenceId, options) => {
+        if (options?.detail === "plan") {
+          planReads += 1;
+          if (planReads === 1) return stalePlanRequest.promise;
+          return { success: true, member, occurrences: [freshPlan] };
+        }
+        if (options?.detail === "roster") {
+          return { success: true, member, occurrences: [roster] };
+        }
+        return {
+          success: true,
+          member,
+          occurrences: [range?.start === "2099-10-01" ? october : september],
+        };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    await user.click(await screen.findByRole("button", { name: /Open September Gathering/i }));
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    await waitFor(() => expect(planReads).toBe(1));
+    await user.click(screen.getByRole("button", { name: "Back to My Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Next period" }));
+    await screen.findByRole("button", { name: /Open October Gathering/i });
+
+    await act(async () => {
+      stalePlanRequest.resolve({
+        success: true,
+        member,
+        occurrences: [occurrence({ ...september, plan: { planId: "stale-plan", name: "Stale plan", sections: [{ name: "Music", elements: [{ title: "Stale plan song" }] }] } })],
+      });
+      await stalePlanRequest.promise;
+    });
+    expect(screen.queryByText("Stale plan song")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Previous period" }));
+    await user.click(await screen.findByRole("button", { name: /Open September Gathering/i }));
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    expect(await screen.findByText("Fresh plan song")).toBeInTheDocument();
+    expect(screen.queryByText("Stale plan song")).not.toBeInTheDocument();
+    expect(planReads).toBe(2);
+  });
+
+  it("reloads full-range roster data before showing or exporting it after a summary refresh", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    const september = occurrence({
+      occurrenceId: "september-full@2099-09-06",
+      name: "September Gathering",
+      date: "2099-09-06",
+      startsAt: "2099-09-06T15:00:00.000Z",
+      serving: [me()],
+      hasPlan: false,
+    });
+    const october = occurrence({
+      occurrenceId: "october-full@2099-10-06",
+      name: "October Gathering",
+      date: "2099-10-06",
+      startsAt: "2099-10-06T15:00:00.000Z",
+      serving: [me()],
+      hasPlan: false,
+    });
+    const serviceRoster = occurrence({ ...september, serving: [me(), other({ name: "Service teammate" })] });
+    const firstFullRange = occurrence({ ...september, serving: [me(), other({ name: "First full-range teammate" })] });
+    const secondFullRange = occurrence({ ...september, serving: [me(), other({ name: "Updated full-range teammate" })] });
+    const member = { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP };
+    let fullRangeReads = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range, _occurrenceId, options) => {
+        if (options?.detail === "roster" && range) {
+          fullRangeReads += 1;
+          return {
+            success: true,
+            member,
+            occurrences: [fullRangeReads === 1 ? firstFullRange : secondFullRange],
+          };
+        }
+        if (options?.detail === "roster") {
+          return { success: true, member, occurrences: [serviceRoster] };
+        }
+        return {
+          success: true,
+          member,
+          occurrences: [range?.start === "2099-10-01" ? october : september],
+        };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    await user.click(await screen.findByRole("button", { name: /Open September Gathering/i }));
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "View full schedule" }));
+    expect(await screen.findByText("First full-range teammate")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Back to My Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Next period" }));
+    await screen.findByRole("button", { name: /Open October Gathering/i });
+    await user.click(screen.getByRole("button", { name: "Previous period" }));
+    await user.click(await screen.findByRole("button", { name: /Open September Gathering/i }));
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "View full schedule" }));
+
+    expect(await screen.findByText("Updated full-range teammate")).toBeInTheDocument();
+    expect(screen.queryByText("First full-range teammate")).not.toBeInTheDocument();
+    expect(fullRangeReads).toBe(2);
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: "Save full schedule as PDF" })).toBeInTheDocument();
+  });
+
+  it("resets unavailable team and service filters after a successful range change", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    const makeOccurrence = (id: string, teamId: string, teamName: string, serviceId: string, name: string) => occurrence({
+      occurrenceId: `${id}@2099-${serviceId === "service-a" || serviceId === "service-b" ? "09" : "10"}-06`,
+      serviceIds: [serviceId],
+      name,
+      date: serviceId === "service-a" || serviceId === "service-b" ? "2099-09-06" : "2099-10-06",
+      startsAt: serviceId === "service-a" || serviceId === "service-b" ? "2099-09-06T15:00:00.000Z" : "2099-10-06T15:00:00.000Z",
+      serving: [me({ teamId, teamName })],
+    });
+    const september = [
+      makeOccurrence("september-a", "team-a", "Team A", "service-a", "September Service A"),
+      makeOccurrence("september-b", "team-b", "Team B", "service-b", "September Service B"),
+    ];
+    const october = [
+      makeOccurrence("october-c", "team-c", "Team C", "service-c", "October Service C"),
+      makeOccurrence("october-d", "team-d", "Team D", "service-d", "October Service D"),
+    ];
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (range) => ({
+        success: true,
+        member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+        serviceTimeZone: "UTC",
+        occurrences: range?.start === "2099-10-01" ? october : september,
+      })),
+      respond: jest.fn(),
+      saveBlockouts: jest.fn(),
+      acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    await screen.findByRole("button", { name: /Open September Service A/i });
+    await user.click(screen.getByRole("combobox", { name: /Team/i }));
+    await user.click(screen.getByRole("option", { name: "Team A" }));
+    await user.click(screen.getByRole("combobox", { name: /Service/i }));
+    await user.click(screen.getByRole("option", { name: "September Service A" }));
+    await user.click(screen.getByRole("button", { name: "Next period" }));
+
+    await screen.findByRole("button", { name: /Open October Service C/i });
+    expect(screen.getByRole("combobox", { name: /Team/i })).toHaveTextContent("All teams");
+    expect(screen.getByRole("combobox", { name: /Service/i })).toHaveTextContent("All services");
+    expect(screen.getByRole("button", { name: /Open October Service D/i })).toBeInTheDocument();
+    jest.useRealTimers();
+  });
+
   it("resolves Upcoming to the month of the next personal assignment when this month is empty", async () => {
     const next = occurrence({ date: FUTURE.slice(0, 10), startsAt: FUTURE });
     const operations: MyScheduleOperations = {
@@ -1371,6 +1699,86 @@ describe("MySchedule", () => {
       { start: "2099-09-01", end: "2099-09-30" }, undefined,
       { summary: true, includePlanAvailability: true },
     ));
+  });
+
+  it("offers retry after an Upcoming lookup fails and distinguishes a confirmed empty result", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    let upcomingCalls = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (_range, _occurrenceId, options) => {
+        if (options?.upcoming) {
+          upcomingCalls += 1;
+          if (upcomingCalls === 1) throw new Error("Temporary lookup failure");
+        }
+        return { success: true, member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP }, occurrences: [], serviceTimeZone: "UTC" };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    await screen.findByRole("button", { name: /Time off/i });
+    const retry = await screen.findByRole("button", { name: "Retry upcoming search" });
+    await user.click(retry);
+    expect(await screen.findByText("No upcoming assignments were found.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry upcoming search" })).not.toBeInTheDocument();
+    expect(upcomingCalls).toBe(2);
+    jest.useRealTimers();
+  });
+
+  it("ignores a cancelled Upcoming fallback after the volunteer selects another range", async () => {
+    jest.useFakeTimers({ doNotFake: ["performance"] });
+    jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    const oldFallback = deferred<Awaited<ReturnType<MyScheduleOperations["load"]>>>();
+    const october = occurrence({
+      occurrenceId: "october-service@2099-10-06",
+      name: "October Gathering",
+      date: "2099-10-06",
+      startsAt: "2099-10-06T15:00:00.000Z",
+    });
+    const november = occurrence({
+      occurrenceId: "november-service@2099-11-06",
+      name: "November Gathering",
+      date: "2099-11-06",
+      startsAt: "2099-11-06T15:00:00.000Z",
+    });
+    let fallbackStarted = false;
+    const operations: MyScheduleOperations = {
+      load: jest.fn((range, _occurrenceId, options) => {
+        if (options?.upcoming) {
+          fallbackStarted = true;
+          return oldFallback.promise;
+        }
+        return Promise.resolve({
+          success: true,
+          member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+          serviceTimeZone: "UTC",
+          occurrences: range?.start === "2099-10-01" ? [october] : range?.start === "2099-11-01" ? [november] : [],
+        });
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    };
+    renderPersonalPage(operations);
+
+    await screen.findByText("Looking for your next upcoming assignment.");
+    expect(fallbackStarted).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Next period" }));
+    await screen.findByRole("button", { name: /Open October Gathering/i });
+    await act(async () => {
+      oldFallback.resolve({
+        success: true,
+        member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+        occurrences: [november],
+        serviceTimeZone: "UTC",
+      });
+      await oldFallback.promise;
+    });
+
+    expect(screen.getByRole("button", { name: /Open October Gathering/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open November Gathering/i })).not.toBeInTheDocument();
+    jest.useRealTimers();
   });
 
   it("keeps past services behind a toggle so the next one is not buried", async () => {
@@ -1475,6 +1883,8 @@ describe("MySchedule", () => {
   });
 
   describe("time off", () => {
+    afterEach(() => jest.useRealTimers());
+
     const away = { startDate: "2099-09-06", endDate: "2099-09-06", notes: "Away" };
 
     const expandTimeOff = async (user: ReturnType<typeof userEvent.setup>) => {
@@ -1532,6 +1942,57 @@ describe("MySchedule", () => {
       expect(screen.getByRole("textbox", { name: /Notes/i })).toHaveValue("Draft trip");
       expect(screen.getByRole("button", { name: "Save time off" })).toBeEnabled();
       expect(mockUpdateMyBlockoutDates).not.toHaveBeenCalled();
+    });
+
+    it("keeps an unsaved Time Off editor through a range change and service detail", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      jest.setSystemTime(new Date("2027-09-01T12:00:00.000Z"));
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const september = occurrence({
+        occurrenceId: "september-service@2027-09-06",
+        name: "September Gathering",
+        date: "2027-09-06",
+        startsAt: "2027-09-06T15:00:00.000Z",
+      });
+      const october = occurrence({
+        occurrenceId: "october-service@2027-10-06",
+        name: "October Gathering",
+        date: "2027-10-06",
+        startsAt: "2027-10-06T15:00:00.000Z",
+      });
+      const operations: MyScheduleOperations = {
+        load: jest.fn(async (range) => {
+          const current = range?.start === "2027-10-01" ? october : september;
+          return {
+            success: true,
+            member: { memberId: "m1", updatedAt: STAMP, blockoutDates: [away] },
+            serviceTimeZone: "UTC",
+            occurrences: [current],
+          };
+        }),
+        respond: jest.fn(),
+        saveBlockouts: jest.fn(),
+        acceptUnanswered: jest.fn(),
+      } as unknown as MyScheduleOperations;
+      renderPersonalPage(operations);
+
+      await expandTimeOff(user);
+      await user.click(screen.getByRole("button", { name: "Add single day" }));
+      await user.click(screen.getByRole("textbox", { name: "Day you're away" }));
+      await selectCalendarDay(user, futureCalendarDate(5));
+      await user.type(screen.getByRole("textbox", { name: /Notes/i }), "Unsent family trip");
+      expect(screen.getByRole("button", { name: "Save time off" })).toBeEnabled();
+
+      await user.click(screen.getByRole("button", { name: "Next period" }));
+      await screen.findByRole("button", { name: /Open October Gathering/i });
+      await user.click(screen.getByRole("button", { name: /Open October Gathering/i }));
+      await screen.findByRole("heading", { name: "October Gathering" });
+      await user.click(screen.getByRole("button", { name: "Back to My Schedule" }));
+
+      expect(screen.getByRole("textbox", { name: "Day you're away" })).toBeInTheDocument();
+      expect(screen.getByRole("textbox", { name: /Notes/i })).toHaveValue("Unsent family trip");
+      expect(screen.getByRole("button", { name: "Save time off" })).toBeEnabled();
+      jest.useRealTimers();
     });
 
     // Blocking a date you are already on is allowed — refusing would leave the
@@ -1986,7 +2447,7 @@ describe("MySchedule", () => {
         await screen.findByRole("button", { name: /Time off/i }),
       ).toBeInTheDocument();
       expect(
-        screen.getByText("You are not scheduled for anything coming up."),
+        await screen.findByText("No upcoming assignments were found."),
       ).toBeInTheDocument();
     });
   });
@@ -2123,7 +2584,7 @@ describe("MySchedule", () => {
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(3);
     });
 
-    it("leaves an open time off edit alone", async () => {
+    it("refreshes assignments after resume without replacing a dirty time off draft", async () => {
       respond([occurrence()], {
         memberId: "m1",
         updatedAt: STAMP,
@@ -2141,12 +2602,113 @@ describe("MySchedule", () => {
 
       await returnToPage(60_000);
 
-      // Refetching would replace the draft with server state and lose the edit.
-      expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(1);
+      expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: /Save time off/i })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: /Remove blockout/i })).not.toBeInTheDocument();
     });
   });
 
   describe("accept and decline", () => {
+    it("keeps a pending individual response scoped across date-range changes", async () => {
+      jest.useFakeTimers({ doNotFake: ["performance"] });
+      jest.setSystemTime(new Date("2099-09-01T12:00:00.000Z"));
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const write = deferred<{ success: boolean; response: "accepted" | "declined" }>();
+      const september = responseOccurrence();
+      const october = occurrence({
+        occurrenceId: "october-service@2099-10-06",
+        name: "October Gathering",
+        date: "2099-10-06",
+        startsAt: "2099-10-06T15:00:00.000Z",
+      });
+      const operations: MyScheduleOperations = {
+        load: jest.fn(async (range) => ({
+          success: true,
+          member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+          serviceTimeZone: "UTC",
+          occurrences: range?.start === "2099-10-01" ? [october] : [september],
+        })),
+        respond: jest.fn(() => write.promise),
+        saveBlockouts: jest.fn(),
+        acceptUnanswered: jest.fn().mockResolvedValue({ newlyAccepted: 0 }),
+      } as unknown as MyScheduleOperations;
+      renderPersonalPage(operations);
+
+      const accept = await screen.findByRole("button", { name: /^Accept Director/i });
+      await user.click(accept);
+      expect(screen.getByRole("status")).toHaveTextContent("Saving");
+      await user.click(screen.getByRole("button", { name: "Next period" }));
+      await screen.findByRole("button", { name: /Open October Gathering/i });
+      expect(screen.getByRole("button", { name: /Accept remaining assignments/i })).toBeDisabled();
+      expect(screen.getByRole("region", { name: "Individual response status" })).toBeInTheDocument();
+      expect(operations.respond).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        write.resolve({ success: true, response: "accepted" });
+        await write.promise;
+      });
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Individual response status" })).not.toBeInTheDocument());
+      expect(operations.respond).toHaveBeenCalledTimes(1);
+      jest.useRealTimers();
+    });
+
+    it("offers read-only recovery after an assignment is removed and the current-range refresh fails", async () => {
+      const user = userEvent.setup();
+      const assignment = responseOccurrence();
+      let summaryReads = 0;
+      let searchReads = 0;
+      const operations: MyScheduleOperations = {
+        load: jest.fn(async (_range, occurrenceId, options) => {
+          if (occurrenceId) {
+            return {
+              success: true,
+              member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+              occurrences: [],
+              assignmentVerification: { status: "removed" as const },
+            };
+          }
+          if (options?.upcoming) {
+            return { success: true, member: { memberId: "m1" }, occurrences: [] };
+          }
+          if (options?.search) {
+            searchReads += 1;
+            return {
+              success: true,
+              member: { memberId: "m1", updatedAt: STAMP },
+              occurrences: summaryReads >= 3 ? [] : [assignment],
+            };
+          }
+          summaryReads += 1;
+          if (summaryReads === 2) throw new Error("Current range refresh failed");
+          return {
+            success: true,
+            member: { memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP },
+            occurrences: summaryReads === 1 ? [assignment] : [],
+          };
+        }),
+        respond: jest.fn().mockRejectedValue(new Error("The write outcome is unknown")),
+        saveBlockouts: jest.fn(),
+        acceptUnanswered: jest.fn(),
+      } as unknown as MyScheduleOperations;
+      renderPersonalPage(operations);
+
+      await user.type(await screen.findByRole("textbox", { name: /Search/i }), "director");
+      await user.click(await screen.findByRole("button", { name: /^Accept Director/i }));
+      const recovery = await screen.findByRole("button", { name: "Refresh response status" });
+      expect(screen.queryByRole("button", { name: /^Accept Director/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Retry refresh for your response/ })).toBeInTheDocument();
+      expect(screen.getByText("This assignment was removed. Your response was not confirmed.")).toBeInTheDocument();
+      expect(operations.respond).toHaveBeenCalledTimes(1);
+
+      await user.click(recovery);
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Individual response status" })).not.toBeInTheDocument());
+      expect(await screen.findByText("Nothing matches that search.")).toBeInTheDocument();
+      expect(searchReads).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByText("Accepted")).not.toBeInTheDocument();
+      expect(operations.respond).toHaveBeenCalledTimes(1);
+      expect(summaryReads).toBeGreaterThanOrEqual(3);
+    });
+
     it("offers a response on the service card and posts the answer without opening details", async () => {
       const user = userEvent.setup();
       respond([occurrence()]);
@@ -2224,7 +2786,7 @@ describe("MySchedule", () => {
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(3);
     });
 
-    it("treats an unexpected success body as unconfirmed until the schedule is read", async () => {
+    it("keeps the authoritative pending response after an unexpected success body", async () => {
       const user = userEvent.setup();
       respond([responseOccurrence()]);
       renderPage();
@@ -2244,8 +2806,8 @@ describe("MySchedule", () => {
       await user.click(accept);
 
       expect(screen.queryByText("Accepted")).not.toBeInTheDocument();
-      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to accept.")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Retry refresh for your response/i })).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: /Accept Director . Media/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Retry refresh for your response/i })).not.toBeInTheDocument();
       expect(screen.getByText("You have 1 assignment waiting for a response.")).toBeInTheDocument();
       expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
@@ -2313,10 +2875,10 @@ describe("MySchedule", () => {
       expect(mockRespondToMyAssignment).toHaveBeenCalledWith("church-1", expect.objectContaining({ response: "accepted" }));
     });
 
-    it("does not start reconciliation after the schedule view unmounts", async () => {
+    it("keeps read-only recovery available after navigating away during a response", async () => {
       const user = userEvent.setup();
       const pendingWrite = deferred<Awaited<ReturnType<typeof respondToMyAssignment>>>();
-      respond([occurrence()]);
+      respond([responseOccurrence()]);
       mockRespondToMyAssignment.mockReturnValueOnce(pendingWrite.promise);
       const view = renderPage();
 
@@ -2328,6 +2890,17 @@ describe("MySchedule", () => {
       });
 
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(1);
+      renderPage();
+      expect(await screen.findByRole("region", { name: "Individual response status" })).toBeInTheDocument();
+      mockGetMyTeamAssignments.mockResolvedValueOnce({
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: [responseOccurrence({ serving: [me({ response: "accepted" }), other()] })],
+        assignmentVerification: { status: "assigned", response: "accepted", scheduleId: "sched-1" },
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
+      await user.click(screen.getByRole("button", { name: "Refresh response status" }));
+      expect(await screen.findByText("Accepted")).toBeInTheDocument();
+      expect(mockRespondToMyAssignment).toHaveBeenCalledTimes(1);
     });
 
     it("shows only the volunteer's real assigned positions and teams", async () => {
@@ -2467,10 +3040,10 @@ describe("MySchedule", () => {
       } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>);
       await user.click(screen.getByRole("button", { name: /Decline Director . Media/i }));
 
-      // The exact readback says the slot is still pending. Keep that state
-      // visible and ask for another read rather than exposing a blind retry.
-      expect(await screen.findByText("Your response is currently Awaiting response. We did not change it to decline.")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Retry refresh for your response/i })).toBeInTheDocument();
+      // The exact readback says the slot is still pending, so the saved state
+      // remains authoritative and the volunteer can decide what to do next.
+      expect(await screen.findByRole("button", { name: /Decline Director . Media/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Retry refresh for your response/i })).not.toBeInTheDocument();
       expect(mockGetMyTeamAssignments).toHaveBeenCalledTimes(2);
     });
 

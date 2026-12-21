@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import type { MyScheduleServing } from "../api/auth";
-import { useMyAssignmentResponses } from "./useMyAssignmentResponses";
+import { resetMyAssignmentResponseRegistryForTests, useMyAssignmentResponses } from "./useMyAssignmentResponses";
 
 const assignment = {
   memberId: "member-1",
@@ -25,6 +25,8 @@ const deferred = <T,>() => {
 const unavailableVerification = async () => ({ status: "unavailable" as const });
 
 describe("useMyAssignmentResponses", () => {
+  beforeEach(resetMyAssignmentResponseRegistryForTests);
+
   it("ignores a saved response that completes after the account and church owner change", async () => {
     const saved = deferred<{ success?: boolean; response?: "accepted" | "declined" }>();
     const respond = jest.fn(() => saved.promise);
@@ -79,5 +81,46 @@ describe("useMyAssignmentResponses", () => {
       saved.resolve({ success: true, response: "accepted" });
       await expect(firstResponse).resolves.toBe(true);
     });
+  });
+
+  it("retains an unresolved response across an unmount and recovers it without replaying the write", async () => {
+    const ownerKey = "response-recovery-owner";
+    const respond = jest.fn().mockRejectedValue(new Error("The response may have been saved"));
+    const reconcile = jest.fn()
+      .mockResolvedValueOnce({ status: "unavailable" as const })
+      .mockResolvedValueOnce({ status: "requested" as const, currentResponse: "declined" as const });
+    const { result, unmount } = renderHook(() => useMyAssignmentResponses({
+      ownerKey,
+      churchId: "response-recovery-church",
+      respond,
+      reconcile,
+      onReadback: jest.fn(),
+    }));
+
+    await act(async () => {
+      await result.current.respondToAssignment("response-recovery-occurrence", assignment, "declined", {
+        date: "2099-09-06",
+        name: "Sunday Service",
+      });
+    });
+    expect(result.current.responseAttempts.size).toBe(1);
+    unmount();
+
+    const view = renderHook(() => useMyAssignmentResponses({
+      ownerKey,
+      churchId: "response-recovery-church",
+      respond,
+      reconcile,
+      onReadback: jest.fn(),
+    }));
+    expect(view.result.current.responseAttempts.size).toBe(1);
+    expect([...view.result.current.responseAttempts.values()][0].assignment?.date).toBe("2099-09-06");
+
+    await act(async () => {
+      await view.result.current.retryResponseRefresh("response-recovery-occurrence", assignment);
+    });
+    expect(view.result.current.responseAttempts.size).toBe(0);
+    expect(respond).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(2);
   });
 });
