@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import {
   findDisplayByBounds,
   findDisplayById,
+  getAccessibleMainWindowBounds,
   pickFallbackDisplay,
 } from "./windowDisplayMatch";
 
@@ -123,19 +124,29 @@ export class WindowStateManager {
   }
 
   saveWindowState(windowType: WindowType, window: BrowserWindow): void {
-    // Since windows are always fullscreen, just detect which display they're on
-    const bounds = window.getBounds();
-    const detectedDisplay = screen.getDisplayMatching(bounds);
-    const b = detectedDisplay.bounds;
-
+    // Display IDs and bounds are the operator's saved preference. A temporary
+    // launch fallback must not replace a preference whose screen is offline.
+    const existing = this.states.displays[windowType] ?? {};
     this.states.displays[windowType] = {
       // Keep the render profile: it is what rebuilds the route on next launch,
       // and a save on move or ready-to-show must not drop it.
-      ...this.states.displays[windowType],
-      displayId: detectedDisplay.id,
-      displayBounds: { x: b.x, y: b.y, width: b.width, height: b.height },
+      ...existing,
       wasOpen: true,
     };
+
+    // A new window with no saved choice adopts its initial physical placement.
+    // Explicit placement and later moves save only after native confirmation.
+    if (existing.displayId === undefined) {
+      const actualDisplay = screen.getDisplayMatching(window.getBounds());
+      const b = actualDisplay.bounds;
+      this.states.displays[windowType].displayId = actualDisplay.id;
+      this.states.displays[windowType].displayBounds = {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+      };
+    }
 
     this.saveStates();
   }
@@ -198,17 +209,18 @@ export class WindowStateManager {
   /**
    * Set display preference for a window (also saves bounds for stable matching after reboot)
    */
-  setDisplayPreference(windowType: WindowType, displayId: number): void {
-    if (!this.states.displays[windowType]) {
-      this.states.displays[windowType] = {};
-    }
+  setDisplayPreference(windowType: WindowType, displayId: number): boolean {
     const display = screen.getAllDisplays().find((d) => d.id === displayId);
-    const b = display?.bounds;
-    this.states.displays[windowType].displayId = displayId;
-    this.states.displays[windowType].displayBounds = b
-      ? { x: b.x, y: b.y, width: b.width, height: b.height }
-      : undefined;
+    if (!display) return false;
+    const b = display.bounds;
+    const existing = this.states.displays[windowType] ?? {};
+    this.states.displays[windowType] = {
+      ...existing,
+      displayId,
+      displayBounds: { x: b.x, y: b.y, width: b.width, height: b.height },
+    };
     this.saveStates();
+    return true;
   }
 
   getMainWindowState(): MainWindowState | undefined {
@@ -216,7 +228,7 @@ export class WindowStateManager {
   }
 
   saveMainWindowState(window: BrowserWindow): void {
-    const bounds = window.getBounds();
+    const bounds = window.isMaximized() ? window.getNormalBounds() : window.getBounds();
     this.states.main = {
       bounds: {
         x: bounds.x,
@@ -238,19 +250,11 @@ export class WindowStateManager {
     if (!main || main.width <= 0 || main.height <= 0) return undefined;
 
     const displays = screen.getAllDisplays();
-    const displayContainingCenter = screen.getDisplayMatching({
-      x: main.x + main.width / 2,
-      y: main.y + main.height / 2,
-      width: 1,
-      height: 1,
-    });
-    const onCurrentDisplay = displays.some(
-      (d) => d.id === displayContainingCenter.id,
+    return getAccessibleMainWindowBounds(
+      main,
+      displays,
+      screen.getPrimaryDisplay(),
     );
-    if (onCurrentDisplay) return main;
-
-    const primary = screen.getPrimaryDisplay().bounds;
-    return { ...main, x: primary.x, y: primary.y };
   }
 
   wasMainWindowMaximized(): boolean {

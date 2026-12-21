@@ -6,6 +6,9 @@
 const { TextEncoder, TextDecoder } = require("util");
 Object.assign(globalThis, { TextEncoder, TextDecoder });
 
+const { MessageChannel, MessagePort } = require("worker_threads");
+Object.assign(globalThis, { MessageChannel, MessagePort });
+
 const {
   ReadableStream,
   WritableStream,

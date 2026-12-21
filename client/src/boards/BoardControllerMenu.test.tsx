@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { BoardControllerMenu } from "./BoardControllerMenu";
+import { ToastProvider } from "../context/toastContext";
 
 const mockWindows = {
   isElectron: true,
@@ -22,8 +23,7 @@ const mockWindows = {
   openWindow: jest.fn(),
   closeWindow: jest.fn(),
   focusWindow: jest.fn(),
-  moveWindowToDisplay: jest.fn().mockResolvedValue(false),
-  setDisplayPreference: jest.fn(),
+  openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
   identifyDisplay: jest.fn(),
   identifyDisplayForWindow: jest.fn(),
   hideIdentifyDisplay: jest.fn(),
@@ -64,6 +64,7 @@ describe("BoardControllerMenu display selection", () => {
     mockWindows.displays = mockDetectedDisplays;
     mockWindows.refreshDisplays.mockClear();
     mockWindows.openWindow.mockClear();
+    mockWindows.openWindowOnDisplay.mockClear();
   });
 
   it("does not open the board when display discovery fails and offers retry", async () => {
@@ -71,7 +72,9 @@ describe("BoardControllerMenu display selection", () => {
     mockWindows.displays = [];
     render(
       <MemoryRouter>
-        <BoardControllerMenu canOpenBoard prepareBoardDisplay={jest.fn()} />
+        <ToastProvider>
+          <BoardControllerMenu canOpenBoard prepareBoardDisplay={jest.fn()} />
+        </ToastProvider>
       </MemoryRouter>,
     );
 
@@ -89,7 +92,9 @@ describe("BoardControllerMenu display selection", () => {
     mockWindows.displayDiscoveryStatus = "ready";
     render(
       <MemoryRouter>
-        <BoardControllerMenu canOpenBoard prepareBoardDisplay={jest.fn()} />
+        <ToastProvider>
+          <BoardControllerMenu canOpenBoard prepareBoardDisplay={jest.fn()} />
+        </ToastProvider>
       </MemoryRouter>,
     );
 
@@ -97,5 +102,23 @@ describe("BoardControllerMenu display selection", () => {
     await user.click(screen.getByRole("menuitem", { name: "Open Board" }));
     expect(await screen.findByRole("menuitem", { name: "Last Used Display" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Sanctuary/ })).toBeInTheDocument();
+  });
+
+  it("uses the native atomic placement action for a selected display", async () => {
+    const user = userEvent.setup();
+    mockWindows.displayDiscoveryStatus = "ready";
+    mockWindows.openWindowOnDisplay.mockResolvedValue("placed");
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <BoardControllerMenu canOpenBoard prepareBoardDisplay={jest.fn()} />
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Open menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Open Board" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Sanctuary/ }));
+    expect(mockWindows.openWindowOnDisplay).toHaveBeenCalledWith("board", 2);
   });
 });

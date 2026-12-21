@@ -4,6 +4,8 @@ import RadioButton, { RadioGroup } from "../RadioButton/RadioButton";
 import { useState, useEffect } from "react";
 import { Focus } from "lucide-react";
 import { getDisplayLabel } from "../../utils/displayUtils";
+import { useToast } from "../../context/toastContext";
+import { getWindowPlacementFailureMessage } from "../../utils/windowPlacementFeedback";
 
 const WindowManager = () => {
   const {
@@ -17,6 +19,7 @@ const WindowManager = () => {
     focusWindow,
     moveWindowToDisplay,
   } = useElectronWindows();
+  const { showToast } = useToast();
 
   const [selectedProjectorDisplay, setSelectedProjectorDisplay] =
     useState<string>("");
@@ -25,14 +28,20 @@ const WindowManager = () => {
 
   useEffect(() => {
     if (windowStates && displays.length > 0) {
-      if (windowStates.displays?.projector?.displayId) {
+      const projectorDisplayId =
+        windowStates.displays?.projector?.actualDisplayId ??
+        windowStates.displays?.projector?.displayId;
+      const monitorDisplayId =
+        windowStates.displays?.monitor?.actualDisplayId ??
+        windowStates.displays?.monitor?.displayId;
+      if (projectorDisplayId !== undefined) {
         setSelectedProjectorDisplay(
-          windowStates.displays?.projector?.displayId.toString(),
+          projectorDisplayId.toString(),
         );
       }
-      if (windowStates.displays?.monitor?.displayId) {
+      if (monitorDisplayId !== undefined) {
         setSelectedMonitorDisplay(
-          windowStates.displays?.monitor?.displayId.toString(),
+          monitorDisplayId.toString(),
         );
       }
     }
@@ -44,12 +53,16 @@ const WindowManager = () => {
 
   const handleProjectorDisplayChange = async (displayId: string) => {
     setSelectedProjectorDisplay(displayId);
-    await moveWindowToDisplay("projector", parseInt(displayId));
+    const result = await moveWindowToDisplay("projector", parseInt(displayId));
+    const errorMessage = getWindowPlacementFailureMessage(result);
+    if (errorMessage) showToast(errorMessage, "error");
   };
 
   const handleMonitorDisplayChange = async (displayId: string) => {
     setSelectedMonitorDisplay(displayId);
-    await moveWindowToDisplay("monitor", parseInt(displayId));
+    const result = await moveWindowToDisplay("monitor", parseInt(displayId));
+    const errorMessage = getWindowPlacementFailureMessage(result);
+    if (errorMessage) showToast(errorMessage, "error");
   };
 
   return (
@@ -87,7 +100,13 @@ const WindowManager = () => {
                   : "text-red-600 dark:text-red-400"
               }`}
             >
-              {windowStates?.displays?.projector?.isOpen ? "Open" : "Closed"}
+              {windowStates?.displays?.projector?.status === "loading"
+                ? "Opening"
+                : windowStates?.displays?.projector?.status === "failed"
+                  ? "Needs recovery"
+                  : windowStates?.displays?.projector?.isOpen
+                    ? "Open"
+                    : "Closed"}
             </span>
           </div>
 
@@ -131,12 +150,18 @@ const WindowManager = () => {
                 </Button>
               </>
             ) : (
-              <Button
-                variant="primary"
-                onClick={() => openWindow("projector")}
+                <Button
+                  variant="primary"
+                  onClick={async () => {
+                    if (!(await openWindow("projector"))) {
+                      showToast("The projector window could not load. Choose Recover to try again.", "error");
+                    }
+                  }}
                 className="w-full"
               >
-                Open
+                {windowStates?.displays?.projector?.status === "failed"
+                  ? "Recover"
+                  : "Open"}
               </Button>
             )}
           </div>
@@ -159,7 +184,13 @@ const WindowManager = () => {
                   : "text-red-600 dark:text-red-400"
               }`}
             >
-              {windowStates?.displays?.monitor?.isOpen ? "Open" : "Closed"}
+              {windowStates?.displays?.monitor?.status === "loading"
+                ? "Opening"
+                : windowStates?.displays?.monitor?.status === "failed"
+                  ? "Needs recovery"
+                  : windowStates?.displays?.monitor?.isOpen
+                    ? "Open"
+                    : "Closed"}
             </span>
           </div>
 
@@ -203,12 +234,18 @@ const WindowManager = () => {
                 </Button>
               </>
             ) : (
-              <Button
-                variant="primary"
-                onClick={() => openWindow("monitor")}
+                <Button
+                  variant="primary"
+                  onClick={async () => {
+                    if (!(await openWindow("monitor"))) {
+                      showToast("The monitor window could not load. Choose Recover to try again.", "error");
+                    }
+                  }}
                 className="w-full"
               >
-                Open
+                {windowStates?.displays?.monitor?.status === "failed"
+                  ? "Recover"
+                  : "Open"}
               </Button>
             )}
           </div>

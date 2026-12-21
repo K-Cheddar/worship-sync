@@ -184,6 +184,177 @@ interface WindowConfig {
   hideCursor?: boolean;
 }
 
+export type WindowPlacementResult =
+  | "placed"
+  | "display-unavailable"
+  | "window-not-open"
+  | "placement-failed"
+  | "window-load-failed"
+  | "shutting-down"
+  | "superseded";
+
+const placementGenerations = new WeakMap<BrowserWindow, number>();
+
+export const waitForFullScreenState = (
+  window: BrowserWindow,
+  fullScreen: boolean,
+): Promise<boolean> => {
+  if (window.isDestroyed()) return Promise.resolve(false);
+  if (window.isFullScreen() === fullScreen) return Promise.resolve(true);
+
+  return new Promise((resolve) => {
+    const stateEvent = fullScreen ? "enter-full-screen" : "leave-full-screen";
+    let settled = false;
+    const finish = (result: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.removeListener(stateEvent, onStateChanged);
+      window.removeListener("closed", onClosed);
+      resolve(result);
+    };
+    const onStateChanged = () => finish(true);
+    const onClosed = () => finish(false);
+    window.on(stateEvent, onStateChanged);
+    window.on("closed", onClosed);
+
+    // A native event can be delivered after Electron has already changed its
+    // reported state, between the initial check and the listener install.
+    if (window.isFullScreen() === fullScreen) {
+      finish(true);
+      return;
+    }
+
+    if (window.isDestroyed()) {
+      finish(false);
+      return;
+    }
+    if (window.isFullScreen() === fullScreen) {
+      finish(true);
+      return;
+    }
+    try {
+      window.setFullScreen(fullScreen);
+    } catch {
+      finish(false);
+    }
+  });
+};
+
+export const placeWindowOnDisplay = async (
+  window: BrowserWindow | null,
+  displayId: number,
+  getDisplayById: (id: number) => Electron.Display | undefined,
+  getActualDisplayId: (window: BrowserWindow) => number | undefined,
+  isCurrentWindow: (window: BrowserWindow) => boolean,
+  saveDisplayPreference: (displayId: number) => void,
+): Promise<WindowPlacementResult> => {
+  if (!getDisplayById(displayId)) return "display-unavailable";
+  if (!window || window.isDestroyed() || !isCurrentWindow(window)) {
+    return "window-not-open";
+  }
+
+  const generation = (placementGenerations.get(window) ?? 0) + 1;
+  placementGenerations.set(window, generation);
+  const isLatest = () =>
+    !window.isDestroyed() &&
+    isCurrentWindow(window) &&
+    placementGenerations.get(window) === generation;
+  const currentResult = (): WindowPlacementResult | null => {
+    if (!isLatest()) {
+      return placementGenerations.get(window) === generation
+        ? "window-not-open"
+        : "superseded";
+    }
+    return null;
+  };
+
+  if (
+    window.isFullScreen() &&
+    getActualDisplayId(window) === displayId
+  ) {
+    saveDisplayPreference(displayId);
+    return "placed";
+  }
+
+  if (window.isFullScreen()) {
+    const leftFullScreen = await waitForFullScreenState(window, false);
+    const result = currentResult();
+    if (result) return result;
+    if (!leftFullScreen) return "placement-failed";
+  }
+
+  let targetDisplay = getDisplayById(displayId);
+  if (!targetDisplay) {
+    if (isLatest()) await waitForFullScreenState(window, true);
+    return currentResult() ?? "display-unavailable";
+  }
+  const bounds = {
+    x: targetDisplay.bounds.x,
+    y: targetDisplay.bounds.y,
+    width: targetDisplay.bounds.width,
+    height: targetDisplay.bounds.height,
+  };
+
+  try {
+    window.setBounds(bounds);
+    // Retain the second placement pass used for mixed scale-factor displays.
+    window.setBounds(bounds);
+  } catch {
+    if (isLatest() && !window.isDestroyed()) {
+      await waitForFullScreenState(window, true);
+    }
+    return currentResult() ?? "placement-failed";
+  }
+
+  const resultAfterBounds = currentResult();
+  if (resultAfterBounds) return resultAfterBounds;
+  targetDisplay = getDisplayById(displayId);
+  if (!targetDisplay) {
+    await waitForFullScreenState(window, true);
+    return currentResult() ?? "display-unavailable";
+  }
+
+  const enteredFullScreen = await waitForFullScreenState(window, true);
+  const resultAfterFullScreen = currentResult();
+  if (resultAfterFullScreen) return resultAfterFullScreen;
+  if (!enteredFullScreen) return "placement-failed";
+  if (!getDisplayById(displayId)) return "display-unavailable";
+  if (getActualDisplayId(window) !== displayId) return "placement-failed";
+
+  saveDisplayPreference(displayId);
+  return "placed";
+};
+
+export const setupDisplayWindowFailureListeners = (
+  window: BrowserWindow,
+  onFailure: (message: string) => void,
+): (() => void) => {
+  const onFailedLoad = (
+    _event: Electron.Event,
+    errorCode: number,
+    errorDescription: string,
+    _validatedURL: string,
+    isMainFrame: boolean,
+  ) => {
+    // Electron reports aborted navigations during renderer redirects as -3.
+    if (isMainFrame && errorCode !== -3) {
+      onFailure(`The display could not load: ${errorDescription}`);
+    }
+  };
+  const onRenderProcessGone = (
+    _event: Electron.Event,
+    details: { reason: string; exitCode: number },
+  ) => {
+    onFailure(`The display stopped responding (${details.reason}).`);
+  };
+  window.webContents.on("did-fail-load", onFailedLoad);
+  window.webContents.on("render-process-gone", onRenderProcessGone);
+  return () => {
+    window.webContents.removeListener("did-fail-load", onFailedLoad);
+    window.webContents.removeListener("render-process-gone", onRenderProcessGone);
+  };
+};
+
 export const setupWindowEventListeners = (
   window: BrowserWindow,
   windowType: WindowType,
@@ -193,6 +364,7 @@ export const setupWindowEventListeners = (
   // Only track when window closes to update wasOpen state
   // Since windows are always fullscreen, we don't need to track moves/resizes
   window.on("closed", onClosed);
+  return () => window.removeListener("closed", onClosed);
 };
 
 export const createDisplayWindow = (config: WindowConfig): BrowserWindow => {
@@ -233,11 +405,15 @@ export const createDisplayWindow = (config: WindowConfig): BrowserWindow => {
     const hashRoute = config.route.startsWith("#")
       ? config.route
       : `#${config.route}`;
-    window.loadURL(`https://local.worshipsync.net:3000${hashRoute}`);
+    void Promise.resolve(
+      window.loadURL(`https://local.worshipsync.net:3000${hashRoute}`),
+    ).catch(() => undefined);
   } else {
-    window.loadFile(join(config.dirname, "../renderer/index.html"), {
-      hash: config.route,
-    });
+    void Promise.resolve(
+      window.loadFile(join(config.dirname, "../renderer/index.html"), {
+        hash: config.route,
+      }),
+    ).catch(() => undefined);
   }
 
   return window;
@@ -247,43 +423,85 @@ export const setupReadyToShow = (
   window: BrowserWindow,
   windowType: WindowType,
   windowStateManager: any,
-) => {
-  window.once("ready-to-show", () => {
-    if (window && !window.isDestroyed()) {
-      window.setAlwaysOnTop(true);
-      window.show();
-      window.focus();
-      window.moveTop();
-
-      window.setFullScreen(true);
-
-      // Mark window as open and save its state
-      windowStateManager.saveWindowState(windowType, window);
-
-      setTimeout(() => {
-        if (!window.isDestroyed()) {
-          window.setAlwaysOnTop(false);
+  options: {
+    isCurrentWindow?: () => boolean;
+    saveWindowState?: boolean;
+    validatePlacement?: () => boolean;
+    onReady?: () => void;
+    onFailure?: (message: string) => void;
+  } = {},
+): (() => void) => {
+  let disposed = false;
+  let topTimer: ReturnType<typeof setTimeout> | null = null;
+  const isCurrent = () => !disposed && (options.isCurrentWindow?.() ?? true);
+  const onReadyToShow = () => {
+    void (async () => {
+      if (window.isDestroyed() || !isCurrent()) return;
+      try {
+        if (options.validatePlacement && !options.validatePlacement()) {
+          options.onFailure?.("The selected display is no longer available.");
+          return;
         }
-      }, 100);
+        window.setAlwaysOnTop(true);
+        window.show();
+        window.focus();
+        window.moveTop();
+        const enteredFullScreen = await waitForFullScreenState(window, true);
+        if (!enteredFullScreen || window.isDestroyed() || !isCurrent()) {
+          if (!window.isDestroyed() && isCurrent()) {
+            options.onFailure?.("The display could not enter fullscreen.");
+          }
+          return;
+        }
+        if (options.validatePlacement && !options.validatePlacement()) {
+          options.onFailure?.("The selected display is no longer available.");
+          return;
+        }
+        if (options.saveWindowState !== false) {
+          windowStateManager.saveWindowState(windowType, window);
+        }
+        options.onReady?.();
+        topTimer = setTimeout(() => {
+          topTimer = null;
+          if (!window.isDestroyed() && isCurrent()) {
+            window.setAlwaysOnTop(false);
+          }
+        }, 100);
+      } catch (error) {
+        options.onFailure?.(
+          error instanceof Error ? error.message : "The display could not open.",
+        );
+      }
+    })();
+  };
+  window.once("ready-to-show", onReadyToShow);
+
+  return () => {
+    disposed = true;
+    window.removeListener("ready-to-show", onReadyToShow);
+    if (topTimer !== null) {
+      clearTimeout(topTimer);
+      topTimer = null;
     }
-  });
+  };
 };
 
-export const focusWindow = (window: BrowserWindow | null): boolean => {
+export const focusWindow = async (
+  window: BrowserWindow | null,
+): Promise<boolean> => {
   if (!window || window.isDestroyed()) return false;
 
-  // Re-assert fullscreen before focusing to prevent Windows shell UI from staying visible.
-  window.setFullScreen(false);
-  window.setFullScreen(true);
+  if (!window.isFullScreen() && !(await waitForFullScreenState(window, true))) {
+    return false;
+  }
+  if (window.isDestroyed()) return false;
   window.setAlwaysOnTop(true);
   window.show();
   window.focus();
   window.moveTop();
 
   setTimeout(() => {
-    if (!window.isDestroyed()) {
-      window.setAlwaysOnTop(false);
-    }
+    if (!window.isDestroyed()) window.setAlwaysOnTop(false);
   }, 100);
 
   return true;

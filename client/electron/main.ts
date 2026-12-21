@@ -45,6 +45,9 @@ import {
   setupWindowEventListeners,
   setupReadyToShow,
   focusWindow,
+  placeWindowOnDisplay,
+  setupDisplayWindowFailureListeners,
+  type WindowPlacementResult,
   setupSharedSessionWindowOpenHandler,
   WORSHIPSYNC_SESSION_PARTITION,
 } from "./windowHelpers";
@@ -57,6 +60,11 @@ import {
   clearDisplayWindowIfMatches,
   hasDisplayWindow,
   listDisplayWindowKeys,
+  getDisplayWindowStatus,
+  waitForDisplayWindowReadiness,
+  markDisplayWindowReady,
+  markDisplayWindowFailed,
+  addDisplayWindowCleanup,
 } from "./displayWindowStore";
 import {
   MEDIA_CACHE_MAX_URLS_PER_REQUEST,
@@ -82,6 +90,7 @@ import {
 } from "./desktopAuth";
 import { assertAllowedOpenExternalUrl } from "./openExternalUrlAllowlist";
 import { shouldRebuildWindowForSurface } from "./windowSurfaceChange";
+import { scheduleOwnedWindowRestoration } from "./windowRestoration";
 import {
   isNewerVersion,
   shouldForwardUpdaterErrorToRenderer,
@@ -337,6 +346,7 @@ let isVideoDownloaderShutdownPending = false;
 let localVideoCaptureHost: BrowserWindow | null = null;
 let isUploadInProgress = false;
 let isAppClosing = false;
+let cancelPendingDisplayRestoration: () => void = () => undefined;
 let pendingDesktopAuthCallback: DesktopAuthCallbackPayload | null = null;
 let desktopAuthListenerReady = false;
 const notifyWindowStateChanged = () => {
@@ -403,6 +413,9 @@ registerVideoDownloaderIpc({
 });
 
 app.on("before-quit", (event) => {
+  isAppClosing = true;
+  cancelPendingDisplayRestoration();
+  cancelPendingDisplayRestoration = () => undefined;
   if (!videoDownloader || isVideoDownloaderShutdownPending) return;
   event.preventDefault();
   isVideoDownloaderShutdownPending = true;
@@ -687,12 +700,29 @@ const getRouteForWindow = (
  * Replaces the per-surface creators: window state, context menu, and teardown
  * are identical for every display window, and only the route differs.
  */
-const createWindowForKey = (windowKey: string, surface?: string): boolean => {
+const getDisplayById = (displayId: number): Electron.Display | undefined =>
+  screen.getAllDisplays().find((display) => display.id === displayId);
+
+const getActualDisplayId = (window: BrowserWindow): number | undefined => {
+  if (window.isDestroyed()) return undefined;
+  return screen.getDisplayMatching(window.getBounds()).id;
+};
+
+const createWindowForKey = (
+  windowKey: string,
+  surface?: string,
+  initialDisplay?: Electron.Display,
+): boolean => {
+  if (isAppClosing) return false;
   const existing = getDisplayWindow(windowKey) as BrowserWindow | null;
   if (existing && !existing.isDestroyed()) {
     const previousSurface = windowStateManager.getState(windowKey).surface;
-    if (!shouldRebuildWindowForSurface(previousSurface, surface)) {
-      existing.focus();
+    const lifecycle = getDisplayWindowStatus(windowKey);
+    if (
+      !shouldRebuildWindowForSurface(previousSurface, surface) &&
+      lifecycle?.status !== "failed"
+    ) {
+      if (lifecycle?.status === "ready") void focusWindow(existing);
       return true;
     }
     // The display changed render profile, so this window is on the wrong route.
@@ -709,7 +739,7 @@ const createWindowForKey = (windowKey: string, surface?: string): boolean => {
   const route = getRouteForWindow(windowKey, surface);
   if (!route) return false;
 
-  const display = windowStateManager.getDisplayForWindow(windowKey);
+  const display = initialDisplay ?? windowStateManager.getDisplayForWindow(windowKey);
   const bounds = windowStateManager.getWindowBounds(display);
 
   const newWindow = createDisplayWindow({
@@ -727,9 +757,40 @@ const createWindowForKey = (windowKey: string, surface?: string): boolean => {
   setupContextMenu(newWindow.webContents);
   notifyWindowStateChanged();
 
-  setupReadyToShow(newWindow, windowKey, windowStateManager);
+  const isCurrentWindow = () => getDisplayWindow(windowKey) === newWindow;
+  const failWindow = (message: string) => {
+    if (markDisplayWindowFailed(windowKey, newWindow, message)) {
+      notifyWindowStateChanged();
+    }
+  };
+  const readyCleanup = setupReadyToShow(newWindow, windowKey, windowStateManager, {
+    isCurrentWindow,
+    saveWindowState: !initialDisplay,
+    ...(initialDisplay
+      ? {
+          validatePlacement: () =>
+            Boolean(
+              getDisplayById(initialDisplay.id) &&
+                getActualDisplayId(newWindow) === initialDisplay.id,
+            ),
+        }
+      : {}),
+    onReady: () => {
+      if (markDisplayWindowReady(windowKey, newWindow)) {
+        notifyWindowStateChanged();
+      }
+    },
+    onFailure: failWindow,
+  });
+  addDisplayWindowCleanup(windowKey, newWindow, readyCleanup);
 
-  setupWindowEventListeners(newWindow, windowKey, windowStateManager, () => {
+  addDisplayWindowCleanup(
+    windowKey,
+    newWindow,
+    setupDisplayWindowFailureListeners(newWindow, failWindow),
+  );
+
+  const closeCleanup = setupWindowEventListeners(newWindow, windowKey, windowStateManager, () => {
     // A delayed close callback belongs only to this BrowserWindow generation.
     // Surface replacement has already disowned the old window.
     const isCurrentWindow = clearDisplayWindowIfMatches(windowKey, newWindow, () => {
@@ -739,6 +800,7 @@ const createWindowForKey = (windowKey: string, surface?: string): boolean => {
     if (!isCurrentWindow) return;
     notifyWindowStateChanged();
   });
+  addDisplayWindowCleanup(windowKey, newWindow, closeCleanup);
 
   return true;
 };
@@ -802,6 +864,8 @@ const createLocalVideoCaptureHost = (): void => {
 };
 
 const createWindow = () => {
+  cancelPendingDisplayRestoration();
+  cancelPendingDisplayRestoration = () => undefined;
   isAppClosing = false;
   desktopAuthListenerReady = false;
   const iconPath = getIconPath();
@@ -864,21 +928,35 @@ const createWindow = () => {
   }
 
   // When main window is ready, open projector and monitor windows only if they were previously open
+  const controllerWindow = mainWindow;
   mainWindow.webContents.once("did-finish-load", () => {
+    if (
+      controllerWindow !== mainWindow ||
+      controllerWindow.isDestroyed() ||
+      isAppClosing
+    ) {
+      return;
+    }
     createLocalVideoCaptureHost();
-    // Delay slightly to ensure main window is fully loaded
-    setTimeout(() => {
-      // Only open windows if they were open when app last closed
-      // Reopen every window that was open at shutdown, including windows for
-      // display outputs. Their saved surface rebuilds the route.
-      for (const windowKey of windowStateManager.listKeys()) {
-        if (!windowStateManager.wasWindowOpen(windowKey)) continue;
-        createWindowForKey(
-          windowKey,
-          windowStateManager.getState(windowKey).surface,
-        );
-      }
-    }, 500);
+    cancelPendingDisplayRestoration();
+    cancelPendingDisplayRestoration = scheduleOwnedWindowRestoration(
+      controllerWindow,
+      (owner) => mainWindow === owner && !owner.isDestroyed(),
+      () => isAppClosing,
+      (owner) => {
+        if (mainWindow !== owner || owner.isDestroyed() || isAppClosing) return;
+        // Only open windows if they were open when app last closed.
+        // Their saved surface rebuilds the route.
+        for (const windowKey of windowStateManager.listKeys()) {
+          if (mainWindow !== owner || owner.isDestroyed() || isAppClosing) return;
+          if (!windowStateManager.wasWindowOpen(windowKey)) continue;
+          createWindowForKey(
+            windowKey,
+            windowStateManager.getState(windowKey).surface,
+          );
+        }
+      },
+    );
   });
 
   // Handle window close - check for upload in progress
@@ -945,6 +1023,8 @@ const createWindow = () => {
   });
 
   mainWindow.on("closed", () => {
+    cancelPendingDisplayRestoration();
+    cancelPendingDisplayRestoration = () => undefined;
     desktopAuthListenerReady = false;
     mainWindow = null;
     // Destroy the identify glow so a hidden overlay can't keep the app alive
@@ -1662,10 +1742,16 @@ ipcMain.handle(
 );
 
 // Generic window creation helper
-const createWindowByType = (
+const createWindowByType = async (
   windowType: WindowType,
   surface?: string,
-): boolean => createWindowForKey(windowType, surface);
+): Promise<boolean> => {
+  if (!createWindowForKey(windowType, surface)) return false;
+  const window = getWindowByType(windowType);
+  if (!window || window.isDestroyed()) return false;
+  const readiness = await waitForDisplayWindowReadiness(windowType, window);
+  return readiness === "ready" && !isAppClosing;
+};
 
 // Generic window management functions
 const closeWindowByType = (windowType: WindowType): boolean => {
@@ -1684,8 +1770,8 @@ const toggleFullscreen = (window: BrowserWindow | null): boolean => {
 // Generic IPC handlers
 ipcMain.handle(
   "open-window",
-  (_event, windowType: WindowType, surface?: string) => {
-    return createWindowByType(windowType, surface);
+  async (_event, windowType: WindowType, surface?: string) => {
+    return await createWindowByType(windowType, surface);
   },
 );
 
@@ -1922,51 +2008,127 @@ ipcMain.handle("refresh-display-windows", () => {
   return reloaded;
 });
 
-const moveWindowToDisplay = (
+const moveWindowToDisplay = async (
   window: BrowserWindow | null,
   windowType: WindowType,
   displayId: number,
-): boolean => {
-  if (!window || window.isDestroyed()) return false;
-
-  const displays = screen.getAllDisplays();
-  const targetDisplay = displays.find((d) => d.id === displayId);
-
-  if (!targetDisplay) return false;
-
-  const bounds = {
-    x: targetDisplay.bounds.x,
-    y: targetDisplay.bounds.y,
-    width: targetDisplay.bounds.width,
-    height: targetDisplay.bounds.height,
-  };
-
-  // Exit fullscreen first; setBounds is ignored while fullscreen so the window
-  // would not move. Then set bounds and re-enter fullscreen on the target display.
-  window.setFullScreen(false);
-  window.setBounds(bounds);
-  // Second setBounds can help on Windows when displays have different scale factors.
-  window.setBounds(bounds);
-  window.setFullScreen(true);
-
-  windowStateManager.saveWindowState(windowType, window);
-  return true;
+): Promise<WindowPlacementResult> => {
+  if (isAppClosing) return "shutting-down";
+  const result = await placeWindowOnDisplay(
+    window,
+    displayId,
+    getDisplayById,
+    getActualDisplayId,
+    (candidate) => getWindowByType(windowType) === candidate,
+    (selectedDisplayId) => {
+      windowStateManager.setDisplayPreference(windowType, selectedDisplayId);
+    },
+  );
+  if (result === "placed" && window && !window.isDestroyed()) {
+    windowStateManager.saveWindowState(windowType, window);
+    notifyWindowStateChanged();
+  }
+  return result;
 };
 
 // Generic IPC handlers
 ipcMain.handle(
   "move-window-to-display",
-  (_event, windowType: WindowType, displayId: number) => {
+  async (_event, windowType: WindowType, displayId: number) => {
     const window = getWindowByType(windowType);
-    return moveWindowToDisplay(window, windowType, displayId);
+    return await moveWindowToDisplay(window, windowType, displayId);
+  },
+);
+
+ipcMain.handle(
+  "open-window-on-display",
+  async (
+    _event,
+    windowType: WindowType,
+    displayId: number,
+    surface?: string,
+  ): Promise<WindowPlacementResult> => {
+    if (isAppClosing) return "shutting-down";
+    const targetDisplay = getDisplayById(displayId);
+    if (!targetDisplay) return "display-unavailable";
+
+    let window = getWindowByType(windowType);
+    let lifecycle = getDisplayWindowStatus(windowType);
+    if (window && !window.isDestroyed() && lifecycle?.status === "loading") {
+      const readiness = await waitForDisplayWindowReadiness(windowType, window);
+      if (readiness === "closed") return "window-not-open";
+      lifecycle = getDisplayWindowStatus(windowType);
+    }
+
+    if (
+      window &&
+      !window.isDestroyed() &&
+      lifecycle?.status === "ready" &&
+      !shouldRebuildWindowForSurface(
+        windowStateManager.getState(windowType).surface,
+        surface,
+      )
+    ) {
+      const result = await moveWindowToDisplay(window, windowType, displayId);
+      if (result === "placed") await focusWindow(window);
+      return result;
+    }
+
+    if (!createWindowForKey(windowType, surface, targetDisplay)) {
+      return isAppClosing ? "shutting-down" : "window-load-failed";
+    }
+    window = getWindowByType(windowType);
+    if (!window || window.isDestroyed()) return "window-not-open";
+    const readiness = await waitForDisplayWindowReadiness(windowType, window);
+    if (readiness !== "ready") {
+      const failedState = getDisplayWindowStatus(windowType);
+      if (
+        readiness === "failed" &&
+        (failedState?.error === "The selected display is no longer available." ||
+          failedState?.error === "The display could not enter fullscreen.")
+      ) {
+        clearDisplayWindowIfMatches(windowType, window);
+        if (!window.isDestroyed()) window.destroy();
+        notifyWindowStateChanged();
+        return getDisplayById(displayId)
+          ? "placement-failed"
+          : "display-unavailable";
+      }
+      return readiness === "closed" ? "window-not-open" : "window-load-failed";
+    }
+
+    if (isAppClosing) return "shutting-down";
+    if (!getDisplayById(displayId)) {
+      clearDisplayWindowIfMatches(windowType, window);
+      if (!window.isDestroyed()) window.destroy();
+      notifyWindowStateChanged();
+      return "display-unavailable";
+    }
+    if (getWindowByType(windowType) !== window) return "superseded";
+    if (getActualDisplayId(window) !== displayId) {
+      clearDisplayWindowIfMatches(windowType, window);
+      if (!window.isDestroyed()) window.destroy();
+      notifyWindowStateChanged();
+      return "placement-failed";
+    }
+
+    if (!windowStateManager.setDisplayPreference(windowType, displayId)) {
+      clearDisplayWindowIfMatches(windowType, window);
+      if (!window.isDestroyed()) window.destroy();
+      notifyWindowStateChanged();
+      return "display-unavailable";
+    }
+    windowStateManager.saveWindowState(windowType, window);
+    notifyWindowStateChanged();
+    return "placed";
   },
 );
 
 ipcMain.handle(
   "set-display-preference",
   (_event, windowType: WindowType, displayId: number) => {
-    windowStateManager.setDisplayPreference(windowType, displayId);
-    return true;
+    if (isAppClosing) return false;
+    return windowStateManager.setDisplayPreference(windowType, displayId);
   },
 );
 
@@ -1985,9 +2147,16 @@ ipcMain.handle("get-window-states", (_event, windowKeys?: string[]) => {
   ]);
   const displays: Record<string, unknown> = {};
   for (const key of keys) {
+    const window = getWindowByType(key);
+    const state = getDisplayWindowStatus(key);
     displays[key] = {
       ...windowStateManager.getState(key),
-      isOpen: hasDisplayWindow(key),
+      ...(window && !window.isDestroyed()
+        ? { actualDisplayId: getActualDisplayId(window) }
+        : {}),
+      ...(state ? { status: state.status, ...(state.error ? { error: state.error } : {}) } : {}),
+      isOpen:
+        Boolean(window && !window.isDestroyed()) && state?.status !== "failed",
     };
   }
   return { displays };
@@ -2185,7 +2354,8 @@ const getRouteFilePath = (): string => {
   return join(app.getPath("userData"), "last-route.json");
 };
 
-ipcMain.handle("save-last-route", (_event, route: string) => {
+ipcMain.handle("save-last-route", (event, route: string) => {
+  if (!isTrustedControllerIpcSender(event.sender, mainWindow)) return false;
   try {
     const routeFilePath = getRouteFilePath();
     writeFileSync(routeFilePath, JSON.stringify({ route }, null, 2), "utf-8");
@@ -2196,7 +2366,8 @@ ipcMain.handle("save-last-route", (_event, route: string) => {
   }
 });
 
-ipcMain.handle("get-last-route", () => {
+ipcMain.handle("get-last-route", (event) => {
+  if (!isTrustedControllerIpcSender(event.sender, mainWindow)) return null;
   try {
     const routeFilePath = getRouteFilePath();
     if (existsSync(routeFilePath)) {

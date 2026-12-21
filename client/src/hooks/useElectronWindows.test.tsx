@@ -49,7 +49,8 @@ describe("useElectronWindows", () => {
       closeWindow: jest.fn().mockResolvedValue(true),
       focusWindow: jest.fn().mockResolvedValue(true),
       toggleWindowFullscreen: jest.fn().mockResolvedValue(true),
-      moveWindowToDisplay: jest.fn().mockResolvedValue(true),
+      moveWindowToDisplay: jest.fn().mockResolvedValue("placed"),
+      openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
       setDisplayPreference: jest.fn().mockResolvedValue(true),
     };
   });
@@ -196,5 +197,57 @@ describe("useElectronWindows", () => {
       await result.current.closeWindow("board");
     });
     expect(window.electronAPI?.closeWindow).toHaveBeenCalledWith("board");
+  });
+
+  it("returns the native selected-screen placement result after refreshing state", async () => {
+    (window.electronAPI!.openWindowOnDisplay as jest.Mock).mockResolvedValue(
+      "display-unavailable",
+    );
+    const { result } = renderHook(() => useElectronWindows());
+    await waitFor(() => expect(result.current.isElectron).toBe(true));
+
+    await expect(
+      result.current.openWindowOnDisplay("out_lobby", 2, "projector"),
+    ).resolves.toBe("display-unavailable");
+    expect(window.electronAPI?.openWindowOnDisplay).toHaveBeenCalledWith(
+      "out_lobby",
+      2,
+      "projector",
+    );
+  });
+
+  it("ignores stale state responses and preserves the last good state after rejection", async () => {
+    const olderState = { displays: { projector: { isOpen: false } } };
+    const newerState = {
+      displays: {
+        projector: {
+          isOpen: true,
+          status: "ready" as const,
+          actualDisplayId: 3,
+        },
+      },
+    };
+    let resolveInitial!: (state: typeof olderState) => void;
+    let resolveNewer!: (state: typeof newerState) => void;
+    (window.electronAPI!.getWindowStates as jest.Mock)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInitial = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveNewer = resolve; }));
+    const { result } = renderHook(() => useElectronWindows());
+    await waitFor(() => expect(window.electronAPI?.getWindowStates).toHaveBeenCalledTimes(1));
+
+    let newerRefresh!: Promise<boolean>;
+    act(() => { newerRefresh = result.current.refreshWindowStates(); });
+    await act(async () => resolveNewer(newerState));
+    await expect(newerRefresh).resolves.toBe(true);
+    await act(async () => resolveInitial(olderState));
+    expect(result.current.windowStates).toEqual(newerState);
+
+    (window.electronAPI!.getWindowStates as jest.Mock).mockRejectedValueOnce(
+      new Error("controller window closed"),
+    );
+    await act(async () => {
+      await expect(result.current.refreshWindowStates()).resolves.toBe(false);
+    });
+    expect(result.current.windowStates).toEqual(newerState);
   });
 });

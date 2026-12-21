@@ -14,6 +14,7 @@ import Menu from "../../components/Menu/Menu";
 import { useElectronWindows } from "../../hooks/useElectronWindows";
 import { isElectronDisplayWindowOpen } from "../../utils/isElectronDisplayWindowOpen";
 import { getDisplayLabel } from "../../utils/displayUtils";
+import { getWindowPlacementFailureMessage } from "../../utils/windowPlacementFeedback";
 import { buildShareableHashRouterUrl } from "../../utils/environment";
 import { DndContext, DragEndEvent } from "@dnd-kit/core";
 import { SortableContext } from "@dnd-kit/sortable";
@@ -218,9 +219,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     windowStates,
     openWindow,
     closeWindow,
-    focusWindow,
-    moveWindowToDisplay,
-    setDisplayPreference,
+    openWindowOnDisplay,
   } = useElectronWindows();
 
   // Paired screens, so an operator can override settings for one screen from
@@ -668,13 +667,16 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     async (output: DisplayOutput, displayId?: number) => {
       if (!window.electronAPI) return;
       if (displayId !== undefined) {
-        // Move an already-open window rather than opening a second one.
-        const moved = await moveWindowToDisplay(output.id, displayId);
-        if (moved) {
-          await focusWindow(output.id);
-          return;
+        const result = await openWindowOnDisplay(
+          output.id,
+          displayId,
+          output.type as "projector" | "monitor" | "stream",
+        );
+        const errorMessage = getWindowPlacementFailureMessage(result);
+        if (errorMessage) {
+          showToast(errorMessage, "error");
         }
-        await setDisplayPreference(output.id, displayId);
+        return;
       }
       const opened = await openWindow(output.id, output.type);
       if (!opened) {
@@ -685,10 +687,8 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       }
     },
     [
-      focusWindow,
-      moveWindowToDisplay,
+      openWindowOnDisplay,
       openWindow,
-      setDisplayPreference,
       showToast,
     ],
   );
@@ -706,7 +706,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       const state = windowStates?.displays?.[output.id];
       if (!state) return { isOpen: false };
       const index = displays.findIndex(
-        (display) => display.id === state.displayId,
+        (display) => display.id === (state.actualDisplayId ?? state.displayId),
       );
       return {
         isOpen: state.isOpen,

@@ -11,6 +11,8 @@ import { buildBoardDisplayRoute, buildBoardDisplayUrl } from "./boardUtils";
 import { getDisplayLabel } from "../utils/displayUtils";
 import { isElectronDisplayWindowOpen } from "../utils/isElectronDisplayWindowOpen";
 import { getPlatformCapabilities } from "../utils/platformCapabilities";
+import { useToast } from "../context/toastContext";
+import { getWindowPlacementFailureMessage } from "../utils/windowPlacementFeedback";
 import type { MenuItemType } from "../types";
 import type { WindowType } from "../types/electron";
 
@@ -37,14 +39,13 @@ export const BoardControllerMenu = ({
     refreshDisplays,
     openWindow,
     closeWindow,
-    focusWindow,
-    moveWindowToDisplay,
-    setDisplayPreference,
+    openWindowOnDisplay: placeWindowOnDisplay,
     identifyDisplay,
     identifyDisplayForWindow,
     hideIdentifyDisplay,
     cancelIdentifyDisplay,
   } = useElectronWindows();
+  const { showToast } = useToast();
   const {
     getHandlers: getIdentifyHoverHandlers,
     cancel: cancelIdentifyHover,
@@ -63,7 +64,13 @@ export const BoardControllerMenu = ({
     prepareBoardDisplay();
     try {
       if (isElectron) {
-        await openWindow(windowType);
+        const opened = await openWindow(windowType);
+        if (!opened) {
+          showToast(
+            "The display window could not load. Choose Recover from the display menu to try again.",
+            "error",
+          );
+        }
       } else {
         const webRoute =
           windowType === "board" ? buildBoardDisplayRoute() : "/projector";
@@ -74,6 +81,7 @@ export const BoardControllerMenu = ({
       }
     } catch (error) {
       console.error(error);
+      showToast("The display window could not open.", "error");
     }
   };
 
@@ -88,16 +96,14 @@ export const BoardControllerMenu = ({
         return;
       }
 
-      const moved = await moveWindowToDisplay(windowType, displayId);
-      if (moved) {
-        await focusWindow(windowType);
-        return;
+      const result = await placeWindowOnDisplay(windowType, displayId);
+      const errorMessage = getWindowPlacementFailureMessage(result);
+      if (errorMessage) {
+        showToast(errorMessage, "error");
       }
-
-      await setDisplayPreference(windowType, displayId);
-      await openWindow(windowType);
     } catch (error) {
       console.error(error);
+      showToast("The window could not be opened on that display.", "error");
     }
   };
 

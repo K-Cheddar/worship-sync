@@ -60,6 +60,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("toggle-window-fullscreen", windowType),
   moveWindowToDisplay: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("move-window-to-display", windowType, displayId),
+  openWindowOnDisplay: (
+    windowType: WindowType,
+    displayId: number,
+    surface?: string,
+  ) =>
+    ipcRenderer.invoke("open-window-on-display", windowType, displayId, surface),
   setDisplayPreference: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("set-display-preference", windowType, displayId),
   getDisplays: () => ipcRenderer.invoke("get-displays"),

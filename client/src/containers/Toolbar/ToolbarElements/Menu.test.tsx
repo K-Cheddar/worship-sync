@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { GlobalInfoContext } from "../../../context/globalInfo";
+import { ToastProvider } from "../../../context/toastContext";
 import ToolbarMenu from "./Menu";
 
 const mockDisplays = [
@@ -41,8 +42,7 @@ const mockElectronWindows = {
   openWindow: jest.fn(),
   closeWindow: jest.fn(),
   focusWindow: jest.fn(),
-  moveWindowToDisplay: jest.fn().mockResolvedValue(false),
-  setDisplayPreference: jest.fn(),
+  openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
   identifyDisplay: jest.fn(),
   identifyDisplayForWindow: jest.fn(),
   hideIdentifyDisplay: jest.fn(),
@@ -92,7 +92,9 @@ const renderMenu = () =>
       <GlobalInfoContext.Provider
         value={{ access: "admin", loginState: "success" } as never}
       >
-        <ToolbarMenu />
+        <ToastProvider>
+          <ToolbarMenu />
+        </ToastProvider>
       </GlobalInfoContext.Provider>
     </MemoryRouter>,
   );
@@ -104,7 +106,7 @@ describe("ToolbarMenu display selection", () => {
     mockElectronWindows.displayDiscoveryStatus = "error";
     mockElectronWindows.refreshDisplays.mockClear();
     mockElectronWindows.openWindow.mockClear();
-    mockElectronWindows.setDisplayPreference.mockClear();
+    mockElectronWindows.openWindowOnDisplay.mockClear();
   });
 
   it("never launches an Electron output when discovery fails and offers retry", async () => {
@@ -150,6 +152,36 @@ describe("ToolbarMenu display selection", () => {
     await user.click(screen.getByRole("button", { name: "Open menu" }));
     await user.click(screen.getByRole("menuitem", { name: "Open Discussion Board" }));
     expect(await screen.findByRole("menuitem", { name: /Sanctuary/ })).toBeInTheDocument();
+  });
+
+  it("sends selected-screen opens through one native placement action", async () => {
+    const user = userEvent.setup();
+    mockElectronWindows.displayDiscoveryStatus = "ready";
+    renderMenu();
+    await user.click(screen.getByRole("button", { name: "Open menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Open Lobby" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Sanctuary/ }));
+    expect(mockElectronWindows.openWindowOnDisplay).toHaveBeenCalledWith(
+      "out_lobby",
+      2,
+      "projector",
+    );
+    expect(mockElectronWindows.setDisplayPreference).toBeUndefined();
+  });
+
+  it("tells the operator when a selected display disconnected before placement", async () => {
+    const user = userEvent.setup();
+    mockElectronWindows.displayDiscoveryStatus = "ready";
+    mockElectronWindows.openWindowOnDisplay.mockResolvedValue("display-unavailable");
+    renderMenu();
+    await user.click(screen.getByRole("button", { name: "Open menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Open Lobby" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Sanctuary/ }));
+    expect(
+      await screen.findByText(
+        "That display is no longer available. Refresh the display list and try again.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("keeps browser output launch behavior unchanged", async () => {
