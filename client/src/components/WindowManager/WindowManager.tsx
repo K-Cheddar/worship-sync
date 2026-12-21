@@ -6,6 +6,7 @@ import { Focus } from "lucide-react";
 import { getDisplayLabel } from "../../utils/displayUtils";
 import { useToast } from "../../context/toastContext";
 import { getWindowPlacementFailureMessage } from "../../utils/windowPlacementFeedback";
+import type { WindowPlacementResult } from "../../types/electron";
 
 const WindowManager = () => {
   const {
@@ -53,14 +54,20 @@ const WindowManager = () => {
 
   const handleProjectorDisplayChange = async (displayId: string) => {
     setSelectedProjectorDisplay(displayId);
-    const result = await moveWindowToDisplay("projector", parseInt(displayId));
+    const result: WindowPlacementResult = await moveWindowToDisplay(
+      "projector",
+      parseInt(displayId),
+    );
     const errorMessage = getWindowPlacementFailureMessage(result);
     if (errorMessage) showToast(errorMessage, "error");
   };
 
   const handleMonitorDisplayChange = async (displayId: string) => {
     setSelectedMonitorDisplay(displayId);
-    const result = await moveWindowToDisplay("monitor", parseInt(displayId));
+    const result: WindowPlacementResult = await moveWindowToDisplay(
+      "monitor",
+      parseInt(displayId),
+    );
     const errorMessage = getWindowPlacementFailureMessage(result);
     if (errorMessage) showToast(errorMessage, "error");
   };

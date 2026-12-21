@@ -94,9 +94,10 @@ export const useElectronWindows = () => {
     const unsubscribe = window.electronAPI.onDisplaysChanged(() => {
       displayRetryCountRef.current = 0;
       void refreshDisplays();
+      void refreshWindowStates();
     });
     return unsubscribe;
-  }, [isElectron, refreshDisplays]);
+  }, [isElectron, refreshDisplays, refreshWindowStates]);
 
   useEffect(() => () => {
     displayRequestRef.current += 1;
@@ -181,10 +182,10 @@ export const useElectronWindows = () => {
           await refreshWindowStates();
           return result;
         } catch {
-          return "placement-failed" as WindowPlacementResult;
+          return "placement-failed";
         }
       }
-      return "window-not-open" as WindowPlacementResult;
+      return "window-not-open";
     },
     [refreshWindowStates],
   );

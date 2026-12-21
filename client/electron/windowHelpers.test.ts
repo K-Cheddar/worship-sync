@@ -9,11 +9,14 @@ import {
   shouldUseSharedSessionChildWindow,
   focusWindow,
   placeWindowOnDisplay,
+  waitForFullScreenState,
+  setupReadyToShow,
   setupDisplayWindowFailureListeners,
+  FULLSCREEN_TRANSITION_TIMEOUT_MS,
 } from "./windowHelpers";
 
 type NativeTestWindow = EventEmitter & {
-  webContents: EventEmitter;
+  webContents: EventEmitter & { isDestroyed: () => boolean };
   isDestroyed: () => boolean;
   isFullScreen: () => boolean;
   setFullScreen: (value: boolean) => void;
@@ -31,8 +34,10 @@ const makeNativeWindow = (options: {
   onSetBounds?: () => void;
 } = {}): NativeTestWindow => {
   const window = new EventEmitter() as NativeTestWindow;
-  window.webContents = new EventEmitter();
   let destroyed = false;
+  const webContents = new EventEmitter() as NativeTestWindow["webContents"];
+  webContents.isDestroyed = () => destroyed;
+  window.webContents = webContents;
   let fullScreen = true;
   let bounds = {
     x: options.initialDisplayId === 3 ? 3840 : options.initialDisplayId === 2 ? 1920 : 0,
@@ -77,6 +82,7 @@ jest.mock("electron", () => ({
     jest.fn().mockImplementation(() => ({
       loadURL: jest.fn(),
       loadFile: jest.fn(),
+      isDestroyed: () => false,
       webContents: {
         on: jest.fn(),
         insertCSS: jest.fn(),
@@ -475,7 +481,7 @@ describe("native display placement", () => {
     expect(savePreference).toHaveBeenCalledWith(target.id);
   });
 
-  it("does not save an unplugged target and restores fullscreen after topology changes", async () => {
+  it("does not replace the saved physical preference when the target monitor disconnects", async () => {
     let targetAvailable = true;
     const window = makeNativeWindow({
       initialDisplayId: 1,
@@ -499,6 +505,58 @@ describe("native display placement", () => {
     await expect(move).resolves.toBe("display-unavailable");
     expect(window.isFullScreen()).toBe(true);
     expect(savePreference).not.toHaveBeenCalled();
+  });
+
+  it("ignores an interrupted fullscreen event until the requested state arrives", async () => {
+    const window = makeNativeWindow({ initialDisplayId: 1 });
+    let fullScreen = true;
+    window.isFullScreen = () => fullScreen;
+    window.setFullScreen = (next) => {
+      fullScreen = next;
+    };
+    const bounds = jest.fn();
+    window.setBounds = bounds;
+    const savePreference = jest.fn();
+    const move = placeWindowOnDisplay(
+      window as any,
+      2,
+      (id) => nativeDisplays.find((display) => display.id === id) as any,
+      () => (bounds.mock.calls.length > 0 ? 2 : 1),
+      () => true,
+      savePreference,
+    );
+
+    window.emit("enter-full-screen");
+    expect(bounds).not.toHaveBeenCalled();
+    fullScreen = false;
+    window.emit("leave-full-screen");
+
+    await expect(move).resolves.toBe("placed");
+    expect(bounds).toHaveBeenCalledTimes(2);
+    expect(savePreference).toHaveBeenCalledWith(2);
+    expect(window.listenerCount("enter-full-screen")).toBe(0);
+    expect(window.listenerCount("leave-full-screen")).toBe(0);
+  });
+
+  it("returns a bounded failure and removes listeners when Electron omits fullscreen events", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow();
+      window.setFullScreen = jest.fn();
+      const transition = waitForFullScreenState(window as any, false);
+
+      expect(window.listenerCount("enter-full-screen")).toBe(1);
+      expect(window.listenerCount("leave-full-screen")).toBe(1);
+      expect(window.listenerCount("closed")).toBe(1);
+      await jest.advanceTimersByTimeAsync(FULLSCREEN_TRANSITION_TIMEOUT_MS);
+
+      await expect(transition).resolves.toBe(false);
+      expect(window.listenerCount("enter-full-screen")).toBe(0);
+      expect(window.listenerCount("leave-full-screen")).toBe(0);
+      expect(window.listenerCount("closed")).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("lets the latest of rapidly repeated placement requests own the final position", async () => {
@@ -529,6 +587,8 @@ describe("native display placement", () => {
     expect(window.getBounds().x).toBe(3840);
     expect(savePreference).toHaveBeenCalledTimes(1);
     expect(savePreference).toHaveBeenCalledWith(3);
+    expect(window.listenerCount("enter-full-screen")).toBe(0);
+    expect(window.listenerCount("leave-full-screen")).toBe(0);
   });
 
   it("stops waiting when a window closes during fullscreen exit", async () => {
@@ -576,5 +636,53 @@ describe("setupDisplayWindowFailureListeners", () => {
     cleanup();
     window.webContents.emit("render-process-gone", {}, { reason: "killed", exitCode: 1 });
     expect(onFailure).toHaveBeenCalledTimes(2);
+  });
+
+  it("cleans up safely after native window and webContents destruction", () => {
+    const window = makeNativeWindow();
+    const cleanup = setupDisplayWindowFailureListeners(window as any, jest.fn());
+
+    window.destroy();
+
+    expect(cleanup).not.toThrow();
+  });
+
+  it("waits for both main-frame load and initial paint and clears always-on-top after fullscreen failure", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow();
+      window.isFullScreen = () => false;
+      window.setFullScreen = jest.fn();
+      const onMainFrameLoaded = jest.fn();
+      const onReady = jest.fn();
+      const onFailure = jest.fn();
+      const cleanup = setupReadyToShow(
+        window as any,
+        "projector",
+        { saveWindowState: jest.fn() },
+        { onMainFrameLoaded, onReady, onFailure },
+      );
+
+      window.emit("ready-to-show");
+      expect(window.show).not.toHaveBeenCalled();
+      expect(onReady).not.toHaveBeenCalled();
+      window.webContents.emit("did-finish-load");
+      expect(onMainFrameLoaded).toHaveBeenCalledTimes(1);
+      expect(window.show).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(FULLSCREEN_TRANSITION_TIMEOUT_MS);
+
+      expect(onReady).not.toHaveBeenCalled();
+      expect(onFailure).toHaveBeenCalledWith(
+        "The display could not enter fullscreen.",
+      );
+      expect(window.setAlwaysOnTop).toHaveBeenNthCalledWith(1, true);
+      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(false);
+      cleanup();
+      expect(window.listenerCount("ready-to-show")).toBe(0);
+      expect(window.webContents.listenerCount("did-finish-load")).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

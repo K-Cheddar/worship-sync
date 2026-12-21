@@ -5,7 +5,7 @@ import RadioButton, { RadioGroup } from "../RadioButton/RadioButton";
 import { useState, useEffect } from "react";
 import { Focus, LucideIcon } from "lucide-react";
 import cn from "classnames";
-import type { WindowType } from "../../types/electron";
+import type { WindowPlacementResult, WindowType } from "../../types/electron";
 import { getDisplayLabel } from "../../utils/displayUtils";
 import { useToast } from "../../context/toastContext";
 import { getWindowPlacementFailureMessage } from "../../utils/windowPlacementFeedback";
@@ -58,7 +58,10 @@ const WindowControl = ({
 
     if (isOpen) {
       // Window is open, move it to the selected display
-      const result = await moveWindowToDisplay(windowType, displayIdNum);
+      const result: WindowPlacementResult = await moveWindowToDisplay(
+        windowType,
+        displayIdNum,
+      );
       const errorMessage = getWindowPlacementFailureMessage(result);
       if (errorMessage) showToast(errorMessage, "error");
     } else {

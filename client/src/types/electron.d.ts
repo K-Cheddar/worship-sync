@@ -84,6 +84,8 @@ export interface WindowState {
   actualDisplayId?: number;
   status?: "loading" | "ready" | "failed";
   error?: string;
+  /** The page finished its main-frame load; initial paint is tracked separately by status. */
+  mainFrameLoaded?: boolean;
   x?: number;
   y?: number;
   width?: number;
@@ -226,7 +228,7 @@ export interface ElectronAPI {
   onWindowStateChanged: (callback: () => void) => () => void;
   checkForUpdates: () => Promise<{
     available: boolean;
-    updateInfo?: unknown;
+    updateInfo?: { version?: string };
     error?: string;
     message?: string;
   }>;
@@ -401,6 +403,9 @@ export interface ElectronAPI {
 }
 
 declare global {
+  /** Global alias for legacy test mocks and Window's preload bridge. */
+  type ElectronAPI = import("./electron").ElectronAPI;
+
   interface Window {
     electronAPI?: ElectronAPI;
     __ELECTRON__?: boolean;

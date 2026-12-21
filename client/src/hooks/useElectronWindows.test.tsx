@@ -33,30 +33,33 @@ describe("useElectronWindows", () => {
     unsubscribeDisplaysMock = jest.fn();
     windowStateChangedCallback = null;
     displaysChangedCallback = null;
-    (window as any).electronAPI = {
-      isElectron: jest.fn().mockResolvedValue(true),
-      getDisplays: jest.fn().mockResolvedValue(displays),
-      getWindowStates: jest.fn().mockResolvedValue(windowStates),
-      onWindowStateChanged: jest.fn((callback: () => void) => {
-        windowStateChangedCallback = callback;
-        return unsubscribeMock;
-      }),
-      onDisplaysChanged: jest.fn((callback: () => void) => {
-        displaysChangedCallback = callback;
-        return unsubscribeDisplaysMock;
-      }),
-      openWindow: jest.fn().mockResolvedValue(true),
-      closeWindow: jest.fn().mockResolvedValue(true),
-      focusWindow: jest.fn().mockResolvedValue(true),
-      toggleWindowFullscreen: jest.fn().mockResolvedValue(true),
-      moveWindowToDisplay: jest.fn().mockResolvedValue("placed"),
-      openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
-      setDisplayPreference: jest.fn().mockResolvedValue(true),
-    };
+    Object.defineProperty(window, "electronAPI", {
+      configurable: true,
+      value: {
+        isElectron: jest.fn().mockResolvedValue(true),
+        getDisplays: jest.fn().mockResolvedValue(displays),
+        getWindowStates: jest.fn().mockResolvedValue(windowStates),
+        onWindowStateChanged: jest.fn((callback: () => void) => {
+          windowStateChangedCallback = callback;
+          return unsubscribeMock;
+        }),
+        onDisplaysChanged: jest.fn((callback: () => void) => {
+          displaysChangedCallback = callback;
+          return unsubscribeDisplaysMock;
+        }),
+        openWindow: jest.fn().mockResolvedValue(true),
+        closeWindow: jest.fn().mockResolvedValue(true),
+        focusWindow: jest.fn().mockResolvedValue(true),
+        toggleWindowFullscreen: jest.fn().mockResolvedValue(true),
+        moveWindowToDisplay: jest.fn().mockResolvedValue("placed"),
+        openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
+        setDisplayPreference: jest.fn().mockResolvedValue(true),
+      },
+    });
   });
 
   afterEach(() => {
-    delete (window as any).electronAPI;
+    delete window.electronAPI;
   });
 
   it("loads the default projector and monitor window state in Electron", async () => {
@@ -123,6 +126,9 @@ describe("useElectronWindows", () => {
 
     await waitFor(() => expect(displaysChangedCallback).not.toBeNull());
     act(() => displaysChangedCallback?.());
+    await waitFor(() =>
+      expect(window.electronAPI?.getWindowStates).toHaveBeenCalledTimes(2),
+    );
     await act(async () => resolveRefresh([secondDisplay]));
     expect(result.current.displays).toEqual([secondDisplay]);
 

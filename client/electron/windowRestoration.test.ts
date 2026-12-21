@@ -48,7 +48,7 @@ describe("scheduleOwnedWindowRestoration", () => {
     expect(restore).not.toHaveBeenCalled();
 
     isCurrent = true;
-    // A cancelled close never sets the shutdown flag or replaces its owner.
+    // The caller has not committed shutdown, and the original owner remains current.
     isShuttingDown = false;
     scheduleOwnedWindowRestoration(owner, () => isCurrent, () => isShuttingDown, restore);
     jest.advanceTimersByTime(500);

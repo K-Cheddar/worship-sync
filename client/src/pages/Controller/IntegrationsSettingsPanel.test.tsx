@@ -4,10 +4,6 @@ import { IntegrationsSettingsPanel } from "./IntegrationsSettingsPanel";
 import { createDefaultChurchIntegrations } from "../../types/integrations";
 import type { ElectronAPI } from "../../types/electron";
 
-type WindowWithTestElectron = Window & {
-  electronAPI?: Pick<ElectronAPI, "openExternalUrl">;
-};
-
 const mockShowToast = jest.fn();
 const mockUpdateChurchIntegrations = jest.fn();
 const mockDisconnectRestream = jest.fn();
@@ -79,7 +75,7 @@ describe("IntegrationsSettingsPanel", () => {
       isElectron: jest.Mock;
     };
     isElectron.mockReturnValue(false);
-    delete (window as WindowWithTestElectron).electronAPI;
+    delete window.electronAPI;
   });
 
   it("saves overlaySyncEnabled=false when the rule is turned off and saved right away", async () => {
@@ -217,9 +213,13 @@ describe("IntegrationsSettingsPanel", () => {
     };
     isElectron.mockReturnValue(true);
     const openExternalUrl = jest.fn().mockResolvedValue(true);
-    window.electronAPI = {
+    const electronAPI = {
       openExternalUrl,
-    } as unknown as ElectronAPI;
+    } satisfies Pick<ElectronAPI, "openExternalUrl">;
+    Object.defineProperty(window, "electronAPI", {
+      configurable: true,
+      value: electronAPI,
+    });
 
     render(
       <IntegrationsSettingsPanel

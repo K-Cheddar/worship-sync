@@ -35,7 +35,7 @@ describe("WindowManager", () => {
     const openWindow = jest.fn().mockResolvedValue(true);
     const closeWindow = jest.fn();
     const focusWindow = jest.fn();
-    const moveWindowToDisplay = jest.fn();
+    const moveWindowToDisplay = jest.fn().mockResolvedValue("placed");
 
     mockUseElectronWindows.mockReturnValue({
       isElectron: true,

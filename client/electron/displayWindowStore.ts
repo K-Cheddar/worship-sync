@@ -4,6 +4,7 @@ export type DisplayWindowReadiness = DisplayWindowStatus | "closed";
 type DisplayWindowEntry = {
   window: unknown;
   status: DisplayWindowStatus;
+  mainFrameLoaded: boolean;
   error?: string;
   readiness: Promise<DisplayWindowReadiness>;
   resolveReadiness: (status: DisplayWindowReadiness) => void;
@@ -14,7 +15,13 @@ const displayWindows = new Map<string, DisplayWindowEntry>();
 
 const retireEntry = (entry: DisplayWindowEntry): void => {
   entry.resolveReadiness("closed");
-  for (const cleanup of entry.cleanups) cleanup();
+  for (const cleanup of entry.cleanups) {
+    try {
+      cleanup();
+    } catch {
+      // Continue retiring the entry when a native window is already destroyed.
+    }
+  }
   entry.cleanups.clear();
 };
 
@@ -24,9 +31,27 @@ export function getDisplayWindow(displayType: string): unknown {
 
 export function getDisplayWindowStatus(
   displayType: string,
-): { status: DisplayWindowStatus; error?: string } | null {
+): { status: DisplayWindowStatus; mainFrameLoaded: boolean; error?: string } | null {
   const entry = displayWindows.get(displayType);
-  return entry ? { status: entry.status, ...(entry.error ? { error: entry.error } : {}) } : null;
+  return entry
+    ? {
+        status: entry.status,
+        mainFrameLoaded: entry.mainFrameLoaded,
+        ...(entry.error ? { error: entry.error } : {}),
+      }
+    : null;
+}
+
+export function markDisplayWindowMainFrameLoaded(
+  displayType: string,
+  expectedWindow: unknown,
+): boolean {
+  const entry = displayWindows.get(displayType);
+  if (!entry || entry.window !== expectedWindow || entry.status !== "loading") {
+    return false;
+  }
+  entry.mainFrameLoaded = true;
+  return true;
 }
 
 export function waitForDisplayWindowReadiness(
@@ -43,7 +68,9 @@ export function markDisplayWindowReady(
   expectedWindow: unknown,
 ): boolean {
   const entry = displayWindows.get(displayType);
-  if (!entry || entry.window !== expectedWindow) return false;
+  if (!entry || entry.window !== expectedWindow || entry.status !== "loading") {
+    return false;
+  }
   entry.status = "ready";
   entry.error = undefined;
   entry.resolveReadiness("ready");
@@ -57,6 +84,7 @@ export function markDisplayWindowFailed(
 ): boolean {
   const entry = displayWindows.get(displayType);
   if (!entry || entry.window !== expectedWindow) return false;
+  if (entry.status === "failed") return false;
   entry.status = "failed";
   entry.error = error;
   entry.resolveReadiness("failed");
@@ -94,6 +122,7 @@ export function setDisplayWindow(
   displayWindows.set(displayType, {
     window,
     status: "loading",
+    mainFrameLoaded: false,
     readiness,
     resolveReadiness,
     cleanups: new Set(),

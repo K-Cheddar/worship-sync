@@ -47,6 +47,7 @@ import {
   focusWindow,
   placeWindowOnDisplay,
   setupDisplayWindowFailureListeners,
+  loadDisplayWindow,
   type WindowPlacementResult,
   setupSharedSessionWindowOpenHandler,
   WORSHIPSYNC_SESSION_PARTITION,
@@ -63,6 +64,7 @@ import {
   getDisplayWindowStatus,
   waitForDisplayWindowReadiness,
   markDisplayWindowReady,
+  markDisplayWindowMainFrameLoaded,
   markDisplayWindowFailed,
   addDisplayWindowCleanup,
 } from "./displayWindowStore";
@@ -91,6 +93,7 @@ import {
 import { assertAllowedOpenExternalUrl } from "./openExternalUrlAllowlist";
 import { shouldRebuildWindowForSurface } from "./windowSurfaceChange";
 import { scheduleOwnedWindowRestoration } from "./windowRestoration";
+import { createAppShutdownLifecycle } from "./appShutdownLifecycle";
 import {
   isNewerVersion,
   shouldForwardUpdaterErrorToRenderer,
@@ -342,11 +345,26 @@ let mediaCacheManager: MediaCacheManager;
 let localAssetStore: LocalAssetStore;
 let videoDownloadPreferencesStore: VideoDownloadPreferencesStore | null = null;
 let videoDownloader: VideoDownloader | null = null;
-let isVideoDownloaderShutdownPending = false;
 let localVideoCaptureHost: BrowserWindow | null = null;
 let isUploadInProgress = false;
 let isAppClosing = false;
 let cancelPendingDisplayRestoration: () => void = () => undefined;
+const appShutdownLifecycle = createAppShutdownLifecycle({
+  getControllerWindow: () => mainWindow,
+  hasVideoDownloader: () => Boolean(videoDownloader),
+  shutdownVideoDownloader: async () => {
+    await videoDownloader?.shutdown();
+  },
+  requestAppQuit: () => app.quit(),
+  onShutdownCommitted: () => {
+    isAppClosing = true;
+    cancelPendingDisplayRestoration();
+    cancelPendingDisplayRestoration = () => undefined;
+  },
+  onShutdownError: (error) => {
+    console.error("Failed to shut down the video downloader:", error);
+  },
+});
 let pendingDesktopAuthCallback: DesktopAuthCallbackPayload | null = null;
 let desktopAuthListenerReady = false;
 const notifyWindowStateChanged = () => {
@@ -413,13 +431,7 @@ registerVideoDownloaderIpc({
 });
 
 app.on("before-quit", (event) => {
-  isAppClosing = true;
-  cancelPendingDisplayRestoration();
-  cancelPendingDisplayRestoration = () => undefined;
-  if (!videoDownloader || isVideoDownloaderShutdownPending) return;
-  event.preventDefault();
-  isVideoDownloaderShutdownPending = true;
-  void videoDownloader.shutdown().finally(() => app.quit());
+  appShutdownLifecycle.handleBeforeQuit(event);
 });
 
 const assertMediaCacheIpcSender = (sender: WebContents): void => {
@@ -750,6 +762,7 @@ const createWindowForKey = (
     // Cursor hiding is applied by the authenticated projector renderer, not at
     // window create — otherwise pairing / sign-in screens lose the pointer.
     hideCursor: false,
+    deferLoad: true,
   });
 
   windowStateManager.rememberSurface(windowKey, surface);
@@ -758,12 +771,16 @@ const createWindowForKey = (
   notifyWindowStateChanged();
 
   const isCurrentWindow = () => getDisplayWindow(windowKey) === newWindow;
+  let readyCleanup = () => undefined;
+  let failureCleanup = () => undefined;
   const failWindow = (message: string) => {
     if (markDisplayWindowFailed(windowKey, newWindow, message)) {
+      readyCleanup();
+      failureCleanup();
       notifyWindowStateChanged();
     }
   };
-  const readyCleanup = setupReadyToShow(newWindow, windowKey, windowStateManager, {
+  readyCleanup = setupReadyToShow(newWindow, windowKey, windowStateManager, {
     isCurrentWindow,
     saveWindowState: !initialDisplay,
     ...(initialDisplay
@@ -775,6 +792,11 @@ const createWindowForKey = (
             ),
         }
       : {}),
+    onMainFrameLoaded: () => {
+      if (markDisplayWindowMainFrameLoaded(windowKey, newWindow)) {
+        notifyWindowStateChanged();
+      }
+    },
     onReady: () => {
       if (markDisplayWindowReady(windowKey, newWindow)) {
         notifyWindowStateChanged();
@@ -784,11 +806,8 @@ const createWindowForKey = (
   });
   addDisplayWindowCleanup(windowKey, newWindow, readyCleanup);
 
-  addDisplayWindowCleanup(
-    windowKey,
-    newWindow,
-    setupDisplayWindowFailureListeners(newWindow, failWindow),
-  );
+  failureCleanup = setupDisplayWindowFailureListeners(newWindow, failWindow);
+  addDisplayWindowCleanup(windowKey, newWindow, failureCleanup);
 
   const closeCleanup = setupWindowEventListeners(newWindow, windowKey, windowStateManager, () => {
     // A delayed close callback belongs only to this BrowserWindow generation.
@@ -801,6 +820,10 @@ const createWindowForKey = (
     notifyWindowStateChanged();
   });
   addDisplayWindowCleanup(windowKey, newWindow, closeCleanup);
+
+  void loadDisplayWindow(newWindow, { route, isDev, dirname: __dirname }).catch(
+    () => undefined,
+  );
 
   return true;
 };
@@ -961,64 +984,56 @@ const createWindow = () => {
 
   // Handle window close - check for upload in progress
   mainWindow.on("close", async (event) => {
-    if (isUploadInProgress) {
+    const closingWindow = mainWindow;
+    if (!closingWindow || closingWindow.isDestroyed()) return;
+    const hasTransferInProgress = isUploadInProgress;
+    if (hasTransferInProgress) {
       event.preventDefault();
 
-      const result = await dialog.showMessageBox(mainWindow!, {
-        type: "warning",
-        title: "Media Transfer in Progress",
-        message: "A video download or upload is currently in progress.",
-        detail:
-          "If you close the app now, the transfer will be cancelled and you may lose progress. Do you want to close anyway?",
-        buttons: ["Cancel", "Close Anyway"],
-        defaultId: 0,
-        cancelId: 0,
-      });
-
-      if (result.response === 1) {
-        // User chose to close anyway
-        isUploadInProgress = false;
-        isAppClosing = true;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          windowStateManager.saveMainWindowState(mainWindow);
-        }
-        // Every display window, including windows opened for display outputs.
-        // Leaving one open can block quit and strand a locked single instance.
-        for (const windowKey of listDisplayWindowKeys()) {
-          const win = getDisplayWindow(windowKey) as BrowserWindow | null;
-          if (!win) continue;
-          if (!win.isDestroyed()) {
-            windowStateManager.saveWindowState(windowKey, win);
-            win.close();
-          }
-          setDisplayWindow(windowKey, null);
-        }
-        // Actually close the window
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.destroy();
-        }
-        mainWindow = null;
+      const accepted = await appShutdownLifecycle.confirmControllerClose(
+        async () => {
+          const result = await dialog.showMessageBox(closingWindow, {
+            type: "warning",
+            title: "Media Transfer in Progress",
+            message: "A video download or upload is currently in progress.",
+            detail:
+              "If you close the app now, the transfer will be cancelled and you may lose progress. Do you want to close anyway?",
+            buttons: ["Cancel", "Close Anyway"],
+            defaultId: 0,
+            cancelId: 0,
+          });
+          return result.response === 1;
+        },
+      );
+      if (
+        !accepted ||
+        mainWindow !== closingWindow ||
+        closingWindow.isDestroyed()
+      ) {
+        return;
       }
-      // If user chose Cancel (response === 0), do nothing - window stays open
+      isUploadInProgress = false;
     } else {
-      // No upload in progress, close normally
-      isAppClosing = true;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        windowStateManager.saveMainWindowState(mainWindow);
+      appShutdownLifecycle.commitControllerClose();
+    }
+
+    if (mainWindow !== closingWindow || closingWindow.isDestroyed()) return;
+    windowStateManager.saveMainWindowState(closingWindow);
+    // Every display window, including windows opened for display outputs.
+    // Leaving one open can keep the process alive and strand the
+    // single-instance lock with no controller.
+    for (const windowKey of listDisplayWindowKeys()) {
+      const win = getDisplayWindow(windowKey) as BrowserWindow | null;
+      if (!win) continue;
+      if (!win.isDestroyed()) {
+        windowStateManager.saveWindowState(windowKey, win);
+        win.close();
       }
-      // Every display window, including windows opened for display outputs.
-      // Leaving one open can keep the process alive and strand the
-      // single-instance lock with no controller.
-      for (const windowKey of listDisplayWindowKeys()) {
-        const win = getDisplayWindow(windowKey) as BrowserWindow | null;
-        if (!win) continue;
-        if (!win.isDestroyed()) {
-          windowStateManager.saveWindowState(windowKey, win);
-          win.close();
-        }
-        setDisplayWindow(windowKey, null);
-      }
-      mainWindow = null;
+      setDisplayWindow(windowKey, null);
+    }
+    mainWindow = null;
+    if (hasTransferInProgress && !closingWindow.isDestroyed()) {
+      closingWindow.destroy();
     }
   });
 
@@ -2000,7 +2015,11 @@ ipcMain.handle("refresh-display-windows", () => {
   let reloaded = 0;
   for (const windowType of getOpenDisplayWindowKeys()) {
     const win = getWindowByType(windowType);
-    if (win && !win.isDestroyed()) {
+    if (getDisplayWindowStatus(windowType)?.status === "failed") {
+      if (createWindowForKey(windowType, windowStateManager.getState(windowType).surface)) {
+        reloaded++;
+      }
+    } else if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.reload();
       reloaded++;
     }
@@ -2154,7 +2173,13 @@ ipcMain.handle("get-window-states", (_event, windowKeys?: string[]) => {
       ...(window && !window.isDestroyed()
         ? { actualDisplayId: getActualDisplayId(window) }
         : {}),
-      ...(state ? { status: state.status, ...(state.error ? { error: state.error } : {}) } : {}),
+      ...(state
+        ? {
+            status: state.status,
+            mainFrameLoaded: state.mainFrameLoaded,
+            ...(state.error ? { error: state.error } : {}),
+          }
+        : {}),
       isOpen:
         Boolean(window && !window.isDestroyed()) && state?.status !== "failed",
     };

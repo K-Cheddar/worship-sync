@@ -43,6 +43,7 @@ const mockElectronWindows = {
   closeWindow: jest.fn(),
   focusWindow: jest.fn(),
   openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
+  setDisplayPreference: jest.fn(),
   identifyDisplay: jest.fn(),
   identifyDisplayForWindow: jest.fn(),
   hideIdentifyDisplay: jest.fn(),
@@ -107,6 +108,7 @@ describe("ToolbarMenu display selection", () => {
     mockElectronWindows.refreshDisplays.mockClear();
     mockElectronWindows.openWindow.mockClear();
     mockElectronWindows.openWindowOnDisplay.mockClear();
+    mockElectronWindows.setDisplayPreference.mockClear();
   });
 
   it("never launches an Electron output when discovery fails and offers retry", async () => {
@@ -166,7 +168,7 @@ describe("ToolbarMenu display selection", () => {
       2,
       "projector",
     );
-    expect(mockElectronWindows.setDisplayPreference).toBeUndefined();
+    expect(mockElectronWindows.setDisplayPreference).not.toHaveBeenCalled();
   });
 
   it("tells the operator when a selected display disconnected before placement", async () => {
