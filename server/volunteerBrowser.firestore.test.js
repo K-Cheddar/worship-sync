@@ -396,7 +396,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     await secondScheduleRef.update({ assignments: {} });
     await scheduleRef.update({ assignments: { [occurrenceId]: { "camera::1": expiredMemberId }, past: { "camera::0": memberId } } });
     await page.reload();
-    await page.getByText("You are not scheduled for anything coming up.", { exact: true }).waitFor();
+    await page.getByText("No upcoming assignments were found.", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: /Accept Camera/ }).count(), 0);
     assert.equal(await page.getByRole("button", { name: /Time off/i }).count(), 1);
     await scheduleRef.update({ assignments: ownSchedule.assignments });
