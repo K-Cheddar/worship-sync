@@ -17,6 +17,7 @@ import { getOrCreateDeviceId } from "../utils/authStorage";
 import { isHLSVideoSource } from "../utils/isInstantVideoSource";
 import { isPlayableMediaSource } from "../utils/mediaSource";
 import { isFirebasePermissionDenied } from "../utils/firebaseListeners";
+import { chunkMediaCacheUrls } from "../utils/mediaCacheRequestPolicy";
 
 export const MEDIA_READINESS_STATUS_EVENT = "worship-sync-media-readiness-status";
 export type MediaReadinessLocalStatus = {
@@ -576,10 +577,22 @@ export const useRemoteMediaPreparationManifest = ({
     const sources = [...new Set(manifest.items.flatMap((item) =>
       item.media.map((media) => media.source.url),
     ))];
+    const activeSources = new Set(sources);
+    setCacheMap((current) => Object.fromEntries(
+      Object.entries(current).filter(([source]) => activeSources.has(source)),
+    ));
     if (sources.length === 0) return;
     const retryDelays = [1000, 3000, 8000];
     const attempts = new Map<string, number>();
     const timers = new Map<string, number>();
+    const scheduleRetry = (source: string, attempt: number) => {
+      if (!active || !isHLSVideoSource(source) || attempt > retryDelays.length) return;
+      const timer = window.setTimeout(() => {
+        timers.delete(source);
+        void ensureSource(source);
+      }, retryDelays[attempt - 1]);
+      timers.set(source, timer);
+    };
     const ensureSource = async (source: string) => {
       if (!active || !window.electronAPI?.ensureMediaCached) return;
       const attempt = (attempts.get(source) ?? 0) + 1;
@@ -597,14 +610,37 @@ export const useRemoteMediaPreparationManifest = ({
         // A failed cache warm is reported through readiness telemetry. The
         // existing poster/video fallback remains authoritative.
       }
-      if (!active || !isHLSVideoSource(source) || attempt > retryDelays.length) return;
-      const timer = window.setTimeout(() => {
-        timers.delete(source);
-        void ensureSource(source);
-      }, retryDelays[attempt - 1]);
-      timers.set(source, timer);
+      scheduleRetry(source, attempt);
     };
-    void Promise.all(sources.map(ensureSource));
+    const warmBatches = async () => {
+      const batches = chunkMediaCacheUrls(sources);
+      const results = await Promise.all(batches.map(async (batch) => {
+        batch.forEach((source) => attempts.set(source, 1));
+        try {
+          const result = await window.electronAPI!.ensureMediaCached(batch);
+          return { batch, cacheMap: result.cacheMap };
+        } catch {
+          return { batch, cacheMap: {} as Record<string, string> };
+        }
+      }));
+      if (!active) return;
+      results.forEach(({ batch, cacheMap: resultMap }) => {
+        const cachedSources: Record<string, string> = {};
+        batch.forEach((source) => {
+          const cached = resultMap[source];
+          if (cached && !isHLSVideoSource(cached) && isPlayableMediaSource(cached)) {
+            cachedSources[source] = cached;
+            attempts.delete(source);
+          } else {
+            scheduleRetry(source, 1);
+          }
+        });
+        if (Object.keys(cachedSources).length > 0) {
+          setCacheMap((current) => ({ ...current, ...cachedSources }));
+        }
+      });
+    };
+    void warmBatches();
     return () => {
       active = false;
       timers.forEach((timer) => window.clearTimeout(timer));

@@ -522,6 +522,80 @@ describe("useRemoteMediaPreparationManifest", () => {
     );
   });
 
+  it("batches remote display warming and drops cache mappings from an old manifest", async () => {
+    const sources = Array.from({ length: 55 }, (_, index) =>
+      `https://cdn.example.com/remote-${index}.mp4`,
+    );
+    const largeManifest: MediaPreparationManifest = {
+      ...manifest,
+      items: [{
+        itemId: "long-service-item",
+        itemIndex: 0,
+        itemName: "Long service item",
+        media: sources.map((url, index) => ({
+          mediaKey: `remote:video-${index}`,
+          source: { kind: "remote-url", url },
+        })),
+      }],
+    };
+    let manifestListener: ((snapshot: { val: () => unknown }) => void) | undefined;
+    onValueMock.mockImplementation(
+      (target: { path?: string }, callback: (snapshot: { val: () => unknown }) => void) => {
+        if (target.path === ".info/connected") callback({ val: () => true });
+        else {
+          manifestListener = callback;
+          callback({ val: () => largeManifest });
+        }
+        return jest.fn();
+      },
+    );
+    const ensureMediaCached = jest.fn(async (urls: string[]) => ({
+      requested: urls.length,
+      cacheable: urls.length,
+      downloaded: urls.length,
+      failed: 0,
+      cacheMap: Object.fromEntries(
+        urls.map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
+      ),
+    }));
+    window.electronAPI!.ensureMediaCached = ensureMediaCached;
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <GlobalInfoContext.Provider
+        value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true } as never}
+      >{children}</GlobalInfoContext.Provider>
+    );
+    const { result } = renderHook(
+      () => useRemoteMediaPreparationManifest({ enabled: true, outputId: "projector" }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(55));
+    expect(ensureMediaCached.mock.calls.map(([urls]) => urls.length)).toEqual([50, 5]);
+
+    const nextManifest: MediaPreparationManifest = {
+      ...largeManifest,
+      revision: largeManifest.revision + 1,
+      items: [{
+        itemId: "next-item",
+        itemIndex: 0,
+        itemName: "Next item",
+        media: [{
+          mediaKey: "remote:next",
+          source: { kind: "remote-url", url: "https://cdn.example.com/next.mp4" },
+        }],
+      }],
+    };
+    act(() => manifestListener?.({ val: () => nextManifest }));
+
+    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toEqual([
+      "https://cdn.example.com/next.mp4",
+    ]));
+    expect(ensureMediaCached).toHaveBeenCalledTimes(3);
+    expect(ensureMediaCached.mock.calls[2][0]).toEqual([
+      "https://cdn.example.com/next.mp4",
+    ]);
+  });
+
   it("keeps a newer cached revision when an older live Firebase revision arrives", async () => {
     localStorage.setItem(
       "worshipsync:media-preparation:church-1:projector",

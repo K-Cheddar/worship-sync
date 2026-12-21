@@ -620,6 +620,96 @@ describe("useServiceVideoCandidates", () => {
     });
   });
 
+  it("splits service cache warming at the Electron IPC URL limit", async () => {
+    const sources = Array.from({ length: 55 }, (_, index) =>
+      `https://cdn.example.com/service-${index}.mp4`,
+    );
+    const docs = sources.map((source, index) =>
+      item(`item-${index}`, `Service item ${index}`, [
+        slide(`slide-${index}`, [
+          { id: `video-${index}`, mediaInfo: video(`video-${index}`, source) },
+        ]),
+      ]),
+    );
+    const ensureMediaCached = jest.fn(async (urls: string[]) => ({
+      requested: urls.length,
+      cacheable: urls.length,
+      downloaded: urls.length,
+      failed: 0,
+      cacheMap: Object.fromEntries(
+        urls.map((source, index) => [source, `media-cache://service-${index}.mp4`]),
+      ),
+    }));
+
+    const { result } = renderCandidates(docs, {
+      ensureMediaCached,
+      getLocalMediaPath: jest.fn().mockResolvedValue(null),
+    });
+
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(2));
+    expect(ensureMediaCached.mock.calls.map(([urls]) => urls.length)).toEqual([50, 5]);
+    expect(new Set(ensureMediaCached.mock.calls.flatMap(([urls]) => urls))).toEqual(
+      new Set(sources),
+    );
+    await waitFor(() => expect(result.current.allCandidates).toHaveLength(55));
+  });
+
+  it("does not let an old source completion cancel a newer source cache retry", async () => {
+    const oldSource = "https://stream.mux.com/old-source.m3u8";
+    const nextSource = "https://stream.mux.com/new-source.m3u8";
+    const oldResult: Array<(value: { cacheMap: Record<string, string> }) => void> = [];
+    let nextAttempt = 0;
+    const ensureMediaCached = jest.fn((urls: string[]) => {
+      if (urls[0] === oldSource) {
+        return new Promise<{ cacheMap: Record<string, string> }>((resolve) => {
+          oldResult.push(resolve);
+        });
+      }
+      nextAttempt += 1;
+      return Promise.resolve({
+        cacheMap: nextAttempt === 1
+          ? {}
+          : { [nextSource]: "media-cache://new-source.mp4" },
+      });
+    });
+    const oldDoc = item("item-1", "Same item", [
+      slide("slide-1", [
+        { id: "same-video", mediaInfo: video("same-video", oldSource) },
+      ]),
+    ]);
+    const newDoc = item("item-1", "Same item", [
+      slide("slide-1", [
+        { id: "same-video", mediaInfo: video("same-video", nextSource) },
+      ]),
+    ]);
+    const { result, replaceDocs, updater } = renderCandidates([oldDoc], {
+      ensureMediaCached,
+      getLocalMediaPath: jest.fn().mockResolvedValue(null),
+    });
+
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(1));
+    replaceDocs([newDoc]);
+    act(() => updater.dispatchEvent(
+      new CustomEvent("update", { detail: [{ _id: "item-1" }] }),
+    ));
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      oldResult[0]({ cacheMap: { [oldSource]: "media-cache://old-source.mp4" } });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(3), {
+      timeout: 1500,
+    });
+    expect(ensureMediaCached.mock.calls[1][0]).toEqual([nextSource]);
+    expect(ensureMediaCached.mock.calls[2][0]).toEqual([nextSource]);
+    await waitFor(() =>
+      expect(result.current.candidates).toEqual([
+        expect.objectContaining({ source: "media-cache://new-source.mp4" }),
+      ]),
+    );
+  });
+
   it("keeps the service-wide candidate set when the current item changes", async () => {
     const docs = [
       item("item-1", "First", [

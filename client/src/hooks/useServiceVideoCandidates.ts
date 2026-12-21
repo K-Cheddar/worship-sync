@@ -47,6 +47,7 @@ import { isTransportSafeMediaUrl } from "../utils/mediaPreparationManifest";
 import { getImageFromVideoUrl } from "../utils/generalUtils";
 import { getActiveItemSlides } from "../utils/activeItemSlides";
 import { classifySongV2RootState, getSongV2DocumentIdentity, getSongV2RootDocId, loadItemWithSongHydration } from "../utils/songPersistence";
+import { chunkMediaCacheUrls } from "../utils/mediaCacheRequestPolicy";
 
 type ServiceItemMedia = {
   itemId: string;
@@ -58,6 +59,7 @@ type ServiceItemMedia = {
 };
 
 type CacheRequestState = {
+  requestId: number;
   source?: string;
   state:
     | "in-flight"
@@ -566,6 +568,8 @@ export const useServiceVideoCandidates = ({
   }>({});
   const loadGenerationRef = useRef(0);
   const cacheRequestsRef = useRef(new Map<string, CacheRequestState>());
+  const cacheRequestIdRef = useRef(0);
+  const hookMountedRef = useRef(true);
   const cacheMapRef = useRef<Record<string, string>>({});
   const [cacheRevision, setCacheRevision] = useState(0);
   const activeListIdRef = useRef<string | undefined>(undefined);
@@ -581,6 +585,12 @@ export const useServiceVideoCandidates = ({
   const lastLoadTargetRef = useRef<string | undefined>(undefined);
   const lastLoadDbRef = useRef<typeof db>(undefined);
   const lastMissingItemIdsRef = useRef<string[]>([]);
+  useEffect(() => {
+    hookMountedRef.current = true;
+    return () => {
+      hookMountedRef.current = false;
+    };
+  }, []);
   const [outlineLoad, setOutlineLoad] = useState<{
     targetOutlineId?: string | null;
     loadedOutlineId?: string;
@@ -1070,7 +1080,16 @@ export const useServiceVideoCandidates = ({
       }
     });
     const availableSources = new Map(
-      [...diagnosticsByKey.values()].map((diagnostic) => [diagnostic.mediaKey, diagnostic.originalSource]),
+      [...diagnosticsByKey.values()].map((diagnostic) => [
+        diagnostic.mediaKey,
+        diagnostic.originalSource,
+      ]),
+    );
+    const activeSourceUrls = new Set(
+      [...availableSources.values()].filter((source): source is string => Boolean(source)),
+    );
+    cacheMapRef.current = Object.fromEntries(
+      Object.entries(cacheMapRef.current).filter(([source]) => activeSourceUrls.has(source)),
     );
     const clearCacheRetryTimer = (mediaKey: string) => {
       const timer = cacheRetryTimersRef.current.get(mediaKey);
@@ -1086,12 +1105,12 @@ export const useServiceVideoCandidates = ({
         cacheRequestsRef.current.delete(mediaKey);
       }
     });
-      cacheRequestsRef.current.forEach((request, mediaKey) => {
-        if (!availableSources.has(mediaKey)) {
-          cacheRequestsRef.current.delete(mediaKey);
-          return;
-        }
-        const source = availableSources.get(mediaKey);
+    cacheRequestsRef.current.forEach((request, mediaKey) => {
+      if (!availableSources.has(mediaKey)) {
+        cacheRequestsRef.current.delete(mediaKey);
+        return;
+      }
+      const source = availableSources.get(mediaKey);
       if (source && request.source && request.source !== source) {
         clearCacheRetryTimer(mediaKey);
         cacheRequestsRef.current.delete(mediaKey);
@@ -1124,39 +1143,74 @@ export const useServiceVideoCandidates = ({
       .filter(
         (diagnostic): diagnostic is ElectronMediaSurfaceCandidateDiagnostic =>
           Boolean(
-              diagnostic &&
+            diagnostic &&
               (diagnostic.cacheStatus === "pending" ||
                 diagnostic.cacheStatus === "cache-in-progress") &&
               (diagnostic.sourceKind === "hls" ||
                 diagnostic.sourceKind === "remote"),
           ),
       );
-    const requests = pending.filter((diagnostic) => {
-      const current = cacheRequestsRef.current.get(diagnostic.mediaKey);
-      if (current?.state === "in-flight" || current?.state === "succeeded") {
-        return false;
-      }
-      const attempt = (current?.attempt ?? 0) + 1;
-      cacheRequestsRef.current.set(diagnostic.mediaKey, {
-        state: "in-flight",
-        source: diagnostic.originalSource,
-        attempt,
-        lastResult: `cache request in progress (attempt ${attempt}/${MAX_CACHE_ATTEMPTS})`,
-      });
-      return true;
-    });
+    const requests = pending.filter(
+      (
+        diagnostic,
+      ): diagnostic is ElectronMediaSurfaceCandidateDiagnostic & { originalSource: string } => {
+        if (!diagnostic.originalSource) return false;
+        const current = cacheRequestsRef.current.get(diagnostic.mediaKey);
+        if (current?.state === "in-flight" || current?.state === "succeeded") {
+          return false;
+        }
+        const attempt = (current?.attempt ?? 0) + 1;
+        const requestId = ++cacheRequestIdRef.current;
+        cacheRequestsRef.current.set(diagnostic.mediaKey, {
+          requestId,
+          state: "in-flight",
+          source: diagnostic.originalSource,
+          attempt,
+          lastResult: `cache request in progress (attempt ${attempt}/${MAX_CACHE_ATTEMPTS})`,
+        });
+        return true;
+      },
+    );
     if (!requests.length) return;
+    const requestIds = new Map(
+      requests.map((request) => [
+        request.mediaKey,
+        cacheRequestsRef.current.get(request.mediaKey)!.requestId,
+      ]),
+    );
+    const isCurrentRequest = (request: ElectronMediaSurfaceCandidateDiagnostic) => {
+      const current = cacheRequestsRef.current.get(request.mediaKey);
+      return current?.requestId === requestIds.get(request.mediaKey);
+    };
 
-    let active = true;
-    const ensure = window.electronAPI.ensureMediaCached([
-      ...new Set(requests.map((diagnostic) => diagnostic.originalSource)),
-    ]);
+    const ensureMediaCached = window.electronAPI.ensureMediaCached;
+    const ensure = Promise.all(
+      chunkMediaCacheUrls([
+        ...new Set(requests.map((diagnostic) => diagnostic.originalSource)),
+      ]).map(async (batch) => {
+        try {
+          const result = await ensureMediaCached(batch);
+          return {
+            batch,
+            cacheMap: Object.fromEntries(
+              batch.flatMap((source) => result.cacheMap[source]
+                ? [[source, result.cacheMap[source]]]
+                : []),
+            ),
+          };
+        } catch (error) {
+          return {
+            batch,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }),
+    );
     const scheduleCacheRetry = () => {
-      const retryRequests = requests.filter(
-        (request) =>
-          cacheRequestsRef.current.get(request.mediaKey)?.state ===
-          "retry-scheduled",
-      );
+      const retryRequests = requests.filter((request) => {
+        const current = cacheRequestsRef.current.get(request.mediaKey);
+        return isCurrentRequest(request) && current?.state === "retry-scheduled";
+      });
       if (!retryRequests.length) return false;
       const retryAt = Math.max(
         ...retryRequests.map(
@@ -1168,7 +1222,11 @@ export const useServiceVideoCandidates = ({
         const readyRequests = retryRequests.filter((request) => {
           if (cacheRetryTimersRef.current.get(request.mediaKey) !== timer) return false;
           const current = cacheRequestsRef.current.get(request.mediaKey);
-          if (current?.state !== "retry-scheduled") return false;
+          if (
+            !current ||
+            current.requestId !== requestIds.get(request.mediaKey) ||
+            current.state !== "retry-scheduled"
+          ) return false;
           cacheRequestsRef.current.set(request.mediaKey, {
             ...current,
             state: "retry-ready",
@@ -1193,95 +1251,86 @@ export const useServiceVideoCandidates = ({
       });
       return true;
     };
-    void ensure
-      .then((result) => {
-        cacheMapRef.current = { ...cacheMapRef.current, ...result.cacheMap };
-        if (active) setCacheRevision((revision) => revision + 1);
-        requests.forEach((request) => {
-          const resolved = result.cacheMap[request.originalSource];
-          const current = cacheRequestsRef.current.get(request.mediaKey);
-          if (resolved && isPlayableMediaSource(resolved) && !isHLSVideoSource(resolved)) {
-            cacheRequestsRef.current.set(request.mediaKey, {
-              state: "succeeded",
-              source: request.originalSource,
-              attempt: current?.attempt ?? 1,
-              lastResult: "cached finite rendition available",
-            });
-            return;
-          }
-          const isMux =
-            isMuxVideoSource(request.originalSource) &&
-            isHLSVideoSource(request.originalSource);
-          const attempt = current?.attempt ?? 1;
-          if (isMux && attempt < MAX_CACHE_ATTEMPTS) {
-            const retryAt = Date.now() + CACHE_RETRY_DELAYS_MS[attempt - 1];
-            cacheRequestsRef.current.set(request.mediaKey, {
-              state: "retry-scheduled",
-              source: request.originalSource,
-              attempt,
-              retryAt,
-              lastResult: `Mux finite rendition returned no cache entry; retry ${attempt}/${MAX_CACHE_ATTEMPTS} scheduled`,
-            });
-          } else {
-            cacheRequestsRef.current.set(request.mediaKey, {
-              state: "unavailable",
-              source: request.originalSource,
-              attempt,
-              lastResult: isMux
+    void ensure.then((batchResults) => {
+      const resolvedBySource: Record<string, string> = {};
+      const failedBySource = new Map<string, string>();
+      batchResults.forEach((result) => {
+        if ("error" in result) {
+          result.batch.forEach((source) => failedBySource.set(source, result.error ?? "cache request failed"));
+          return;
+        }
+        Object.assign(resolvedBySource, result.cacheMap);
+      });
+      const ownedSources = new Set(
+        requests
+          .filter(isCurrentRequest)
+          .map((request) => request.originalSource),
+      );
+      cacheMapRef.current = {
+        ...cacheMapRef.current,
+        ...Object.fromEntries(
+          Object.entries(resolvedBySource).filter(([source]) => ownedSources.has(source)),
+        ),
+      };
+      requests.forEach((request) => {
+        const current = cacheRequestsRef.current.get(request.mediaKey);
+        if (!isCurrentRequest(request) || !current || current.state !== "in-flight") return;
+        const resolved = resolvedBySource[request.originalSource];
+        if (resolved && isPlayableMediaSource(resolved) && !isHLSVideoSource(resolved)) {
+          cacheRequestsRef.current.set(request.mediaKey, {
+            requestId: current.requestId,
+            state: "succeeded",
+            source: request.originalSource,
+            attempt: current.attempt,
+            lastResult: "cached finite rendition available",
+          });
+          return;
+        }
+        const isMux =
+          isMuxVideoSource(request.originalSource) &&
+          isHLSVideoSource(request.originalSource);
+        const attempt = current.attempt;
+        const batchError = failedBySource.get(request.originalSource);
+        if (isMux && attempt < MAX_CACHE_ATTEMPTS) {
+          const retryAt = Date.now() + CACHE_RETRY_DELAYS_MS[attempt - 1];
+          cacheRequestsRef.current.set(request.mediaKey, {
+            requestId: current.requestId,
+            state: "retry-scheduled",
+            source: request.originalSource,
+            attempt,
+            retryAt,
+            lastResult: batchError
+              ? `cache request failed (${batchError}); retry ${attempt}/${MAX_CACHE_ATTEMPTS} scheduled`
+              : `Mux finite rendition returned no cache entry; retry ${attempt}/${MAX_CACHE_ATTEMPTS} scheduled`,
+          });
+        } else {
+          cacheRequestsRef.current.set(request.mediaKey, {
+            requestId: current.requestId,
+            state: "unavailable",
+            source: request.originalSource,
+            attempt,
+            lastResult: batchError
+              ? `cache unavailable (${batchError}); fallback-only`
+              : isMux
                 ? `Mux finite rendition unavailable after ${attempt}/${MAX_CACHE_ATTEMPTS} attempts; fallback-only`
                 : "finite cache unavailable; fallback-only",
-            });
-          }
-        });
-        if (active) {
-          scheduleCacheRetry();
-          // The Electron result includes a fresh map; rerunning discovery makes
-          // the cache-backed source visible to the pool without a page reload.
-          void loadServiceMedia();
-        }
-      })
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        requests.forEach((request) => {
-          const current = cacheRequestsRef.current.get(request.mediaKey);
-          const attempt = current?.attempt ?? 1;
-          const isMux =
-            isMuxVideoSource(request.originalSource) &&
-            isHLSVideoSource(request.originalSource);
-          if (isMux && attempt < MAX_CACHE_ATTEMPTS) {
-            cacheRequestsRef.current.set(request.mediaKey, {
-              state: "retry-scheduled",
-              source: request.originalSource,
-              attempt,
-              retryAt: Date.now() + CACHE_RETRY_DELAYS_MS[attempt - 1],
-              lastResult: `cache request failed (${message}); retry ${attempt}/${MAX_CACHE_ATTEMPTS} scheduled`,
-            });
-          } else {
-            cacheRequestsRef.current.set(request.mediaKey, {
-              state: "unavailable",
-              source: request.originalSource,
-              attempt,
-              lastResult: `cache unavailable (${message}); fallback-only`,
-            });
-          }
-        });
-        if (active) {
-          scheduleCacheRetry();
-          console.error("Unable to ensure service video cache:", error);
-          void loadServiceMedia();
+          });
         }
       });
-    return () => {
-      active = false;
-    };
+      if (hookMountedRef.current && requests.some(isCurrentRequest)) {
+        setCacheRevision((revision) => revision + 1);
+        scheduleCacheRetry();
+        // The Electron result includes a fresh map; rerunning discovery makes
+        // the cache-backed source visible to the pool without a page reload.
+        void loadServiceMediaRef.current?.();
+      }
+    });
   }, [
     currentItemId,
     cacheMedia,
     currentMediaDiscovery.diagnostic,
     enabled,
-    loadServiceMedia,
     serviceMedia,
-    scope,
   ]);
 
   const handleUpdate = useCallback(
