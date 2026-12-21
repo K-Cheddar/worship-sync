@@ -201,6 +201,18 @@ const renderPersonalPage = (operations: MyScheduleOperations) =>
     </Provider>,
   );
 
+const renderDeepLinkedPersonalPage = (operations: MyScheduleOperations, occurrenceId: string) =>
+  render(
+    <Provider store={store}>
+      <MemoryRouter initialEntries={[{
+        pathname: "/my-schedule",
+        state: { openOccurrenceId: occurrenceId, openScheduleId: "sched-1" },
+      }]}>
+        <MySchedule access={{ churchId: "church-1", memberId: "m1", operations }} />
+      </MemoryRouter>
+    </Provider>,
+  );
+
 const MyScheduleLocationProbe = () => {
   const location = useLocation();
   return <output data-testid="my-schedule-location-state">{JSON.stringify(location.state)}</output>;
@@ -378,6 +390,173 @@ describe("MySchedule", () => {
     }
   });
 
+  it("loads a deep-linked service plan after a roster-only refresh", async () => {
+    const user = userEvent.setup();
+    const deepLinked = occurrence({
+      occurrenceId: "out-of-range-plan@2099-12-06",
+      name: "Out-of-range Gathering",
+      date: "2099-12-06",
+      startsAt: "2099-12-06T15:00:00.000Z",
+      hasPlan: true,
+      plan: null,
+      plans: [],
+      serving: [me(), other({ name: "Roster teammate" })],
+    });
+    const plan = occurrence({
+      ...deepLinked,
+      serving: [me()],
+      plan: {
+        planId: "out-of-range-plan",
+        name: "Out-of-range plan",
+        sections: [{ name: "Music", elements: [{ title: "Actual deep-linked plan song" }] }],
+      },
+    });
+    const member = {
+      memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP,
+    };
+    let rosterReads = 0;
+    let planReads = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (_range, _occurrenceId, options) => {
+        if (options?.summary) return { success: true, member, occurrences: [responseOccurrence()] };
+        if (options?.detail === "roster") {
+          rosterReads += 1;
+          return { success: true, member, occurrences: [deepLinked] };
+        }
+        if (options?.detail === "plan") {
+          planReads += 1;
+          return { success: true, member, occurrences: [plan] };
+        }
+        return { success: true, member, occurrences: [] };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderDeepLinkedPersonalPage(operations, deepLinked.occurrenceId);
+
+    expect(await screen.findByRole("heading", { name: "Out-of-range Gathering" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Team schedule" })).getByText("Roster teammate")).toBeInTheDocument();
+    expect(planReads).toBe(0);
+
+    const resumeStartedAt = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(resumeStartedAt);
+    try {
+      await act(async () => { window.dispatchEvent(new Event("offline")); });
+      clock.mockReturnValue(resumeStartedAt + 11_000);
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+      await waitFor(() => expect(rosterReads).toBeGreaterThanOrEqual(2));
+
+      expect(screen.getByRole("heading", { name: "Out-of-range Gathering" })).toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "Team schedule" })).getByText("Roster teammate")).toBeInTheDocument();
+      expect(planReads).toBe(0);
+
+      await user.click(screen.getByRole("tab", { name: "Service plan" }));
+      expect(await screen.findByText("Actual deep-linked plan song")).toBeInTheDocument();
+      expect(planReads).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("refreshes an in-flight deep-linked plan and ignores its stale response", async () => {
+    const user = userEvent.setup();
+    const deepLinked = occurrence({
+      occurrenceId: "previously-opened-plan@2099-12-06",
+      name: "Previously Opened Gathering",
+      date: "2099-12-06",
+      startsAt: "2099-12-06T15:00:00.000Z",
+      hasPlan: true,
+      plan: null,
+      plans: [],
+      serving: [me(), other()],
+    });
+    const planWithSong = (title: string) => occurrence({
+      ...deepLinked,
+      serving: [me()],
+      plan: {
+        planId: "previously-opened-plan",
+        name: "Previously opened plan",
+        sections: [{ name: "Music", elements: [{ title }] }],
+      },
+    });
+    const member = {
+      memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP,
+    };
+    const stalePlanRequest = deferred<Awaited<ReturnType<MyScheduleOperations["load"]>>>();
+    let planReads = 0;
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (_range, _occurrenceId, options) => {
+        if (options?.summary) return { success: true, member, occurrences: [responseOccurrence()] };
+        if (options?.detail === "roster") return { success: true, member, occurrences: [deepLinked] };
+        if (options?.detail === "plan") {
+          planReads += 1;
+          if (planReads === 1) return stalePlanRequest.promise;
+          return { success: true, member, occurrences: [planWithSong("Plan after refresh")] };
+        }
+        return { success: true, member, occurrences: [] };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderDeepLinkedPersonalPage(operations, deepLinked.occurrenceId);
+
+    expect(await screen.findByRole("heading", { name: "Previously Opened Gathering" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    await waitFor(() => expect(planReads).toBe(1));
+
+    const resumeStartedAt = Date.now();
+    const clock = jest.spyOn(Date, "now").mockReturnValue(resumeStartedAt);
+    try {
+      await act(async () => { window.dispatchEvent(new Event("offline")); });
+      clock.mockReturnValue(resumeStartedAt + 11_000);
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+
+      await waitFor(() => expect(planReads).toBe(2));
+      await user.click(screen.getByRole("tab", { name: "Service plan" }));
+      expect(await screen.findByText("Plan after refresh")).toBeInTheDocument();
+      expect(planReads).toBe(2);
+
+      await act(async () => {
+        stalePlanRequest.resolve({ success: true, member, occurrences: [planWithSong("Stale plan response")] });
+        await stalePlanRequest.promise;
+      });
+      expect(screen.getByText("Plan after refresh")).toBeInTheDocument();
+      expect(screen.queryByText("Stale plan response")).not.toBeInTheDocument();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not request a service plan for an out-of-range occurrence without one", async () => {
+    const user = userEvent.setup();
+    const deepLinked = occurrence({
+      occurrenceId: "out-of-range-no-plan@2099-12-06",
+      name: "No-plan Gathering",
+      date: "2099-12-06",
+      startsAt: "2099-12-06T15:00:00.000Z",
+      hasPlan: false,
+      plan: null,
+      plans: [],
+    });
+    const member = {
+      memberId: "m1", churchId: "church-1", firstName: "Kevin", lastName: "Cheddar", blockoutDates: [], updatedAt: STAMP,
+    };
+    const operations: MyScheduleOperations = {
+      load: jest.fn(async (_range, _occurrenceId, options) => {
+        if (options?.summary) return { success: true, member, occurrences: [responseOccurrence()] };
+        if (options?.detail === "roster") return { success: true, member, occurrences: [deepLinked] };
+        return { success: true, member, occurrences: [] };
+      }),
+      respond: jest.fn(), saveBlockouts: jest.fn(), acceptUnanswered: jest.fn(),
+    } as unknown as MyScheduleOperations;
+    renderDeepLinkedPersonalPage(operations, deepLinked.occurrenceId);
+
+    expect(await screen.findByRole("heading", { name: "No-plan Gathering" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Service plan" }));
+    expect(await screen.findByText("No order of service is set for this date yet.")).toBeInTheDocument();
+    expect(operations.load).not.toHaveBeenCalledWith(undefined, deepLinked.occurrenceId, {
+      detail: "plan", scheduleId: "sched-1",
+    });
+  });
+
   it("clears an out-of-range deep link with feedback when refresh finds it removed", async () => {
     const startsAt = new Date(Date.now() - 60_000).toISOString();
     const pastService = occurrence({
@@ -386,11 +565,19 @@ describe("MySchedule", () => {
       date: startsAt.slice(0, 10),
       startsAt,
     });
-    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => ({
-      success: true,
-      member: { memberId: "m1", updatedAt: STAMP },
-      occurrences: options?.detail === "roster" ? [] : options?.occurrenceId ? [pastService] : [responseOccurrence()],
-    } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>));
+    let rosterReads = 0;
+    mockGetMyTeamAssignments.mockImplementation(async (_churchId, options) => {
+      if (options?.detail === "roster") {
+        rosterReads += 1;
+      }
+      return {
+        success: true,
+        member: { memberId: "m1", updatedAt: STAMP },
+        occurrences: options?.detail === "roster" && rosterReads > 1
+          ? []
+          : options?.occurrenceId ? [pastService] : [responseOccurrence()],
+      } as unknown as Awaited<ReturnType<typeof getMyTeamAssignments>>;
+    });
     render(
       <Provider store={store}>
         <MemoryRouter initialEntries={[{
