@@ -22,11 +22,183 @@ const openDatabase = () => {
   return database;
 };
 
+const createTrackedRevisions = (count: number) => Array.from({ length: count }, (_, index) => ({
+  documentId: `tracked-document-${index}`,
+  revisionId: `1-revision-${index}`,
+}));
+
 afterEach(async () => {
   await Promise.all(databases.splice(0).map((database) => database.destroy()));
 });
 
 describe("denied content recovery queue with PouchDB 9 IndexedDB", () => {
+  it("keeps an exactly full queue unchanged when an already-tracked denial repeats", async () => {
+    const database = openDatabase();
+    const revisions = createTrackedRevisions(2048);
+    await database.put({
+      _id: DENIED_CONTENT_REPLICATION_DOC_ID,
+      revisions,
+      needsAudit: false,
+      auditGeneration: 4,
+    });
+
+    await recordDeniedContentRevisions(database, [revisions[2047]]);
+
+    expect(await getDeniedContentRecoveryState(database)).toEqual({
+      revisions,
+      legacyDocumentIds: [],
+      needsAudit: false,
+      auditGeneration: 4,
+    });
+  });
+
+  it("invalidates an in-flight audit when a new denial overflows the queue", async () => {
+    const firstInstance = openDatabase();
+    const secondInstance = new PouchDB(firstInstance.name, { adapter: "idb" });
+    databases.push(secondInstance);
+    const revisions = createTrackedRevisions(2048);
+    await firstInstance.put({
+      _id: DENIED_CONTENT_REPLICATION_DOC_ID,
+      revisions,
+      needsAudit: true,
+      auditSince: 81,
+      auditGeneration: 7,
+    });
+    const staleAudit = await getDeniedContentRecoveryState(firstInstance);
+    const newlyDeniedRevision = { documentId: "overflow-document", revisionId: "2-overflow" };
+
+    await recordDeniedContentRevisions(secondInstance, [newlyDeniedRevision]);
+
+    const afterOverflow = await getDeniedContentRecoveryState(firstInstance);
+    const committed = await recordDeniedContentAuditPage(firstInstance, {
+      scannedRevisions: [],
+      missingRevisions: [],
+      nextSince: 99,
+      complete: true,
+      auditGeneration: staleAudit.auditGeneration,
+    });
+
+    expect(committed).toBe(false);
+    expect(afterOverflow.revisions).toHaveLength(2048);
+    expect(afterOverflow.revisions).not.toContainEqual(newlyDeniedRevision);
+    expect(afterOverflow).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 1,
+    });
+    expect(await getDeniedContentRecoveryState(secondInstance)).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 1,
+    });
+  });
+
+  it("serializes concurrent overflows from independent instances and rejects the old audit", async () => {
+    const firstInstance = openDatabase();
+    const secondInstance = new PouchDB(firstInstance.name, { adapter: "idb" });
+    databases.push(secondInstance);
+    const revisions = createTrackedRevisions(2048);
+    await firstInstance.put({
+      _id: DENIED_CONTENT_REPLICATION_DOC_ID,
+      revisions,
+      needsAudit: true,
+      auditSince: 50,
+      auditGeneration: 12,
+    });
+    const staleAudit = await getDeniedContentRecoveryState(firstInstance);
+
+    await Promise.all([
+      recordDeniedContentRevisions(firstInstance, [{ documentId: "overflow-a", revisionId: "1-a" }]),
+      recordDeniedContentRevisions(secondInstance, [{ documentId: "overflow-b", revisionId: "1-b" }]),
+    ]);
+
+    const current = await getDeniedContentRecoveryState(firstInstance);
+    expect(current.revisions).toHaveLength(2048);
+    expect(current.revisions).not.toContainEqual({ documentId: "overflow-a", revisionId: "1-a" });
+    expect(current.revisions).not.toContainEqual({ documentId: "overflow-b", revisionId: "1-b" });
+    expect(current).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 2,
+    });
+
+    await expect(recordDeniedContentAuditPage(secondInstance, {
+      scannedRevisions: [],
+      missingRevisions: [],
+      nextSince: 100,
+      complete: true,
+      auditGeneration: staleAudit.auditGeneration,
+    })).resolves.toBe(false);
+    expect(await getDeniedContentRecoveryState(secondInstance)).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: staleAudit.auditGeneration + 2,
+    });
+  });
+
+  it("keeps audit-owned overflow bounded and resumes after remote persistence is restored", async () => {
+    const database = openDatabase();
+    const revisions = createTrackedRevisions(2047);
+    await database.put({
+      _id: DENIED_CONTENT_REPLICATION_DOC_ID,
+      revisions,
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration: 15,
+    });
+    const auditGeneration = (await getDeniedContentRecoveryState(database)).auditGeneration;
+    const scannedRevisions = [
+      { documentId: "audit-a", revisionId: "1-a" },
+      { documentId: "audit-b", revisionId: "1-b" },
+      { documentId: "audit-c", revisionId: "1-c" },
+    ];
+
+    await expect(recordDeniedContentAuditPage(database, {
+      scannedRevisions,
+      missingRevisions: scannedRevisions,
+      nextSince: 50,
+      complete: false,
+      auditGeneration,
+    })).resolves.toBe(true);
+
+    const overflowedAudit = await getDeniedContentRecoveryState(database);
+    expect(overflowedAudit.revisions).toHaveLength(2048);
+    expect(overflowedAudit).toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+      auditGeneration,
+    });
+
+    // The targeted retry can persist the retained queue after permission returns.
+    await clearDeniedContentRevisions(database, overflowedAudit.revisions);
+    await expect(recordDeniedContentAuditPage(database, {
+      scannedRevisions,
+      missingRevisions: [],
+      nextSince: 50,
+      complete: false,
+      auditGeneration,
+    })).resolves.toBe(true);
+    expect(await getDeniedContentRecoveryState(database)).toMatchObject({
+      needsAudit: true,
+      auditSince: 50,
+      auditGeneration,
+    });
+
+    await expect(recordDeniedContentAuditPage(database, {
+      scannedRevisions: [],
+      missingRevisions: [],
+      nextSince: 51,
+      complete: true,
+      auditGeneration,
+    })).resolves.toBe(true);
+    expect(await getDeniedContentRecoveryState(database)).toEqual({
+      revisions: [],
+      legacyDocumentIds: [],
+      needsAudit: false,
+      auditGeneration,
+    });
+  });
+
   it("merges concurrent local-only queue writes from independent instances", async () => {
     const firstInstance = openDatabase();
     const secondInstance = new PouchDB(firstInstance.name, { adapter: "idb" });

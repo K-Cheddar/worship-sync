@@ -148,21 +148,28 @@ const readQueue = async (database: LocalOnlyDatabase) => {
 const mutateQueue = async (
   database: LocalOnlyDatabase,
   update: (state: DeniedContentRecoveryState) => DeniedContentRecoveryState,
+  { invalidateAuditOnOverflow = true }: { invalidateAuditOnOverflow?: boolean } = {},
 ) => {
   for (let attempt = 0; attempt < MAX_QUEUE_WRITE_ATTEMPTS; attempt += 1) {
     const { document, state } = await readQueue(database);
     const next = update(state);
     const revisions = cleanRevisions(next.revisions);
     const legacyDocumentIds = [...new Set(next.legacyDocumentIds)];
-    const needsAudit = next.needsAudit || revisions.length > MAX_TRACKED_REVISIONS;
+    const overflowed = revisions.length > MAX_TRACKED_REVISIONS;
+    const needsAudit = next.needsAudit || overflowed;
     const boundedRevisions = revisions.slice(0, MAX_TRACKED_REVISIONS);
-    const auditGeneration = Number.isSafeInteger(next.auditGeneration) && next.auditGeneration >= 0
+    const requestedAuditGeneration = Number.isSafeInteger(next.auditGeneration) && next.auditGeneration >= 0
       ? next.auditGeneration
       : state.auditGeneration;
+    const invalidatesAudit = overflowed && invalidateAuditOnOverflow;
+    const auditGeneration = invalidatesAudit && requestedAuditGeneration === state.auditGeneration
+      ? state.auditGeneration + 1
+      : requestedAuditGeneration;
+    const auditSince = invalidatesAudit ? 0 : next.auditSince;
     const unchanged =
       needsAudit === state.needsAudit &&
       auditGeneration === state.auditGeneration &&
-      JSON.stringify(next.auditSince) === JSON.stringify(state.auditSince) &&
+      JSON.stringify(auditSince) === JSON.stringify(state.auditSince) &&
       boundedRevisions.length === state.revisions.length &&
       boundedRevisions.every((entry, index) =>
         entry.documentId === state.revisions[index]?.documentId &&
@@ -180,10 +187,10 @@ const mutateQueue = async (
         documentIds: legacyDocumentIds,
         needsAudit,
         auditGeneration,
-        ...(next.auditSince === undefined ? {} : { auditSince: next.auditSince }),
+        ...(auditSince === undefined ? {} : { auditSince }),
         updatedAt: new Date().toISOString(),
       };
-      if (next.auditSince === undefined) delete nextDocument.auditSince;
+      if (auditSince === undefined) delete nextDocument.auditSince;
       await database.put(nextDocument);
       return;
     } catch (error) {
@@ -442,5 +449,6 @@ export const recordDeniedContentAuditPage = (
       auditGeneration,
       ...(!complete || overflow ? { auditSince: overflow ? (state.auditSince ?? 0) : nextSince } : {}),
     };
-  }).then(() => committed);
+    // The audit owns this overflow; preserve its cursor so the bounded targeted retry can drain before a later audit resumes this page.
+  }, { invalidateAuditOnOverflow: false }).then(() => committed);
 };
