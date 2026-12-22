@@ -96,7 +96,10 @@
   },
   "overrides": {
     "resolve-url-loader": "5.0.0",
-    "esbuild": "$esbuild"
+    "esbuild": "$esbuild",
+    "electron-updater": {
+      "semver": "7.8.6"
+    }
   },
   "scripts": {
     "postinstall": "node scripts/apply-pouchdb-sqlite-changes-patch.mjs",
