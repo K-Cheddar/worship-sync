@@ -109,6 +109,7 @@ const StreamPresentationPreview = memo(
         quickLinks={quickLinks}
         contextualQuickLinks={contextualQuickLinks}
         hideQuickLinks={readOnly}
+        hideContentQuickLinks={variant === "overlayStreamFocus"}
         hideHeader={variant === "overlayStreamFocus"}
         minimalHeader={
           readOnly ||

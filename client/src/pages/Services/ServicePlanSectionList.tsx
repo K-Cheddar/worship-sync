@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { ArrowLeft, GripVertical, MoreHorizontal, Trash2, X } from "lucide-react";
 import {
   DndContext,
@@ -179,6 +179,12 @@ type SortableSectionCardProps = ServicePlanLiveRowState & {
   lockSortableLayout?: boolean;
 };
 
+const MemoizedServicePlanElementRow = memo(ServicePlanElementRow, (previous, next) => {
+  return Object.keys(previous).every((key) =>
+    Object.is(previous[key as keyof typeof previous], next[key as keyof typeof next]),
+  );
+});
+
 const SortableSectionCard = ({
   section,
   canEdit,
@@ -253,6 +259,67 @@ const SortableSectionCard = ({
   }, [isEditing, liveElementId, section.elements]);
 
   const elementIds = section.elements.map((element) => elementDndId(element.id));
+  const currentElementHandlersRef = useRef({
+    onSelectElement,
+    onRemoveElement,
+    onUpdateElement,
+    onElementDurationChange,
+    onElementStartTimeChange,
+    onOpenAssignment,
+    onOpenContent,
+    onOpenSongDetails,
+    onReviewImportAmbiguity,
+    onMakePublicLive,
+  });
+  currentElementHandlersRef.current = {
+    onSelectElement,
+    onRemoveElement,
+    onUpdateElement,
+    onElementDurationChange,
+    onElementStartTimeChange,
+    onOpenAssignment,
+    onOpenContent,
+    onOpenSongDetails,
+    onReviewImportAmbiguity,
+    onMakePublicLive,
+  };
+  const elementHandlersByIdRef = useRef(new Map<string, {
+    onSelect: () => void;
+    onRemove: () => void;
+    onUpdate: (changes: Parameters<typeof updateElement>[3], coalesceKey?: string) => void;
+    onDurationChange: (durationSeconds: number) => void;
+    onStartTimeChange: (time: string) => void;
+    onOpenAssignment: (trigger?: HTMLElement) => void;
+    onOpenContent: (trigger?: HTMLElement) => void;
+    onOpenSongDetails: (songRef: ServicePlanSongReference) => void;
+    onReviewImportAmbiguity?: () => void;
+    onMakePublicLive?: () => void;
+  }>());
+  const getElementHandlers = (elementId: string) => {
+    const existing = elementHandlersByIdRef.current.get(elementId);
+    if (existing) return existing;
+    const handlers = {
+      onSelect: () => currentElementHandlersRef.current.onSelectElement(elementId),
+      onRemove: () => currentElementHandlersRef.current.onRemoveElement(elementId),
+      onUpdate: (changes: Parameters<typeof updateElement>[3], coalesceKey?: string) =>
+        currentElementHandlersRef.current.onUpdateElement(elementId, changes, coalesceKey),
+      onDurationChange: (durationSeconds: number) =>
+        currentElementHandlersRef.current.onElementDurationChange(elementId, durationSeconds),
+      onStartTimeChange: (time: string) =>
+        currentElementHandlersRef.current.onElementStartTimeChange(elementId, time),
+      onOpenAssignment: (trigger?: HTMLElement) =>
+        currentElementHandlersRef.current.onOpenAssignment(elementId, trigger),
+      onOpenContent: (trigger?: HTMLElement) =>
+        currentElementHandlersRef.current.onOpenContent(elementId, trigger),
+      onOpenSongDetails: (songRef: ServicePlanSongReference) =>
+        currentElementHandlersRef.current.onOpenSongDetails(elementId, songRef),
+      onReviewImportAmbiguity: () =>
+        currentElementHandlersRef.current.onReviewImportAmbiguity?.(elementId),
+      onMakePublicLive: () => currentElementHandlersRef.current.onMakePublicLive?.(elementId),
+    };
+    elementHandlersByIdRef.current.set(elementId, handlers);
+    return handlers;
+  };
 
   return (
     <section
@@ -348,21 +415,13 @@ const SortableSectionCard = ({
           <SortableContext items={elementIds} strategy={verticalListSortingStrategy}>
             <div>
               {section.elements.map((element, elementIndex) => (
-                <ServicePlanElementRow
+                <MemoizedServicePlanElementRow
                   key={element.id}
                   element={element}
                   canEdit={canEdit}
                   isEditing={isEditing}
                   isSelected={selectedElementId === element.id}
-                  onSelect={() => onSelectElement(element.id)}
-                  onRemove={() => onRemoveElement(element.id)}
-                  onUpdate={(changes, coalesceKey) =>
-                    onUpdateElement(element.id, changes, coalesceKey)
-                  }
-                  onDurationChange={(durationSeconds) =>
-                    onElementDurationChange(element.id, durationSeconds)
-                  }
-                  onStartTimeChange={(time) => onElementStartTimeChange(element.id, time)}
+                  {...getElementHandlers(element.id)}
                   assignedToHistoryValues={assignedToHistoryValues}
                   onRemoveAssignedToHistoryValue={onRemoveAssignedToHistoryValue}
                   isAssignedToHistoryValueRemovable={isAssignedToHistoryValueRemovable}
@@ -377,11 +436,8 @@ const SortableSectionCard = ({
                     liveElementId === element.id ? liveStartedAtLabel || undefined : undefined
                   }
                   publicLiveBusy={publicLiveBusy}
-                  onMakePublicLive={
-                    onMakePublicLive
-                      ? () => onMakePublicLive(element.id)
-                      : undefined
-                  }
+                  onMakePublicLive={onMakePublicLive ? getElementHandlers(element.id).onMakePublicLive : undefined}
+                  onReviewImportAmbiguity={onReviewImportAmbiguity ? getElementHandlers(element.id).onReviewImportAmbiguity : undefined}
                   hideNotes={hideNotes}
                   teamNotesFilter={teamNotesFilter}
                   roleNotesFilter={roleNotesFilter}
@@ -399,10 +455,6 @@ const SortableSectionCard = ({
                   onCreatePendingSong={onCreatePendingSong}
                   resolvedSongRefs={resolvedSongRefs.get(element.id)}
                   structureOnly={structureOnly}
-                  onOpenAssignment={(trigger) => onOpenAssignment(element.id, trigger)}
-                  onOpenContent={(trigger) => onOpenContent(element.id, trigger)}
-                  onOpenSongDetails={(songRef) => onOpenSongDetails(element.id, songRef)}
-                  onReviewImportAmbiguity={onReviewImportAmbiguity ? () => onReviewImportAmbiguity(element.id) : undefined}
                   isReviewing={reviewingElementId === element.id}
                 />
               ))}
@@ -413,6 +465,12 @@ const SortableSectionCard = ({
     </section>
   );
 };
+
+const MemoizedSortableSectionCard = memo(SortableSectionCard, (previous, next) => {
+  return Object.keys(previous).every((key) =>
+    Object.is(previous[key as keyof typeof previous], next[key as keyof typeof next]),
+  );
+});
 
 type ServicePlanSectionListProps = ServicePlanLiveRowState & {
   sections: ServicePlanSection[];
@@ -636,13 +694,6 @@ const ServicePlanSectionList = ({
     setSongDetailsRef(null);
     setSongDetailsEditing(false);
   };
-  const openAssignmentPanel = (elementId: string, trigger?: HTMLElement) => {
-    assignmentPanelTriggerRef.current = trigger || null;
-    setContentPanelElementId(null);
-    setSongDetailsRef(null);
-    setSongDetailsEditing(false);
-    setAssignmentPanelElementId(elementId);
-  };
   const updatePanelAssignees = (nextAssignees: ServicePlanAssignee[], coalesceKey?: string) => {
     if (!assignmentPanelElement || !assignmentPanelSection) return;
     onSectionsChange(
@@ -652,11 +703,15 @@ const ServicePlanSectionList = ({
       coalesceKey && `element:${assignmentPanelElement.id}:${coalesceKey}`,
     );
   };
-  const handleOpenAssignment = (elementId: string, trigger?: HTMLElement) => {
-    openAssignmentPanel(elementId, trigger);
+  const handleOpenAssignment = useCallback((elementId: string, trigger?: HTMLElement) => {
+    assignmentPanelTriggerRef.current = trigger || null;
+    setContentPanelElementId(null);
+    setSongDetailsRef(null);
+    setSongDetailsEditing(false);
+    setAssignmentPanelElementId(elementId);
     onOpenAssignmentProp?.(elementId, trigger);
-  };
-  const handleOpenContent = (elementId: string, trigger?: HTMLElement) => {
+  }, [onOpenAssignmentProp]);
+  const handleOpenContent = useCallback((elementId: string, trigger?: HTMLElement) => {
     assignmentPanelTriggerRef.current = trigger || null;
     setAssignmentPanelElementId(null);
     setSongDetailsRef(null);
@@ -665,7 +720,20 @@ const ServicePlanSectionList = ({
     setIsResourceEditorMode(false);
     setContentPanelElementId(elementId);
     onOpenContentProp?.(elementId, trigger);
-  };
+  }, [onOpenContentProp]);
+  const handleOpenSongDetails = useCallback((
+    elementId: string,
+    songRef: ServicePlanSongReference,
+  ) => {
+    if (songRef.kind !== "library") {
+      onViewSongLyrics?.(songRef);
+      return;
+    }
+    setContentPanelElementId(null);
+    setAssignmentPanelElementId(null);
+    setSongDetailsEditing(false);
+    setSongDetailsRef({ elementId, songRef });
+  }, [onViewSongLyrics]);
   const syncOpenPanelToElement = useCallback((elementId: string) => {
     setIsScriptureAttachMode(false);
     setIsResourceEditorMode(false);
@@ -683,16 +751,121 @@ const ServicePlanSectionList = ({
       assignmentPanelTriggerRef.current = null;
     }
   }, [assignmentPanelElementId, contentPanelElementId, songDetailsElementId]);
-  const handleSelectSection = (sectionId: string) => {
-    if (assignmentPanelElementId || contentPanelElementId || songDetailsRef) {
-      resetItemSpecificPanel();
-    }
-    onSelectionChange?.({ sectionId });
+  const currentSectionStateRef = useRef({
+    canEdit,
+    isEditing,
+    sections,
+    onSectionsChange,
+    onSelectionChange,
+    assignmentPanelElementId,
+    contentPanelElementId,
+    songDetailsElementId,
+    resetItemSpecificPanel,
+    syncOpenPanelToElement,
+  });
+  currentSectionStateRef.current = {
+    canEdit,
+    isEditing,
+    sections,
+    onSectionsChange,
+    onSelectionChange,
+    assignmentPanelElementId,
+    contentPanelElementId,
+    songDetailsElementId,
+    resetItemSpecificPanel,
+    syncOpenPanelToElement,
   };
-  const handleSelectElement = (sectionId: string, elementId: string) => {
-    syncOpenPanelToElement(elementId);
-    onSelectionChange?.({ sectionId, elementId });
-  };
+  const sectionHandlersByIdRef = useRef(new Map<string, {
+    onRename: (name: string) => void;
+    onPhaseChange: (phase: NonNullable<ServicePlanSection["phase"]>) => void;
+    onRemove: () => void;
+    onSelectSection: () => void;
+    onSelectElement: (elementId: string) => void;
+    onRemoveElement: (elementId: string) => void;
+    onUpdateElement: (elementId: string, changes: Parameters<typeof updateElement>[3], coalesceKey?: string) => void;
+    onElementDurationChange: (elementId: string, durationSeconds: number) => void;
+    onElementStartTimeChange: (elementId: string, time: string) => void;
+  }>());
+  const getSectionHandlers = useCallback((sectionId: string) => {
+    const existing = sectionHandlersByIdRef.current.get(sectionId);
+    if (existing) return existing;
+    const handlers = {
+      onRename: (name: string) => {
+        const current = currentSectionStateRef.current;
+        current.onSectionsChange(
+          renameSection(current.sections, sectionId, name),
+          `section:${sectionId}:name`,
+        );
+      },
+      onPhaseChange: (phase: NonNullable<ServicePlanSection["phase"]>) => {
+        const current = currentSectionStateRef.current;
+        current.onSectionsChange(
+          current.sections.map((section) =>
+            section.id === sectionId ? { ...section, phase } : section,
+          ),
+          `section:${sectionId}:phase`,
+        );
+      },
+      onRemove: () => {
+        const current = currentSectionStateRef.current;
+        const panelElementIsInSection = current.sections
+          .find((section) => section.id === sectionId)
+          ?.elements.some((element) =>
+            element.id === current.assignmentPanelElementId
+            || element.id === current.contentPanelElementId
+            || element.id === current.songDetailsElementId,
+          );
+        if (panelElementIsInSection) current.resetItemSpecificPanel();
+        current.onSectionsChange(removeSection(current.sections, sectionId));
+      },
+      onSelectSection: () => {
+        const current = currentSectionStateRef.current;
+        if (!current.canEdit || !current.isEditing) return;
+        if (current.assignmentPanelElementId || current.contentPanelElementId || current.songDetailsElementId) {
+          current.resetItemSpecificPanel();
+        }
+        current.onSelectionChange?.({ sectionId });
+      },
+      onSelectElement: (elementId: string) => {
+        const current = currentSectionStateRef.current;
+        if (!current.canEdit || !current.isEditing) return;
+        current.syncOpenPanelToElement(elementId);
+        current.onSelectionChange?.({ sectionId, elementId });
+      },
+      onRemoveElement: (elementId: string) => {
+        const current = currentSectionStateRef.current;
+        if (
+          elementId === current.assignmentPanelElementId
+          || elementId === current.contentPanelElementId
+          || elementId === current.songDetailsElementId
+        ) current.resetItemSpecificPanel();
+        current.onSectionsChange(applyElementRemoval(current.sections, elementId));
+      },
+      onUpdateElement: (elementId: string, changes: Parameters<typeof updateElement>[3], coalesceKey?: string) => {
+        const current = currentSectionStateRef.current;
+        current.onSectionsChange(
+          updateElement(current.sections, sectionId, elementId, changes),
+          coalesceKey && `element:${elementId}:${coalesceKey}`,
+        );
+      },
+      onElementDurationChange: (elementId: string, durationSeconds: number) => {
+        const current = currentSectionStateRef.current;
+        current.onSectionsChange(
+          applyElementDurationSecondsChange(current.sections, elementId, durationSeconds),
+          `element:${elementId}:duration`,
+        );
+      },
+      onElementStartTimeChange: (elementId: string, time: string) => {
+        const current = currentSectionStateRef.current;
+        current.onSectionsChange(
+          applyElementStartTimeChange(current.sections, elementId, time),
+          `element:${elementId}:startTime`,
+        );
+      },
+    };
+    sectionHandlersByIdRef.current.set(sectionId, handlers);
+    return handlers;
+  }, []);
   const previousSelectionRef = useRef({
     sectionId: selectedSectionId,
     elementId: selectedElementId,
@@ -729,27 +902,6 @@ const ServicePlanSectionList = ({
     songDetailsElementId,
     syncOpenPanelToElement,
   ]);
-  const handleRemoveSection = (sectionId: string) => {
-    const panelElementIsInSection = sections
-      .find((section) => section.id === sectionId)
-      ?.elements.some((element) =>
-        element.id === assignmentPanelElementId
-        || element.id === contentPanelElementId
-        || element.id === songDetailsRef?.elementId,
-      );
-    if (panelElementIsInSection) resetItemSpecificPanel();
-    onSectionsChange(removeSection(sections, sectionId));
-  };
-  const handleRemoveElement = (elementId: string) => {
-    if (
-      elementId === assignmentPanelElementId
-      || elementId === contentPanelElementId
-      || elementId === songDetailsRef?.elementId
-    ) {
-      resetItemSpecificPanel();
-    }
-    onSectionsChange(applyElementRemoval(sections, elementId));
-  };
   const activePanelElement = assignmentPanelElement || contentPanelElement;
   const songDetailsSongRef = songDetailsRef?.songRef;
   const songDetails = songDetailsSongRef?.kind === "library"
@@ -972,65 +1124,16 @@ const ServicePlanSectionList = ({
               />
 
               {displayedSections.map((section) => (
-              <SortableSectionCard
+              <MemoizedSortableSectionCard
                 key={section.id}
                 section={section}
                 canEdit={canEdit}
                 isEditing={isEditing}
                 lockSortableLayout={lockSectionSortableLayout}
-                onRename={(name) =>
-                  onSectionsChange(
-                    renameSection(sections, section.id, name),
-                    `section:${section.id}:name`,
-                  )
-                }
-                onPhaseChange={(phase) =>
-                  onSectionsChange(
-                    sections.map((current) =>
-                      current.id === section.id ? { ...current, phase } : current,
-                    ),
-                    `section:${section.id}:phase`,
-                  )
-                }
-                onRemove={() => handleRemoveSection(section.id)}
+                {...getSectionHandlers(section.id)}
                 isSelected={selectedSectionId === section.id && !selectedElementId}
                 selectedElementId={
                   selectedSectionId === section.id ? selectedElementId || undefined : undefined
-                }
-                onSelectSection={() => {
-                  if (!canEdit || !isEditing) return;
-                  handleSelectSection(section.id);
-                }}
-                onSelectElement={(elementId) => {
-                  if (!canEdit || !isEditing) return;
-                  handleSelectElement(section.id, elementId);
-                }}
-                onRemoveElement={handleRemoveElement}
-                onUpdateElement={(elementId, changes, coalesceKey) =>
-                  onSectionsChange(
-                    updateElement(sections, section.id, elementId, changes),
-                    // Only the row knows whether this is continuous typing or a
-                    // discrete action — every note edit arrives as the same
-                    // `teamNotes` shape, so the change itself can't tell a
-                    // keystroke from a removal.
-                    coalesceKey && `element:${elementId}:${coalesceKey}`,
-                  )
-                }
-                onElementDurationChange={(elementId, durationSeconds) =>
-                  onSectionsChange(
-                    applyElementDurationSecondsChange(
-                      sections,
-                      elementId,
-                      durationSeconds,
-                    ),
-                    `element:${elementId}:duration`,
-                  )
-                }
-                onElementStartTimeChange={(elementId, time) =>
-                  onSectionsChange(
-                    applyElementStartTimeChange(sections, elementId, time),
-                    `element:${elementId}:startTime`,
-                  )
                 }
                 assignedToHistoryValues={assignedToHistoryValues}
                 onRemoveAssignedToHistoryValue={onRemoveAssignedToHistoryValue}
@@ -1057,16 +1160,7 @@ const ServicePlanSectionList = ({
                 sectionBorderColor={sectionBorderColor}
                 onOpenAssignment={handleOpenAssignment}
                 onOpenContent={handleOpenContent}
-                onOpenSongDetails={(elementId, songRef) => {
-                  if (songRef.kind !== "library") {
-                    onViewSongLyrics?.(songRef);
-                    return;
-                  }
-                  setContentPanelElementId(null);
-                  setAssignmentPanelElementId(null);
-                  setSongDetailsEditing(false);
-                  setSongDetailsRef({ elementId, songRef });
-                }}
+                onOpenSongDetails={handleOpenSongDetails}
                 onReviewImportAmbiguity={onReviewImportAmbiguity}
                 reviewingElementId={reviewingElementId}
                 {...liveRowState}

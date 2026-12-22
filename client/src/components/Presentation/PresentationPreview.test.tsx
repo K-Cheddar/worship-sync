@@ -3,13 +3,16 @@ import userEvent from "@testing-library/user-event";
 import PresentationPreview from "./PresentationPreview";
 import ErrorBoundary from "../ErrorBoundary/ErrorBoundary";
 import { MessagesSquare } from "lucide-react";
+import { clearOutput } from "../../store/presentationSlice";
+
+const mockDispatch = jest.fn();
 
 const mockDisplayWindow = jest.fn((_: any) => (
   <div data-testid="display-window" />
 ));
 
 jest.mock("../../hooks", () => ({
-  useDispatch: () => jest.fn(),
+  useDispatch: () => mockDispatch,
   useSelector: (selector: (state: unknown) => unknown) =>
     selector({ undoable: { present: { overlays: { list: [] } } } }),
 }));
@@ -46,6 +49,7 @@ describe("PresentationPreview", () => {
   let quickLinkTileMeasurements = 0;
 
   beforeEach(() => {
+    mockDispatch.mockClear();
     mockDisplayWindow.mockClear();
     headerWidth = 320;
     previewColumnHeight = 240;
@@ -215,6 +219,25 @@ describe("PresentationPreview", () => {
       expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
     });
     expect(screen.getByRole("switch", { name: "Live:" })).toBeInTheDocument();
+  });
+
+  it("keeps individual Clear targeting its own display", async () => {
+    const user = userEvent.setup();
+    render(
+      <PresentationPreview
+        name="Lobby"
+        outputId="out_lobby"
+        info={basePresentation}
+        prevInfo={basePresentation}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={[]}
+        timers={[]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    expect(mockDispatch).toHaveBeenCalledWith(clearOutput("out_lobby"));
   });
 
   it("centers a fixed-size preview and caps it to its available stage width", () => {
@@ -903,6 +926,42 @@ describe("PresentationPreview", () => {
     expect(onClick).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Discussion Board" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show 2 more Quick Links" })).toBeInTheDocument();
+  });
+
+  it("keeps contextual quick links in the rail when content quick links move below the preview", async () => {
+    const user = userEvent.setup();
+    const onClick = jest.fn();
+    render(
+      <PresentationPreview
+        name="Stream"
+        outputId="stream"
+        info={{ ...basePresentation, displayType: "stream" }}
+        prevInfo={{ ...basePresentation, displayType: "stream" }}
+        isTransmitting={false}
+        toggleIsTransmitting={jest.fn()}
+        quickLinks={[{ id: "content-1", label: "Saved Content", action: "slide" }] as never[]}
+        hideContentQuickLinks
+        contextualQuickLinks={[
+          {
+            id: "mirroring-stream",
+            label: "Mirroring",
+            ariaLabel: "Mirroring",
+            tooltip: "Mirror Projector",
+            statusDescription: "Not currently mirroring.",
+            icon: MessagesSquare,
+            isExpanded: false,
+            onClick,
+          },
+        ]}
+        timers={[]}
+      />,
+    );
+
+    const mirroring = screen.getByRole("button", { name: "Mirroring" });
+    expect(mirroring).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Saved Content" })).not.toBeInTheDocument();
+    await user.click(mirroring);
+    expect(onClick).toHaveBeenCalledTimes(1);
   });
 
   it("uses compact contextual heights when deciding what fits in the rail", () => {

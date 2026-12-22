@@ -228,7 +228,11 @@ import type {
   ServiceEquipment,
   ServicePlanTemplate,
 } from "../../types/servicePlan";
-import { getServicePlanElementAssigneeNames } from "../../types/servicePlan";
+import {
+  getServicePlanElementAssignees,
+  getServicePlanElementAssigneeNames,
+  getServicePlanElementSongRefs,
+} from "../../types/servicePlan";
 import {
   addElement,
   addSection,
@@ -246,6 +250,19 @@ import {
 import { roleNoteMatchesServicePlanTeam } from "./servicePlanRoleNoteTeam";
 
 const SERVICE_PLAN_LIST_SCROLL_ID = "service-plan-list";
+
+const servicePlanTimingContentKey = (sections: ServicePlanSection[] | null | undefined) =>
+  JSON.stringify(
+    (sections || []).map((section) => [
+      section.id,
+      section.elements.map((element) => [
+        element.id,
+        element.startTime,
+        element.durationSeconds,
+        element.durationMinutes,
+      ]),
+    ]),
+  );
 
 const getServicePlanLiveItem = (container: HTMLElement, itemId: string) => {
   const item = document.getElementById(servicePlanElementDomId(itemId));
@@ -498,6 +515,8 @@ type ServicePlanEditorProps = {
   canEdit: boolean;
   /** Current-service controller surfaces already show live status elsewhere. */
   showSummary?: boolean;
+  /** Reclaim running-order space in the live workspace when no footer action is needed. */
+  hideIdleViewFooter?: boolean;
   /** When set, renders a shared editor chrome with back control + title. */
   onBack?: () => void;
   backLabel?: string;
@@ -559,6 +578,7 @@ const ServicePlanEditor = ({
   teamEquipment,
   canEdit: canEditPermission,
   showSummary = true,
+  hideIdleViewFooter = false,
   onBack,
   backLabel = "Back to Plans",
   planNavigation,
@@ -649,6 +669,7 @@ const ServicePlanEditor = ({
   const [planName, setPlanName] = useState("");
   const [sections, setSections] = useState<ServicePlanSection[] | null>(null);
   const [selectedPlanTarget, setSelectedPlanTarget] = useState<ServicePlanSelection | null>(null);
+  const lastNotifiedTimingSignatureRef = useRef<string | null | undefined>(undefined);
 
   const notifyPlanTimingChange = useCallback(
     (
@@ -656,6 +677,17 @@ const ServicePlanEditor = ({
       sourcePlan?: ServicePlanTimingMetadata | null,
     ) => {
       if (!onPlanTimingChange) return;
+      const timingSignature = nextSections
+        ? JSON.stringify({
+            planKey: sourcePlan?.planKey || planKey,
+            startsAt: sourcePlan?.startsAt || occurrence.startsAt,
+            timezone: sourcePlan?.timezone || churchTimeZone,
+            publicLive: sourcePlan?.publicLive,
+            sections: servicePlanTimingContentKey(nextSections),
+          })
+        : null;
+      if (timingSignature === lastNotifiedTimingSignatureRef.current) return;
+      lastNotifiedTimingSignatureRef.current = timingSignature;
       if (!nextSections) {
         onPlanTimingChange(null);
         return;
@@ -726,14 +758,18 @@ const ServicePlanEditor = ({
     batchTotal: number;
     completedCount: number;
   } | null>(null);
-  const openAmbiguityDialog = (elementIds: string[], prompt: boolean) => {
+  const openAmbiguityDialog = useCallback((elementIds: string[], prompt: boolean) => {
     setAmbiguityDialog({
       prompt,
       elementIds,
       batchTotal: elementIds.length,
       completedCount: 0,
     });
-  };
+  }, []);
+  const handleReviewImportAmbiguity = useCallback((elementId: string) => {
+    setIsEditing(true);
+    openAmbiguityDialog([elementId], false);
+  }, [openAmbiguityDialog]);
   const [refreshOptions, setRefreshOptions] = useState<ServicePlanningRefreshOptions>(
     DEFAULT_SERVICE_PLANNING_REFRESH_OPTIONS,
   );
@@ -742,7 +778,7 @@ const ServicePlanEditor = ({
   const [publishing, setPublishing] = useState(false);
   const [updatingPublicLive, setUpdatingPublicLive] = useState(false);
   const [publicUrls, setPublicUrls] = useState<ServicePlanPublicUrls | null>(null);
-  const [nowMs, setNowMs] = useState(() => serverNow());
+  const [liveClockVersion, setLiveClockVersion] = useState(0);
   const [draftChangeVersion, setDraftChangeVersion] = useState(0);
   const draftChangeVersionRef = useRef(draftChangeVersion);
   const [acknowledgedDraftVersion, setAcknowledgedDraftVersion] = useState(0);
@@ -929,6 +965,7 @@ const ServicePlanEditor = ({
     setMergeApplying(false);
     setRestoringRecovery(false);
     loadedEditorIdentityRef.current = "";
+    lastNotifiedTimingSignatureRef.current = undefined;
     onPlanTimingChange?.(null);
     setPlan(null);
     setSections(null);
@@ -1360,7 +1397,7 @@ const ServicePlanEditor = ({
 
   const reconcilePlanOnResume = useCallback(async () => {
     if (!isMountedRef.current) return;
-    setNowMs(serverNow());
+    setLiveClockVersion((version) => version + 1);
     if (!churchId || !planKey || !planRef.current) {
       return;
     }
@@ -2658,18 +2695,18 @@ const ServicePlanEditor = ({
     }
   };
 
-  const handleMakePublicLive = async (elementId: string) => {
+  const handleMakePublicLive = useCallback(async (elementId: string) => {
     if (!churchId || !planKey || !plan) return;
     setUpdatingPublicLive(true);
     try {
       const result = await updateServicePlanPublicLive(churchId, planKey, {
-        mode: isManualLive ? "manual" : "anchored",
+        mode: plan.publicLive?.mode === "manual" ? "manual" : "anchored",
         currentElementId: elementId,
       });
       setPlan(result.servicePlan);
       notifyPlanTimingChange(result.servicePlan.sections, result.servicePlan);
       showToast(
-        isManualLive
+        plan.publicLive?.mode === "manual"
           ? "Live item updated. Automatic advance remains paused."
           : "Live timeline updated. Following items will advance automatically.",
         "success",
@@ -2679,7 +2716,7 @@ const ServicePlanEditor = ({
     } finally {
       setUpdatingPublicLive(false);
     }
-  };
+  }, [churchId, notifyPlanTimingChange, plan, planKey, showToast]);
 
   const handlePauseAutomaticAdvance = async () => {
     if (!churchId || !planKey || !plan || !liveElementId) return;
@@ -2766,10 +2803,68 @@ const ServicePlanEditor = ({
   const hasPlanContent = Boolean(
     sections?.some((section) => section.elements.length > 0),
   );
-  const teamNoteLabels = useMemo(
-    () => collectServicePlanTeamNoteLabels(sections, microphoneAudiences),
-    [microphoneAudiences, sections],
+  const derivedSectionsRef = useRef(sections);
+  derivedSectionsRef.current = sections;
+  const songReferencesKey = useMemo(
+    () => JSON.stringify(
+      (sections || []).map((section) =>
+        section.elements.map((element) => [
+          element.id,
+          getServicePlanElementSongRefs(element),
+        ]),
+      ),
+    ),
+    [sections],
   );
+  const noteAudienceOptionsKey = useMemo(
+    () => JSON.stringify(
+      (sections || []).map((section) =>
+        section.elements.map((element) => [
+          element.id,
+          (element.teamNotes || []).map((note) => [
+            note.scope,
+            note.label,
+            note.positionId,
+            note.positionIds,
+            note.teamId,
+            note.teamIds,
+            note.teamName,
+            note.teamNames,
+          ]),
+          getServicePlanElementAssignees(element).map((assignee) =>
+            assignee.microphoneIds || [],
+          ),
+          (element.microphoneAssignments || []).map((assignment) => [
+            assignment.microphoneId,
+            (assignment.audiences || []).map((audience) => [
+              audience.positionId,
+              audience.roleName,
+              audience.teamId,
+              audience.teamName,
+            ]),
+          ]),
+        ]),
+      ),
+    ),
+    [sections],
+  );
+  const noteAudienceOptions = useMemo(
+    () => ({
+      key: noteAudienceOptionsKey,
+      labels: collectServicePlanTeamNoteLabels(
+        derivedSectionsRef.current,
+        microphoneAudiences,
+      ),
+      roles: collectServicePlanRoleNoteOptions(
+        derivedSectionsRef.current,
+        positions,
+        teams,
+        microphoneAudiences,
+      ),
+    }),
+    [microphoneAudiences, noteAudienceOptionsKey, positions, teams],
+  );
+  const teamNoteLabels = noteAudienceOptions.labels;
   /** Scheduled slots on teams that use either kind of equipment, if any. */
   const equipmentRows = useMemo(
     () =>
@@ -2846,10 +2941,7 @@ const ServicePlanEditor = ({
       ) : null}
     </div>
   ) : null;
-  const roleNoteOptions = useMemo(
-    () => collectServicePlanRoleNoteOptions(sections, positions, teams, microphoneAudiences),
-    [microphoneAudiences, positions, sections, teams],
-  );
+  const roleNoteOptions = noteAudienceOptions.roles;
   const scheduledPositionOptions = useMemo(
     () => {
       const options = new Map<string, ServicePlanRoleNoteOption>();
@@ -2894,10 +2986,14 @@ const ServicePlanEditor = ({
    * once for the whole plan rather than per row, since matching runs over the
    * whole library.
    */
-  const resolvedSongRefs = useMemo(
-    () => resolveServicePlanSongRefs(sections, allSongDocs),
-    [sections, allSongDocs],
+  const resolvedSongReferences = useMemo(
+    () => ({
+      key: songReferencesKey,
+      value: resolveServicePlanSongRefs(derivedSectionsRef.current, allSongDocs),
+    }),
+    [allSongDocs, songReferencesKey],
   );
+  const resolvedSongRefs = resolvedSongReferences.value;
   const linkYouTubeVideoToSong = useCallback(
     async (song: DBItem, result: YouTubeSearchResult) => {
       if (!db) throw new Error("The song library is not available. Try again.");
@@ -3043,50 +3139,104 @@ const ServicePlanEditor = ({
   const isManualLive = isServicePlanManualLive(plan);
   const isTimelineAdjusted = isServicePlanTimelineAdjusted(plan);
   const isLiveOverridden = isServicePlanLiveOverridden(plan);
-  const liveProgress = plan && sections
-    ? getServicePlanLiveProgress({ ...plan, sections }, nowMs)
-    : null;
+  const liveTimingKey = JSON.stringify({
+    startsAt: plan?.startsAt,
+    timezone: plan?.timezone,
+    publicLive: plan?.publicLive,
+    sections: servicePlanTimingContentKey(sections),
+  });
+  const livePlanSourceRef = useRef({ plan, sections, occurrence, planTimezone });
+  livePlanSourceRef.current = { plan, sections, occurrence, planTimezone };
+  const liveProgressSnapshot = useMemo(() => {
+    const { plan: currentPlan, sections: currentSections } = livePlanSourceRef.current;
+    return {
+      key: liveTimingKey,
+      clockVersion: liveClockVersion,
+      progress: currentPlan && currentSections
+        ? getServicePlanLiveProgress(
+            { ...currentPlan, sections: currentSections },
+            serverNow(),
+          )
+        : null,
+    };
+  }, [liveClockVersion, liveTimingKey]);
+  const liveProgress = liveProgressSnapshot.progress;
   const liveElementId = liveProgress?.current?.item.id ?? null;
+  const previousLiveElementIdRef = useRef(liveElementId);
+  previousLiveElementIdRef.current = liveElementId;
+  const previousServiceDayRef = useRef(isServiceDay);
+  previousServiceDayRef.current = isServiceDay;
   const isLiveImportUnsafe = Boolean(
     liveElementId || isManualLive || isTimelineAdjusted || isLiveOverridden,
   );
   liveImportSafeRef.current = !isLiveImportUnsafe;
 
-  /**
-   * The live clock re-renders the whole plan, so it runs at second resolution
-   * only while the timeline is genuinely moving: the service day, or an
-   * anchored override counting up from its own start. Every other session —
-   * planning next Sunday, which is most of them — still ticks, just slowly,
-   * so midnight rollover and the arrival of the service window are picked up
-   * and promote the clock to full rate on their own.
-   */
+  /** Poll live progress at the required cadence, and render only when its item changes. */
   const liveClockIntervalMs =
     isServiceDay || isTimelineAdjusted
       ? LIVE_CLOCK_ACTIVE_MS
       : LIVE_CLOCK_IDLE_MS;
 
   useEffect(() => {
-    const interval = window.setInterval(
-      () => setNowMs(serverNow()),
-      liveClockIntervalMs,
-    );
+    const updateLiveElement = () => {
+      const {
+        plan: currentPlan,
+        sections: currentSections,
+        occurrence: currentOccurrence,
+        planTimezone: currentPlanTimezone,
+      } = livePlanSourceRef.current;
+      const now = serverNow();
+      const nextId = currentPlan && currentSections
+        ? getServicePlanLiveProgress(
+            { ...currentPlan, sections: currentSections },
+            now,
+          )?.current?.item.id ?? null
+        : null;
+      const nextIsServiceDay = Boolean(
+        currentPlanTimezone
+        && isOccurrenceOnCalendarDay(
+          currentOccurrence,
+          currentPlanTimezone,
+        ),
+      );
+      if (
+        nextId === previousLiveElementIdRef.current
+        && nextIsServiceDay === previousServiceDayRef.current
+      ) return;
+      previousLiveElementIdRef.current = nextId;
+      previousServiceDayRef.current = nextIsServiceDay;
+      setLiveClockVersion((version) => version + 1);
+    };
+    const interval = window.setInterval(updateLiveElement, liveClockIntervalMs);
     return () => window.clearInterval(interval);
   }, [liveClockIntervalMs]);
 
-  const adjustedTimelineProgress = useMemo(() => {
-    if (!plan || !sections) return null;
-    return getServicePlanLiveProgress(
-      { ...plan, sections },
-      Date.parse(plan.startsAt || ""),
-    );
-  }, [plan, sections]);
-  const plannedProgress = useMemo(() => {
-    if (!plan || !sections) return null;
-    return getServicePlanLiveProgress(
-      { ...plan, sections, publicLive: { mode: "schedule" } },
-      Date.parse(plan.startsAt || ""),
-    );
-  }, [plan, sections]);
+  const adjustedTimelineProgressSnapshot = useMemo(() => {
+    const { plan: currentPlan, sections: currentSections } = livePlanSourceRef.current;
+    return {
+      key: liveTimingKey,
+      progress: currentPlan && currentSections
+        ? getServicePlanLiveProgress(
+            { ...currentPlan, sections: currentSections },
+            Date.parse(currentPlan.startsAt || ""),
+          )
+        : null,
+    };
+  }, [liveTimingKey]);
+  const adjustedTimelineProgress = adjustedTimelineProgressSnapshot.progress;
+  const plannedProgressSnapshot = useMemo(() => {
+    const { plan: currentPlan, sections: currentSections } = livePlanSourceRef.current;
+    return {
+      key: liveTimingKey,
+      progress: currentPlan && currentSections
+        ? getServicePlanLiveProgress(
+            { ...currentPlan, sections: currentSections, publicLive: { mode: "schedule" } },
+            Date.parse(currentPlan.startsAt || ""),
+          )
+        : null,
+    };
+  }, [liveTimingKey]);
+  const plannedProgress = plannedProgressSnapshot.progress;
   useEffect(() => {
     if (
       loading ||
@@ -4441,10 +4591,7 @@ const ServicePlanEditor = ({
               canCreateLibrarySong={canCreateLibrarySong}
               onCreatePendingSong={openPendingSongCreator}
               resolvedSongRefs={resolvedSongRefs}
-              onReviewImportAmbiguity={(elementId) => {
-                setIsEditing(true);
-                openAmbiguityDialog([elementId], false);
-              }}
+              onReviewImportAmbiguity={handleReviewImportAmbiguity}
             />
           </div>
 
@@ -4454,16 +4601,19 @@ const ServicePlanEditor = ({
   );
 
   /**
-   * Add section plus the plan's save state. It stays in the footer chrome
-   * (not inside the running order) so edit ↔ view does not shift the list,
-   * and a failed or conflicted save is never hidden behind another tab.
+   * Keep edit actions, pending saves, save recovery and Follow live reachable
+   * across tabs. In the live workspace, omit the idle view-mode footer entirely.
    */
   const planAddTarget = sections
     ? resolveServicePlanAddTarget(sections, selectedPlanTarget)
     : null;
+  const showFollowLiveAction =
+    Boolean(liveElementId) && !isEditing && activeTab === "plan" && !isFollowingLive;
+  const showPlanFooter =
+    !hideIdleViewFooter || isEditing || autosave.state !== "saved" || showFollowLiveAction;
   const planToolbar =
-    hasSections && sections ? (
-      <div className="flex min-h-9 shrink-0 flex-wrap gap-2">
+    hasSections && sections && showPlanFooter ? (
+      <div className="flex min-h-9 shrink-0 flex-wrap gap-2" role="group" aria-label="Plan controls">
         {canEdit && isEditing && activeTab === "plan" ? (
           <>
             <Button
@@ -4547,10 +4697,7 @@ const ServicePlanEditor = ({
             </Button>
           ) : null}
         </div>
-        {liveElementId &&
-          !isEditing &&
-          activeTab === "plan" &&
-          !isFollowingLive ? (
+        {showFollowLiveAction ? (
           <Button
             type="button"
             variant="cta"

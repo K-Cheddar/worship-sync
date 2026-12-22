@@ -33,6 +33,7 @@ import {
   MonitorX,
 } from "lucide-react";
 import OverlappingDisplaysIcon from "../../components/QuickLink/OverlappingDisplaysIcon";
+import QuickLink from "../../components/QuickLink/QuickLink";
 import type { ContextualQuickLinkItem } from "../../components/QuickLink/ContextualQuickLink";
 import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
@@ -296,6 +297,7 @@ const TransmitHandler = ({
   const quickLinks = useSelector(
     (state) => state.undoable.present.preferences.quickLinks,
   );
+  const timers = useSelector((state) => state.timers.timers);
   const defaultQuickLinks = useSelector(
     (state) => state.undoable.present.preferences.defaultQuickLinks,
   );
@@ -495,7 +497,6 @@ const TransmitHandler = ({
   ) : null;
 
   const showBulkControls = !readOnly && visibleOutputs.length >= 2;
-  const showClearAll = !readOnly && visibleOutputs.length > 0;
   const showFocusedStreamControls =
     !readOnly &&
     showStream &&
@@ -574,8 +575,11 @@ const TransmitHandler = ({
             variant === "overlayStreamFocus" && "gap-3",
           )}
         >
-          {showClearAll && (
-            <div className="w-full flex justify-center items-center gap-4">
+          {showBulkControls && (
+            <div
+              data-testid="bulk-control-toolbar"
+              className="w-full flex justify-center items-center gap-4"
+            >
               <Button
                 onClick={handleClearAll}
                 className="text-sm"
@@ -585,18 +589,14 @@ const TransmitHandler = ({
               >
                 Clear All
               </Button>
-              {showBulkControls && (
-                <>
-                  <hr className="border-r border-gray-400 max-md:h-12 h-6" />
-                  <Toggle
-                    label="Live on All"
-                    icon={MonitorUp}
-                    value={isTransmitting}
-                    onChange={handleSetTransmitting}
-                    color="#22c55e"
-                  />
-                </>
-              )}
+              <hr className="border-r border-gray-400 max-md:h-12 h-6" />
+              <Toggle
+                label="Live on All"
+                icon={MonitorUp}
+                value={isTransmitting}
+                onChange={handleSetTransmitting}
+                color="#22c55e"
+              />
             </div>
           )}
           {showFocusedStreamControls && (
@@ -819,6 +819,9 @@ const TransmitHandler = ({
               ) : undefined;
               const board = output.id === boardAnchorOutputId ? boardSection : null;
               const quickLinksForOutput = quickLinksByOutputId[output.id] ?? [];
+              const overlayStreamQuickLinks = quickLinksForOutput.filter(
+                (link) => link.action !== "clear",
+              );
 
               if (output.type === "projector") {
                 return (
@@ -885,6 +888,26 @@ const TransmitHandler = ({
                     footer={displayFooter}
                     headerStatus={headerStatus}
                   />
+                  {!readOnly &&
+                    variant === "overlayStreamFocus" &&
+                    overlayStreamQuickLinks.length > 0 && (
+                      <ul
+                        data-testid={`overlay-stream-quick-links-${output.id}`}
+                        className="grid w-full shrink-0 grid-cols-2 gap-2 border-t border-white/12 py-1 pt-2 sm:grid-cols-3 lg:grid-cols-4"
+                      >
+                        {overlayStreamQuickLinks.map((link) => (
+                          <QuickLink
+                            key={link.id}
+                            {...link}
+                            outputId={output.id}
+                            timers={timers}
+                            displayType="stream"
+                            isMobile={isMobile}
+                            compact
+                          />
+                        ))}
+                      </ul>
+                    )}
                 </Fragment>
               );
             })}
