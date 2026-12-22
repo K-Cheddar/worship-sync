@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import PouchDB from "pouchdb";
@@ -50,6 +51,27 @@ const withTimeout = (promise, timeoutMs, message) => new Promise((resolve, rejec
     (error) => { clearTimeout(timeout); reject(error); },
   );
 });
+
+const replicationCompletions = new WeakMap();
+const waitForReplicationCompletion = (replication) => {
+  let completion = replicationCompletions.get(replication);
+  if (!completion) {
+    completion = once(replication, "complete").then(([result]) => result);
+    replicationCompletions.set(replication, completion);
+  }
+  return completion;
+};
+
+const cancelReplication = async (replication, description, afterCancel) => {
+  const completed = waitForReplicationCompletion(replication);
+  if (replication.state !== "cancelled" && replication.state !== "complete") {
+    replication.cancel();
+    afterCancel?.();
+  }
+  const result = await completed;
+  assert.equal(result.status, "cancelled", `${description} should settle as cancelled`);
+  return result;
+};
 
 const makeBootstrap = ({ churchId, database, userId, access, sessionKind = "human", role = "member" }) => ({
   authenticated: true,
@@ -982,8 +1004,7 @@ export const runCouchDbTenantIntegration = async ({
     const livePost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Live board update", postId: "live-post-a", timestamp: 7000 });
     await seedCouchDocument(couchDbUrl, boardDbA, livePost, adminAuth);
     await waitForDocumentValue(localBoardA, livePost._id, (document) => document.text, "Live board update");
-    boardLiveSync.cancel();
-    await boardLiveSync;
+    await cancelReplication(boardLiveSync, "Board live replication");
 
     const directBoardWrite = await remoteBoardA.put({
       _id: `post:${boardACurrent.id}:client-put-${suffix}`,
@@ -1141,10 +1162,9 @@ export const runCouchDbTenantIntegration = async ({
       10000,
       "Bible live pull did not issue its changes request before the session switch.",
     );
-    switchPull.cancel();
-    switchTransport.setScope(tokenB.scope);
-    const switchedResult = await switchPull;
-    assert.equal(switchedResult.status, "cancelled", "Bible pull should retire cleanly on session switch");
+    await cancelReplication(switchPull, "Bible pull on session switch", () => {
+      switchTransport.setScope(tokenB.scope);
+    });
     assert.equal((await switchLocal.get("asv-Genesis-1")).book, "Genesis", "session switching preserves the local Bible cache");
     assert.ok(switchTrace.some((entry) => entry.includes("/_changes")), "the cancelled switch pull should have used the real changes feed");
     await switchRemote.close();
@@ -1163,10 +1183,9 @@ export const runCouchDbTenantIntegration = async ({
       10_000,
       "Tenant board live pull did not issue its changes request before session switching.",
     );
-    boardSwitchPull.cancel();
-    boardSwitchTransport.setScope(boardTokenB.scope);
-    const boardSwitchResult = await boardSwitchPull;
-    assert.equal(boardSwitchResult.status, "cancelled", "board replication should retire on session switching");
+    await cancelReplication(boardSwitchPull, "Board pull on session switch", () => {
+      boardSwitchTransport.setScope(boardTokenB.scope);
+    });
     assert.equal((await localBoardA.get(aliasA._id)).title, "Integration Church A", "session switching must preserve the local board cache");
     assert.ok(boardSwitchTrace.some((entry) => entry.includes("/_changes")));
     await boardSwitchRemote.close();
@@ -2108,9 +2127,11 @@ export const runCouchDbTenantIntegration = async ({
     await seedCouchDocument(couchDbUrl, boardDbA, renewedBoardPost, adminAuth);
     await waitForDocumentValue(boardRenewalLocal, renewedBoardPost._id, (document) => document.text, "Updated after board token expiry");
     assert.ok(boardRenewalCount > 1, "live board replication should renew an expired board-scoped JWT");
-    liveSync.cancel();
-    bibleLiveSync.cancel();
-    boardRenewalLiveSync.cancel();
+    await Promise.all([
+      cancelReplication(liveSync, "Content live replication"),
+      cancelReplication(bibleLiveSync, "Bible live replication"),
+      cancelReplication(boardRenewalLiveSync, "Board renewal live replication"),
+    ]);
 
     const cachedAliasBeforeRetirement = await localBoardA.get(aliasA._id);
     assert.equal(cachedAliasBeforeRetirement.type, "alias");
@@ -2175,10 +2196,21 @@ export const runCouchDbTenantIntegration = async ({
     const cleanupProgress = (message) => {
       if (integrationFailure) console.error(`CouchDB integration cleanup: ${message}`);
     };
-    liveSync?.cancel();
-    bibleLiveSync?.cancel();
-    boardLiveSync?.cancel();
-    boardRenewalLiveSync?.cancel();
+    const cancelForCleanup = async (replication, description) => {
+      if (!replication || replication.state === "complete") return;
+      try {
+        await cancelReplication(replication, description);
+      } catch (error) {
+        cleanupProgress(`${description} did not cancel cleanly: ${error instanceof Error ? error.message : String(error)}`);
+        if (!integrationFailure) integrationFailure = error;
+      }
+    };
+    await Promise.all([
+      cancelForCleanup(liveSync, "Content live replication cleanup"),
+      cancelForCleanup(bibleLiveSync, "Bible live replication cleanup"),
+      cancelForCleanup(boardLiveSync, "Board live replication cleanup"),
+      cancelForCleanup(boardRenewalLiveSync, "Board renewal live replication cleanup"),
+    ]);
     localBoardRetirementChanges?.cancel();
     cleanupProgress("closing reader database");
     await readerDb?.close().catch(() => undefined);
