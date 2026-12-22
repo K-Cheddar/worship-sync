@@ -631,15 +631,16 @@ describe("useServiceVideoCandidates", () => {
         ]),
       ]),
     );
-    const ensureMediaCached = jest.fn(async (urls: string[]) => ({
-      requested: urls.length,
-      cacheable: urls.length,
-      downloaded: urls.length,
-      failed: 0,
-      cacheMap: Object.fromEntries(
+    let resolveSecondBatch: ((result: { cacheMap: Record<string, string> }) => void) | undefined;
+    const ensureMediaCached = jest.fn((urls: string[]): Promise<{ cacheMap: Record<string, string> }> => {
+      const cacheMap = Object.fromEntries(
         urls.map((source, index) => [source, `media-cache://service-${index}.mp4`]),
-      ),
-    }));
+      );
+      if (urls.length === 5) {
+        return new Promise((resolve) => { resolveSecondBatch = resolve; });
+      }
+      return Promise.resolve({ cacheMap });
+    });
 
     const { result } = renderCandidates(docs, {
       ensureMediaCached,
@@ -651,7 +652,23 @@ describe("useServiceVideoCandidates", () => {
     expect(new Set(ensureMediaCached.mock.calls.flatMap(([urls]) => urls))).toEqual(
       new Set(sources),
     );
-    await waitFor(() => expect(result.current.allCandidates).toHaveLength(55));
+    await waitFor(() => expect(result.current.allCandidates).toContainEqual(
+      expect.objectContaining({ source: "media-cache://service-0.mp4" }),
+    ));
+    expect(result.current.allCandidates).toContainEqual(
+      expect.objectContaining({ source: sources[54] }),
+    );
+    expect(resolveSecondBatch).toBeDefined();
+    await act(async () => {
+      resolveSecondBatch?.({
+        cacheMap: Object.fromEntries(
+          sources.slice(50).map((source, index) => [source, `media-cache://service-${index + 50}.mp4`]),
+        ),
+      });
+    });
+    await waitFor(() => expect(result.current.allCandidates.every(
+      (candidate) => candidate.source.startsWith("media-cache://"),
+    )).toBe(true));
   });
 
   it("does not let an old source completion cancel a newer source cache retry", async () => {

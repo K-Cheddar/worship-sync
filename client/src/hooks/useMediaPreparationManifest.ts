@@ -612,32 +612,28 @@ export const useRemoteMediaPreparationManifest = ({
       }
       scheduleRetry(source, attempt);
     };
-    const warmBatches = async () => {
-      const batches = chunkMediaCacheUrls(sources);
-      const results = await Promise.all(batches.map(async (batch) => {
+    const warmBatches = () => {
+      chunkMediaCacheUrls(sources).forEach((batch) => {
         batch.forEach((source) => attempts.set(source, 1));
-        try {
-          const result = await window.electronAPI!.ensureMediaCached(batch);
-          return { batch, cacheMap: result.cacheMap };
-        } catch {
-          return { batch, cacheMap: {} as Record<string, string> };
-        }
-      }));
-      if (!active) return;
-      results.forEach(({ batch, cacheMap: resultMap }) => {
-        const cachedSources: Record<string, string> = {};
-        batch.forEach((source) => {
-          const cached = resultMap[source];
-          if (cached && !isHLSVideoSource(cached) && isPlayableMediaSource(cached)) {
-            cachedSources[source] = cached;
-            attempts.delete(source);
-          } else {
-            scheduleRetry(source, 1);
-          }
-        });
-        if (Object.keys(cachedSources).length > 0) {
-          setCacheMap((current) => ({ ...current, ...cachedSources }));
-        }
+        void Promise.resolve()
+          .then(() => window.electronAPI!.ensureMediaCached(batch))
+          .catch(() => ({ cacheMap: {} as Record<string, string> }))
+          .then(({ cacheMap: resultMap }) => {
+            if (!active) return;
+            const cachedSources: Record<string, string> = {};
+            batch.forEach((source) => {
+              const cached = resultMap[source];
+              if (cached && !isHLSVideoSource(cached) && isPlayableMediaSource(cached)) {
+                cachedSources[source] = cached;
+                attempts.delete(source);
+              } else {
+                scheduleRetry(source, 1);
+              }
+            });
+            if (Object.keys(cachedSources).length > 0) {
+              setCacheMap((current) => ({ ...current, ...cachedSources }));
+            }
+          });
       });
     };
     void warmBatches();

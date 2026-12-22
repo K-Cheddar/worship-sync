@@ -1184,30 +1184,8 @@ export const useServiceVideoCandidates = ({
     };
 
     const ensureMediaCached = window.electronAPI.ensureMediaCached;
-    const ensure = Promise.all(
-      chunkMediaCacheUrls([
-        ...new Set(requests.map((diagnostic) => diagnostic.originalSource)),
-      ]).map(async (batch) => {
-        try {
-          const result = await ensureMediaCached(batch);
-          return {
-            batch,
-            cacheMap: Object.fromEntries(
-              batch.flatMap((source) => result.cacheMap[source]
-                ? [[source, result.cacheMap[source]]]
-                : []),
-            ),
-          };
-        } catch (error) {
-          return {
-            batch,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }),
-    );
-    const scheduleCacheRetry = () => {
-      const retryRequests = requests.filter((request) => {
+    const scheduleCacheRetry = (batchRequests: typeof requests) => {
+      const retryRequests = batchRequests.filter((request) => {
         const current = cacheRequestsRef.current.get(request.mediaKey);
         return isCurrentRequest(request) && current?.state === "retry-scheduled";
       });
@@ -1251,28 +1229,27 @@ export const useServiceVideoCandidates = ({
       });
       return true;
     };
-    void ensure.then((batchResults) => {
+    const publishBatchResult = (
+      batch: string[],
+      result: { cacheMap: Record<string, string> } | { error: string },
+    ) => {
+      const batchSources = new Set(batch);
+      const batchRequests = requests.filter((request) => batchSources.has(request.originalSource));
+      const ownedRequests = batchRequests.filter(isCurrentRequest);
+      if (!ownedRequests.length) return;
       const resolvedBySource: Record<string, string> = {};
       const failedBySource = new Map<string, string>();
-      batchResults.forEach((result) => {
-        if ("error" in result) {
-          result.batch.forEach((source) => failedBySource.set(source, result.error ?? "cache request failed"));
-          return;
-        }
-        Object.assign(resolvedBySource, result.cacheMap);
-      });
-      const ownedSources = new Set(
-        requests
-          .filter(isCurrentRequest)
-          .map((request) => request.originalSource),
-      );
+      if ("error" in result) {
+        batch.forEach((source) => failedBySource.set(source, result.error));
+      } else Object.assign(resolvedBySource, result.cacheMap);
+      const ownedSources = new Set(ownedRequests.map((request) => request.originalSource));
       cacheMapRef.current = {
         ...cacheMapRef.current,
         ...Object.fromEntries(
           Object.entries(resolvedBySource).filter(([source]) => ownedSources.has(source)),
         ),
       };
-      requests.forEach((request) => {
+      ownedRequests.forEach((request) => {
         const current = cacheRequestsRef.current.get(request.mediaKey);
         if (!isCurrentRequest(request) || !current || current.state !== "in-flight") return;
         const resolved = resolvedBySource[request.originalSource];
@@ -1317,13 +1294,30 @@ export const useServiceVideoCandidates = ({
           });
         }
       });
-      if (hookMountedRef.current && requests.some(isCurrentRequest)) {
+      if (hookMountedRef.current && ownedRequests.some(isCurrentRequest)) {
         setCacheRevision((revision) => revision + 1);
-        scheduleCacheRetry();
+        scheduleCacheRetry(ownedRequests);
         // The Electron result includes a fresh map; rerunning discovery makes
         // the cache-backed source visible to the pool without a page reload.
         void loadServiceMediaRef.current?.();
       }
+    };
+    chunkMediaCacheUrls([
+      ...new Set(requests.map((diagnostic) => diagnostic.originalSource)),
+    ]).forEach((batch) => {
+      void Promise.resolve()
+        .then(() => ensureMediaCached(batch))
+        .then((result) => ({
+          cacheMap: Object.fromEntries(
+            batch.flatMap((source) => result.cacheMap[source]
+              ? [[source, result.cacheMap[source]]]
+              : []),
+          ),
+        }))
+        .catch((error) => ({
+          error: error instanceof Error ? error.message : String(error),
+        }))
+        .then((result) => publishBatchResult(batch, result));
     });
   }, [
     currentItemId,

@@ -549,15 +549,31 @@ describe("useRemoteMediaPreparationManifest", () => {
         return jest.fn();
       },
     );
-    const ensureMediaCached = jest.fn(async (urls: string[]) => ({
-      requested: urls.length,
-      cacheable: urls.length,
-      downloaded: urls.length,
-      failed: 0,
-      cacheMap: Object.fromEntries(
-        urls.map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
-      ),
-    }));
+    type CacheResult = {
+      requested: number;
+      cacheable: number;
+      downloaded: number;
+      failed: number;
+      cacheMap: Record<string, string>;
+    };
+    let resolveSecondBatch: ((result: CacheResult) => void) | undefined;
+    const ensureMediaCached = jest.fn((urls: string[]): Promise<CacheResult> => {
+      const result = {
+        requested: urls.length,
+        cacheable: urls.length,
+        downloaded: urls.length,
+        failed: 0,
+        cacheMap: Object.fromEntries(
+          urls.map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
+        ),
+      };
+      if (urls.length === 5) {
+        return new Promise((resolve) => {
+          resolveSecondBatch = resolve;
+        });
+      }
+      return Promise.resolve(result);
+    });
     window.electronAPI!.ensureMediaCached = ensureMediaCached;
     const wrapper = ({ children }: { children: ReactNode }) => (
       <GlobalInfoContext.Provider
@@ -569,6 +585,20 @@ describe("useRemoteMediaPreparationManifest", () => {
       { wrapper },
     );
 
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(50));
+    expect(resolveSecondBatch).toBeDefined();
+    await act(async () => {
+      resolveSecondBatch?.({
+        requested: 5,
+        cacheable: 5,
+        downloaded: 5,
+        failed: 0,
+        cacheMap: Object.fromEntries(
+          sources.slice(50).map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
+        ),
+      });
+    });
     await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(55));
     expect(ensureMediaCached.mock.calls.map(([urls]) => urls.length)).toEqual([50, 5]);
 
