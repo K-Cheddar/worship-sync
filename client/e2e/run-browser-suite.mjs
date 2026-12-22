@@ -12,6 +12,7 @@ const allowedSuites = new Set([
   "modal-mobile-focus.mjs",
   "schedule-quick-member.mjs",
   "my-schedule-service-cards.mjs",
+  "lyrics-editor-history.mjs",
   "service-plan-refresh.mjs",
   "unavailable-source-thumbnail-layering.mjs",
   "service-public-efficiency.mjs",

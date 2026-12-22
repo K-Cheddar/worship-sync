@@ -23839,8 +23839,12 @@ test("My Schedule opens legacy combined assignments and cross-team rosters while
   const occurrenceId = `group:legacy-combined@${date}`;
   const groupId = "legacy-combined";
   const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  const legacySchedule = { ...schedule };
+  delete legacySchedule.assignedMemberIds;
+  delete legacySchedule.occurrenceIds;
   await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
-    ...schedule,
+    ...legacySchedule,
+    scheduleId: "legacy_detail_stale_document_field",
     startDate: date,
     endDate: date,
     occurrences: [{
@@ -23852,9 +23856,28 @@ test("My Schedule opens legacy combined assignments and cross-team rosters while
       startsAt: `${date}T14:00:00.000Z`,
     }],
     assignments: { [occurrenceId]: { [assigned.cellKey]: { primaryMemberId: assigned.memberId } } },
-    assignedMemberIds: [assigned.memberId],
-    occurrenceIds: [],
   }, { merge: false });
+
+  const member = await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId);
+  await setDoc(COLLECTIONS.teamRosterMembers, assigned.memberId, {
+    ...member,
+    positionIds: [],
+    desiredPositionIds: [],
+    teamMemberships: {},
+  }, { merge: false });
+  const originalTeam = await getDoc(COLLECTIONS.teams, assigned.media.teamId);
+  await setDoc(COLLECTIONS.teams, assigned.media.teamId, {
+    ...originalTeam,
+    memberIds: (originalTeam.memberIds || []).filter((memberId) => memberId !== assigned.memberId),
+  }, { merge: false });
+
+  const summary = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: { start: date, end: date, summary: "true" },
+  });
+  assert.equal(summary.statusCode, 200, JSON.stringify(summary.payload));
+  assert.deepEqual(summary.payload.occurrences.map((row) => row.occurrenceId), [occurrenceId]);
+  assert.equal(summary.payload.occurrences[0].serving[0].scheduleId, assigned.scheduleId);
 
   const otherTeamId = "legacy_detail_cross_team";
   const otherPositionId = "legacy_detail_cross_position";
@@ -23990,7 +24013,7 @@ test("My Schedule opens legacy combined assignments and cross-team rosters while
   }
   assert.equal(roster.statusCode, 200, JSON.stringify(roster.payload));
   const serving = roster.payload.occurrences[0].serving;
-  assert.ok(serving.some((person) => person.isMe));
+  assert.ok(serving.some((person) => person.isMe && person.scheduleId === assigned.scheduleId));
   assert.ok(serving.some((person) => person.name === "Legacy"));
   for (const name of ["Archived Volunteer", "Unpublished Volunteer", "Unrelated Volunteer", "Foreign Volunteer"]) {
     assert.ok(!serving.some((person) => person.name === name), `${name} stays outside the authorized occurrence roster`);
@@ -24018,6 +24041,19 @@ test("My Schedule opens legacy combined assignments and cross-team rosters while
   });
   assert.equal(directLink.statusCode, 200, JSON.stringify(directLink.payload));
   assert.ok(directLink.payload.occurrences[0].serving.some((person) => person.name === "Legacy"));
+
+  const staleScheduleLink = await callHandler(authHandlers.getMyTeamAssignments, {
+    context,
+    query: {
+      occurrenceId,
+      scheduleId: "legacy_detail_replaced_schedule",
+      verificationCellKey: assigned.cellKey,
+      detail: "roster",
+    },
+  });
+  assert.equal(staleScheduleLink.statusCode, 200, JSON.stringify(staleScheduleLink.payload));
+  assert.ok(staleScheduleLink.payload.occurrences[0].serving.some((person) => person.isMe));
+  assert.equal(staleScheduleLink.payload.assignmentVerification.status, "reassigned");
 });
 
 test("my schedule matches plans by church date across UTC midnight and combined legacy occurrences", async (t) => {

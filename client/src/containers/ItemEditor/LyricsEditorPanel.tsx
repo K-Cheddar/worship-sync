@@ -288,6 +288,7 @@ const LyricsEditorPanel = ({
   const parentDismissRequestHandledRef = useRef(false);
   const historyGuardRef = useRef<{ token: string; url: string; state: unknown } | null>(null);
   const historyExitStartedRef = useRef(false);
+  const historyEffectGenerationRef = useRef(0);
   const [localSongMetadata, setLocalSongMetadata] = useState<
     SongMetadata | undefined
   >(songMetadata);
@@ -1153,6 +1154,7 @@ const LyricsEditorPanel = ({
   }, []);
 
   useEffect(() => {
+    const effectGeneration = ++historyEffectGenerationRef.current;
     if (!isLibraryEditor) return;
     const currentHistoryState = window.history.state;
     const existingGuard = historyGuardRef.current;
@@ -1215,6 +1217,16 @@ const LyricsEditorPanel = ({
       cancelled = true;
       window.removeEventListener("popstate", handlePopState);
       void backListener?.remove();
+      queueMicrotask(() => {
+        // Strict Mode can install a replacement listener before this cleanup microtask runs.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        if (historyEffectGenerationRef.current !== effectGeneration) return;
+        if (historyGuardRef.current?.token !== guard.token ||
+            window.history.state?.worshipSyncLyricsEditorGuard !== guard.token) return;
+        historyGuardRef.current = null;
+        historyExitStartedRef.current = true;
+        window.history.back();
+      });
     };
   }, [isLibraryEditor]);
 

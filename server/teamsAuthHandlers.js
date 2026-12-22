@@ -1084,7 +1084,7 @@ export const createTeamsAuthHandlers = ({
         startAfterValues,
         includeDocumentId: true,
       });
-      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      schedules.push(...page.map((schedule) => ({ ...schedule, scheduleId: schedule.documentId || schedule.id })));
       const last = page.at(-1);
       startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
         ? [last.startDate, last.endDate, String(last.documentId || last.id || "")]
@@ -1112,7 +1112,7 @@ export const createTeamsAuthHandlers = ({
         });
         page.forEach((schedule) => {
           const id = schedule.documentId || schedule.id;
-          if (id) schedulesById.set(id, { scheduleId: id, ...schedule });
+          if (id) schedulesById.set(id, { ...schedule, scheduleId: id });
         });
         startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
           ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -1177,24 +1177,50 @@ export const createTeamsAuthHandlers = ({
         (schedule.occurrenceIds || []).some((id) => requestedIds.has(id)),
       );
     };
+    const listLegacySchedulesForOccurrence = async (targetOccurrenceId) => {
+      // Legacy schedules have no occurrence index, so use the same church and period bounds as the range summary.
+      const date = String(targetOccurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1];
+      if (!date) return [];
+      const candidates = await listVolunteerSchedulesForRange(
+        churchId,
+        "",
+        { start: date, end: date },
+        false,
+      );
+      return candidates.filter((schedule) =>
+        Object.values(schedule.assignments?.[targetOccurrenceId] || {}).some((cell) =>
+          assignmentCellMemberIds(cell).includes(member.memberId),
+        ),
+      );
+    };
     let schedules;
     if (occurrenceId) {
       if (scheduleId) {
         const exact = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
-        schedules = exact?.churchId === churchId
-          ? [{ scheduleId, ...exact }]
+        const exactInChurch = exact?.churchId === churchId;
+        schedules = exactInChurch
+          ? [{ ...exact, scheduleId }]
           : [];
-        const targetCell = exact?.assignments?.[occurrenceId]?.[verificationCellKey];
-        const targetStillAssigned = verificationCellKey &&
-          readAssignmentCellHolderId(targetCell) === member.memberId;
-        if (exact?.churchId === churchId && (!exact.occurrences?.some((item) => item?.occurrenceId === occurrenceId) ||
-            (verificationCellKey && !targetStillAssigned))) {
+        const targetCells = exact?.assignments?.[occurrenceId] || {};
+        const targetCell = targetCells[verificationCellKey];
+        const targetStillAssigned = verificationCellKey
+          ? readAssignmentCellHolderId(targetCell) === member.memberId
+          : Object.values(targetCells).some((cell) =>
+              assignmentCellMemberIds(cell).includes(member.memberId),
+            );
+        if (!exactInChurch || !exact?.occurrences?.some((item) => item?.occurrenceId === occurrenceId) || !targetStillAssigned) {
           const related = await readIndexedOccurrenceSchedules([occurrenceId]);
           const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
           related.forEach((schedule) => {
             const id = schedule.documentId || schedule.id;
-            if (id !== scheduleId) byId.set(id, { scheduleId: id, ...schedule });
+            if (id !== scheduleId) byId.set(id, { ...schedule, scheduleId: id });
           });
+          if (!occurrenceIndexReady) {
+            const legacy = await listLegacySchedulesForOccurrence(occurrenceId);
+            legacy.forEach((schedule) => {
+              if (schedule.scheduleId !== scheduleId) byId.set(schedule.scheduleId, schedule);
+            });
+          }
           schedules = [...byId.values()];
         }
       } else {
@@ -1209,6 +1235,8 @@ export const createTeamsAuthHandlers = ({
             );
             if (assignedToMember) byId.set(schedule.scheduleId, schedule);
           });
+          const legacy = await listLegacySchedulesForOccurrence(occurrenceId);
+          legacy.forEach((schedule) => byId.set(schedule.scheduleId, schedule));
           schedules = [...byId.values()];
         }
       }
@@ -1602,7 +1630,10 @@ export const createTeamsAuthHandlers = ({
       const target = schedules.find((schedule) => schedule.scheduleId === scheduleId);
       const targetUsable = target && !target.archivedAt && target.published !== false;
       if (!targetUsable) {
-        assignmentVerification = { status: "unavailable" };
+        const reassigned = schedules.some((schedule) => schedule.scheduleId !== scheduleId &&
+          !schedule.archivedAt && schedule.published !== false &&
+          readAssignmentCellHolderId(schedule.assignments?.[occurrenceId]?.[verificationCellKey]) === member.memberId);
+        assignmentVerification = { status: reassigned ? "reassigned" : "unavailable" };
       } else {
         const occurrenceExists = (target.occurrences || []).some((item) => item?.occurrenceId === occurrenceId);
         const cell = target.assignments?.[occurrenceId]?.[verificationCellKey];
@@ -5686,8 +5717,8 @@ export const createTeamsAuthHandlers = ({
         },
       );
       schedules.push(...page.map((schedule) => ({
-        scheduleId: schedule.documentId || schedule.id,
         ...schedule,
+        scheduleId: schedule.documentId || schedule.id,
       })));
       startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
         ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -5712,7 +5743,7 @@ export const createTeamsAuthHandlers = ({
         startAfterValues,
         includeDocumentId: true,
       });
-      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      schedules.push(...page.map((schedule) => ({ ...schedule, scheduleId: schedule.documentId || schedule.id })));
       const last = page.at(-1);
       startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
         ? [last.endDate, String(last.documentId || last.id || "")]
@@ -5757,7 +5788,7 @@ export const createTeamsAuthHandlers = ({
         );
         page.forEach((schedule) => {
           const scheduleId = schedule.documentId || schedule.id;
-          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+          scheduleById.set(scheduleId, { ...schedule, scheduleId });
         });
         startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
           ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -5793,7 +5824,7 @@ export const createTeamsAuthHandlers = ({
         );
         page.forEach((schedule) => {
           const scheduleId = schedule.documentId || schedule.id;
-          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+          scheduleById.set(scheduleId, { ...schedule, scheduleId });
         });
         startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
           ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")

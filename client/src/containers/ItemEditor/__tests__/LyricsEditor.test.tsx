@@ -703,6 +703,38 @@ describe("LyricsEditor", () => {
     back.mockRestore();
   });
 
+  it("consumes the active history guard when its parent tears down the editor", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const baseState = { route: "lyrics-editor-parent-teardown-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const editor = (mounted: boolean) => mounted
+      ? <LyricsEditor song={integritySong("history-parent-teardown-song")} isOpen onClose={onClose} onSaveLyrics={jest.fn()} />
+      : null;
+    const view = render(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(window.history.state.worshipSyncLyricsEditorGuard).toEqual(expect.any(String));
+
+    view.rerender(editor(false));
+    await waitFor(() => expect(back).toHaveBeenCalledTimes(1));
+    expect(window.history.state).toEqual(baseState);
+    expect(onClose).not.toHaveBeenCalled();
+    view.unmount();
+    back.mockRestore();
+  });
+
   it("restores the editor after a cancelled browser Back and consumes its guard after discard", async () => {
     const owner = {
       scopeId: "lyrics-library-test/church-test/account-test",
