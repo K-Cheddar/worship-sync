@@ -62,6 +62,35 @@ const waitForReplicationCompletion = (replication) => {
   return completion;
 };
 
+const waitForDocumentCheckpoint = (replication, documentId, timeoutMs = 10000) => new Promise((resolve, reject) => {
+  let sawDocumentChange = false;
+  const finish = (callback, value) => {
+    clearTimeout(timeout);
+    replication.removeListener("change", onChange);
+    replication.removeListener("checkpoint", onCheckpoint);
+    replication.removeListener("error", onError);
+    callback(value);
+  };
+  const onChange = (change) => {
+    if (change.docs?.some((document) => document._id === documentId)) {
+      sawDocumentChange = true;
+    }
+  };
+  const onCheckpoint = (checkpoint) => {
+    if (sawDocumentChange && Object.hasOwn(checkpoint, "checkpoint")) {
+      finish(resolve, checkpoint.checkpoint);
+    }
+  };
+  const onError = (error) => finish(reject, error);
+  const timeout = setTimeout(() => {
+    finish(reject, new Error(`Timed out waiting for CouchDB replication checkpoint for ${documentId}`));
+  }, timeoutMs);
+
+  replication.on("change", onChange);
+  replication.on("checkpoint", onCheckpoint);
+  replication.on("error", onError);
+});
+
 const cancelReplication = async (replication, description, afterCancel) => {
   const completed = waitForReplicationCompletion(replication);
   if (replication.state !== "cancelled" && replication.state !== "complete") {
@@ -1006,10 +1035,14 @@ export const runCouchDbTenantIntegration = async ({
       selector: { database: churchAKey },
     });
     // An idle live changes feed can remain paused without an `active` event;
-    // prove it is running by observing a new remote write arrive locally.
+    // prove it is running by observing a new remote write arrive locally and
+    // then waiting for PouchDB to finish its checkpoint request before canceling.
     const livePost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Live board update", postId: "live-post-a", timestamp: 7000 });
-    await seedCouchDocument(couchDbUrl, boardDbA, livePost, adminAuth);
-    await waitForDocumentValue(localBoardA, livePost._id, (document) => document.text, "Live board update");
+    await Promise.all([
+      waitForDocumentCheckpoint(boardLiveSync, livePost._id),
+      seedCouchDocument(couchDbUrl, boardDbA, livePost, adminAuth),
+      waitForDocumentValue(localBoardA, livePost._id, (document) => document.text, "Live board update"),
+    ]);
     await cancelReplication(boardLiveSync, "Board live replication");
 
     const directBoardWrite = await remoteBoardA.put({
