@@ -2977,7 +2977,7 @@ describe("MySchedule", () => {
       await user.click(screen.getByRole("button", { name: "Next period" }));
       await screen.findByRole("button", { name: /Open October Gathering/i });
       expect(screen.getByRole("button", { name: /Accept remaining assignments/i })).toBeDisabled();
-      expect(screen.getByRole("region", { name: "Individual response status" })).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Individual response status" })).not.toBeInTheDocument();
       expect(operations.respond).toHaveBeenCalledTimes(1);
 
       await act(async () => {

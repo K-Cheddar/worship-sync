@@ -124,7 +124,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
 
     const layoutClassName = cn(
       variant === "textLink" ? "font-normal" : "font-semibold",
-      "max-w-full justify-start",
+      `max-w-full ${children ? "justify-start" : "justify-center"}`,
       gap,
       variant !== "textLink" && "min-w-[32px] max-md:min-h-[44px] max-md:min-w-[44px]",
       variant !== "textLink" && controlSize === "compact" && "min-h-7",
