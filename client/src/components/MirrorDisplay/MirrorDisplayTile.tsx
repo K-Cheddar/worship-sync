@@ -145,7 +145,7 @@ const MirrorDisplayTile = ({
           padding="py-0 px-2.5"
           iconSize="sm"
           className={cn(
-            "min-w-0 flex-1 justify-center text-sm",
+            "min-w-0 flex-1 justify-center text-sm transition-colors",
             isMobile ? "h-[44px] min-h-[44px]" : "h-8 min-h-[32px]",
           )}
           aria-label={isFollowing ? "Stop mirroring" : `Mirror ${configuredSource ? labelForOutput(configuredSource) : "display"}`}
@@ -180,7 +180,7 @@ const MirrorDisplayTile = ({
             gap="gap-0"
             iconSize="sm"
             className={cn(
-              "shrink-0 justify-center",
+              "shrink-0 justify-center transition-colors",
               isMobile ? "h-[44px] min-h-[44px] w-[44px]" : "h-8 min-h-[32px] w-10",
             )}
             aria-label={isMirrorPreviewCollapsed ? "Expand mirror display preview" : "Collapse mirror display preview"}

@@ -70,7 +70,7 @@ const waitForVisibleDisplayText = async (page, stage, expectedText, runtime) => 
   assert.match(await stage.innerText(), new RegExp(expectedText), `${runtime}: preview text is painted`);
 };
 const virtualModules = new Map([
-  ["\0multi-display-preview", `import React from "react"; export default function PresentationPreview(props){ const secondary = /^(Mirror source: |Staged for )/.test(props.name); return React.createElement("section", {"data-testid": "preview-" + props.name, "data-info-name": props.info?.name ?? "", "data-live": String(!!props.isTransmitting), "data-video-position": props.info?.videoPlayback?.positionSeconds ?? "", "data-rendering-output-id": props.renderIdentity?.renderingOutputId ?? "", "data-render-mode": props.renderIdentity?.mode ?? "", style: secondary ? { width:"100%", aspectRatio:"16 / 9", overflow:"hidden", display:"grid", placeItems:"center" } : undefined}, React.createElement("strong", null, props.name), !props.minimalHeader && React.createElement("button", {type:"button", role:"switch", "aria-label":"Live", "aria-checked":!!props.isTransmitting, onClick:props.toggleIsTransmitting}, "Live"), props.footer); }`],
+  ["\0multi-display-preview", `import React from "react"; export default function PresentationPreview(props){ const secondary = /^(Mirror source: |Staged for )/.test(props.name); const contextual = props.contextualQuickLinks?.map((action) => React.createElement("li", {"data-contextual-quick-link": action.id, key: action.id}, React.createElement("button", {type:"button", "aria-label":action.ariaLabel, title:action.tooltip, onClick:action.onClick}, action.label))); return React.createElement("section", {"data-testid": "preview-" + props.name, "data-info-name": props.info?.name ?? "", "data-live": String(!!props.isTransmitting), "data-video-position": props.info?.videoPlayback?.positionSeconds ?? "", "data-rendering-output-id": props.renderIdentity?.renderingOutputId ?? "", "data-render-mode": props.renderIdentity?.mode ?? "", style: secondary ? { width:"100%", aspectRatio:"16 / 9", overflow:"hidden", display:"grid", placeItems:"center" } : undefined}, React.createElement("strong", null, props.name), !props.minimalHeader && React.createElement("button", {type:"button", role:"switch", "aria-label":"Live", "aria-checked":!!props.isTransmitting, onClick:props.toggleIsTransmitting}, "Live"), contextual?.length ? React.createElement("ul", null, contextual) : null, props.footer); }`],
   ["\0multi-display-active-controller", `import React, { useContext } from "react"; import { useSelector } from "react-redux"; import { selectControllerProfiles } from "/src/store/controllerProfilesSlice.ts"; import { resolveControllerProfile, PRESENTATION_CONTROLLER_ID } from "/src/utils/controllerProfiles.ts"; const Context = React.createContext(PRESENTATION_CONTROLLER_ID); export const useActiveControllerId = () => useContext(Context); export const useHasActiveControllerContext = () => true; export const useActiveControllerProfile = () => { const id = useContext(Context); const profiles = useSelector(selectControllerProfiles); return resolveControllerProfile(profiles, id); }; export default Context;`],
   ["\0multi-display-board-alias", `export const useResolvedBoardDisplayAlias = () => "foyer";`],
   ["\0multi-display-board-preview", `export default function BoardMonitorPreview(){ return null; }`],
@@ -756,6 +756,14 @@ try {
       assert.deepEqual(errors, [], `${runtime}: no browser runtime errors during real preview layout`);
       return;
     }
+    const tvsMirrorQuickLink = page.locator('[data-contextual-quick-link="mirroring-out_tvs"] button');
+    if (!(await tvsMirrorQuickLink.isVisible())) {
+      await page.getByTestId("quick-link-rail-out_tvs")
+        .getByRole("button", { name: /Show \d+ more Quick Links/ })
+        .click();
+    }
+    await tvsMirrorQuickLink.click();
+    await tvs.getByRole("button", { name: "Expand mirror display preview" }).waitFor({ state: "visible" });
     await tvs.getByRole("button", { name: "Expand mirror display preview" }).click();
     const sourcePreview = tvs.getByTestId("preview-Mirror source: Sanctuary");
     await sourcePreview.waitFor();
@@ -846,6 +854,8 @@ try {
       "TV2 staged message",
       `${runtime}: Live toggles preserve the staged remote content; remote=${JSON.stringify(beforeMirrorState)}`,
     );
+    await page.locator('[data-contextual-quick-link="mirroring-out_tv2"] button').click();
+    await tv2.getByRole("button", { name: "Mirror Sanctuary" }).waitFor({ state: "visible" });
     await tv2.getByRole("button", { name: "Mirror Sanctuary" }).click();
     try {
       await page.waitForFunction(
@@ -928,6 +938,7 @@ try {
       `${runtime}: TV2 starts its newly configured source; state=${JSON.stringify(await page.evaluate(() => window.__multiDisplayDebug()))}`,
     );
     await tv2.getByRole("button", { name: "Stop mirroring" }).click();
+    await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "");
     await page.waitForFunction(async (path) => {
       const outputs = await window.__multiDisplayReadRemote(path);
       return outputs?.out_tv2?.followingOutputId === "";
@@ -948,6 +959,8 @@ try {
     await page.getByTestId("switch-controller").click();
     const stagePreview = page.getByTestId("preview-Stage");
     await stagePreview.waitFor();
+    await page.locator('[data-contextual-quick-link="mirroring-monitor"] button').click();
+    await stagePreview.getByRole("button", { name: "Mirror Sanctuary" }).waitFor({ state: "visible" });
     await stagePreview.getByRole("button", { name: "Mirror Sanctuary" }).click();
     await page.waitForFunction(() =>
       window.__multiDisplayStore.getState().presentation.outputs.monitor?.followingOutputId === "projector",
