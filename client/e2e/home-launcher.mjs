@@ -359,8 +359,26 @@ try {
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844.png"), animations: "disabled" });
-  await page.getByRole("button", { name: /Display outputs/ }).scrollIntoViewIfNeeded();
-  await page.getByRole("button", { name: /Display outputs/ }).click();
+  const displayOutputsButton = page.getByRole("button", { name: /Display outputs/ });
+  await displayOutputsButton.scrollIntoViewIfNeeded();
+  const displayOutputsHeight = () => displayOutputsButton.evaluate((element) => element.getBoundingClientRect().height);
+  assert.ok((await displayOutputsHeight()) >= 44, "Display outputs meets the 44px mobile touch target");
+  await page.setViewportSize({ width: 767, height: 844 });
+  assert.ok((await displayOutputsHeight()) >= 44, "Display outputs keeps its mobile target below the md breakpoint");
+  await page.setViewportSize({ width: 768, height: 844 });
+  assert.equal(await displayOutputsHeight(), 32, "Display outputs is 32px at the md breakpoint");
+  await page.setViewportSize({ width: 1280, height: 844 });
+  assert.equal(await displayOutputsHeight(), 32, "Display outputs is 32px on desktop");
+  const displayOutputsTransition = await displayOutputsButton.evaluate((element) => getComputedStyle(element).transitionProperty);
+  assert.doesNotMatch(displayOutputsTransition, /(^|,\s*)(all|height|min-height)/, "the control does not animate its dimensions across breakpoints");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await displayOutputsButton.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await displayOutputsButton.evaluate((element) => element.matches(":focus-visible")), true, "keyboard focus remains visible on Display outputs");
+  await page.keyboard.press("Enter");
+  assert.equal(await displayOutputsButton.getAttribute("aria-expanded"), "true", "keyboard activation expands Display outputs");
+  console.log("[home launcher] verified Display outputs: 44px below md, 32px at and above md, visible keyboard focus, and keyboard expansion");
   await page.getByRole("heading", { name: "Fullscreen in the browser" }).waitFor();
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844-bottom.png"), animations: "disabled" });
   const copyOutputLink = page.getByRole("button", { name: "Copy Sanctuary browser source link" });

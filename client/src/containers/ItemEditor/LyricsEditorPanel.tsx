@@ -287,6 +287,7 @@ const LyricsEditorPanel = ({
   const hasPendingChangesRef = useRef(false);
   const parentDismissRequestHandledRef = useRef(false);
   const historyGuardRef = useRef<{ token: string; url: string; state: unknown } | null>(null);
+  const historyExitStartedRef = useRef(false);
   const [localSongMetadata, setLocalSongMetadata] = useState<
     SongMetadata | undefined
   >(songMetadata);
@@ -1085,6 +1086,21 @@ const LyricsEditorPanel = ({
     setShowConfirmModal(false);
   }, []);
 
+  const closeLibraryEditor = useCallback(() => {
+    const guard = historyGuardRef.current;
+    historyGuardRef.current = null;
+    historyExitStartedRef.current = true;
+    if (guard && window.history.state?.worshipSyncLyricsEditorGuard === guard.token) {
+      window.history.back();
+    }
+    onLibraryClose?.();
+  }, [onLibraryClose]);
+
+  const finishEditorClose = useCallback(() => {
+    if (isLibraryEditor) closeLibraryEditor();
+    else dispatch(setIsLyricsEditorOpen(false));
+  }, [closeLibraryEditor, dispatch, isLibraryEditor]);
+
   const handleCloseWithConfirmation = useCallback(() => {
     if (saveInFlightRef.current || closeActionInFlightRef.current || recoveryActionInFlightRef.current) {
       setDismissBlockedMessage(saveInFlightRef.current
@@ -1096,27 +1112,17 @@ const LyricsEditorPanel = ({
     if (hasPendingChanges) {
       setPendingAction(() => () => {
         resetLocalEditorState(arrangements, selectedArrangement, songMetadata);
-        if (isLibraryEditor) {
-          onLibraryClose?.();
-        } else {
-          dispatch(setIsLyricsEditorOpen(false));
-        }
+        finishEditorClose();
       });
       setShowConfirmModal(true);
     } else {
       resetLocalEditorState(arrangements, selectedArrangement, songMetadata);
-      if (isLibraryEditor) {
-        onLibraryClose?.();
-      } else {
-        dispatch(setIsLyricsEditorOpen(false));
-      }
+      finishEditorClose();
     }
   }, [
     hasPendingChanges,
     arrangements,
-    dispatch,
-    isLibraryEditor,
-    onLibraryClose,
+    finishEditorClose,
     resetLocalEditorState,
     selectedArrangement,
     songMetadata,
@@ -1148,20 +1154,50 @@ const LyricsEditorPanel = ({
 
   useEffect(() => {
     if (!isLibraryEditor) return;
-    const guard = {
-      token: `lyrics-editor-${item._id}-${Date.now()}`,
-      url: window.location.href,
-      state: window.history.state,
-    };
+    const currentHistoryState = window.history.state;
+    const existingGuard = historyGuardRef.current;
+    const currentGuardToken = currentHistoryState?.worshipSyncLyricsEditorGuard;
+    const hasSavedPreviousState = currentHistoryState &&
+      Object.prototype.hasOwnProperty.call(currentHistoryState, "worshipSyncLyricsEditorPreviousState");
+    const canReuseInMemoryGuard = Boolean(existingGuard && currentGuardToken === existingGuard.token);
+    const canRecoverStoredGuard = !canReuseInMemoryGuard &&
+      typeof currentGuardToken === "string" && currentGuardToken.startsWith("lyrics-editor-");
+    const recoveredPreviousState = canRecoverStoredGuard
+      ? hasSavedPreviousState
+        ? currentHistoryState.worshipSyncLyricsEditorPreviousState
+        : (() => {
+            const state = currentHistoryState && typeof currentHistoryState === "object"
+              ? { ...currentHistoryState }
+              : {};
+            delete state.worshipSyncLyricsEditorGuard;
+            delete state.worshipSyncLyricsEditorPreviousState;
+            return Object.keys(state).length ? state : null;
+          })()
+      : null;
+    const guard = canReuseInMemoryGuard
+      ? existingGuard!
+      : canRecoverStoredGuard
+        ? { token: currentGuardToken, url: window.location.href, state: recoveredPreviousState }
+        : {
+            token: `lyrics-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            url: window.location.href,
+            state: currentHistoryState,
+        };
     historyGuardRef.current = guard;
+    historyExitStartedRef.current = false;
     const guardedState = {
       ...(guard.state && typeof guard.state === "object" ? guard.state as Record<string, unknown> : {}),
       worshipSyncLyricsEditorGuard: guard.token,
+      worshipSyncLyricsEditorPreviousState: guard.state,
     };
-    window.history.pushState(guardedState, "", guard.url);
+    if (!canReuseInMemoryGuard && !canRecoverStoredGuard) window.history.pushState(guardedState, "", guard.url);
     const handlePopState = () => {
-      if (hasPendingChangesRef.current) {
+      if (historyExitStartedRef.current || window.history.state?.worshipSyncLyricsEditorGuard === guard.token) return;
+      if (hasPendingChangesRef.current || saveInFlightRef.current || recoveryActionInFlightRef.current) {
         window.history.pushState(guardedState, "", guard.url);
+      } else {
+        historyGuardRef.current = null;
+        historyExitStartedRef.current = true;
       }
       closeEditorRef.current();
     };
@@ -1179,12 +1215,8 @@ const LyricsEditorPanel = ({
       cancelled = true;
       window.removeEventListener("popstate", handlePopState);
       void backListener?.remove();
-      if (window.history.state?.worshipSyncLyricsEditorGuard === guard.token) {
-        window.history.replaceState(guard.state, "", guard.url);
-      }
-      historyGuardRef.current = null;
     };
-  }, [isLibraryEditor, item._id]);
+  }, [isLibraryEditor]);
 
   const handleKeepLocalEdits = useCallback(() => {
     dispatch(keepLocalItemChanges());
@@ -1499,7 +1531,7 @@ const LyricsEditorPanel = ({
       await recoveryWriteQueueRef.current;
       setShowConfirmModal(false);
       setPendingAction(null);
-      onLibraryClose?.();
+      closeLibraryEditor();
     } finally {
       closeActionInFlightRef.current = false;
       setIsRecoveryActionPending(false);

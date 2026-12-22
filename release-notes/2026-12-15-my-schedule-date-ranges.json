@@ -3,5 +3,5 @@
   "date": "2026-12-15",
   "type": "improved",
   "title": "Browse your schedule by date range",
-  "description": "My Schedule opens to Upcoming, supports monthly, quarterly, and custom ranges, and loads service rosters and plans only when you open them. Search checks people, positions, and plan items within the selected range."
+  "description": "Browse My Schedule by upcoming, monthly, quarterly, or custom date ranges, with search for people, positions, and service plan items."
 }

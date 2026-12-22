@@ -1093,6 +1093,35 @@ export const createTeamsAuthHandlers = ({
     return schedules;
   };
 
+  const listVolunteerSchedulesByOccurrencesFromIndex = async (churchId, occurrenceIds) => {
+    const schedulesById = new Map();
+    const uniqueOccurrenceIds = [...new Set((occurrenceIds || []).filter(Boolean))];
+    for (let offset = 0; offset < uniqueOccurrenceIds.length; offset += 30) {
+      const batch = uniqueOccurrenceIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(COLLECTIONS.teamSchedules, [
+          { field: "churchId", value: churchId },
+          { field: "occurrenceIds", op: "array-contains-any", value: batch },
+        ], {
+          limit: TEAM_COLLECTION_QUERY_LIMIT,
+          orderById: true,
+          startAfterId,
+          includeDocumentId: true,
+        });
+        page.forEach((schedule) => {
+          const id = schedule.documentId || schedule.id;
+          if (id) schedulesById.set(id, { scheduleId: id, ...schedule });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+    return [...schedulesById.values()];
+  };
+
   // Shared read boundary; the caller supplies a server-resolved identity.
   const getVolunteerSchedule = async ({ churchId, memberId, actorUid, access, range: rawRange, occurrenceId: rawOccurrenceId, scheduleId: rawScheduleId, verificationCellKey: rawVerificationCellKey, summaryOnly = false, upcomingOnly = false, detailMode = "", includePlanAvailability = false, searchQuery: rawSearchQuery = "" }) => {
     const occurrenceId = String(rawOccurrenceId || "").trim().slice(0, 200);
@@ -1128,6 +1157,26 @@ export const createTeamsAuthHandlers = ({
       return { success: true, serviceTimeZone, member: null, occurrences: [] };
     }
 
+    const occurrenceIndexCoverage = occurrenceId
+      ? await getDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, churchId)
+      : null;
+    const occurrenceIndexReady = occurrenceIndexCoverage?.status === "ready" &&
+      occurrenceIndexCoverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION;
+    const indexedOccurrenceScheduleById = new Map();
+    const indexedOccurrenceIdsRead = new Set();
+    const readIndexedOccurrenceSchedules = async (ids) => {
+      const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+      const unreadIds = uniqueIds.filter((id) => !indexedOccurrenceIdsRead.has(id));
+      if (unreadIds.length) {
+        const rows = await listVolunteerSchedulesByOccurrencesFromIndex(churchId, unreadIds);
+        rows.forEach((schedule) => indexedOccurrenceScheduleById.set(schedule.scheduleId, schedule));
+        unreadIds.forEach((id) => indexedOccurrenceIdsRead.add(id));
+      }
+      const requestedIds = new Set(uniqueIds);
+      return [...indexedOccurrenceScheduleById.values()].filter((schedule) =>
+        (schedule.occurrenceIds || []).some((id) => requestedIds.has(id)),
+      );
+    };
     let schedules;
     if (occurrenceId) {
       if (scheduleId) {
@@ -1140,10 +1189,7 @@ export const createTeamsAuthHandlers = ({
           readAssignmentCellHolderId(targetCell) === member.memberId;
         if (exact?.churchId === churchId && (!exact.occurrences?.some((item) => item?.occurrenceId === occurrenceId) ||
             (verificationCellKey && !targetStillAssigned))) {
-          const related = await queryDocs(COLLECTIONS.teamSchedules, [
-            { field: "churchId", value: churchId },
-            { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
-          ], { limit: 100, includeDocumentId: true });
+          const related = await readIndexedOccurrenceSchedules([occurrenceId]);
           const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
           related.forEach((schedule) => {
             const id = schedule.documentId || schedule.id;
@@ -1152,11 +1198,19 @@ export const createTeamsAuthHandlers = ({
           schedules = [...byId.values()];
         }
       } else {
-        schedules = (await queryDocs(COLLECTIONS.teamSchedules, [
-          { field: "churchId", value: churchId },
-          { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
-        ], { limit: 100, includeDocumentId: true }))
-          .map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule }));
+        schedules = await readIndexedOccurrenceSchedules([occurrenceId]);
+        if (!occurrenceIndexReady) {
+          const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
+          const teamScopedSchedules = await listVolunteerSchedulesFromTeamsFallback(churchId, member);
+          teamScopedSchedules.forEach((schedule) => {
+            const cells = schedule.assignments?.[occurrenceId];
+            const assignedToMember = Object.values(cells || {}).some((cell) =>
+              assignmentCellMemberIds(cell).includes(member.memberId),
+            );
+            if (assignedToMember) byId.set(schedule.scheduleId, schedule);
+          });
+          schedules = [...byId.values()];
+        }
       }
     } else if (upcomingOnly) {
       const today = calendarDateInTimeZone(new Date(), serviceTimeZone);
@@ -1264,23 +1318,19 @@ export const createTeamsAuthHandlers = ({
     if (loadRoster && (range || occurrenceId) && byOccurrence.size) {
       const scheduleById = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
       const selectedOccurrenceIds = [...byOccurrence.keys()];
-      for (let offset = 0; offset < selectedOccurrenceIds.length; offset += 30) {
-        const batch = selectedOccurrenceIds.slice(offset, offset + 30);
-        let cursor = "";
-        let page;
-        do {
-          page = await queryDocs(COLLECTIONS.teamSchedules, [
-            { field: "churchId", value: churchId },
-            { field: "occurrenceIds", op: "array-contains-any", value: batch },
-          ], { limit: TEAM_COLLECTION_QUERY_LIMIT, orderById: true, startAfterId: cursor, includeDocumentId: true });
-          page.forEach((schedule) => {
-            const id = schedule.documentId || schedule.id;
-            scheduleById.set(id, { scheduleId: id, ...schedule });
-          });
-          cursor = page.length === TEAM_COLLECTION_QUERY_LIMIT
-            ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
-            : "";
-        } while (cursor);
+      const indexedSchedules = await readIndexedOccurrenceSchedules(selectedOccurrenceIds);
+      indexedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+      if (occurrenceId && !occurrenceIndexReady) {
+        for (const entry of byOccurrence.values()) {
+          if (!isValidPortablePlainDate(entry.date)) continue;
+          const dateScopedSchedules = await listVolunteerSchedulesForRange(
+            churchId,
+            "",
+            { start: entry.date, end: entry.date },
+            false,
+          );
+          dateScopedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+        }
       }
       schedules = [...scheduleById.values()];
     }

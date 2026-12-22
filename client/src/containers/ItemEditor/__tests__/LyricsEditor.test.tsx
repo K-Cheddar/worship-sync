@@ -1,4 +1,4 @@
-import { act } from "react";
+import { StrictMode, act } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ToastData } from "../../../components/Toast/ToastContainer";
 import LyricsEditor from "../LyricsEditor";
@@ -657,6 +657,97 @@ describe("LyricsEditor", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("keeps one history entry through StrictMode and removes it on repeated closes", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const librarySong = integritySong("history-strict-mode-song");
+    const baseState = { route: "lyrics-editor-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const pushState = jest.spyOn(window.history, "pushState");
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const editor = (open: boolean) => (
+      <StrictMode>
+        <LyricsEditor song={librarySong} isOpen={open} onClose={onClose} onSaveLyrics={jest.fn()} />
+      </StrictMode>
+    );
+    const view = render(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(pushState).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(back).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toEqual(baseState);
+    view.rerender(editor(false));
+    view.rerender(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(pushState).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+    expect(back).toHaveBeenCalledTimes(2);
+    expect(window.history.state).toEqual(baseState);
+    view.unmount();
+    pushState.mockRestore();
+    back.mockRestore();
+  });
+
+  it("restores the editor after a cancelled browser Back and consumes its guard after discard", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const baseState = { route: "lyrics-editor-cancel-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const pushState = jest.spyOn(window.history, "pushState");
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const view = render(<LyricsEditor song={integritySong("history-cancel-song")} isOpen onClose={onClose} onSaveLyrics={jest.fn()} />);
+    await waitForLyricsEditorPanelReady();
+    fireEvent.click(screen.getByRole("button", { name: "Copy Master" }));
+
+    const firstGuard = window.history.state as Record<string, unknown>;
+    const previousState = firstGuard.worshipSyncLyricsEditorPreviousState;
+    window.history.replaceState(previousState, "", window.location.href);
+    fireEvent(window, new PopStateEvent("popstate", { state: previousState }));
+    expect(await screen.findByRole("dialog", { name: "Unsaved changes" })).toBeInTheDocument();
+    expect(pushState).toHaveBeenCalledTimes(2);
+    expect(back).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(window.history.state.worshipSyncLyricsEditorGuard).toBe(firstGuard.worshipSyncLyricsEditorGuard);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(back).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toEqual(baseState);
+    view.unmount();
+    pushState.mockRestore();
+    back.mockRestore();
+  });
+
   it("keeps the editor open and explains a route dismissal attempted during save", async () => {
     const owner = {
       scopeId: "lyrics-library-test/church-test/account-test",
@@ -677,7 +768,10 @@ describe("LyricsEditor", () => {
     await waitFor(() => expect(onSaveLyrics).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "Saving" }));
 
-    fireEvent(window, new PopStateEvent("popstate"));
+    const guardedState = window.history.state as Record<string, unknown>;
+    const previousState = guardedState.worshipSyncLyricsEditorPreviousState;
+    window.history.replaceState(previousState, "", window.location.href);
+    fireEvent(window, new PopStateEvent("popstate", { state: previousState }));
     expect(await screen.findByRole("alert")).toHaveTextContent("A song save is still running on this device");
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Saving" })).toBeDisabled();

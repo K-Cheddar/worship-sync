@@ -11,6 +11,7 @@ import {
   Radio,
 } from "lucide-react";
 import AppPageShell from "../components/AppPageShell/AppPageShell";
+import Button from "../components/Button/Button";
 import Icon from "../components/Icon/Icon";
 import Toggle from "../components/Toggle/Toggle";
 import type { EntityIcon } from "../components/icons/iconTypes";
@@ -242,13 +243,23 @@ const More = () => {
           <div key={section.label}>
             {section.displayOutputs ? (
               <section data-testid="display-outputs-details" className="rounded-2xl border border-gray-700 bg-gray-900/40 p-3 sm:p-4" aria-label={section.label}>
-                <button type="button" aria-expanded={displayOutputsExpanded} aria-controls={displayOutputsExpanded ? "more-display-outputs-panel" : undefined} onClick={() => setDisplayOutputsExpanded((expanded) => !expanded)} className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
-                  <span>
-                    <span className="flex items-center gap-2 text-base font-semibold text-white"><Icon svg={section.icon} size="sm" className="text-violet-300" />{section.label}</span>
-                    {showDescriptions && section.description ? <span className="mt-1 block text-sm text-gray-400">{section.description}</span> : null}
+                <Button
+                  type="button"
+                  variant="tertiary"
+                  aria-expanded={displayOutputsExpanded}
+                  aria-controls={displayOutputsExpanded ? "more-display-outputs-panel" : undefined}
+                  onClick={() => setDisplayOutputsExpanded((expanded) => !expanded)}
+                  padding="py-0 px-0"
+                  gap="gap-3"
+                  className="w-full justify-between rounded-md text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+                >
+                  <span className="flex min-w-0 items-center gap-2 text-base font-semibold leading-6 text-white">
+                    <Icon svg={section.icon} size="sm" className="shrink-0 text-violet-300" />
+                    {section.label}
                   </span>
                   <ChevronDown aria-hidden className={`size-4 shrink-0 text-gray-400 transition-transform ${displayOutputsExpanded ? "rotate-180" : ""}`} />
-                </button>
+                </Button>
+                {showDescriptions && section.description ? <p className="mt-1 text-sm text-gray-400">{section.description}</p> : null}
                 {displayOutputsExpanded ? <div id="more-display-outputs-panel" className="mt-3 border-t border-gray-700 pt-3">
                   <DisplayOutputDirectory outputs={section.displayOutputs} pending={section.displayOutputsPending} showDescriptions={showDescriptions} isPathAvailable={(path) => isNavigationPathEligible(path, context || {}, capabilities)} />
                 </div> : null}
