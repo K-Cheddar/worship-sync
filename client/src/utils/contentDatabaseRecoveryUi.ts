@@ -68,6 +68,19 @@ export const getContentDatabaseRecoveryCopy = (
     };
   }
 
+  if (reason === "server-access-denied") {
+    return {
+      title: "Sync paused",
+      message: "The server denied access to your church's shared content. Check your account's content access or contact your church administrator. Saved content on this device is unchanged.",
+      actionLabel: "Try again",
+      confirmation: retryConfirmation(
+        "Try sync again",
+        "After your access is restored, WorshipSync will try to restore synchronization again.",
+        "Try again",
+      ),
+    };
+  }
+
   if (reason === "local-revisions-not-acknowledged") {
     return {
       title: "Sync paused",

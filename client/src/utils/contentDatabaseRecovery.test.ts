@@ -2,6 +2,7 @@ import "core-js/stable/structured-clone";
 import "fake-indexeddb/auto";
 import { isKnownLocalControlDocument } from "./contentDatabaseLocalDocs";
 import {
+  classifyContentRecoveryFailure,
   getUnsupportedAdapterRecovery,
   retryContentDatabaseRecoveryRecord,
   supportsContentDatabaseStructuralRecovery,
@@ -159,5 +160,16 @@ describe("content database recovery state ownership", () => {
       generationId: record.generationId,
       attemptCount: record.attemptCount,
     }));
+  });
+
+  it("classifies access denial separately from connectivity and authentication failures", () => {
+    expect(classifyContentRecoveryFailure({ status: 403, name: "forbidden" }, true))
+      .toBe("server-access-denied");
+    expect(classifyContentRecoveryFailure({ status: 401, name: "unauthorized" }, true))
+      .toBe("network-or-authentication");
+    expect(classifyContentRecoveryFailure(new TypeError("Failed to fetch"), true))
+      .toBe("network-or-authentication");
+    expect(classifyContentRecoveryFailure({ status: 403 }, false))
+      .toBe("multiple-contexts");
   });
 });

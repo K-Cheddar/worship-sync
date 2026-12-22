@@ -331,6 +331,12 @@ describe("ControllerInfoProvider", () => {
     expect(unsynced.message).toMatch(/Some changes haven't synced yet/i);
     expect(unsynced.message).toMatch(/keep this window open/i);
 
+    const accessDenied = getContentDatabaseRecoveryCopy("server-access-denied");
+    expect(accessDenied.message).toMatch(/server denied access/i);
+    expect(accessDenied.message).toMatch(/account's content access/i);
+    expect(accessDenied.message).toMatch(/saved content on this device is unchanged/i);
+    expect(accessDenied.actionLabel).toBe("Try again");
+
     const ordinary = getContentDatabaseRecoveryCopy("single-context-prerequisite");
     expect(ordinary.title).toBe("Sync paused");
     expect(ordinary.actionLabel).toBe("Fix sync");
@@ -1676,6 +1682,32 @@ describe("controller replication 413 batch policy", () => {
     expect(screen.getByTestId("message")).toHaveTextContent("contact support before clearing saved content");
     expect(screen.getByTestId("message")).not.toHaveTextContent("database document");
     expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
+  });
+
+  it("explains a live content access denial without suggesting a network or sign-in retry", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+
+    act(() => liveSyncHandles[0].emit("error", { status: 403, name: "forbidden" }));
+
+    expect(screen.getByTestId("status")).toHaveTextContent("failed");
+    expect(screen.getByTestId("message")).toHaveTextContent(/server denied access/i);
+    expect(screen.getByTestId("message")).toHaveTextContent(/contact your church administrator/i);
+    expect(screen.getByTestId("message")).toHaveTextContent(/saved changes stay on this device/i);
+    expect(screen.getByTestId("message")).not.toHaveTextContent(/check your connection and sign in/i);
+    expect(liveSyncHandles[0].cancel).toHaveBeenCalledTimes(1);
   });
 
   it("renews authentication after a denied revision is durably queued", async () => {

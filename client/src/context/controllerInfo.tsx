@@ -235,6 +235,15 @@ export const describeControllerSyncError = (error: unknown) => {
   return String(error);
 };
 
+const CONTENT_ACCESS_DENIED_MESSAGE =
+  "The server denied access to your church's shared content. Check your account's content access or contact your church administrator. Saved changes stay on this device while sync is paused.";
+
+const isContentAccessDenied = (error: unknown) => {
+  const value = error as { status?: unknown; name?: unknown } | null;
+  return value?.status === 403 ||
+    (typeof value?.name === "string" && value.name.toLowerCase() === "forbidden");
+};
+
 export const getContentDatabaseRecoveryMessage = (
   recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record"> & {
     recoveryEnabled?: boolean;
@@ -2000,6 +2009,17 @@ const cancelInitialContentReplication = useCallback(async () => {
               if (current()) restartAfterAttempt = true;
               return;
             }
+            if (isContentAccessDenied(error)) {
+              console.error("Saved content retry was denied by the server:", sanitizeStartupDiagnostic(error));
+              syncActivity.release();
+              setConnectionStatus({
+                status: "failed",
+                retryCount: syncRetryRef.current,
+                failureReason: "replication",
+                message: CONTENT_ACCESS_DENIED_MESSAGE,
+              });
+              return;
+            }
             console.error("Could not verify saved content changes before sync:", sanitizeStartupDiagnostic(error));
             syncActivity.release();
             setConnectionStatus({
@@ -2109,6 +2129,22 @@ const cancelInitialContentReplication = useCallback(async () => {
             authRecovery = null;
           });
           return authRecovery;
+        }
+
+        if (isContentAccessDenied(error)) {
+          syncRef.current = null;
+          failedSync.cancel();
+          setConnectionStatus({
+            status: "failed",
+            retryCount: syncRetryRef.current,
+            failureReason: "replication",
+            message: CONTENT_ACCESS_DENIED_MESSAGE,
+          });
+          syncActivity.release();
+          if (contentSyncActivityRef.current === syncActivity) {
+            contentSyncActivityRef.current = null;
+          }
+          return;
         }
 
         syncRef.current = null;

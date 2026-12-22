@@ -1,8 +1,30 @@
-import type { ContentDatabaseRecoveryRecord } from "./contentDatabaseRecovery";
+import type { ContentDatabaseRecoveryRecord, ContentRecoveryReason } from "./contentDatabaseRecovery";
 
 const RECOVERY_STATE_DATABASE = "worshipsync-content-recovery-state";
 const RECOVERY_STATE_STORE = "states";
 const CONTENT_DATABASE_RECOVERY_VERSION = 1;
+
+export const classifyContentRecoveryFailure = (
+  error: unknown,
+  isCurrent: boolean,
+): ContentRecoveryReason => {
+  if (!isCurrent) return "multiple-contexts";
+  const failure = error as { status?: number; name?: string } | null;
+  if (failure?.status === 403 || failure?.name?.toLowerCase() === "forbidden") {
+    return "server-access-denied";
+  }
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  const isConnectionFailure =
+    (typeof failure?.status === "number" && (
+      failure.status === 0 ||
+      failure.status === 401 ||
+      failure.status >= 500
+    )) ||
+    failure?.name === "TypeError" ||
+    failure?.name === "AbortError" ||
+    /network|fetch|offline|timeout|connection|socket/i.test(errorMessage);
+  return isConnectionFailure ? "network-or-authentication" : "recovery-state-unavailable";
+};
 
 export const supportsContentDatabaseStructuralRecovery = (adapter: string) =>
   adapter === "idb";

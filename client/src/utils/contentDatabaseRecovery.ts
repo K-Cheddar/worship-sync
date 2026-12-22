@@ -15,6 +15,7 @@ import {
   type RevisionTreeMetrics,
 } from "./contentRevisionTree";
 import {
+  classifyContentRecoveryFailure,
   getUnsupportedAdapterRecovery,
   retryContentDatabaseRecoveryRecord,
   supportsContentDatabaseStructuralRecovery,
@@ -64,6 +65,7 @@ export type ContentRecoveryReason =
   | "replication-incomplete"
   | "replacement-verification-failed"
   | "network-or-authentication"
+  | "server-access-denied"
   | "recovery-disabled-after-deferral"
   | "recovery-state-unavailable"
   | "recovery-state-changed";
@@ -1504,25 +1506,8 @@ export const runContentDatabaseRecovery = async ({
       await releaseLocalPouchDatabase(replacementDatabaseName, replacementDb).catch(() => undefined);
     }
   } catch (error) {
-    const failure = error as { status?: number; name?: string };
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const isConnectionFailure =
-      (typeof failure?.status === "number" && (
-        failure.status === 0 ||
-        failure.status === 401 ||
-        failure.status === 403 ||
-        failure.status >= 500
-      )) ||
-      failure?.name === "TypeError" ||
-      failure?.name === "AbortError" ||
-      /network|fetch|offline|timeout|connection|socket/i.test(errorMessage);
-    const reason: ContentRecoveryReason =
-      !isCurrent()
-        ? "multiple-contexts"
-        : isConnectionFailure
-          ? "network-or-authentication"
-          : "recovery-state-unavailable";
-    return await defer(reason, undefined, true);
+    const reason = classifyContentRecoveryFailure(error, isCurrent());
+    return await defer(reason, undefined, reason !== "server-access-denied");
   }
 };
 

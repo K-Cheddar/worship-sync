@@ -445,6 +445,31 @@ const ageRecoveryInspection = async (tenantId: string, databaseName: string) => 
   }
 };
 
+const ageRecoveryCleanup = async (key: string, cleanupAfter: number) => {
+  const database = await openIdb("worshipsync-content-recovery-state");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("states", "readwrite");
+      const store = transaction.objectStore("states");
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (!request.result) {
+          transaction.abort();
+          reject(new Error("test-recovery-cleanup-record-missing"));
+          return;
+        }
+        store.put({ ...request.result, cleanupAfter });
+      };
+      request.onerror = () => reject(request.error ?? new Error("test-recovery-cleanup-read-failed"));
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error("test-recovery-cleanup-write-aborted"));
+      transaction.onerror = () => reject(transaction.error ?? new Error("test-recovery-cleanup-write-failed"));
+    });
+  } finally {
+    database.close();
+  }
+};
+
 window.probeRecoveryLock = async (mode) => {
   const lease = mode === "shared"
     ? await acquireContentSessionLock("browser-lock-fixture")
@@ -543,8 +568,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(latestAfterDisable?.selectedDatabaseName === secondHealthyRecovery.record.selectedDatabaseName,
       "recovery configuration lookup selected an older generation");
     await healthyDb.put({ _id: "unsynced-earlier-generation-edit", value: "retain" });
+    const expiredFirstCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(firstHealthyRecovery.record.key, expiredFirstCleanup);
     const earlierGenerationCleanup = await cleanupRetainedContentDatabase(
-      { ...firstHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...firstHealthyRecovery.record, cleanupAfter: expiredFirstCleanup },
       () => true,
     );
     assert(earlierGenerationCleanup === "retained-after-changes" || earlierGenerationCleanup === "deferred",
@@ -553,8 +580,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     const retainedBeforeChainEdit = await retainedBeforeChain.get("unsynced-earlier-generation-edit");
     assert(retainedBeforeChainEdit.value === "retain",
       "earlier-generation cleanup deleted a later local edit");
+    const expiredChainCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(secondHealthyRecovery.record.key, expiredChainCleanup);
     const fullGenerationChainCleanup = await cleanupRetainedContentDatabase(
-      { ...secondHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...secondHealthyRecovery.record, cleanupAfter: expiredChainCleanup },
       () => true,
     );
     const retainedAfterChain = new PouchDB(healthyBase);
@@ -676,12 +705,16 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert((await remote.get("after-recovery-edit"))._rev === followup.rev, "post-recovery edit did not sync normally");
     assert((await source.info()).doc_count > 0, "original replica was removed during recovery");
     await source.close();
+    const sourceAfterClose = new PouchDB(source.name);
+    await sourceAfterClose.close();
     assert(
       await cleanupRetainedContentDatabase(resumed.record, () => true) === "not-due",
       "original replica was cleaned before the rollback period elapsed",
     );
+    const expiredCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(resumed.record.key, expiredCleanup);
     const unchangedOriginalCleanup = await cleanupRetainedContentDatabase(
-      { ...resumed.record, cleanupAfter: Date.now() - 1 },
+      { ...resumed.record, cleanupAfter: expiredCleanup },
       () => true,
     );
     assert(unchangedOriginalCleanup === "cleaned",
@@ -704,8 +737,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     await changedOriginal.source.put({ _id: "old-client-edit", value: "must remain retained" });
     await changedOriginal.source.close();
     stage = "verify changed-original retention";
+    const expiredChangedCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(changedRecovery.record.key, expiredChangedCleanup);
     const changedCleanup = await cleanupRetainedContentDatabase(
-      { ...changedRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...changedRecovery.record, cleanupAfter: expiredChangedCleanup },
       () => true,
     );
     assert(changedCleanup === "retained-after-changes", "cleanup deleted or ignored a changed original replica");
