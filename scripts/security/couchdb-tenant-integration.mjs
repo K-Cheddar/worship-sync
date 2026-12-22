@@ -69,7 +69,13 @@ const cancelReplication = async (replication, description, afterCancel) => {
     afterCancel?.();
   }
   const result = await completed;
-  assert.equal(result.status, "cancelled", `${description} should settle as cancelled`);
+  const statuses = result?.push && result?.pull
+    ? [result.push.status, result.pull.status]
+    : [result?.status];
+  assert.ok(
+    statuses.length > 0 && statuses.every((status) => status === "cancelled"),
+    `${description} should settle as cancelled`,
+  );
   return result;
 };
 
