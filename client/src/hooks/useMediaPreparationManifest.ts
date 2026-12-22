@@ -17,7 +17,8 @@ import { getOrCreateDeviceId } from "../utils/authStorage";
 import { isHLSVideoSource } from "../utils/isInstantVideoSource";
 import { isPlayableMediaSource } from "../utils/mediaSource";
 import { isFirebasePermissionDenied } from "../utils/firebaseListeners";
-import { chunkMediaCacheUrls } from "../utils/mediaCacheRequestPolicy";
+
+const REMOTE_MEDIA_CACHE_REQUEST_CONCURRENCY = 3;
 
 export const MEDIA_READINESS_STATUS_EVENT = "worship-sync-media-readiness-status";
 export type MediaReadinessLocalStatus = {
@@ -585,11 +586,32 @@ export const useRemoteMediaPreparationManifest = ({
     const retryDelays = [1000, 3000, 8000];
     const attempts = new Map<string, number>();
     const timers = new Map<string, number>();
+    const retryQueue: string[] = [];
+    let nextSourceIndex = 0;
+    let activeRequests = 0;
+    const startSourceRequest = (source: string) => {
+      activeRequests += 1;
+      void ensureSource(source).finally(() => {
+        activeRequests -= 1;
+        drainQueue();
+      });
+    };
+    const drainQueue = () => {
+      while (
+        active &&
+        activeRequests < REMOTE_MEDIA_CACHE_REQUEST_CONCURRENCY &&
+        (retryQueue.length > 0 || nextSourceIndex < sources.length)
+      ) {
+        const source = retryQueue.shift() ?? sources[nextSourceIndex++];
+        startSourceRequest(source);
+      }
+    };
     const scheduleRetry = (source: string, attempt: number) => {
       if (!active || !isHLSVideoSource(source) || attempt > retryDelays.length) return;
       const timer = window.setTimeout(() => {
         timers.delete(source);
-        void ensureSource(source);
+        retryQueue.push(source);
+        drainQueue();
       }, retryDelays[attempt - 1]);
       timers.set(source, timer);
     };
@@ -612,31 +634,7 @@ export const useRemoteMediaPreparationManifest = ({
       }
       scheduleRetry(source, attempt);
     };
-    const warmBatches = () => {
-      chunkMediaCacheUrls(sources).forEach((batch) => {
-        batch.forEach((source) => attempts.set(source, 1));
-        void Promise.resolve()
-          .then(() => window.electronAPI!.ensureMediaCached(batch))
-          .catch(() => ({ cacheMap: {} as Record<string, string> }))
-          .then(({ cacheMap: resultMap }) => {
-            if (!active) return;
-            const cachedSources: Record<string, string> = {};
-            batch.forEach((source) => {
-              const cached = resultMap[source];
-              if (cached && !isHLSVideoSource(cached) && isPlayableMediaSource(cached)) {
-                cachedSources[source] = cached;
-                attempts.delete(source);
-              } else {
-                scheduleRetry(source, 1);
-              }
-            });
-            if (Object.keys(cachedSources).length > 0) {
-              setCacheMap((current) => ({ ...current, ...cachedSources }));
-            }
-          });
-      });
-    };
-    void warmBatches();
+    drainQueue();
     return () => {
       active = false;
       timers.forEach((timer) => window.clearTimeout(timer));

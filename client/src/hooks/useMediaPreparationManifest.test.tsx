@@ -522,7 +522,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     );
   });
 
-  it("batches remote display warming and drops cache mappings from an old manifest", async () => {
+  it("warms remote videos progressively with bounded requests and drops old manifest mappings", async () => {
     const sources = Array.from({ length: 55 }, (_, index) =>
       `https://cdn.example.com/remote-${index}.mp4`,
     );
@@ -556,23 +556,35 @@ describe("useRemoteMediaPreparationManifest", () => {
       failed: number;
       cacheMap: Record<string, string>;
     };
-    let resolveSecondBatch: ((result: CacheResult) => void) | undefined;
-    const ensureMediaCached = jest.fn((urls: string[]): Promise<CacheResult> => {
-      const result = {
-        requested: urls.length,
-        cacheable: urls.length,
-        downloaded: urls.length,
+    let resolvePendingVideo: ((result: CacheResult) => void) | undefined;
+    let activeRequests = 0;
+    let maxActiveRequests = 0;
+    const cacheResultFor = (url: string): CacheResult => {
+      const sourceIndex = sources.indexOf(url);
+      return {
+        requested: 1,
+        cacheable: 1,
+        downloaded: 1,
         failed: 0,
-        cacheMap: Object.fromEntries(
-          urls.map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
-        ),
+        cacheMap: {
+          [url]: sourceIndex >= 0
+            ? `media-cache://remote-${sourceIndex}.mp4`
+            : "media-cache://next.mp4",
+        },
       };
-      if (urls.length === 5) {
-        return new Promise((resolve) => {
-          resolveSecondBatch = resolve;
-        });
-      }
-      return Promise.resolve(result);
+    };
+    const ensureMediaCached = jest.fn((urls: string[]): Promise<CacheResult> => {
+      const [url] = urls;
+      activeRequests += 1;
+      maxActiveRequests = Math.max(maxActiveRequests, activeRequests);
+      const result = url === sources[1]
+        ? new Promise<CacheResult>((resolve) => {
+            resolvePendingVideo = resolve;
+          })
+        : Promise.resolve(cacheResultFor(url));
+      return result.finally(() => {
+        activeRequests -= 1;
+      });
     });
     window.electronAPI!.ensureMediaCached = ensureMediaCached;
     const wrapper = ({ children }: { children: ReactNode }) => (
@@ -585,22 +597,16 @@ describe("useRemoteMediaPreparationManifest", () => {
       { wrapper },
     );
 
-    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(50));
-    expect(resolveSecondBatch).toBeDefined();
-    await act(async () => {
-      resolveSecondBatch?.({
-        requested: 5,
-        cacheable: 5,
-        downloaded: 5,
-        failed: 0,
-        cacheMap: Object.fromEntries(
-          sources.slice(50).map((url, index) => [url, `media-cache://remote-${index}.mp4`]),
-        ),
-      });
-    });
-    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(55));
-    expect(ensureMediaCached.mock.calls.map(([urls]) => urls.length)).toEqual([50, 5]);
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(3));
+    expect(ensureMediaCached.mock.calls.slice(0, 3).map(([urls]) => urls)).toEqual(
+      sources.slice(0, 3).map((url) => [url]),
+    );
+    await waitFor(() => expect(result.current.cacheMap[sources[0]]).toBe("media-cache://remote-0.mp4"));
+    expect(resolvePendingVideo).toBeDefined();
+    expect(result.current.cacheMap[sources[1]]).toBeUndefined();
+    await waitFor(() => expect(ensureMediaCached).toHaveBeenCalledTimes(sources.length));
+    await waitFor(() => expect(Object.keys(result.current.cacheMap)).toHaveLength(sources.length - 1));
+    expect(maxActiveRequests).toBe(3);
 
     const nextManifest: MediaPreparationManifest = {
       ...largeManifest,
@@ -620,10 +626,16 @@ describe("useRemoteMediaPreparationManifest", () => {
     await waitFor(() => expect(Object.keys(result.current.cacheMap)).toEqual([
       "https://cdn.example.com/next.mp4",
     ]));
-    expect(ensureMediaCached).toHaveBeenCalledTimes(3);
-    expect(ensureMediaCached.mock.calls[2][0]).toEqual([
+    expect(ensureMediaCached).toHaveBeenCalledTimes(sources.length + 1);
+    expect(ensureMediaCached.mock.calls[sources.length][0]).toEqual([
       "https://cdn.example.com/next.mp4",
     ]);
+    await act(async () => {
+      resolvePendingVideo?.(cacheResultFor(sources[1]));
+    });
+    expect(result.current.cacheMap).toEqual({
+      "https://cdn.example.com/next.mp4": "media-cache://next.mp4",
+    });
   });
 
   it("keeps a newer cached revision when an older live Firebase revision arrives", async () => {
