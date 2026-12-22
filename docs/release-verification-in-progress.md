@@ -5,11 +5,12 @@
 
 ## Current decision
 
-The scoped CouchDB code and local test-barrier correction are ready for the existing CI integration workflow. The multi-display suite did not complete on this Windows host because Electron 45.8.2 is installed under a path whose ACL blocks Chromium AppContainer access. Firebase and Chromium setup succeeded. Staging and production cutover remain gated by the checks below.
+The checkpoint-aware CouchDB test fix and the main Checks workflow passed on commit `ab912fe5eb65e2442b226a55ba03c7a5316dfc7e`. Android APK assembly initially failed after Maven Central returned HTTP 429, then passed on the existing-job retry. The multi-display suite did not complete on this Windows host because Electron 45.8.2 is installed under a path whose ACL blocks Chromium AppContainer access. Staging and production cutover remain gated by the checks below.
 
 | Gate | Current status |
 | --- | --- |
-| CouchDB run 51125008417 | Root cause isolated to cancellation during a live replication checkpoint. The harness now waits for the document's successful checkpoint before canceling. The Docker-backed rerun is still required. |
+| CouchDB run 51125008417 and fix verification | Root cause isolated to cancellation during a live replication checkpoint. The harness now waits for the document's successful checkpoint before canceling. Run 51144171876 passed the CouchDB 3.3.3 integration on commit `ab912fe5eb65e2442b226a55ba03c7a5316dfc7e`. |
+| Remaining CI checks | Checks run 51144172512 passed, including client shards, server tests, lint/type checks, RTDB emulator, Electron and Heroku builds, Android APK assembly, and the aggregate required-check job. Android passed after a retry of the initial Maven Central HTTP 429 failure. |
 | Electron 45 multi-display E2E | Not completed. Current host has no authorized install location with the required inherited AppContainer read access. Exact manual steps are below. |
 | CouchDB production identity and tenant isolation | Blocking. Production cutover and credential revocation remain outstanding. |
 | Firebase RTDB production authorization | Blocking. Deployed rules are not in this repository and have not been verified. |
@@ -22,7 +23,7 @@ Run `51125008417` passed the initial scoped pulls, then logged aborted `_changes
 
 PouchDB 9 emits the replication `change` event after the received documents have been written locally. It starts the checkpoint request afterward. `waitForDocumentValue()` therefore proved that the live post was visible but did not prove that the remote `_local` checkpoint request had settled. The harness called `cancel()` immediately after that document check. Cancellation aborts any pending request, including the checkpoint read, and scheduling or network timing determines whether that request is still active. That explains the intermittent timing and the `_local` AbortError.
 
-The integration harness now registers for the matching `change` and waits for the subsequent PouchDB `checkpoint` event before issuing cancellation. It does not suppress rejection handling or relax any assertion. A timeout or replication error still fails the test. Run `npm run test:integration:couchdb` in the existing workflow for CouchDB 3.3.3 and verify its final job result before considering this blocker closed.
+The integration harness now registers for the matching `change` and waits for the subsequent PouchDB `checkpoint` event before issuing cancellation. It does not suppress rejection handling or relax any assertion. A timeout or replication error still fails the test. The existing workflow for CouchDB 3.3.3 passed on the pushed fix in run [51144171876](https://github.com/K-Cheddar/worship-sync/actions/runs/51144171876). Its single integration job completed successfully.
 
 **Production impact:** The reproduced race is in test sequencing. Production uses the same PouchDB checkpoint flow, so a genuine account or tenant switch can still cancel a checkpoint request in flight. Current production replication owners handle terminal errors or settled events, and the scoped transport invalidates credentials before teardown. The expected effect is a canceled/failed replication attempt followed by the existing reconnect or local-cache path. The evidence reviewed here does not show an unhandled production rejection or data loss. Keep the full scoped-session switch, reconnect, and local-pending-write checks in staging. Do not treat the integration harness's global unhandled-rejection trap as a production behavior change.
 
@@ -51,8 +52,9 @@ The override directory must contain the `electron.exe` named by `client/node_mod
 
 Complete these items before deploying this candidate to staging:
 
-- [ ] Commit and push the scoped change to `in-progress`, then require the existing CouchDB integration and normal required checks to pass on that commit.
-- [ ] Run the existing lockfile-based dependency review in an environment that can reach the npm audit endpoint. The tracked `dependabot-alerts.json` is a 94-entry snapshot, not a current audit. `npm audit --json` could not retrieve the registry bulk advisory response from this host.
+- [x] Commit and push the scoped fix to `in-progress`. The CouchDB integration passed on the exact commit in run [51144171876](https://github.com/K-Cheddar/worship-sync/actions/runs/51144171876).
+- [x] Complete the normal required checks on that commit. Checks run [51144172512](https://github.com/K-Cheddar/worship-sync/actions/runs/51144172512) passed all jobs. Android APK assembly passed on retry after its first attempt received HTTP 429 responses from Maven Central. The aggregate required-check job is green.
+- [ ] Run the existing lockfile-based dependency review in an environment that can reach the npm audit endpoint. The tracked `dependabot-alerts.json` is a 94-entry snapshot, not a current audit. `npm audit --json` could not retrieve the registry bulk advisory response from this host. At the time of push, GitHub's Security and quality page showed 96 default-branch vulnerability alerts, comprising 4 critical, 62 high, 24 moderate, and 6 low. That repository/default-branch count is not a current audit of this candidate branch and differs from the stale local snapshot.
 - [ ] Provision staging CouchDB with the production-matched 3.3.3 configuration, staging-only users/keys, explicit per-tenant `_security`, and the expected validators. Record and restore-test a staging backup before any migration rehearsal.
 - [ ] Obtain the authoritative Firebase RTDB rules and token/claim model. The repository's permissive demo-emulator rules are not evidence of production authorization. Load the reviewed intended rules into an isolated staging emulator or test project.
 - [ ] Create a staging-only Cloudinary replacement credential, confirm server-side signed upload routes, inspect the deployed unsigned preset, and define the old-key revocation step.
@@ -119,7 +121,7 @@ Production work requires a separately approved change window. This document auth
 
 ## Individual dependency findings
 
-The review compares the checked-in lockfiles with the tracked 94-entry alert snapshot. The snapshot is stale evidence, and the registry audit request failed in this host. The table below distinguishes package presence from a reachable production exploit. No dependency was upgraded in this phase, and no additional major upgrade is proposed. Re-run a current audit in an approved network environment before production.
+The review compares the checked-in lockfiles with the tracked 94-entry alert snapshot. The snapshot is stale evidence, and the registry audit request failed in this host. GitHub showed 96 default-branch vulnerability alerts at push time, consisting of 4 critical, 62 high, 24 moderate, and 6 low. This count may include different alert scope and does not establish the candidate branch's current exposure. The table below distinguishes package presence from a reachable production exploit. No dependency was upgraded in this phase, and no additional major upgrade is proposed. Re-run a current audit in an approved network environment before production.
 
 | Package and locked version | Finding | Reachability in this application | Decision |
 | --- | --- | --- | --- |
@@ -139,7 +141,7 @@ Production remains blocked until all of the following are evidenced:
 - CouchDB no longer accepts the shared client cookie/identity, every tenant database has verified scoped authorization, and both old and new credential paths have been tested.
 - Authoritative Firebase RTDB rules enforce tenant identity and separate service-management fields from Controller runtime fields. The current permissive emulator rules cannot satisfy this gate.
 - The Cloudinary replacement is confirmed in the server secret store, the previously exposed key is revoked, and the live unsigned preset has an approved restriction set.
-- The full candidate CI set passes, including the checkpoint-aware CouchDB integration. A fresh dependency audit is available from the approved network.
+- The full candidate CI set passes, including the checkpoint-aware CouchDB integration and Android packaging retry. A fresh dependency audit is available from the approved network.
 - The exact Electron 45 multi-display E2E passes in the suitable Windows environment. Staging acceptance covers iOS 15, Android, web/PWA, and physical projector/monitor output.
 - Mixed-version deployment and rollback have been rehearsed with the first v2 board mutation disabled until every active writer is compatible.
 
