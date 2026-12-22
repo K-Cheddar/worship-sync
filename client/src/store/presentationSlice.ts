@@ -72,6 +72,51 @@ export type RemoteOutputState = {
   mirrorValidationPending?: boolean;
 };
 
+export type RemoteOutputsUpdate =
+  | Record<string, RemoteOutputState>
+  | {
+      outputs: Record<string, RemoteOutputState>;
+      completeSnapshot: boolean;
+    };
+
+export type OutputMirrorStartBlockReason =
+  | "missing-destination"
+  | "missing-source"
+  | "self"
+  | "unsupported-type"
+  | "source-is-following"
+  | "destination-has-followers";
+
+/** Shared local graph rules used by both the mirror reducer and its control. */
+export const getOutputMirrorStartBlockReason = (
+  outputs: Record<string, Pick<OutputSlot, "id" | "type" | "followingOutputId">>,
+  destinationId: string,
+  sourceId: string,
+): OutputMirrorStartBlockReason | null => {
+  const destination = outputs[destinationId];
+  if (!destination) return "missing-destination";
+  const source = outputs[sourceId];
+  if (!source) return "missing-source";
+  if (destinationId === sourceId) return "self";
+  if (!isSupportedDisplayMirrorTypePair(destination.type, source.type)) {
+    return "unsupported-type";
+  }
+  if (source.followingOutputId) return "source-is-following";
+  if (Object.values(outputs).some((other) => other.followingOutputId === destinationId)) {
+    return "destination-has-followers";
+  }
+  return null;
+};
+
+/** Valid relationship graphs are independent one-hop stars. */
+const isValidOutputMirrorGraph = (followingByOutputId: Record<string, string>) => {
+  for (const [outputId, sourceId] of Object.entries(followingByOutputId)) {
+    if (!sourceId) continue;
+    if (sourceId === outputId || followingByOutputId[sourceId]) return false;
+  }
+  return true;
+};
+
 const copySlideBox = (box: ItemSlideType["boxes"][number]) => ({
   ...box,
   ...(box.mediaInfo
@@ -1159,9 +1204,8 @@ export const presentationSlice = createSlice({
      * - it cannot follow a display that is itself following;
      * - a display that others are following cannot start following.
      *
-     * Stopping copies what the room is *actually* seeing into `prevInfo` before
-     * handing control back. Fading out of this slot's own last slide would
-     * animate away content that was never on screen.
+     * The store listener commits this request after the authoritative graph
+     * transaction succeeds, so pending intent cannot publish source content.
      */
     setOutputFollowing: (
       state,
@@ -1173,41 +1217,21 @@ export const presentationSlice = createSlice({
       }>,
     ) => {
       const slot = state.outputs[action.payload.outputId];
-      if (!slot) return;
-      const sourceId = action.payload.followingOutputId;
-
-      if (!sourceId) {
-        if (!slot.followingOutputId) return;
-        const shown = state.outputs[slot.followingOutputId];
-        const shownInfo = slot.followingSnapshot?.info ?? shown?.info;
-        if (shownInfo) captureAsPrev(slot, shownInfo);
-        slot.followingOutputId = "";
-        slot.followingOutputName = "";
-        slot.followingSnapshot = undefined;
-        // A jump, not a slide: the outgoing frame is unrelated to the incoming
-        // one, so directional motion would read as navigation that did not
-        // happen.
-        slot.info.transitionDirection = "jump";
-        slot.info.time = serverNow();
-        return;
-      }
-
-      if (sourceId === slot.id) return;
-      const source = state.outputs[sourceId];
-      if (!source) return;
-      if (!isSupportedDisplayMirrorTypePair(slot.type, source.type)) return;
-      if (source.followingOutputId) return;
       if (
-        Object.values(state.outputs).some(
-          (other) => other.followingOutputId === slot.id,
-        )
-      ) {
-        return;
-      }
-      if (slot.followingOutputId === sourceId) return;
-      slot.followingOutputId = sourceId;
-      slot.followingOutputName = action.payload.followingOutputName ?? source.info.name ?? source.id;
-      slot.followingSnapshot = undefined;
+        !slot ||
+        state.pendingMirrorChanges[slot.id] ||
+        slot.followingOutputId === action.payload.followingOutputId ||
+        (action.payload.followingOutputId &&
+          getOutputMirrorStartBlockReason(
+            state.outputs,
+            slot.id,
+            action.payload.followingOutputId,
+          ))
+      ) return;
+      // This action records intent only. The store listener commits the
+      // relationship after Firebase confirms its graph transaction, so an
+      // ordinary presentation update cannot publish an optimistic source frame.
+      state.pendingMirrorChanges[slot.id] = "requested";
     },
     restoreOutputFollowing: (
       state,
@@ -2168,8 +2192,9 @@ export const presentationSlice = createSlice({
       action: PayloadAction<{ outputIds?: string[] } | undefined>,
     ) => {
       const wanted = action?.payload?.outputIds;
+      const isScoped = Array.isArray(wanted);
       const inScope = (slot: OutputSlot) =>
-        !wanted?.length || wanted.includes(slot.id);
+        !isScoped || wanted.includes(slot.id);
       // set previous info for fading out
       for (const projector of slotsOfType(state, "projector").filter(inScope)) {
         // Board mode goes with it — see clearProjector.
@@ -2268,28 +2293,75 @@ export const presentationSlice = createSlice({
      */
     updateOutputsFromRemote: (
       state,
-      action: PayloadAction<
-        Record<string, RemoteOutputState> | null | undefined
-      >,
+      action: PayloadAction<RemoteOutputsUpdate | null | undefined>,
     ) => {
-      const remote = action.payload;
+      const payload = action.payload;
+      const isWrappedUpdate = Boolean(
+        payload && typeof payload === "object" &&
+        "outputs" in payload && "completeSnapshot" in payload,
+      );
+      const remote = isWrappedUpdate
+        ? (payload as { outputs: Record<string, RemoteOutputState> }).outputs
+        : payload;
       if (!remote || typeof remote !== "object") return;
 
+      // Validate every explicit relationship against the final merged graph
+      // before processing any output. This keeps input property order from
+      // changing a valid multi-output transition such as B -> none, A -> B.
+      const candidateFollowingById = Object.fromEntries(
+        Object.values(state.outputs).map((slot) => [slot.id, slot.followingOutputId]),
+      ) as Record<string, string>;
       for (const [id, data] of Object.entries(remote)) {
+        if (data && typeof data.followingOutputId === "string") {
+          candidateFollowingById[id] = data.followingOutputId;
+        }
+      }
+      const candidateGraphValid = isValidOutputMirrorGraph(candidateFollowingById);
+      const effectiveFollowingById = candidateGraphValid
+        ? candidateFollowingById
+        : Object.fromEntries(
+            Object.values(state.outputs).map((slot) => [slot.id, slot.followingOutputId]),
+          ) as Record<string, string>;
+      const hasFollowersInFinalGraph = (outputId: string) =>
+        Object.entries(effectiveFollowingById).some(
+          ([candidateId, followingOutputId]) =>
+            candidateId !== outputId && followingOutputId === outputId,
+        );
+      const reconciledRemote = candidateGraphValid
+        ? remote
+        : Object.fromEntries(
+            Object.entries(remote).map(([id, data]) => {
+              if (
+                !data ||
+                typeof data.followingOutputId !== "string" ||
+                data.followingOutputId === state.outputs[id]?.followingOutputId
+              ) return [id, data];
+              const {
+                followingOutputId: _followingOutputId,
+                followingOutputName: _followingOutputName,
+                followingSnapshot: _followingSnapshot,
+                mirrorValidationPending: _mirrorValidationPending,
+                ...content
+              } = data;
+              return [id, content];
+            }),
+          );
+
+      for (const [id, data] of Object.entries(reconciledRemote)) {
         if (!data) continue;
         if (isBuiltInOutputId(id)) {
           const builtIn = state.outputs[id];
-          const hadMirrorRelation = Boolean(builtIn.followingOutputId);
           const nextFollowingOutputId =
             typeof data.followingOutputId === "string"
               ? data.followingOutputId
               : builtIn.followingOutputId;
+          const hadMirrorRelation = Boolean(builtIn.followingOutputId);
           const mirrorRelationChanged = Boolean(
             nextFollowingOutputId && nextFollowingOutputId !== builtIn.followingOutputId,
           );
           const hasMirrorRelation = Boolean(nextFollowingOutputId);
           if (
-            hasMirrorRelation &&
+            (hasMirrorRelation || hadMirrorRelation) &&
             data.stagedInfo &&
             typeof data.stagedInfo === "object"
           ) {
@@ -2360,24 +2432,21 @@ export const presentationSlice = createSlice({
                 builtIn.followingOutputId = "";
                 builtIn.followingOutputName = "";
                 builtIn.followingSnapshot = undefined;
+                builtIn.info.transitionDirection = "jump";
+                builtIn.info.time = serverNow();
               }
               builtIn.followingOutputName = "";
               builtIn.followingSnapshot = undefined;
             } else if (next !== id) {
               const source = state.outputs[next];
-              const snapshot = normalizeRemoteMirrorSnapshot(
-                data.followingSnapshot,
-                next,
-                builtIn.type,
-              );
-              const hasFollowers = Object.values(state.outputs).some(
-                (other) => other.followingOutputId === id,
-              );
+              const hasFollowers = hasFollowersInFinalGraph(id);
+              const snapshot = data.followingSnapshot === undefined &&
+                next === builtIn.followingOutputId
+                ? builtIn.followingSnapshot
+                : normalizeRemoteMirrorSnapshot(data.followingSnapshot, next, builtIn.type);
               if (
                 source &&
-                isSupportedDisplayMirrorTypePair(builtIn.type, source.type) &&
-                !source.followingOutputId &&
-                !hasFollowers
+                isSupportedDisplayMirrorTypePair(builtIn.type, source.type)
               ) {
                 builtIn.followingOutputId = next;
                 builtIn.followingOutputName = data.followingOutputName ?? source.info.name ?? source.id;
@@ -2419,9 +2488,14 @@ export const presentationSlice = createSlice({
           nextFollowingOutputId && nextFollowingOutputId !== slot.followingOutputId,
         );
         const hasMirrorRelation = Boolean(nextFollowingOutputId);
+        const mirrorRelationRemoved = Boolean(
+          slot.followingOutputId && !nextFollowingOutputId,
+        );
         const info = hasMirrorRelation
           ? data.stagedInfo ?? data.info
-          : data.info;
+          : mirrorRelationRemoved
+            ? data.stagedInfo
+            : data.info;
         if (info) {
           // Gated on the slide's own time, not the max across every lane. The
           // old max meant a newer slide from a machine missing the live overlay
@@ -2433,7 +2507,11 @@ export const presentationSlice = createSlice({
           // must never clear what is live.
           if (
             incoming > 0 &&
-            (current === 0 || incoming > current || mirrorRelationChanged)
+            (
+              current === 0 ||
+              incoming > current ||
+              mirrorRelationChanged
+            )
           ) {
             // Always snapshot prev on a newer transmit — including re-clicks of
             // the same slide.id. Skipping that left remote displays without
@@ -2539,22 +2617,19 @@ export const presentationSlice = createSlice({
               slot.followingOutputId = "";
               slot.followingOutputName = "";
               slot.followingSnapshot = undefined;
+              slot.info.transitionDirection = "jump";
+              slot.info.time = serverNow();
             }
           } else if (next !== slot.id) {
             const source = state.outputs[next];
-            const snapshot = normalizeRemoteMirrorSnapshot(
-              data.followingSnapshot,
-              next,
-              slot.type,
-            );
-            const hasFollowers = Object.values(state.outputs).some(
-              (other) => other.followingOutputId === slot.id,
-            );
+            const hasFollowers = hasFollowersInFinalGraph(id);
+            const snapshot = data.followingSnapshot === undefined &&
+              next === slot.followingOutputId
+              ? slot.followingSnapshot
+              : normalizeRemoteMirrorSnapshot(data.followingSnapshot, next, slot.type);
             if (
               source &&
-              isSupportedDisplayMirrorTypePair(slot.type, source.type) &&
-              !source.followingOutputId &&
-              !hasFollowers
+              isSupportedDisplayMirrorTypePair(slot.type, source.type)
             ) {
               slot.followingOutputId = next;
               slot.followingOutputName = data.followingOutputName ?? source.info.name ?? source.id;

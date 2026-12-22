@@ -1,4 +1,11 @@
 import axios from "axios";
+import { toWorshipSyncContentDbName } from "./couchDatabaseName.js";
+import {
+  createCouchContentValidatorDesignDoc,
+  COUCH_CONTENT_VALIDATOR_ID,
+  COUCH_CONTENT_VALIDATOR_VERSION,
+} from "./couchContentValidator.js";
+import { getCouchDbTenantRoles } from "./couchDbJwt.js";
 
 /**
  * Content libraries (songs, overlays, etc.) live in CouchDB as
@@ -7,28 +14,13 @@ import axios from "axios";
  * controller never finished initial replication.
  */
 
-const CONTENT_DATABASE_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,198}$/;
-
-export const toWorshipSyncContentDbName = (contentDatabaseKey) => {
-  // The controller lowercases the active content database key before adding
-  // the same prefix. Keep every server-side caller on that canonical name.
-  const key = String(contentDatabaseKey || "").trim().toLowerCase();
-  if (!CONTENT_DATABASE_KEY_PATTERN.test(key)) {
-    const error = new Error("Invalid content database key.");
-    error.statusCode = 400;
-    throw error;
-  }
-  return key.startsWith("worship-sync-") ? key : `worship-sync-${key}`;
-};
+export { toWorshipSyncContentDbName } from "./couchDatabaseName.js";
 
 const couchAuthHeader = ({ user, password }) =>
   `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`;
 
 const initialDocumentMatches = (current, expected) =>
   Object.entries(expected).every(([key, value]) => {
-    // A request retry may create a fresh timestamp. The initial documents are
-    // immutable defaults, so timestamps do not distinguish a completed
-    // provisioning step from the same step requested again.
     if (key === "createdAt" || key === "updatedAt") return true;
     return JSON.stringify(current?.[key]) === JSON.stringify(value);
   });
@@ -62,6 +54,8 @@ export const ensureWorshipSyncContentDatabase = async (
         Authorization: couchAuthHeader({ user, password }),
         "Content-Type": "application/json",
       },
+      maxRedirects: 0,
+      timeout: 10000,
       // Empty body is fine for CouchDB create-db.
       data: {},
       validateStatus: (status) =>
@@ -87,9 +81,336 @@ export const ensureWorshipSyncContentDatabase = async (
   }
 };
 
-/** Provision the initial church outline before the church becomes available to
- * controllers. Retrying after a partial request verifies completed documents
- * and creates only the missing one. */
+const defaultSecurity = () => ({
+  admins: { names: [], roles: ["_admin"] },
+  // CouchDB treats an empty members list as open to ordinary reads and writes.
+  // This unissued role keeps the database admin-only while the validator is installed.
+  members: { names: [], roles: ["ws:content:provisioning-lock"] },
+});
+
+const tenantSecurity = (memberRole) => ({
+  admins: { names: [], roles: ["_admin"] },
+  members: { names: [], roles: [memberRole] },
+});
+
+const normalizeSecurity = (value) => ({
+  admins: {
+    names: [...(value?.admins?.names || [])].sort(),
+    roles: [...(value?.admins?.roles || [])].sort(),
+  },
+  members: {
+    names: [...(value?.members?.names || [])].sort(),
+    roles: [...(value?.members?.roles || [])].sort(),
+  },
+});
+
+const getProvisioningConfig = (options = {}) => {
+  const explicitBaseUrl = Object.prototype.hasOwnProperty.call(options, "baseUrl");
+  const explicitHost = Object.prototype.hasOwnProperty.call(options, "host");
+  // An explicit test endpoint is a complete, isolated connection target. Never
+  // combine it with production endpoint or credentials from the process env.
+  const host = explicitHost
+    ? options.host
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_HOST;
+  const user = Object.prototype.hasOwnProperty.call(options, "user")
+    ? options.user
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_PROVISIONER_USER;
+  const password = Object.prototype.hasOwnProperty.call(options, "password")
+    ? options.password
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_PROVISIONER_PASSWORD;
+  const { baseUrl, request = axios } = options;
+  if ((!explicitBaseUrl && !host) || !user || !password) {
+    const error = new Error("Scoped CouchDB provisioning is not configured.");
+    error.statusCode = 503;
+    throw error;
+  }
+  const headers = {
+    Authorization: couchAuthHeader({ user, password }),
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (!explicitBaseUrl && /[\/?#@]/.test(String(host || ""))) {
+    const error = new Error("Scoped CouchDB provisioning host must be a hostname and optional port.");
+    error.statusCode = 503;
+    throw error;
+  }
+  let parsedOrigin;
+  try {
+    if (explicitBaseUrl && typeof baseUrl !== "string") throw new TypeError("baseUrl must be a string");
+    parsedOrigin = new URL(explicitBaseUrl ? baseUrl : `https://${host}`);
+  } catch {
+    const error = new Error("Scoped CouchDB provisioning has an invalid host.");
+    error.statusCode = 503;
+    throw error;
+  }
+  const localHttp =
+    explicitBaseUrl &&
+    parsedOrigin.protocol === "http:" &&
+    ["127.0.0.1", "localhost", "::1"].includes(parsedOrigin.hostname.replace(/^\[|\]$/g, ""));
+  if (
+    (parsedOrigin.protocol !== "https:" && !localHttp) ||
+    !parsedOrigin.hostname ||
+    parsedOrigin.username ||
+    parsedOrigin.password ||
+    (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") ||
+    parsedOrigin.search ||
+    parsedOrigin.hash
+  ) {
+    const error = new Error("Scoped CouchDB provisioning requires HTTPS or an explicit loopback test URL.");
+    error.statusCode = 503;
+    throw error;
+  }
+  return {
+    request,
+    headers,
+    origin: parsedOrigin.origin,
+    url: (dbName, suffix = "") =>
+      `${parsedOrigin.origin}/${encodeURIComponent(dbName)}${suffix}`,
+  };
+};
+
+const assertRestrictiveDefaultSecurity = async (config) => {
+  const response = await config.request({
+    method: "GET",
+    url: `${config.origin}/_node/_local/_config/couchdb/default_security`,
+    headers: config.headers,
+    maxRedirects: 0,
+    timeout: 10000,
+    validateStatus: () => true,
+  });
+  if (response.status !== 200 || response.data !== "admin_only") {
+    const error = new Error(
+      "CouchDB default_security must be verified as admin_only before creating tenant databases.",
+    );
+    error.statusCode = response.status >= 400 ? response.status : 503;
+    throw error;
+  }
+};
+
+const callCouch = async (config, method, dbName, suffix, data) => {
+  const response = await config.request({
+    method,
+    url: config.url(dbName, suffix),
+    headers: config.headers,
+    ...(data === undefined ? {} : { data }),
+    maxRedirects: 0,
+    timeout: 10000,
+    validateStatus: () => true,
+  });
+  return response;
+};
+
+const assertCouchSuccess = (response, allowed, message) => {
+  if (allowed.includes(response.status)) return;
+  const error = new Error(message);
+  error.statusCode = response.status >= 400 ? response.status : 502;
+  throw error;
+};
+
+/** Shared authenticated CouchDB request helpers for database security tooling. */
+export const createCouchDbProvisioningClient = (options = {}) => {
+  const config = getProvisioningConfig(options);
+  return {
+    call: (method, dbName, suffix = "", data) =>
+      callCouch(config, method, dbName, suffix, data),
+    assertSuccess: assertCouchSuccess,
+    assertRestrictiveDefaultSecurity: () => assertRestrictiveDefaultSecurity(config),
+  };
+};
+
+const readExistingValidator = async (config, dbName) => {
+  const response = await callCouch(
+    config,
+    "GET",
+    dbName,
+    `/${COUCH_CONTENT_VALIDATOR_ID}`,
+  );
+  if (response.status === 404) return null;
+  assertCouchSuccess(response, [200], "Could not inspect the content validator.");
+  return response.data;
+};
+
+const writeValidator = async (config, dbName) => {
+  const existing = await readExistingValidator(config, dbName);
+  const allowedExistingFields = new Set([
+    "_id",
+    "_rev",
+    "language",
+    "validatorVersion",
+    "validate_doc_update",
+  ]);
+  if (
+    existing &&
+    Object.keys(existing).some((key) => !allowedExistingFields.has(key))
+  ) {
+    const error = new Error(
+      "The reserved content security design document contains unexpected fields.",
+    );
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const designDoc = createCouchContentValidatorDesignDoc(dbName, {
+    ...(existing || {}),
+    ...(existing?._rev ? { _rev: existing._rev } : {}),
+  });
+  const response = await callCouch(
+    config,
+    "PUT",
+    dbName,
+    `/${COUCH_CONTENT_VALIDATOR_ID}`,
+    designDoc,
+  );
+  assertCouchSuccess(response, [201, 202], "Could not install the content validator.");
+};
+
+export const inspectWorshipSyncContentDatabaseSecurity = async (
+  contentDatabaseKey,
+  options = {},
+) => {
+  const dbName = toWorshipSyncContentDbName(contentDatabaseKey);
+  const config = getProvisioningConfig(options);
+  const roles = getCouchDbTenantRoles(dbName);
+  const [securityResponse, validator] = await Promise.all([
+    callCouch(config, "GET", dbName, "/_security"),
+    readExistingValidator(config, dbName),
+  ]);
+  if (securityResponse.status === 404) {
+    return {
+      dbName,
+      exists: false,
+      secured: false,
+      reason: "database-missing",
+      expectedMemberRole: roles.member,
+    };
+  }
+  assertCouchSuccess(
+    securityResponse,
+    [200],
+    "Could not inspect the content database security object.",
+  );
+  const expectedValidator = createCouchContentValidatorDesignDoc(dbName);
+  const securityMatches =
+    JSON.stringify(normalizeSecurity(securityResponse.data)) ===
+    JSON.stringify(normalizeSecurity(tenantSecurity(roles.member)));
+  const validatorMatches =
+    validator?.validatorVersion === COUCH_CONTENT_VALIDATOR_VERSION &&
+    validator?.language === expectedValidator.language &&
+    validator?.validate_doc_update === expectedValidator.validate_doc_update;
+  return {
+    dbName,
+    exists: true,
+    secured: securityMatches && validatorMatches,
+    securityMatches,
+    validatorMatches,
+    reason: securityMatches && validatorMatches ? "ready" : "configuration-mismatch",
+    expectedMemberRole: roles.member,
+  };
+};
+
+/**
+ * Creates and secures a missing tenant content database. Existing databases
+ * are only inspected here; applying their ACL/validator changes belongs to
+ * the explicit backfill command so a token request cannot silently migrate a
+ * production database.
+ */
+export const ensureNewWorshipSyncContentDatabaseSecure = async (
+  contentDatabaseKey,
+  options = {},
+) => {
+  const dbName = toWorshipSyncContentDbName(contentDatabaseKey);
+  const config = getProvisioningConfig(options);
+  const roles = getCouchDbTenantRoles(dbName);
+  const existsResponse = await callCouch(config, "HEAD", dbName, "");
+  if (existsResponse.status === 200) {
+    const inspection = await inspectWorshipSyncContentDatabaseSecurity(dbName, options);
+    if (!inspection.secured) {
+      const error = new Error(
+        "This existing content database needs an approved security backfill before it can issue scoped credentials.",
+      );
+      error.statusCode = 503;
+      error.securityInspection = inspection;
+      throw error;
+    }
+    return { ...inspection, created: false };
+  }
+  assertCouchSuccess(existsResponse, [404], "Could not inspect the content database.");
+
+  await assertRestrictiveDefaultSecurity(config);
+
+  const created = await callCouch(config, "PUT", dbName, "", {});
+  if (created.status === 412) {
+    const inspection = await inspectWorshipSyncContentDatabaseSecurity(dbName, options);
+    if (!inspection.secured) {
+      const error = new Error("Content database creation raced an unconfigured database.");
+      error.statusCode = 503;
+      throw error;
+    }
+    return { ...inspection, created: false };
+  }
+  assertCouchSuccess(created, [201, 202], "Could not create the content database.");
+
+  await applyWorshipSyncContentDatabaseSecurity(dbName, options);
+  const inspection = await inspectWorshipSyncContentDatabaseSecurity(dbName, options);
+  if (!inspection.secured) {
+    const error = new Error("Content database security verification failed.");
+    error.statusCode = 503;
+    error.securityInspection = inspection;
+    throw error;
+  }
+  return { ...inspection, created: true };
+};
+
+/** Uses secured creation for new churches whenever the app is in scoped mode. */
+export const ensureWorshipSyncContentDatabaseForAuthMode = (
+  contentDatabaseKey,
+  options = {},
+) => {
+  const { authMode = process.env.COUCHDB_AUTH_MODE, ...provisioningOptions } = options;
+  if (String(authMode || "").trim().toLowerCase() === "scoped") {
+    return ensureNewWorshipSyncContentDatabaseSecure(
+      contentDatabaseKey,
+      provisioningOptions,
+    );
+  }
+  return ensureWorshipSyncContentDatabase(contentDatabaseKey, provisioningOptions);
+};
+
+/** Applies the secured ACL/validator sequence to an already existing database. */
+export const applyWorshipSyncContentDatabaseSecurity = async (
+  contentDatabaseKey,
+  options = {},
+) => {
+  const dbName = toWorshipSyncContentDbName(contentDatabaseKey);
+  const config = getProvisioningConfig(options);
+  const roles = getCouchDbTenantRoles(dbName);
+
+  const lockdown = await callCouch(
+    config,
+    "PUT",
+    dbName,
+    "/_security",
+    defaultSecurity(),
+  );
+  assertCouchSuccess(lockdown, [200, 202], "Could not lock down the content database.");
+
+  await writeValidator(config, dbName);
+
+  const grantTenant = await callCouch(
+    config,
+    "PUT",
+    dbName,
+    "/_security",
+    tenantSecurity(roles.member),
+  );
+  assertCouchSuccess(
+    grantTenant,
+    [200, 202],
+    "Could not configure tenant content access.",
+  );
+  return { dbName, memberRole: roles.member };
+};
+
 export const provisionInitialOutlineDocuments = async (
   contentDatabaseKey,
   {

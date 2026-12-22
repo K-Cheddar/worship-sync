@@ -1106,6 +1106,19 @@ export const entityStatus = (archivedAt?: string | null) =>
 export const isActive = (item: { archivedAt?: string | null }) =>
   !item.archivedAt;
 
+/** Choose a safe initial team for creating a team-owned record. */
+export const resolveTeamCreationSelection = (
+  scopedTeamId: string,
+  filteredTeamIds: string[],
+  editableTeamIds: string[],
+) => {
+  if (scopedTeamId && editableTeamIds.includes(scopedTeamId)) return scopedTeamId;
+  if (filteredTeamIds.length === 1 && editableTeamIds.includes(filteredTeamIds[0])) {
+    return filteredTeamIds[0];
+  }
+  return editableTeamIds.length === 1 ? editableTeamIds[0] : "";
+};
+
 /** True when today is after the service's inclusive end date. */
 export const isServicePastEnd = (
   service: { endDateISO?: string },

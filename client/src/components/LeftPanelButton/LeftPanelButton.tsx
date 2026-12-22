@@ -156,7 +156,7 @@ const LeftPanelButton = forwardRef<HTMLLIElement, LeftPanelButtonProps>(
         ref={ref}
         style={style}
         className={cn(
-          "group relative flex min-h-8 min-w-0",
+          "group relative flex min-h-[32px] min-w-0",
           isSelected && "ring-1 ring-inset ring-cyan-500/30",
           className
         )}
@@ -180,7 +180,7 @@ const LeftPanelButton = forwardRef<HTMLLIElement, LeftPanelButtonProps>(
         )}
         <Button
           variant="none"
-          className="relative z-10 flex min-h-8 min-w-0 flex-1 shrink items-center self-stretch bg-transparent text-sm rounded-tl-none rounded-bl-none"
+          className="relative z-10 flex min-h-[32px] min-w-0 flex-1 shrink items-center self-stretch bg-transparent text-sm rounded-tl-none rounded-bl-none"
           iconSize="xs"
           wrap
           svg={svgMap.get(type) || FileQuestion}

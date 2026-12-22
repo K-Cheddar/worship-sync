@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import WhatsNewModal from "./WhatsNewModal";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 const note = {
   id: "2026-10-02-media-transfers",
@@ -99,6 +100,21 @@ describe("WhatsNewModal", () => {
     render(<WhatsNewModal isOpen onClose={jest.fn()} />);
 
     expect(await screen.findByText("No updates yet.")).toBeInTheDocument();
+  });
+
+  it("keeps release notes available and explains native feature differences", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    jest.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ notes: [note] }),
+    } as Response);
+
+    render(<WhatsNewModal isOpen onClose={jest.fn()} />);
+
+    expect(await screen.findByText("Media transfers")).toBeInTheDocument();
+    expect(screen.getByText(/Release notes cover all WorshipSync platforms/)).toBeInTheDocument();
   });
 
   it("shows an error and retries the request", async () => {

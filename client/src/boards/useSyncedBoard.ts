@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import type { DBBoardAlias, DBBoardPost } from "../types";
 import type { BoardSyncChange } from "./BoardSyncContext";
 import { useBoardSync } from "./BoardSyncContext";
-import { getAliasDocId, sortBoardPostsAscending } from "./boardUtils";
+import { getAliasDocId, isActiveBoardAliasDocument, sortBoardPostsAscending } from "./boardUtils";
 import { debugBoardSync } from "./boardSyncDebug";
-import { getLocalBoardPosts } from "./boardSyncData";
+import { getBoardPostsForSession } from "./boardSyncData";
 
 export type UseSyncedBoardPostsOptions = {
   /** An archived board id may be selected by an authenticated moderator. */
@@ -68,11 +68,28 @@ export const useSyncedBoardPosts = (
     const state = {
       aliasChangeVersion: 0,
       currentBoardId: "",
+      aliasDoc: null as DBBoardAlias | null,
+      aliasRevision: "",
       boardVersion: 0,
       loadVersion: 0,
       initialLoadComplete: false,
     };
     const pendingPostChanges = new Map<string, BoardSyncChange>();
+
+    const clearActiveAlias = () => {
+      state.aliasChangeVersion += 1;
+      state.boardVersion += 1;
+      state.loadVersion += 1;
+      state.currentBoardId = "";
+      state.aliasDoc = null;
+      state.aliasRevision = "";
+      state.initialLoadComplete = true;
+      pendingPostChanges.clear();
+      setAlias(null);
+      setPosts([]);
+      setHasLoadedOnce(true);
+      setError("");
+    };
 
     setAlias(null);
     setPosts([]);
@@ -105,7 +122,9 @@ export const useSyncedBoardPosts = (
     ): Promise<void> => {
       const loadVersion = ++state.loadVersion;
       try {
-        const nextPosts = await getLocalBoardPosts(db!, targetBoardId);
+        const sourceAlias = state.aliasDoc;
+        if (!sourceAlias) return;
+        const nextPosts = await getBoardPostsForSession(db!, sourceAlias, targetBoardId);
         if (
           !isCurrent() ||
           state.boardVersion !== targetBoardVersion ||
@@ -140,29 +159,35 @@ export const useSyncedBoardPosts = (
 
       if (change.id === getAliasDocId(aliasId)) {
         if (change.deleted || !change.doc || typeof change.doc !== "object") {
-          state.aliasChangeVersion += 1;
-          state.boardVersion += 1;
-          state.currentBoardId = "";
-          state.initialLoadComplete = true;
-          setAlias(null);
-          setPosts([]);
-          setHasLoadedOnce(true);
+          clearActiveAlias();
           return;
         }
 
-        const updatedAlias = change.doc as DBBoardAlias;
-        if (updatedAlias.type !== "alias" || updatedAlias.aliasId !== aliasId) {
+        if (!isActiveBoardAliasDocument(change.doc) || change.doc.aliasId !== aliasId) {
+          clearActiveAlias();
           return;
         }
+        const updatedAlias = change.doc;
 
         const nextBoardId = resolveBoardId(updatedAlias, requestedBoardId);
         const boardChanged = state.currentBoardId !== nextBoardId;
+        const aggregateChanged = (updatedAlias.schemaVersion ?? 1) >= 2 &&
+          state.aliasRevision !== (updatedAlias._rev || String(updatedAlias.updatedAt));
         state.aliasChangeVersion += 1;
-        if (boardChanged) state.boardVersion += 1;
+        if (boardChanged || aggregateChanged) state.boardVersion += 1;
         state.currentBoardId = nextBoardId;
+        state.aliasDoc = updatedAlias;
+        state.aliasRevision = updatedAlias._rev || String(updatedAlias.updatedAt);
         setAlias(updatedAlias);
 
-        if (boardChanged) {
+        if ((updatedAlias.schemaVersion ?? 1) >= 2 && Array.isArray(updatedAlias.sessions)) {
+          state.loadVersion += 1;
+          const sessionPosts = updatedAlias.sessions.find((session) => session.id === nextBoardId)?.posts || [];
+          setPosts(sortBoardPostsAscending(sessionPosts));
+          state.initialLoadComplete = true;
+          setHasLoadedOnce(true);
+          setError("");
+        } else if (boardChanged) {
           state.initialLoadComplete = false;
           setPosts([]);
           setHasLoadedOnce(false);
@@ -173,6 +198,7 @@ export const useSyncedBoardPosts = (
 
       const changedBoardId = getPostBoardId(change.id);
       if (!changedBoardId) return;
+      if ((state.aliasDoc?.schemaVersion ?? 1) >= 2) return;
       if (state.currentBoardId && changedBoardId !== state.currentBoardId) {
         return;
       }
@@ -212,12 +238,19 @@ export const useSyncedBoardPosts = (
       try {
         const localAlias = (await db.get(
           getAliasDocId(aliasId),
-        )) as DBBoardAlias;
+        )) as unknown;
         if (!isCurrent()) return;
+
+        if (!isActiveBoardAliasDocument(localAlias) || localAlias.aliasId !== aliasId) {
+          if (state.aliasChangeVersion === initialAliasChangeVersion) clearActiveAlias();
+          return;
+        }
 
         if (state.aliasChangeVersion === initialAliasChangeVersion) {
           state.currentBoardId = resolveBoardId(localAlias, requestedBoardId);
           state.boardVersion += 1;
+          state.aliasDoc = localAlias;
+          state.aliasRevision = localAlias._rev || String(localAlias.updatedAt);
           setAlias(localAlias);
         }
 

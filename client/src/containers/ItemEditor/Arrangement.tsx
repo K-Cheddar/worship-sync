@@ -9,6 +9,7 @@ import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
 import generateRandomId from "../../utils/generateRandomId";
 import { cn } from "../../utils/cnHelper";
+import Modal from "../../components/Modal/Modal";
 import {
   INLINE_EDIT_CONFIRM_ICON_COLOR,
   handleInlineTextInputKeyDown,
@@ -21,6 +22,9 @@ type ArrangementProps = {
   setSelectedArrangement: (arrangementId?: string | null) => void;
   index: number;
   isSelected: boolean;
+  isDefault?: boolean;
+  onSetDefault?: () => void;
+  disabled?: boolean;
 };
 
 const Arrangement = ({
@@ -30,8 +34,12 @@ const Arrangement = ({
   setSelectedArrangement,
   index,
   isSelected,
+  isDefault = false,
+  onSetDefault,
+  disabled = false,
 }: ArrangementProps) => {
   const [isEditMode, setIsEditMode] = useState(false);
+  const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [value, setValue] = useState(arrangement.name);
 
   useEffect(() => {
@@ -41,6 +49,9 @@ const Arrangement = ({
   }, [arrangement.name, isEditMode]);
 
   const handleSave = () => {
+    if (disabled) return;
+    const nextName = value.trim();
+    if (!nextName) return;
     const copiedArrangements = [...localArrangements];
     const targetIndex = copiedArrangements.findIndex(({ id }) => id === arrangement.id);
     const resolvedIndex = targetIndex !== -1 ? targetIndex : index;
@@ -48,7 +59,7 @@ const Arrangement = ({
       setIsEditMode(false);
       return;
     }
-    const updatedArrangement = { ...arrangement, name: value };
+    const updatedArrangement = { ...arrangement, name: nextName };
     copiedArrangements[resolvedIndex] = updatedArrangement;
     setLocalArrangements(copiedArrangements);
     setIsEditMode(false);
@@ -57,6 +68,15 @@ const Arrangement = ({
   const handleCancel = () => {
     setValue(arrangement.name);
     setIsEditMode(false);
+  };
+
+  const handleDelete = () => {
+    if (disabled) return;
+    const copiedArrangements = [...localArrangements].filter(
+      (item, i) => arrangement.id ? item.id !== arrangement.id : i !== index,
+    );
+    setLocalArrangements(copiedArrangements);
+    setIsDeleteConfirmOpen(false);
   };
 
   return (
@@ -69,13 +89,20 @@ const Arrangement = ({
             : "border-black/25 bg-gray-900 hover:border-white/30",
         )}
       >
-        <div className="flex justify-end w-full px-2 bg-black rounded-t-sm">
+        <div className="flex items-center justify-between w-full px-2 bg-black rounded-t-sm">
+          <span className="text-xs text-gray-300">
+            {isDefault ? "Default arrangement" : isSelected ? "Editing" : ""}
+          </span>
+          <div className="flex justify-end">
           {isEditMode && (
-            <Button variant="tertiary" svg={X} onClick={handleCancel} />
+            <Button variant="tertiary" svg={X} aria-label={`Cancel renaming ${arrangement.name}`} disabled={disabled} onClick={handleCancel} />
           )}
           <Button
             svg={isEditMode ? Check : Pencil}
+            aria-label={isEditMode ? `Save arrangement name for ${arrangement.name}` : `Rename ${arrangement.name}`}
+            title={isEditMode ? "Save arrangement name" : "Rename arrangement"}
             color={isEditMode ? INLINE_EDIT_CONFIRM_ICON_COLOR : undefined}
+            disabled={disabled || (isEditMode && !value.trim())}
             onClick={() => {
               if (isEditMode) {
                 handleSave();
@@ -88,7 +115,10 @@ const Arrangement = ({
           />
           <Button
             svg={Copy}
+            aria-label={`Duplicate ${arrangement.name}`}
+            title="Duplicate arrangement"
             variant="tertiary"
+            disabled={disabled}
             onClick={() => {
               const copiedArrangements = [...localArrangements];
 
@@ -115,22 +145,20 @@ const Arrangement = ({
           {index !== 0 && (
             <Button
               svg={Trash2}
+              aria-label={`Delete ${arrangement.name}`}
+              title="Delete arrangement"
               variant="tertiary"
-              onClick={() => {
-                const copiedArrangements = [...localArrangements].filter(
-                  (item, i) =>
-                    arrangement.id ? item.id !== arrangement.id : i !== index
-                );
-                setLocalArrangements(copiedArrangements);
-              }}
+              disabled={disabled}
+              onClick={() => setIsDeleteConfirmOpen(true)}
             />
           )}
+          </div>
         </div>
         {isEditMode ? (
           <Input
             value={value}
             onChange={(value) => setValue(value as string)}
-            hideLabel
+            label="Arrangement name"
             className="text-sm"
             data-ignore-undo="true"
             autoFocus
@@ -151,10 +179,36 @@ const Arrangement = ({
               }`}
             onClick={() => setSelectedArrangement(arrangement.id)}
           >
-            <p className="min-w-0 text-center wrap-break-word whitespace-normal w-full line-clamp-3">{arrangement.name}</p>
+              <p className="min-w-0 text-center wrap-break-word whitespace-normal w-full line-clamp-3">{arrangement.name}</p>
           </Button>
         )}
+        {!isDefault && onSetDefault ? (
+          <Button
+            type="button"
+            variant="tertiary"
+            className="mt-1 min-h-10 justify-center text-xs"
+            disabled={disabled}
+            onClick={onSetDefault}
+          >
+            Set as default
+          </Button>
+        ) : null}
       </li>
+      <Modal
+        isOpen={isDeleteConfirmOpen}
+        onClose={() => setIsDeleteConfirmOpen(false)}
+        title="Delete arrangement?"
+        size="sm"
+      >
+        <p className="mb-4 text-sm text-gray-200">
+          “{arrangement.name}” and its song order will be removed from this song.
+          The song’s other arrangements will stay unchanged.
+        </p>
+        <div className="flex justify-end gap-3">
+          <Button variant="secondary" onClick={() => setIsDeleteConfirmOpen(false)}>Keep arrangement</Button>
+          <Button variant="destructive" disabled={disabled} onClick={handleDelete}>Delete arrangement</Button>
+        </div>
+      </Modal>
     </>
   );
 };

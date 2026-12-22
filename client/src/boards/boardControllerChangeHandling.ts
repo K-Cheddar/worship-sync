@@ -22,6 +22,7 @@ export type BoardChangeHandlerContext = {
 export type BoardChangeAction =
   | { type: "ignore" }
   | { type: "reload-aliases-and-selected" }
+  | { type: "retired-alias" }
   | { type: "active-board-post" }
   | { type: "alias-doc" }
   | { type: "reload-selected" };
@@ -76,6 +77,13 @@ export const classifyBoardControllerChange = (
     // Missing doc (despite include_docs) must not silently drop the event.
     if (change.deleted || !change.doc) {
       return { type: "reload-aliases-and-selected" };
+    }
+    const document = change.doc as { type?: unknown; docType?: unknown; aliasId?: unknown };
+    if ((document.type !== "alias" && document.docType !== "board-alias") ||
+      (document.type && document.type !== "alias") ||
+      (document.docType && document.docType !== "board-alias") ||
+      document.aliasId !== id.slice(BOARD_ALIAS_ID_PREFIX.length)) {
+      return { type: "retired-alias" };
     }
     return { type: "alias-doc" };
   }

@@ -40,6 +40,14 @@ const captureViewportScreenshot = async (page, target, path, runtime) => {
 const waitForLayoutFrames = (page) => page.evaluate(
   () => new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame))),
 );
+const assertVisibleDisplayCard = async (configuration, displayName, runtime) => {
+  const nameField = configuration.getByLabel(`Name for ${displayName}`);
+  assert.equal(await nameField.isVisible(), true, `${runtime}: ${displayName} name field is visible`);
+  const card = nameField.locator("xpath=ancestor::li[1]");
+  const bounds = await card.boundingBox();
+  assert.ok(bounds && bounds.width > 0 && bounds.height > 0, `${runtime}: ${displayName} card has rendered dimensions`);
+  assert.equal(await nameField.isEnabled(), true, `${runtime}: ${displayName} name setting is operable`);
+};
 const waitForVisibleDisplayText = async (page, stage, expectedText, runtime) => {
   const text = stage
     .locator(".display-box-text, .monitor-display-box-text")
@@ -62,7 +70,7 @@ const waitForVisibleDisplayText = async (page, stage, expectedText, runtime) => 
   assert.match(await stage.innerText(), new RegExp(expectedText), `${runtime}: preview text is painted`);
 };
 const virtualModules = new Map([
-  ["\0multi-display-preview", `import React from "react"; export default function PresentationPreview(props){ const secondary = /^(Mirror source: |Staged for )/.test(props.name); return React.createElement("section", {"data-testid": "preview-" + props.name, "data-info-name": props.info?.name ?? "", "data-live": String(!!props.isTransmitting), "data-video-position": props.info?.videoPlayback?.positionSeconds ?? "", "data-rendering-output-id": props.renderIdentity?.renderingOutputId ?? "", "data-render-mode": props.renderIdentity?.mode ?? "", style: secondary ? { width:"100%", aspectRatio:"16 / 9", overflow:"hidden", display:"grid", placeItems:"center" } : undefined}, React.createElement("strong", null, props.name), !props.minimalHeader && React.createElement("button", {type:"button", role:"switch", "aria-label":"Live", "aria-checked":!!props.isTransmitting, onClick:props.toggleIsTransmitting}, "Live"), props.footer); }`],
+  ["\0multi-display-preview", `import React from "react"; export default function PresentationPreview(props){ const secondary = /^(Mirror source: |Staged for )/.test(props.name); const contextual = props.contextualQuickLinks?.map((action) => React.createElement("li", {"data-contextual-quick-link": action.id, key: action.id}, React.createElement("button", {type:"button", "aria-label":action.ariaLabel, title:action.tooltip, onClick:action.onClick}, action.label))); return React.createElement("section", {"data-testid": "preview-" + props.name, "data-info-name": props.info?.name ?? "", "data-live": String(!!props.isTransmitting), "data-video-position": props.info?.videoPlayback?.positionSeconds ?? "", "data-rendering-output-id": props.renderIdentity?.renderingOutputId ?? "", "data-render-mode": props.renderIdentity?.mode ?? "", style: secondary ? { width:"100%", aspectRatio:"16 / 9", overflow:"hidden", display:"grid", placeItems:"center" } : undefined}, React.createElement("strong", null, props.name), !props.minimalHeader && React.createElement("button", {type:"button", role:"switch", "aria-label":"Live", "aria-checked":!!props.isTransmitting, onClick:props.toggleIsTransmitting}, "Live"), contextual?.length ? React.createElement("ul", null, contextual) : null, props.footer); }`],
   ["\0multi-display-active-controller", `import React, { useContext } from "react"; import { useSelector } from "react-redux"; import { selectControllerProfiles } from "/src/store/controllerProfilesSlice.ts"; import { resolveControllerProfile, PRESENTATION_CONTROLLER_ID } from "/src/utils/controllerProfiles.ts"; const Context = React.createContext(PRESENTATION_CONTROLLER_ID); export const useActiveControllerId = () => useContext(Context); export const useHasActiveControllerContext = () => true; export const useActiveControllerProfile = () => { const id = useContext(Context); const profiles = useSelector(selectControllerProfiles); return resolveControllerProfile(profiles, id); }; export default Context;`],
   ["\0multi-display-board-alias", `export const useResolvedBoardDisplayAlias = () => "foyer";`],
   ["\0multi-display-board-preview", `export default function BoardMonitorPreview(){ return null; }`],
@@ -301,6 +309,8 @@ try {
       const configuration = page.getByTestId("display-configuration");
       const tvsRow = configuration.getByLabel("Name for TVs").locator("xpath=ancestor::li[1]");
       const tv2Row = configuration.getByLabel("Name for TV2").locator("xpath=ancestor::li[1]");
+      await assertVisibleDisplayCard(configuration, "TVs", runtime);
+      await assertVisibleDisplayCard(configuration, "TV2", runtime);
       for (const row of [tvsRow, tv2Row]) {
         await row.getByRole("combobox", { name: "Mirror source" }).click();
         await page.getByRole("option", { name: "Stage" }).click();
@@ -324,6 +334,10 @@ try {
       const tabletRows = await measureRows();
       assert.ok(Math.abs(tabletRows[0].x - tabletRows[1].x) < 2 && tabletRows[1].y > tabletRows[0].y, `${runtime}: narrower workspace stacks display cards in one column`);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${runtime}: responsive display configuration has no horizontal overflow`);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const phoneRows = await measureRows();
+      assert.ok(Math.abs(phoneRows[0].x - phoneRows[1].x) < 2 && phoneRows[1].y > phoneRows[0].y, `${runtime}: phone workspace stacks display cards in one column`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${runtime}: phone display configuration has no horizontal overflow`);
       if (screenshotDirectory && runtime === "Chromium") {
         await configuration.screenshot({ path: join(screenshotDirectory, `${runtime.toLowerCase()}-display-cards-tablet.png`) });
       }
@@ -331,6 +345,24 @@ try {
       if (screenshotDirectory && runtime === "Chromium") {
         await configuration.screenshot({ path: join(screenshotDirectory, `${runtime.toLowerCase()}-display-cards-desktop.png`) });
       }
+
+      await configuration.getByRole("button", { name: "Add display" }).click();
+      await page.getByRole("button", { name: "Create new" }).click();
+      await page.getByLabel("New display name").fill("Browser Added");
+      await page.getByRole("button", { name: "Create display" }).click();
+      await page.waitForFunction(() => {
+        const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Browser Added");
+        return output && window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes(output.id);
+      });
+      await assertVisibleDisplayCard(configuration, "Browser Added", runtime);
+
+      await configuration.getByRole("button", { name: "Add display" }).click();
+      await page.getByRole("button", { name: "Use existing" }).click();
+      await page.getByRole("combobox", { name: "Existing display" }).click();
+      await page.getByRole("option", { name: /Sanctuary.*Projector/ }).click();
+      await page.getByRole("button", { name: "Use existing" }).click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes("projector"));
+      await assertVisibleDisplayCard(configuration, "Sanctuary", runtime);
 
       // A single card is capped even when the container can hold two columns.
       await page.evaluate(() => {
@@ -724,6 +756,14 @@ try {
       assert.deepEqual(errors, [], `${runtime}: no browser runtime errors during real preview layout`);
       return;
     }
+    const tvsMirrorQuickLink = page.locator('[data-contextual-quick-link="mirroring-out_tvs"] button');
+    if (!(await tvsMirrorQuickLink.isVisible())) {
+      await page.getByTestId("quick-link-rail-out_tvs")
+        .getByRole("button", { name: /Show \d+ more Quick Links/ })
+        .click();
+    }
+    await tvsMirrorQuickLink.click();
+    await tvs.getByRole("button", { name: "Expand mirror display preview" }).waitFor({ state: "visible" });
     await tvs.getByRole("button", { name: "Expand mirror display preview" }).click();
     const sourcePreview = tvs.getByTestId("preview-Mirror source: Sanctuary");
     await sourcePreview.waitFor();
@@ -814,6 +854,8 @@ try {
       "TV2 staged message",
       `${runtime}: Live toggles preserve the staged remote content; remote=${JSON.stringify(beforeMirrorState)}`,
     );
+    await page.locator('[data-contextual-quick-link="mirroring-out_tv2"] button').click();
+    await tv2.getByRole("button", { name: "Mirror Sanctuary" }).waitFor({ state: "visible" });
     await tv2.getByRole("button", { name: "Mirror Sanctuary" }).click();
     try {
       await page.waitForFunction(
@@ -896,6 +938,7 @@ try {
       `${runtime}: TV2 starts its newly configured source; state=${JSON.stringify(await page.evaluate(() => window.__multiDisplayDebug()))}`,
     );
     await tv2.getByRole("button", { name: "Stop mirroring" }).click();
+    await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "");
     await page.waitForFunction(async (path) => {
       const outputs = await window.__multiDisplayReadRemote(path);
       return outputs?.out_tv2?.followingOutputId === "";
@@ -916,6 +959,8 @@ try {
     await page.getByTestId("switch-controller").click();
     const stagePreview = page.getByTestId("preview-Stage");
     await stagePreview.waitFor();
+    await page.locator('[data-contextual-quick-link="mirroring-monitor"] button').click();
+    await stagePreview.getByRole("button", { name: "Mirror Sanctuary" }).waitFor({ state: "visible" });
     await stagePreview.getByRole("button", { name: "Mirror Sanctuary" }).click();
     await page.waitForFunction(() =>
       window.__multiDisplayStore.getState().presentation.outputs.monitor?.followingOutputId === "projector",
@@ -975,6 +1020,8 @@ try {
     const displayConfiguration = page.getByTestId("display-configuration");
     assert.equal(await displayConfiguration.getByLabel("Name for TVs").count(), 1, `${runtime}: Displays opens filtered to the active controller's TVs`);
     assert.equal(await displayConfiguration.getByLabel("Name for TV2").count(), 1, `${runtime}: Displays opens filtered to the active controller's TV2`);
+    await assertVisibleDisplayCard(displayConfiguration, "TVs", runtime);
+    await assertVisibleDisplayCard(displayConfiguration, "TV2", runtime);
     assert.equal(await displayConfiguration.getByLabel("Name for Sanctuary").count(), 0, `${runtime}: the initial view hides another controller's display`);
     assert.equal(await displayConfiguration.getByRole("radio").count(), 0, `${runtime}: controller display settings have no scope selector`);
     await displayConfiguration.getByRole("button", { name: "Display configuration actions" }).click();
@@ -1010,6 +1057,7 @@ try {
     await page.getByRole("button", { name: "Use existing" }).click();
     await page.waitForFunction(() => window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes("projector"));
     assert.equal(await displayConfiguration.getByLabel("Name for Sanctuary").count(), 1, `${runtime}: assigning an existing display adds one row`);
+    await assertVisibleDisplayCard(displayConfiguration, "Sanctuary", runtime);
     assert.ok(await page.evaluate(() => window.__multiDisplayStore.getState().displayOutputs.list.some((output) => output.id === "projector")), `${runtime}: assignment keeps the church-wide display intact`);
 
     await displayConfiguration.getByRole("button", { name: "Add display" }).click();
@@ -1023,6 +1071,7 @@ try {
       const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Lobby Extra");
       return output && window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes(output.id);
     });
+    await assertVisibleDisplayCard(displayConfiguration, "Lobby Extra", runtime);
     const newDisplay = await page.evaluate(async (runtimeName) => {
       const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Lobby Extra");
       const mirrorSettings = await window.__multiDisplayReadRemote(`churches/multi-display-${runtimeName}-fixture/data/displayMirrorSettings`);

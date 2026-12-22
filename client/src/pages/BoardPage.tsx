@@ -52,7 +52,7 @@ const BOARD_ATTENDEE_PRIMARY_ICON = "#22d3ee";
 /** Shared sizing for display name fields (initial step + change-name modal). */
 const boardDisplayNameInputClassName = cn(
   boardDarkFieldClassName,
-  "min-h-11 rounded-lg py-2 pl-3 text-lg leading-snug !pr-11",
+  "min-h-[32px] rounded-lg py-2 pl-3 text-lg leading-snug !pr-11",
   "max-md:min-h-[4.25rem] max-md:py-3.5 max-md:pl-4 max-md:text-xl max-md:!pr-20",
 );
 
@@ -69,6 +69,7 @@ const BoardPage = () => {
     loadBoard,
     loadPosts,
     retryNow,
+    clearBoard,
   } = useBoardData(aliasId, { viewerAuthorId: participantId });
   const [author, setAuthor] = useState("");
   const [nameLocked, setNameLocked] = useState(false);
@@ -88,6 +89,11 @@ const BoardPage = () => {
 
   useBoardEventStream(aliasId, (event) => {
     if (event.type === "connected") return;
+
+    if (event.type === "alias-deleted") {
+      clearBoard();
+      return;
+    }
 
     if (
       event.type === "post-created" ||

@@ -421,6 +421,62 @@ describe("overflow utilities", () => {
     );
   });
 
+  it("formats a new arrangement by inheriting the song's existing slide layout", () => {
+    const item = {
+      _id: "song-with-new-arrangement",
+      name: "Grace for Every Season",
+      selectedArrangement: 1,
+      selectedSlide: 1,
+      selectedBox: 1,
+      arrangements: [
+        {
+          id: "original",
+          songOrder: [{ name: "Verse 1" }],
+          formattedLyrics: [{ name: "Verse 1", words: "Original lyrics" }],
+          slides: [
+            { type: "Title", name: "Title", boxes: [{ background: "navy" }, { words: "Song title", fontSize: 40, fontColor: "#fff" }] },
+            { type: "Verse", name: "Verse 1", boxes: [{ background: "navy" }, { words: "Original lyrics", fontSize: 40, fontColor: "#fff", width: 100, height: 100 }] },
+            { type: "Blank", name: "Blank", boxes: [{ background: "navy" }, { words: " ", fontSize: 40, fontColor: "#fff", width: 100, height: 100 }] },
+          ],
+        },
+        {
+          id: "new-arrangement",
+          songOrder: [{ name: "Verse 1" }],
+          formattedLyrics: [{ name: "Verse 1", words: "New arrangement lyrics" }],
+          slides: [],
+        },
+      ],
+    } as any;
+
+    const result = formatSong(item);
+
+    expect(result.arrangements[1].slides.some((slide: any) => slide.name === "Verse 1")).toBe(true);
+    expect(result.arrangements[1].slides[0].name).toBe("Title");
+    expect(result.arrangements[1].slides.at(-1)?.name).toBe("Blank");
+  });
+
+  it("creates a standard slide layout when every song arrangement is new", () => {
+    const item = {
+      _id: "brand-new-song",
+      name: "Grace for Every Season",
+      selectedArrangement: 0,
+      selectedSlide: 1,
+      selectedBox: 1,
+      arrangements: [{
+        id: "new-arrangement",
+        songOrder: [{ name: "Verse 1" }],
+        formattedLyrics: [{ name: "Verse 1", words: "First song lyrics" }],
+        slides: [],
+      }],
+    } as any;
+
+    const result = formatSong(item);
+
+    expect(result.arrangements[0].slides[0].name).toBe("Title");
+    expect(result.arrangements[0].slides.some((slide: any) => slide.name === "Verse 1")).toBe(true);
+    expect(result.arrangements[0].slides.at(-1)?.name).toBe("Blank");
+  });
+
   it("formats bible item and sets bibleInfo for empty and non-empty verse modes", () => {
     const baseItem = {
       name: "Bible Item",

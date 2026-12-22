@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MAX_INITIAL_SESSION_RETRIES } from "../constants";
 import { DBBoardAlias, DBBoardPost } from "../types";
-import { getBoardAlias, getBoardPosts } from "./api";
+import { BoardRequestError, getBoardAlias, getBoardPosts } from "./api";
 
 export type BoardConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -44,6 +44,20 @@ export const useBoardData = (
       retryTimeoutRef.current = null;
     }
   }, []);
+
+  const clearBoard = useCallback((message = "Discussion board not found.") => {
+    requestIdRef.current += 1;
+    clearRetryTimeout();
+    aliasRef.current = null;
+    setAlias(null);
+    setChurchLogoUrl("");
+    setPosts([]);
+    hasLoadedOnceRef.current = true;
+    setHasLoadedOnce(true);
+    retryCountRef.current = 0;
+    setError(message);
+    setConnectionStatus({ status: "failed", retryCount: 0 });
+  }, [clearRetryTimeout]);
 
   const runLoad = useCallback(
     async ({
@@ -123,6 +137,11 @@ export const useBoardData = (
 
         setError(nextMessage);
 
+        if (nextError instanceof BoardRequestError && nextError.status === 404) {
+          clearBoard(nextMessage);
+          return;
+        }
+
         const nextRetryCount = retryCountRef.current + 1;
         retryCountRef.current = nextRetryCount;
 
@@ -144,7 +163,7 @@ export const useBoardData = (
         }, getRetryDelay(nextRetryCount));
       }
     },
-    [aliasId, clearRetryTimeout, includeHidden, viewerAuthorId],
+    [aliasId, clearBoard, clearRetryTimeout, includeHidden, viewerAuthorId],
   );
 
   const loadBoard = useCallback(async () => {
@@ -232,5 +251,6 @@ export const useBoardData = (
     loadPosts,
     retryNow,
     updateAlias,
+    clearBoard,
   };
 };

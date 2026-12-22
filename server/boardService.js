@@ -3,8 +3,10 @@ import profanityFilter from "leo-profanity";
 
 export const BOARD_DB_NAME = "worship-sync-boards";
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
+export const BOARD_ALIAS_LIFECYCLE_TYPE = "alias-lifecycle";
 export const BOARD_ID_PREFIX = "board:";
 export const BOARD_POST_ID_PREFIX = "post:";
+export const BOARD_ALIAS_SCHEMA_VERSION = 2;
 export const MAX_BOARD_TITLE_LENGTH = 80;
 export const MAX_BOARD_AUTHOR_LENGTH = 40;
 export const MAX_BOARD_POST_LENGTH = 800;
@@ -56,6 +58,65 @@ export const normalizeBoardPresentationFontScale = (value) => {
 };
 
 export const getAliasDocId = (aliasId) => `${BOARD_ALIAS_ID_PREFIX}${aliasId}`;
+
+export const isBoardAliasLifecycleDoc = (document) => Boolean(
+  document &&
+  document.type === BOARD_ALIAS_LIFECYCLE_TYPE &&
+  document.docType === "board-alias-lifecycle" &&
+  typeof document._id === "string" &&
+  document._id.startsWith(BOARD_ALIAS_ID_PREFIX) &&
+  (document.lifecycleState === "creating" || document.lifecycleState === "retired"),
+);
+
+export const isRetiredBoardAliasLifecycleDoc = (document) =>
+  isBoardAliasLifecycleDoc(document) && document.lifecycleState === "retired";
+
+export const isActiveBoardAliasDoc = (document) => Boolean(
+  document &&
+  (document.type === "alias" || document.docType === "board-alias") &&
+  (!document.type || document.type === "alias") &&
+  (!document.docType || document.docType === "board-alias") &&
+  typeof document.aliasId === "string" &&
+  document._id === getAliasDocId(document.aliasId),
+);
+
+/** Temporary, non-public creation intent. A revisionless write may create only this marker. */
+export const createPendingBoardAliasLifecycleDoc = ({
+  aliasId,
+  database,
+  boardId,
+  reservationId,
+  title,
+  presentationFontScale = DEFAULT_BOARD_PRESENTATION_FONT_SCALE,
+  timestamp = Date.now(),
+}) => ({
+  _id: getAliasDocId(aliasId),
+  type: BOARD_ALIAS_LIFECYCLE_TYPE,
+  docType: "board-alias-lifecycle",
+  lifecycleState: "creating",
+  database,
+  boardId,
+  reservationId,
+  title,
+  presentationFontScale: normalizeBoardPresentationFontScale(presentationFontScale),
+  timestamp,
+});
+
+/** A retired fence carries no board content or exclusive alias ownership. */
+export const createRetiredBoardAliasLifecycleDoc = ({
+  aliasId,
+  database,
+  retirementId,
+}) => ({
+  _id: getAliasDocId(aliasId),
+  type: BOARD_ALIAS_LIFECYCLE_TYPE,
+  docType: "board-alias-lifecycle",
+  lifecycleState: "retired",
+  // Keep the tenant scope so read-only PouchDB replication receives this update.
+  // It is not used by Firestore routing and does not reserve the public alias.
+  database,
+  retirementId,
+});
 export const getBoardDocId = (boardId) => `${BOARD_ID_PREFIX}${boardId}`;
 export const getBoardPostDocId = (boardId, postId) =>
   `${BOARD_POST_ID_PREFIX}${boardId}:${postId}`;
@@ -240,16 +301,41 @@ export const createAliasDoc = ({
   type: "alias",
   docType: "board-alias",
   aliasId,
+  incarnationId: boardId,
   title,
   database,
   currentBoardId: boardId,
   history: [],
+  schemaVersion: BOARD_ALIAS_SCHEMA_VERSION,
+  sessions: [
+    {
+      ...createBoardDoc({ aliasId, database, boardId, timestamp }),
+      posts: [],
+    },
+  ],
   presentationFontScale: normalizeBoardPresentationFontScale(
     presentationFontScale,
   ),
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
+/** Stable identity for one board lifetime; session rotation keeps the first session in history. */
+export const getBoardAliasIncarnationId = (aliasDoc) => {
+  if (!aliasDoc) return "";
+  const stored = String(aliasDoc.incarnationId || "").trim();
+  if (stored) return stored;
+  const firstHistoricalSession = Array.isArray(aliasDoc.history)
+    ? aliasDoc.history.find((boardId) => typeof boardId === "string" && boardId)
+    : "";
+  const firstSession = Array.isArray(aliasDoc.sessions)
+    ? aliasDoc.sessions.find((session) => typeof session?.id === "string" && session.id)?.id
+    : "";
+  return firstHistoricalSession || firstSession || String(aliasDoc.currentBoardId || "").trim();
+};
+
+export const hasBoardRevisionConflicts = (document) =>
+  Array.isArray(document?._conflicts) && document._conflicts.length > 0;
 
 export const archiveBoardDoc = (boardDoc, timestamp = Date.now()) => ({
   ...boardDoc,
@@ -267,6 +353,21 @@ export const rotateAliasDoc = ({
   history: aliasDoc.currentBoardId
     ? [...(aliasDoc.history || []), aliasDoc.currentBoardId]
     : [...(aliasDoc.history || [])],
+  schemaVersion: BOARD_ALIAS_SCHEMA_VERSION,
+  sessions: [
+    ...(aliasDoc.sessions || []).map((session) => session.id === aliasDoc.currentBoardId
+      ? { ...session, archived: true, archivedAt: timestamp }
+      : session),
+    {
+      ...createBoardDoc({
+        aliasId: aliasDoc.aliasId,
+        database: aliasDoc.database,
+        boardId: nextBoardId,
+        timestamp,
+      }),
+      posts: [],
+    },
+  ],
   presentationFontScale: normalizeBoardPresentationFontScale(
     aliasDoc.presentationFontScale,
   ),
@@ -310,6 +411,61 @@ export const createBoardPostDoc = ({
   highlighted: false,
   deleted: false,
 });
+
+export const getBoardSessionFromAlias = (aliasDoc, boardId = aliasDoc?.currentBoardId) =>
+  Array.isArray(aliasDoc?.sessions)
+    ? aliasDoc.sessions.find((session) => session?.id === boardId) || null
+    : null;
+
+export const getBoardPostsFromAlias = (aliasDoc, boardId = aliasDoc?.currentBoardId) =>
+  getBoardSessionFromAlias(aliasDoc, boardId)?.posts || [];
+
+export const getBoardPostFromAlias = (aliasDoc, postDocId) => {
+  for (const session of aliasDoc?.sessions || []) {
+    const post = (session.posts || []).find((candidate) => candidate?._id === postDocId);
+    if (post) return post;
+  }
+  return null;
+};
+
+export const addBoardPostToAlias = (aliasDoc, postDoc, timestamp = Date.now()) => {
+  let found = false;
+  const sessions = (aliasDoc.sessions || []).map((session) => {
+    if (session.id !== postDoc.boardId) return session;
+    found = true;
+    return { ...session, posts: [...(session.posts || []), postDoc] };
+  });
+  if (!found) throw new Error("The discussion board session was not found.");
+  return { ...aliasDoc, sessions, updatedAt: timestamp };
+};
+
+export const updateBoardPostInAlias = (aliasDoc, postDoc, timestamp = Date.now()) => {
+  let found = false;
+  const sessions = (aliasDoc.sessions || []).map((session) => {
+    if (session.id !== postDoc.boardId) return session;
+    const posts = (session.posts || []).map((post) => {
+      if (post._id !== postDoc._id) return post;
+      found = true;
+      return postDoc;
+    });
+    return { ...session, posts };
+  });
+  if (!found) throw new Error("The discussion board post was not found.");
+  return { ...aliasDoc, sessions, updatedAt: timestamp };
+};
+
+export const clearBoardSessionPosts = (aliasDoc, boardId = aliasDoc?.currentBoardId, timestamp = Date.now()) => {
+  if (!getBoardSessionFromAlias(aliasDoc, boardId)) {
+    throw new Error("The discussion board session was not found.");
+  }
+  return {
+    ...aliasDoc,
+    sessions: (aliasDoc.sessions || []).map((session) => session.id === boardId
+      ? { ...session, posts: [] }
+      : session),
+    updatedAt: timestamp,
+  };
+};
 
 export const getBoardPostRange = (boardId) => ({
   startkey: `${BOARD_POST_ID_PREFIX}${boardId}:`,

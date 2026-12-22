@@ -6,6 +6,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import FloatingWindow from "../FloatingWindow/FloatingWindow";
 import { FloatingWindowZIndexProvider } from "../FloatingWindow/FloatingWindowZIndexContext";
 import Select from "../Select/Select";
+import { dispatchNativeBackAsEscape } from "../../utils/nativeBackButton";
 
 const DialogExample = ({ busy = false, onCloseAutoFocus }: { busy?: boolean; onCloseAutoFocus?: ComponentProps<typeof Modal>["onCloseAutoFocus"] }) => {
   const [open, setOpen] = useState(false);
@@ -15,6 +16,20 @@ const DialogExample = ({ busy = false, onCloseAutoFocus }: { busy?: boolean; onC
     <Modal isOpen={open} onClose={() => setOpen(false)} title="Review" description="Review this action." busy={busy} onCloseAutoFocus={onCloseAutoFocus}>
       <button type="button">First action</button>
       <button type="button">Last action</button>
+    </Modal>
+  </>;
+};
+
+const NestedDialogExample = () => {
+  const [parentOpen, setParentOpen] = useState(false);
+  const [childOpen, setChildOpen] = useState(false);
+  return <>
+    <button type="button" onClick={() => setParentOpen(true)}>Open parent review</button>
+    <Modal isOpen={parentOpen} onClose={() => setParentOpen(false)} title="Parent review">
+      <button type="button" onClick={() => setChildOpen(true)}>Open nested review</button>
+      <Modal isOpen={childOpen} onClose={() => setChildOpen(false)} title="Nested review">
+        <p>Nested content</p>
+      </Modal>
     </Modal>
   </>;
 };
@@ -35,6 +50,22 @@ test("traps keyboard focus, dismisses with Escape and restores the opener", asyn
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   await waitFor(() => expect(trigger).toHaveFocus());
   expect(triggerFocus).toHaveBeenLastCalledWith({ preventScroll: true });
+});
+
+test("routes native back through the topmost dialog and marks it consumed", async () => {
+  const user = userEvent.setup();
+  render(<NestedDialogExample />);
+  await user.click(screen.getByRole("button", { name: "Open parent review" }));
+  await user.click(screen.getByRole("button", { name: "Open nested review" }));
+
+  const childBack = dispatchNativeBackAsEscape();
+  expect(childBack.defaultPrevented).toBe(true);
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Nested review" })).not.toBeInTheDocument());
+  expect(screen.getByRole("dialog", { name: "Parent review" })).toBeInTheDocument();
+
+  const parentBack = dispatchNativeBackAsEscape();
+  expect(parentBack.defaultPrevented).toBe(true);
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Parent review" })).not.toBeInTheDocument());
 });
 
 test("restores the opener when a close-focus callback observes the event", async () => {
@@ -159,7 +190,7 @@ test("confirming a nested deletion closes only its confirmation and restores foc
   expect(screen.getByRole("button", { name: "Delete media" })).toHaveFocus();
 });
 
-test("page dialogs own nested select portals above the floating-window dock", async () => {
+test("unowned page dialogs stay in the application layer below unrelated floating windows", async () => {
   const user = userEvent.setup();
   const Example = () => {
     const [open, setOpen] = useState(false);
@@ -177,8 +208,10 @@ test("page dialogs own nested select portals above the floating-window dock", as
   await user.click(trigger);
   const dialog = screen.getByRole("dialog", { name: "Page dialog" });
   const host = screen.getByTestId("modal-overlay-host");
+  const floatingWindow = screen.getByTestId("floating-window");
   expect(within(host).getByRole("dialog", { name: "Page dialog" })).toBe(dialog);
-  expect(host).toHaveStyle({ zIndex: 10001 });
+  expect(host).toHaveStyle({ zIndex: 50 });
+  expect(Number(host.style.zIndex)).toBeLessThan(Number(floatingWindow.style.zIndex));
   await user.click(screen.getByRole("combobox", { name: "Choice:" }));
   await user.click(within(host).getByRole("option", { name: "Second" }));
   expect(screen.getByRole("combobox")).toHaveTextContent("Second");

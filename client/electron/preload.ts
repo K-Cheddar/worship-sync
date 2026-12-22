@@ -26,6 +26,12 @@ const resourceGovernorSubscription = createSharedEventSubscription<ResourcePolic
   };
 });
 
+const displayTopologySubscription = createSharedEventSubscription<void>((publish) => {
+  const listener = () => publish();
+  ipcRenderer.on("displays-changed", listener);
+  return () => ipcRenderer.removeListener("displays-changed", listener);
+});
+
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld("electronAPI", {
@@ -54,9 +60,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("toggle-window-fullscreen", windowType),
   moveWindowToDisplay: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("move-window-to-display", windowType, displayId),
+  openWindowOnDisplay: (
+    windowType: WindowType,
+    displayId: number,
+    surface?: string,
+  ) =>
+    ipcRenderer.invoke("open-window-on-display", windowType, displayId, surface),
   setDisplayPreference: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("set-display-preference", windowType, displayId),
   getDisplays: () => ipcRenderer.invoke("get-displays"),
+  onDisplaysChanged: (callback: () => void) =>
+    displayTopologySubscription.subscribe(callback),
   identifyDisplay: (displayId: number, generation: number) =>
     ipcRenderer.invoke("identify-display", displayId, generation),
   identifyDisplayForWindow: (windowType: WindowType, generation: number) =>

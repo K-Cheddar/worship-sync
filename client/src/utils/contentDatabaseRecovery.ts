@@ -1,5 +1,11 @@
 import PouchDB from "pouchdb-browser";
 import { recordVerifiedInitialContentReplication } from "./contentReplicationActivity";
+import { copyDeniedContentRecoveryState } from "./deniedContentReplication";
+import {
+  createLocalPouchDatabase,
+  destroyLocalPouchDatabase,
+  releaseLocalPouchDatabase,
+} from "./localPouchDatabase";
 import {
   classifyContentDatabaseHealth,
   isPathologicalRevisionTree,
@@ -8,6 +14,14 @@ import {
   type LocalRevisionLeaf,
   type RevisionTreeMetrics,
 } from "./contentRevisionTree";
+import {
+  classifyContentRecoveryFailure,
+  getUnsupportedAdapterRecovery,
+  retryContentDatabaseRecoveryRecord,
+  supportsContentDatabaseStructuralRecovery,
+  writeRecoveryRecordIfCurrent,
+} from "./contentDatabaseRecoveryState";
+import { isKnownLocalControlDocument } from "./contentDatabaseLocalDocs";
 
 export const CONTENT_DATABASE_RECOVERY_VERSION = 1;
 export const CONTENT_DATABASE_RECOVERY_ROLLBACK_MS = 30 * 24 * 60 * 60 * 1000;
@@ -36,16 +50,6 @@ const MAX_REVS_DIFF_BYTES = 64 * 1024;
 const MAX_ATTACHMENT_BYTES_PER_REVISION = 64 * 1024 * 1024;
 const MAX_ATTACHMENT_BYTES_PER_RECOVERY = 512 * 1024 * 1024;
 const MEDIA_DOCUMENT_ID = "media";
-const APP_REPLICATION_MARKER_ID = "_local/worship-sync-initial-content-replication-v1";
-const KNOWN_POUCH_LOCAL_DOCUMENTS = new Set([
-  APP_REPLICATION_MARKER_ID,
-  "_local/compaction",
-  "_local/purges",
-  "_local/_pouch_dependentDbs",
-  "_local/purgeSeq",
-  "_local/lastSeq",
-]);
-
 export type ContentRecoveryStatus = "disabled" | "inspecting" | "healthy" | "unknown" | "optimizing" | "complete" | "deferred";
 export type ContentRecoveryReason =
   | "inspection-incomplete"
@@ -61,8 +65,10 @@ export type ContentRecoveryReason =
   | "replication-incomplete"
   | "replacement-verification-failed"
   | "network-or-authentication"
+  | "server-access-denied"
   | "recovery-disabled-after-deferral"
-  | "recovery-state-unavailable";
+  | "recovery-state-unavailable"
+  | "recovery-state-changed";
 
 export type ContentDatabaseRecoveryRecord = {
   key: string;
@@ -92,6 +98,7 @@ export type ContentDatabaseRecoveryRecord = {
   completedAt?: number;
   cleanupAfter?: number;
   originalDatabaseCleanedAt?: number;
+  cleanupStartedAt?: number;
   originalRetainedBecauseChanged?: boolean;
   legacyContextPreparedAt?: number;
 };
@@ -113,6 +120,11 @@ export type PreparedContentDatabase = {
   reason?: ContentRecoveryReason;
   record?: ContentDatabaseRecoveryRecord;
 };
+
+export type ContentDatabaseStorageAdapter = "idb" | "cordova-sqlite" | string;
+
+/** Structural inspection and cutover are implemented only for PouchDB's IDB adapter. */
+export { supportsContentDatabaseStructuralRecovery };
 
 type RecoveryReplicationOptions = Record<string, unknown>;
 
@@ -225,19 +237,34 @@ const readRecoveryRecord = async (tenantId: string, baseDatabaseName: string) =>
   }
 };
 
-const writeRecoveryRecord = async (record: ContentDatabaseRecoveryRecord) => {
-  const database = await openRecoveryStateDatabase();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(RECOVERY_STATE_STORE, "readwrite");
-      transaction.objectStore(RECOVERY_STATE_STORE).put(record);
-      transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error ?? new Error("recovery-state-write-aborted"));
-      transaction.onerror = () => reject(transaction.error ?? new Error("recovery-state-write-failed"));
-    });
-  } finally {
-    database.close();
+const preparedFromLatestRecoveryRecord = async (
+  tenantId: string,
+  baseDatabaseName: string,
+): Promise<PreparedContentDatabase> => {
+  const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
+  const record = stored?.status === "complete"
+    ? await resolveLatestSelectedGeneration(tenantId, stored)
+    : stored;
+  if (!record) return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "unknown" };
+  if (record.status === "healthy") {
+    return { enabled: true, selectedDatabaseName: record.selectedDatabaseName, status: "healthy", record };
   }
+  if (record.status === "unknown") {
+    return { enabled: true, selectedDatabaseName: record.selectedDatabaseName, status: "unknown", record };
+  }
+  if (record.status === "complete") {
+    return { enabled: true, selectedDatabaseName: record.selectedDatabaseName, status: "complete", record };
+  }
+  if (record.status === "deferred" || (record.retryAfter && Date.now() < record.retryAfter)) {
+    return {
+      enabled: true,
+      selectedDatabaseName: record.selectedDatabaseName,
+      status: "deferred",
+      reason: record.reason,
+      record,
+    };
+  }
+  return { enabled: true, selectedDatabaseName: record.selectedDatabaseName, status: "optimizing", record };
 };
 
 const recoveryRetryAfter = (attemptCount: number, reason: ContentRecoveryReason) => {
@@ -333,7 +360,24 @@ const indexedDbExists = async (name: string): Promise<boolean | null> => {
 export const getPersistedContentDatabaseRecovery = async (
   tenantId: string,
   baseDatabaseName: string,
+  storageAdapter: ContentDatabaseStorageAdapter = "idb",
 ): Promise<PreparedContentDatabase | undefined> => {
+  if (!supportsContentDatabaseStructuralRecovery(storageAdapter)) {
+    // Native content lives in SQLite. An IDB record cannot establish SQLite
+    // health or authorize selecting an IDB replacement. Ignore absent or
+    // unreadable state so normal native replication remains available; stop
+    // only when a prior record says another generation was already selected.
+    try {
+      if (await indexedDbExists(RECOVERY_STATE_DATABASE) !== true) return undefined;
+      const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
+      const selected = stored?.status === "complete"
+        ? await resolveLatestSelectedGeneration(tenantId, stored)
+        : stored;
+      return getUnsupportedAdapterRecovery(selected, baseDatabaseName);
+    } catch {
+      return undefined;
+    }
+  }
   try {
     const stateDatabaseExists = await indexedDbExists(RECOVERY_STATE_DATABASE);
     if (stateDatabaseExists === false) return undefined;
@@ -373,7 +417,9 @@ export const getPersistedContentDatabaseRecovery = async (
         reason: "recovery-disabled-after-deferral",
         lastFailureAt: Date.now(),
       };
-      await writeRecoveryRecord(deferredRecord);
+      if (!(await writeRecoveryRecordIfCurrent(deferredRecord, record))) {
+        return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+      }
       return {
         enabled: false,
         selectedDatabaseName: record.selectedDatabaseName,
@@ -424,7 +470,9 @@ export const getPersistedContentDatabaseRecovery = async (
         : "recovery-unsupported",
       lastFailureAt: Date.now(),
     };
-    await writeRecoveryRecord(deferredRecord);
+    if (!(await writeRecoveryRecordIfCurrent(deferredRecord, record))) {
+      return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+    }
     return {
       enabled: false,
       selectedDatabaseName: record.selectedDatabaseName,
@@ -445,10 +493,23 @@ export const getPersistedContentDatabaseRecovery = async (
 export const prepareContentDatabaseRecovery = async ({
   tenantId,
   baseDatabaseName,
+  storageAdapter = "idb",
 }: {
   tenantId: string;
   baseDatabaseName: string;
+  storageAdapter?: ContentDatabaseStorageAdapter;
 }): Promise<PreparedContentDatabase> => {
+  if (!supportsContentDatabaseStructuralRecovery(storageAdapter)) {
+    return await getPersistedContentDatabaseRecovery(
+      tenantId,
+      baseDatabaseName,
+      storageAdapter,
+    ) ?? {
+      enabled: false,
+      selectedDatabaseName: baseDatabaseName,
+      status: "unknown",
+    };
+  }
   try {
     const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
     let current = stored?.status === "complete"
@@ -471,7 +532,9 @@ export const prepareContentDatabaseRecovery = async ({
           status: "deferred",
           reason: "replacement-missing-after-cutover",
         };
-        await writeRecoveryRecord(missingReplacementRecord);
+        if (!(await writeRecoveryRecordIfCurrent(missingReplacementRecord, current))) {
+          return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+        }
         return {
           enabled: true,
           selectedDatabaseName: current.selectedDatabaseName,
@@ -489,7 +552,9 @@ export const prepareContentDatabaseRecovery = async ({
             ...current,
             lastInspectionAttemptAt: Date.now(),
           };
-          await writeRecoveryRecord(inspectionUnknown);
+          if (!(await writeRecoveryRecordIfCurrent(inspectionUnknown, current))) {
+            return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+          }
           return {
             enabled: true,
             selectedDatabaseName: current.selectedDatabaseName,
@@ -513,7 +578,9 @@ export const prepareContentDatabaseRecovery = async ({
             lastInspectionAttemptAt: Date.now(),
             lastEligibilityRevalidationAt: Date.now(),
           };
-          await writeRecoveryRecord(nextGeneration);
+          if (!(await writeRecoveryRecordIfCurrent(nextGeneration, current))) {
+            return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+          }
           return {
             enabled: true,
             selectedDatabaseName: current.selectedDatabaseName,
@@ -528,7 +595,9 @@ export const prepareContentDatabaseRecovery = async ({
           lastSuccessfulInspectionAt: Date.now(),
           lastInspectionAttemptAt: Date.now(),
         };
-        await writeRecoveryRecord(inspected);
+        if (!(await writeRecoveryRecordIfCurrent(inspected, current))) {
+          return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+        }
         return {
           enabled: true,
           selectedDatabaseName: current.selectedDatabaseName,
@@ -576,7 +645,9 @@ export const prepareContentDatabaseRecovery = async ({
           ...current,
           lastEligibilityRevalidationAt: inspectedAt,
         };
-        await writeRecoveryRecord(current);
+        if (!(await writeRecoveryRecordIfCurrent(current, stored))) {
+          return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+        }
       } else {
         const classification = classifyContentDatabaseHealth(inspection.metrics);
         if (classification === "healthy" || classification === "abnormal-but-stable") {
@@ -592,7 +663,9 @@ export const prepareContentDatabaseRecovery = async ({
               lastSuccessfulInspectionAt: inspectedAt,
               lastEligibilityRevalidationAt: inspectedAt,
             };
-            await writeRecoveryRecord(healthyRecord);
+            if (!(await writeRecoveryRecordIfCurrent(healthyRecord, current))) {
+              return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+            }
             return {
               enabled: true,
               selectedDatabaseName: inspectionDatabaseName,
@@ -610,7 +683,9 @@ export const prepareContentDatabaseRecovery = async ({
             lastInspectionAttemptAt: inspectedAt,
             lastEligibilityRevalidationAt: inspectedAt,
           };
-          await writeRecoveryRecord(current);
+          if (!(await writeRecoveryRecordIfCurrent(current, stored))) {
+            return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+          }
         }
       }
     }
@@ -655,7 +730,9 @@ export const prepareContentDatabaseRecovery = async ({
     if (inspection.kind === "missing") {
       baseRecord.lastSuccessfulInspectionAt = Date.now();
       baseRecord.lastInspectionAttemptAt = Date.now();
-      await writeRecoveryRecord(baseRecord);
+      if (!(await writeRecoveryRecordIfCurrent(baseRecord, stored))) {
+        return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+      }
       return { enabled: true, selectedDatabaseName: activeDatabaseName, status: "healthy", record: baseRecord };
     }
     if (inspection.kind !== "complete" || !inspection.metrics || !inspection.leaves || !inspection.localDocumentIds) {
@@ -665,7 +742,9 @@ export const prepareContentDatabaseRecovery = async ({
         healthClassification: "unknown",
         lastInspectionAttemptAt: Date.now(),
       };
-      await writeRecoveryRecord(unknownHealthRecord);
+      if (!(await writeRecoveryRecordIfCurrent(unknownHealthRecord, stored))) {
+        return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+      }
       return {
         enabled: true,
         selectedDatabaseName: activeDatabaseName,
@@ -678,7 +757,9 @@ export const prepareContentDatabaseRecovery = async ({
       baseRecord.lastInspectedMetrics = inspection.metrics;
       baseRecord.lastSuccessfulInspectionAt = Date.now();
       baseRecord.lastInspectionAttemptAt = Date.now();
-      await writeRecoveryRecord(baseRecord);
+      if (!(await writeRecoveryRecordIfCurrent(baseRecord, stored))) {
+        return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+      }
       return { enabled: true, selectedDatabaseName: activeDatabaseName, status: "healthy", record: baseRecord };
     }
 
@@ -691,7 +772,9 @@ export const prepareContentDatabaseRecovery = async ({
       lastInspectionAttemptAt: Date.now(),
       lastEligibilityRevalidationAt: Date.now(),
     };
-    await writeRecoveryRecord(eligibleRecord);
+    if (!(await writeRecoveryRecordIfCurrent(eligibleRecord, stored))) {
+      return preparedFromLatestRecoveryRecord(tenantId, baseDatabaseName);
+    }
     return {
       enabled: true,
       selectedDatabaseName: activeDatabaseName,
@@ -709,17 +792,7 @@ export const prepareContentDatabaseRecovery = async ({
 };
 
 export const retryContentDatabaseRecovery = async (record?: ContentDatabaseRecoveryRecord) => {
-  if (!record) return false;
-  if (record.retryAfter && Date.now() < record.retryAfter) return false;
-  const next: ContentDatabaseRecoveryRecord = {
-    ...record,
-    status: "eligible",
-    reason: undefined,
-    retryAfter: undefined,
-    legacyContextPreparedAt: Date.now(),
-  };
-  await writeRecoveryRecord(next);
-  return true;
+  return retryContentDatabaseRecoveryRecord(record, tryAcquireContentRecoveryLock);
 };
 
 /** Persist a one-shot inspection request from credible local replication diagnostics. */
@@ -775,14 +848,16 @@ export const setContentDatabaseRecoveryDeferred = async (
     lastFailureAt: Date.now(),
     retryAfter: recoveryRetryAfter(record.attemptCount, reason),
   };
-  await writeRecoveryRecord(next);
-  return next;
+  const updated = await writeRecoveryRecordIfCurrent(next, record);
+  return updated ? next : await readRecoveryRecord(record.tenantId, record.baseDatabaseName) ?? record;
 };
 
 export const cleanupRetainedContentDatabase = async (
   record: ContentDatabaseRecoveryRecord,
   canCleanup: () => boolean,
+  storageAdapter: ContentDatabaseStorageAdapter = "idb",
 ) => {
+  if (!supportsContentDatabaseStructuralRecovery(storageAdapter)) return "deferred" as const;
   if (record.status !== "complete") return "not-due" as const;
   let allRecords: ContentDatabaseRecoveryRecord[];
   let stateDatabase: IDBDatabase | undefined;
@@ -836,38 +911,57 @@ export const cleanupRetainedContentDatabase = async (
       const originalExists = await indexedDbExists(`_pouch_${candidate.baseDatabaseName}`);
       if (originalExists === null) return "deferred" as const;
       if (!originalExists) {
-        await writeRecoveryRecord({
+        const markedAbsent: ContentDatabaseRecoveryRecord = {
           ...candidate,
           cleanupAfter: undefined,
           originalDatabaseCleanedAt: Date.now(),
-        });
+        };
+        if (!(await writeRecoveryRecordIfCurrent(markedAbsent, candidate))) return "deferred" as const;
         return "already-absent" as const;
       }
-      originalDb = new PouchDB(candidate.baseDatabaseName);
+      originalDb = await createLocalPouchDatabase(candidate.baseDatabaseName);
+      const originalAdapter =
+        (originalDb as PouchDB.Database & { adapter?: string }).adapter;
+      if (!supportsContentDatabaseStructuralRecovery(originalAdapter ?? "unknown")) {
+        return "deferred" as const;
+      }
       const info = await originalDb.info();
       if (
         candidate.originalUpdateSequence === undefined ||
         stableSequence(info.update_seq) !== stableSequence(candidate.originalUpdateSequence)
       ) {
-        await writeRecoveryRecord({
+        const retained: ContentDatabaseRecoveryRecord = {
           ...candidate,
           cleanupAfter: undefined,
           originalRetainedBecauseChanged: true,
-        });
+        };
+        if (!(await writeRecoveryRecordIfCurrent(retained, candidate))) return "deferred" as const;
         return "retained-after-changes" as const;
       }
       if (!canCleanup()) return "deferred" as const;
-      await originalDb.destroy();
-      await writeRecoveryRecord({
+      const cleanupClaim: ContentDatabaseRecoveryRecord = {
         ...candidate,
+        cleanupStartedAt: Date.now(),
+      };
+      if (!(await writeRecoveryRecordIfCurrent(cleanupClaim, candidate))) return "deferred" as const;
+      const databaseToDestroy = originalDb;
+      originalDb = undefined;
+      await releaseLocalPouchDatabase(candidate.baseDatabaseName, databaseToDestroy);
+      await destroyLocalPouchDatabase(candidate.baseDatabaseName);
+      const cleaned: ContentDatabaseRecoveryRecord = {
+        ...cleanupClaim,
         cleanupAfter: undefined,
         originalDatabaseCleanedAt: Date.now(),
-      });
+        cleanupStartedAt: undefined,
+      };
+      if (!(await writeRecoveryRecordIfCurrent(cleaned, cleanupClaim))) return "deferred" as const;
       return "cleaned" as const;
     } catch {
       return "deferred" as const;
     } finally {
-      await originalDb?.close().catch(() => undefined);
+      if (originalDb) {
+        await releaseLocalPouchDatabase(candidate.baseDatabaseName, originalDb).catch(() => undefined);
+      }
     }
   };
 
@@ -888,11 +982,6 @@ const stableSequence = (value: unknown) => {
     return String(value);
   }
 };
-
-const isKnownLocalControlDocument = (id: string) =>
-  KNOWN_POUCH_LOCAL_DOCUMENTS.has(id) ||
-  /^_local\/[A-Za-z0-9._]{22}==$/.test(id) ||
-  /^_local\/doc_.+$/.test(id);
 
 const compareRemoteRevisionPresence = async (
   remoteDb: PouchDB.Database,
@@ -1149,6 +1238,16 @@ export const runContentDatabaseRecovery = async ({
   if (!record || (record.status !== "eligible" && record.status !== "running")) {
     throw new Error("recovery-not-eligible");
   }
+  const recoveryStateChanged = async (): Promise<RunContentRecoveryResult> => {
+    record = await readRecoveryRecord(tenantId, baseDatabaseName) ?? record!;
+    if (record.status === "complete") return { status: "complete", record };
+    return { status: "deferred", record, reason: "recovery-state-changed" };
+  };
+  const persistCurrentRecord = async (next: ContentDatabaseRecoveryRecord) => {
+    if (!(await writeRecoveryRecordIfCurrent(next, record))) return false;
+    record = next;
+    return true;
+  };
   if (record.retryAfter && Date.now() < record.retryAfter) {
     return {
       status: "deferred",
@@ -1156,8 +1255,33 @@ export const runContentDatabaseRecovery = async ({
       reason: record.reason ?? "network-or-authentication",
     };
   }
+  const sourceAdapter = (sourceDb as PouchDB.Database & { adapter?: string }).adapter;
+  if (!supportsContentDatabaseStructuralRecovery(sourceAdapter ?? "unknown")) {
+    const deferred = await setContentDatabaseRecoveryDeferred(record, "recovery-unsupported");
+    if (
+      deferred.status === "complete" ||
+      deferred.generationId !== record.generationId ||
+      deferred.selectedDatabaseName !== record.selectedDatabaseName ||
+      deferred.status !== "deferred" ||
+      deferred.reason !== "recovery-unsupported"
+    ) {
+      record = deferred;
+      return await recoveryStateChanged();
+    }
+    return { status: "deferred", record: deferred, reason: "recovery-unsupported" };
+  }
   if (!isExclusive() || !isCurrent()) {
     const deferred = await setContentDatabaseRecoveryDeferred(record, "multiple-contexts");
+    if (
+      deferred.status === "complete" ||
+      deferred.generationId !== record.generationId ||
+      deferred.selectedDatabaseName !== record.selectedDatabaseName ||
+      deferred.status !== "deferred" ||
+      deferred.reason !== "multiple-contexts"
+    ) {
+      record = deferred;
+      return await recoveryStateChanged();
+    }
     return { status: "deferred", record: deferred, reason: "multiple-contexts" };
   }
 
@@ -1173,8 +1297,7 @@ export const runContentDatabaseRecovery = async ({
     reason: undefined,
     legacyContextPreparedAt: undefined,
   };
-  await writeRecoveryRecord(startedRecord);
-  record = startedRecord;
+  if (!(await persistCurrentRecord(startedRecord))) return await recoveryStateChanged();
 
   const defer = async (
     reason: ContentRecoveryReason,
@@ -1190,10 +1313,21 @@ export const runContentDatabaseRecovery = async ({
         retryAfter: recoveryRetryAfter(record!.attemptCount, reason),
         missingRevisionCount,
       };
-      await writeRecoveryRecord(resumable);
+      if (!(await persistCurrentRecord(resumable))) return await recoveryStateChanged();
       return { status: "deferred" as const, record: resumable, reason };
     }
     const deferred = await setContentDatabaseRecoveryDeferred(record!, reason, missingRevisionCount);
+    if (
+      deferred.status === "complete" ||
+      deferred.generationId !== record!.generationId ||
+      deferred.selectedDatabaseName !== record!.selectedDatabaseName ||
+      deferred.status !== "deferred" ||
+      deferred.reason !== reason
+    ) {
+      record = deferred;
+      return await recoveryStateChanged();
+    }
+    record = deferred;
     return { status: "deferred" as const, record: deferred, reason };
   };
 
@@ -1221,15 +1355,15 @@ export const runContentDatabaseRecovery = async ({
       () => isCurrent() && isExclusive(),
       onAuditProgress,
     );
-    record = {
-      ...record,
+    const auditedRecord: ContentDatabaseRecoveryRecord = {
+      ...record!,
       originalMetrics: originalSnapshot.metrics,
       missingRevisionCount: revisionAudit.missingRevisionCount,
       auditCompleted: true,
       originalUpdateSequence: originalInfoBefore.update_seq,
       phase: "media",
     };
-    await writeRecoveryRecord(record);
+    if (!(await persistCurrentRecord(auditedRecord))) return await recoveryStateChanged();
     if (revisionAudit.missingRevisionCount > 0) {
       return await defer("local-revisions-not-acknowledged", revisionAudit.missingRevisionCount);
     }
@@ -1239,8 +1373,13 @@ export const runContentDatabaseRecovery = async ({
       return await defer("local-database-changed");
     }
 
-    const replacementDb = new PouchDB(replacementDatabaseName);
+    const replacementDb = await createLocalPouchDatabase(replacementDatabaseName, { signal });
     try {
+      const replacementAdapter =
+        (replacementDb as PouchDB.Database & { adapter?: string }).adapter;
+      if (!supportsContentDatabaseStructuralRecovery(replacementAdapter ?? "unknown")) {
+        return await defer("recovery-unsupported");
+      }
       await replacementDb.info();
       if (!isExclusive() || !isCurrent()) return await defer("multiple-contexts");
 
@@ -1251,8 +1390,8 @@ export const runContentDatabaseRecovery = async ({
       });
       if (!isReplicationComplete(mediaReplication)) return await defer("replication-incomplete", undefined, true);
 
-      record = { ...record, phase: "replication" };
-      await writeRecoveryRecord(record);
+      const replicationRecord = { ...record!, phase: "replication" as const };
+      if (!(await persistCurrentRecord(replicationRecord))) return await recoveryStateChanged();
       onPhase?.("replication");
       const replication = remoteDb.replicate.to(replacementDb, {
         retry: false,
@@ -1280,8 +1419,9 @@ export const runContentDatabaseRecovery = async ({
       }
 
       onPhase?.("verification");
-      record = { ...record, phase: "verification" };
-      await writeRecoveryRecord(record);
+      const verificationRecord = { ...record!, phase: "verification" as const };
+      if (!(await persistCurrentRecord(verificationRecord))) return await recoveryStateChanged();
+      await copyDeniedContentRecoveryState(sourceDb, replacementDb);
       await recordVerifiedInitialContentReplication(replacementDb, remoteSourceDatabaseName);
       const replacementSnapshot = await inspectContentDatabaseInWorker(replacementDatabaseName);
       if (replacementSnapshot.kind !== "complete" || !replacementSnapshot.metrics || !replacementSnapshot.leaves) {
@@ -1340,7 +1480,7 @@ export const runContentDatabaseRecovery = async ({
 
       const now = Date.now();
       const completed: ContentDatabaseRecoveryRecord = {
-        ...record,
+        ...record!,
         status: "complete",
         phase: undefined,
         reason: undefined,
@@ -1360,31 +1500,14 @@ export const runContentDatabaseRecovery = async ({
         completedAt: now,
         cleanupAfter: now + CONTENT_DATABASE_RECOVERY_ROLLBACK_MS,
       };
-      await writeRecoveryRecord(completed);
+      if (!(await persistCurrentRecord(completed))) return await recoveryStateChanged();
       return { status: "complete", record: completed };
     } finally {
-      await replacementDb.close().catch(() => undefined);
+      await releaseLocalPouchDatabase(replacementDatabaseName, replacementDb).catch(() => undefined);
     }
   } catch (error) {
-    const failure = error as { status?: number; name?: string };
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const isConnectionFailure =
-      (typeof failure?.status === "number" && (
-        failure.status === 0 ||
-        failure.status === 401 ||
-        failure.status === 403 ||
-        failure.status >= 500
-      )) ||
-      failure?.name === "TypeError" ||
-      failure?.name === "AbortError" ||
-      /network|fetch|offline|timeout|connection|socket/i.test(errorMessage);
-    const reason: ContentRecoveryReason =
-      !isCurrent()
-        ? "multiple-contexts"
-        : isConnectionFailure
-          ? "network-or-authentication"
-          : "recovery-state-unavailable";
-    return await defer(reason, undefined, true);
+    const reason = classifyContentRecoveryFailure(error, isCurrent());
+    return await defer(reason, undefined, reason !== "server-access-denied");
   }
 };
 

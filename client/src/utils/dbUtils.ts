@@ -1,4 +1,9 @@
 import { discoverSongLibrary } from "./songLibraryDiscovery";
+import {
+  allDocsByKeysBatched,
+  allDocsByRangeBatched,
+  bulkDocsBatched,
+} from "./nativeDatabaseQueries";
 import isEqual from "lodash/isEqual";
 import {
   beginSongLibraryRefresh,
@@ -127,8 +132,7 @@ export const getOverlaysByIds = async (
 ): Promise<DBOverlay[]> => {
   if (overlayIds.length === 0) return [];
   const keys = overlayIds.map((id) => `overlay-${id}`);
-  const result = (await db.allDocs({
-    keys,
+  const result = (await allDocsByKeysBatched<DBOverlay>(db, keys, {
     include_docs: true,
   })) as { rows: { doc?: DBOverlay }[] };
   return result.rows
@@ -139,7 +143,7 @@ export const getOverlaysByIds = async (
 export const getAllOverlayDocs = async (
   db: PouchDB.Database,
 ): Promise<DBOverlay[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBOverlay>(db, {
     include_docs: true,
     startkey: "overlay-",
     endkey: "overlay-\uffff",
@@ -158,7 +162,7 @@ export const getAllOverlayDocs = async (
 export const getAllCreditsHistory = async (
   db: PouchDB.Database,
 ): Promise<Record<string, string[]>> => {
-  const result = await db.allDocs({
+  const result = await allDocsByRangeBatched<DBCreditHistory>(db, {
     startkey: CREDIT_HISTORY_ID_PREFIX,
     endkey: CREDIT_HISTORY_ID_PREFIX + "\uffff",
     include_docs: true,
@@ -278,7 +282,7 @@ export const removeCreditHistoryDoc = async (
 export const getAllOverlayHistory = async (
   db: PouchDB.Database,
 ): Promise<Record<string, string[]>> => {
-  const result = await db.allDocs({
+  const result = await allDocsByRangeBatched<DBOverlayHistory>(db, {
     startkey: OVERLAY_HISTORY_ID_PREFIX,
     endkey: OVERLAY_HISTORY_ID_PREFIX + "\uffff",
     include_docs: true,
@@ -387,8 +391,7 @@ export const getCreditDocsByIds = async (
 ): Promise<DBCredit[]> => {
   if (creditIds.length === 0) return [];
   const keys = creditIds.map((id) => getCreditDocId(outlineId, id));
-  const result = (await db.allDocs({
-    keys,
+  const result = (await allDocsByKeysBatched<DBCredit>(db, keys, {
     include_docs: true,
   })) as { rows: { doc?: DBCredit }[] };
   const byId = new Map<string, DBCredit>();
@@ -428,7 +431,7 @@ export const getAllCreditDocsForOutline = async (
   outlineId: string,
 ): Promise<DBCredit[]> => {
   const prefix = `${CREDITS_OUTLINE_INDEX_PREFIX}${encodeURIComponent(outlineId)}-credit-`;
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBCredit>(db, {
     include_docs: true,
     startkey: prefix,
     endkey: `${prefix}\uffff`,
@@ -557,7 +560,7 @@ export async function persistStarterCreditRows(
 ): Promise<void> {
   if (!credits.length || !canCommit()) return;
   const keys = credits.map(credit => getCreditDocId(outlineId, credit.id));
-  const { rows } = await db.allDocs({ keys, include_docs: true }) as {
+  const { rows } = await allDocsByKeysBatched<DBCredit>(db, keys, { include_docs: true }) as {
     rows: Array<{ key: string; doc?: DBCredit; error?: string; value?: { deleted?: boolean } }>;
   };
   const missing = new Set<string>();
@@ -570,7 +573,7 @@ export async function persistStarterCreditRows(
     ...credit, _id: keys[index], outlineId, docType: "credit", createdAt: now, updatedAt: now,
   }] : []);
   if (!docs.length || !canCommit()) return;
-  const results = await db.bulkDocs(docs);
+  const results = await bulkDocsBatched(db, docs);
   for (const [index, result] of results.entries()) {
     if ("ok" in result) continue;
     if (result.name !== "conflict") throw result;
@@ -810,11 +813,13 @@ export const updateAllDocs = async (
   const refreshVersion = beginSongLibraryRefresh(db);
   try {
     // Discover IDs first so a library refresh never reads authored v2 slide bodies.
-    const manifest = await db.allDocs({ include_docs: false, update_seq: true });
+    const manifest = await allDocsByRangeBatched<DBItem>(db, { include_docs: false, update_seq: true });
     if (!Array.isArray(manifest.rows)) throw new Error("The item library manifest is incomplete.");
     const keys = manifest.rows.map((row) => row.id ?? row.key ?? (row.doc as DBItem | undefined)?._id)
-      .filter((id): id is string => Boolean(id) && !id.startsWith("song-v2:slide:"));
-    const allDocs = (keys.length ? await db.allDocs({ keys, include_docs: true }) : { rows: [] }) as allDocsType;
+        .filter((id): id is string => typeof id === "string" && !id.startsWith("song-v2:slide:"));
+    const allDocs = (keys.length
+      ? await allDocsByKeysBatched<DBItem>(db, keys, { include_docs: true })
+      : { rows: [] }) as allDocsType;
     const rows = allDocs.rows ?? [];
     const rowsByKey = new Map(rows.map((row) => [
       row.key ?? row.id ?? (row.doc as DBItem | undefined)?._id,
@@ -826,8 +831,12 @@ export const updateAllDocs = async (
     })) {
       throw new Error("The item library document scan was incomplete.");
     }
-    if (manifest.update_seq !== undefined) {
-      const changes = await db.changes({ since: manifest.update_seq, limit: 1, include_docs: false });
+    if (typeof manifest.update_seq === "string" || typeof manifest.update_seq === "number") {
+      const changes = await (db.changes({
+        since: manifest.update_seq,
+        limit: 1,
+        include_docs: false,
+      }) as unknown as Promise<{ results: unknown[] }>);
       if (changes.results.length > 0) return false;
     }
     const songLibrary = discoverSongLibrary(rows.map((row) => row.doc));
@@ -865,7 +874,7 @@ export const formatAllDocs = async (
 ) => {
   if (!db) return;
   try {
-    const allDocs: allDocsType = (await db.allDocs({
+    const allDocs: allDocsType = (await allDocsByRangeBatched<DBItem>(db, {
       include_docs: true,
     })) as allDocsType;
 
@@ -915,7 +924,7 @@ export const formatAllSongs = async (
 ) => {
   if (!db) return;
   try {
-    const allDocs: allDocsType = (await db.allDocs({
+    const allDocs: allDocsType = (await allDocsByRangeBatched<DBItem>(db, {
       include_docs: true,
     })) as allDocsType;
     const allSongs = allDocs.rows
@@ -952,7 +961,7 @@ export const migrateFreeFormItemsToFormattedSections = async (
 ) => {
   if (!db) return;
   try {
-    const allDocs: allDocsType = (await db.allDocs({
+    const allDocs: allDocsType = (await allDocsByRangeBatched<DBItem>(db, {
       include_docs: true,
     })) as allDocsType;
 
@@ -1043,7 +1052,7 @@ export const migrateFontSizesToPixels = async (
 ): Promise<{ migratedCount: number; errorCount: number }> => {
   if (!db) return { migratedCount: 0, errorCount: 0 };
   try {
-    const allDocs: allDocsType = (await db.allDocs({
+    const allDocs: allDocsType = (await allDocsByRangeBatched<DBItem>(db, {
       include_docs: true,
     })) as allDocsType;
     const itemRows = allDocs.rows.filter(
@@ -1153,7 +1162,7 @@ export const migrateFontSizesToDefaults = async (
 ): Promise<{ migratedCount: number; errorCount: number }> => {
   if (!db) return { migratedCount: 0, errorCount: 0 };
   try {
-    const allDocs: allDocsType = (await db.allDocs({
+    const allDocs: allDocsType = (await allDocsByRangeBatched<DBItem>(db, {
       include_docs: true,
     })) as allDocsType;
     const itemRows = allDocs.rows.filter(
@@ -1548,7 +1557,7 @@ export const migrateDocTypes = async (
 }> => {
   if (!db) return { updatedCount: 0, errorCount: 0, skippedCount: 0 };
   try {
-    const result = (await db.allDocs({ include_docs: true })) as allDocsType;
+    const result = (await allDocsByRangeBatched<DBDoc>(db, { include_docs: true })) as allDocsType;
     let updatedCount = 0;
     let errorCount = 0;
     let skippedCount = 0;

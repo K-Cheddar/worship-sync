@@ -1,5 +1,5 @@
 import { Suspense, useContext, useEffect, useMemo, type ReactNode } from "react";
-import { ListChecks, LogIn } from "lucide-react";
+import { Home as HomeIcon, ListChecks, LogIn } from "lucide-react";
 import {
   Navigate,
   Outlet,
@@ -14,10 +14,12 @@ import { useSelector } from "../hooks";
 import type { RootState } from "../store/store";
 import Icon from "../components/Icon/Icon";
 import ErrorBoundary from "../components/ErrorBoundary/ErrorBoundary";
+import PlatformCapabilityRouteGuard from "../components/PlatformCapabilityRouteGuard/PlatformCapabilityRouteGuard";
 import { cn } from "../utils/cnHelper";
 import {
   getAccountSection,
   getActiveAccountSection,
+  getVisibleAccountNavGroups,
   parseLegacyAccountTab,
   type AccountTabId,
 } from "./Account/accountConstants";
@@ -132,7 +134,7 @@ const AccountShell = () => {
   const location = useLocation();
   const { loginState, churchName } = useContext(GlobalInfoContext) || {};
   const { canManage, toolbarLogos } = useAccountPage();
-  const { pathname: pendingPathname, clear } = usePendingRouteNavigation();
+  const { pathname: pendingPathname, clear, request } = usePendingRouteNavigation();
   useEffect(() => {
     if (!canManage) clear();
   }, [canManage, clear]);
@@ -145,6 +147,36 @@ const AccountShell = () => {
       ),
     [canManage, location.pathname, pendingPathname],
   );
+  const contextualPrimaryNavigation = useMemo(() => {
+    if (!canManage) return undefined;
+    const groups = getVisibleAccountNavGroups();
+    return {
+      destinations: [
+        {
+          id: "home",
+          label: "Home",
+          path: "/home",
+          activePaths: ["/home"],
+          icon: HomeIcon,
+        },
+        ...groups.map((group) => {
+          const defaultSection = group.sections.find(
+            (section) => section.id === group.defaultSectionId,
+          ) ?? group.sections[0];
+          return {
+            id: group.id,
+            label: group.label,
+            path: defaultSection.path,
+            activePaths: group.sections.map((section) => section.path),
+            icon: group.icon,
+          };
+        }),
+      ],
+      activePath: pendingPathname || location.pathname,
+      pendingPath: pendingPathname,
+      onNavigate: request,
+    };
+  }, [canManage, location.pathname, pendingPathname, request]);
   const scrollbarWidth = useSelector(
     (state: RootState) => state.undoable.present.preferences.scrollbarWidth,
   );
@@ -155,7 +187,8 @@ const AccountShell = () => {
       centerTitleOnMobile
       {...PAGE_APPEARANCES.churchAdministration}
       compactMobileToolbar
-      className="[--account-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--account-bottom-navigation-height)] lg:[--account-bottom-navigation-height:0px]"
+      showPrimaryNavigation
+      contextualPrimaryNavigation={contextualPrimaryNavigation}
       toolbarLogos={toolbarLogos}
       churchName={churchNameTrimmed}
       scrollbarWidth={scrollbarWidth}
@@ -245,9 +278,11 @@ const AccountRoutes = () => (
           <Route
             path={getAccountSection("controllers").routePath}
             element={
-              <AccountSectionRoute sectionId="controllers">
-                <AccountControllersPage />
-              </AccountSectionRoute>
+              <PlatformCapabilityRouteGuard>
+                <AccountSectionRoute sectionId="controllers">
+                  <AccountControllersPage />
+                </AccountSectionRoute>
+              </PlatformCapabilityRouteGuard>
             }
           />
           <Route

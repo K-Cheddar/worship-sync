@@ -3,7 +3,7 @@ import "fake-indexeddb/auto";
 import PouchDB from "pouchdb-browser";
 import type { DBItem } from "../types";
 import { createSong, deleteSong, deleteSongV2AfterValidation, loadSong, loadSongV2Snapshot, saveSong, songToLibraryProjection, SongV2DeletedError, SongV2DeletionDeferredError, SongV2DeletionIncompleteError } from "./songPersistence";
-import { createSongV2, ensureSongV2CleanupDiscovery, persistSongV2CleanupErrors, reconcilePendingSongV2Cleanup, reconcileSongV2Orphans, saveSongV2, saveSongV2FromBaseline } from "./songV2Writer";
+import { createSongV2, ensureSongV2CleanupDiscovery, persistSongV2CleanupErrors, reconcilePendingSongV2Cleanup, reconcileSongV2Orphans, resumeSongV2Write, saveSongV2, saveSongV2FromBaseline, SongV2MutationNotAuthorizedError, SongV2WriteError } from "./songV2Writer";
 import { persistLocalImageCloudCopy } from "./localImageAssets";
 
 const source = (): DBItem => ({
@@ -320,9 +320,12 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     await expect(saveSongV2FromBaseline(db, baseline.hydrated, local)).rejects.toMatchObject({
       name: "SongV2WriteError", progress: { created: [orphan._id] },
     });
+    const orphanAfterFirstAttempt = await db.get(orphan._id);
     put.mockClear();
     const result = await saveSongV2FromBaseline(db, baseline.hydrated, local);
-    expect(put.mock.calls.map(([doc]) => doc._id)).toEqual([orphan._id, baseline.arrangements[0]._id]);
+    expect(put.mock.calls.map(([doc]) => doc._id)).toEqual([baseline.arrangements[0]._id]);
+    expect(result.written).toContain(orphan._id);
+    expect(result.snapshot.slides.find(slide => slide._id === orphan._id)?._rev).toBe(orphanAfterFirstAttempt._rev);
     expect(result.snapshot.slides.some(slide => slide._id === orphan._id)).toBe(true);
 
   });
@@ -347,14 +350,17 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     await expect(saveSongV2FromBaseline(db, baseline.hydrated, local)).rejects.toMatchObject({
       name: "SongV2WriteError", progress: { created: ["song-v2:slide:real-song:new:new-slide", "song-v2:arrangement:real-song:new"] },
     });
+    const childBeforeRetry = await db.get("song-v2:slide:real-song:new:new-slide");
+    const arrangementBeforeRetry = await db.get("song-v2:arrangement:real-song:new");
     put.mockClear();
 
     const result = await saveSongV2FromBaseline(db, baseline.hydrated, local);
     expect(put.mock.calls.map(([doc]) => doc._id)).toEqual([
-      "song-v2:slide:real-song:new:new-slide",
-      "song-v2:arrangement:real-song:new",
       baseline.root._id,
     ]);
+    expect(result.snapshot.slides.find(slide => slide._id === childBeforeRetry._id)?._rev).toBe(childBeforeRetry._rev);
+    expect(result.snapshot.arrangements.find(arrangement => arrangement._id === arrangementBeforeRetry._id)?._rev)
+      .toBe(arrangementBeforeRetry._rev);
     expect(result.song.arrangements.map(arrangement => arrangement.id)).toEqual(["a", "new"]);
     expect(result.song.arrangements[1].slides[0].id).toBe("new-slide");
   });
@@ -427,6 +433,59 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     expect(projection.arrangements[0].slides).toEqual([]);
     expect(projection.slides).toEqual([]);
     await expect(db.get("real-song")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("stops before the next Song V2 write when permission is removed after a child commits", async () => {
+    await createSongV2(db, source());
+    const baseline = await loadSongV2Snapshot(db, "real-song");
+    const desired = copy(baseline.hydrated);
+    desired.name = "Permission guarded title";
+    desired.arrangements[0].slides[0].boxes[0].words = "First child committed";
+    let authorized = true;
+    const mutationGuard = Object.assign(
+      () => authorized,
+      { onWriteCommitted: () => { authorized = false; } },
+    );
+    const put = jest.spyOn(db, "put");
+
+    let interrupted: SongV2WriteError | null = null;
+    try {
+      await saveSongV2FromBaseline(db, baseline.hydrated, desired, baseline, mutationGuard);
+    } catch (error) {
+      if (error instanceof SongV2WriteError) interrupted = error;
+      else throw error;
+    }
+
+    expect(interrupted).toBeInstanceOf(SongV2WriteError);
+    expect(interrupted?.progress.written).toEqual([baseline.slides[0]._id]);
+    expect(interrupted?.remainingDocumentIds).toContain(baseline.root._id);
+    expect(put.mock.calls.map(([document]) => document._id)).toEqual([baseline.slides[0]._id]);
+    expect((await db.get(baseline.slides[0]._id) as any).boxes[0].words).toBe("First child committed");
+    expect((await db.get(baseline.root._id) as any).name).toBe("Song");
+
+    authorized = true;
+    await resumeSongV2Write(db, interrupted!, mutationGuard);
+
+    expect(put.mock.calls.map(([document]) => document._id)).toEqual([
+      baseline.slides[0]._id,
+      baseline.root._id,
+    ]);
+    expect((await db.get(baseline.root._id) as any).name).toBe("Permission guarded title");
+    expect((await db.get(baseline.slides[0]._id) as any).boxes[0].words).toBe("First child committed");
+  });
+
+  it("enforces the mutation guard before a legacy song commit", async () => {
+    await createSong(db, source());
+    const baseline = await loadSong(db, "real-song");
+    const desired = copy(baseline);
+    desired.name = "Unauthorized title";
+    const put = jest.spyOn(db, "put");
+
+    await expect(saveSong(db, desired, baseline, undefined, undefined, () => false))
+      .rejects.toBeInstanceOf(SongV2MutationNotAuthorizedError);
+
+    expect(put).not.toHaveBeenCalled();
+    expect((await loadSong(db, "real-song")).name).toBe("Song");
   });
 
   it("rejects a same-slide remote edit without overwriting it", async () => {

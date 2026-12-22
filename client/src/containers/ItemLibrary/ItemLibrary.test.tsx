@@ -88,6 +88,7 @@ const createItemDatabase = (documents: DBItem[]) => {
 
 describe("ItemLibrary route initialization", () => {
   let getBoundingClientRectSpy: jest.SpyInstance;
+  let clientWidthDescriptor: PropertyDescriptor | undefined;
 
   beforeEach(() => {
     getBoundingClientRectSpy = jest
@@ -117,6 +118,12 @@ describe("ItemLibrary route initialization", () => {
 
   afterEach(() => {
     getBoundingClientRectSpy.mockRestore();
+    if (clientWidthDescriptor) {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidthDescriptor);
+      clientWidthDescriptor = undefined;
+    } else {
+      Reflect.deleteProperty(HTMLElement.prototype, "clientWidth");
+    }
     window.localStorage.removeItem("worshipsync_presentation_controller_mode");
     window.localStorage.removeItem("timerInfo");
     globalFireDbInfo.db = undefined;
@@ -157,6 +164,11 @@ describe("ItemLibrary route initialization", () => {
 
   it("shows separate update columns and sorts by clicking column headings", async () => {
     const user = userEvent.setup();
+    clientWidthDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      value: 1200,
+    });
     const documents: DBItem[] = [
       { _id: "custom-alpha", name: "Alpha", type: "free", createdAt: "invalid", updatedAt: "2026-11-10T12:00:00.000Z", updatedBy: "Casey" } as unknown as DBItem,
       { _id: "custom-beta", name: "Beta", type: "free", createdAt: "2026-11-01T12:00:00.000Z", updatedAt: "2026-11-17T12:00:00.000Z", updatedBy: "Dana" } as unknown as DBItem,
@@ -249,8 +261,8 @@ describe("ItemLibrary route initialization", () => {
     );
 
     await screen.findByTitle("Song");
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all results" })).toBeEnabled());
-    await user.click(screen.getByRole("checkbox", { name: "Select all results" }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all matching items" })).toBeEnabled());
+    await user.click(screen.getByRole("checkbox", { name: "Select all matching items" }));
     expect(screen.getByText("Delete selected (3)")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Delete selected/ }));
 
@@ -313,15 +325,15 @@ describe("ItemLibrary route initialization", () => {
     const utils = render(view(editableGlobalContext));
 
     await screen.findByTitle("Pending Custom");
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all results" })).toBeEnabled());
-    await user.click(screen.getByRole("checkbox", { name: "Select all results" }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all matching items" })).toBeEnabled());
+    await user.click(screen.getByRole("checkbox", { name: "Select all matching items" }));
     await user.click(screen.getByRole("button", { name: /Delete selected/ }));
     const dialog = await screen.findByRole("dialog", { name: "Delete selected items" });
     await user.click(within(dialog).getByRole("button", { name: "Delete selected" }));
     await waitFor(() => expect(database.remove).toHaveBeenCalledTimes(1));
 
     utils.rerender(view(viewOnlyGlobalContext));
-    expect(screen.queryByRole("checkbox", { name: "Select all results" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Select all matching items" })).not.toBeInTheDocument();
     finishRemove();
 
     const activity = within(screen.getByRole("complementary", { name: "Activity" }));

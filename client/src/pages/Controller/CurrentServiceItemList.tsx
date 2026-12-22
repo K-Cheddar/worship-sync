@@ -37,7 +37,7 @@ const CurrentItemRow = ({
     <li
       ref={rowRef}
       className={cn(
-        "flex min-h-8 min-w-0 items-center gap-2 rounded-md border-l-2 px-2 py-1",
+        "flex min-h-[32px] min-w-0 items-center gap-2 rounded-md border-l-2 px-2 py-1",
         isActive
           ? "border-l-emerald-400 bg-emerald-500/12"
           : "border-l-transparent",

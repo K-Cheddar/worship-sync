@@ -11,6 +11,7 @@ import { getDisplayPairingDestination } from "../utils/displaySurface";
 import { isElectron } from "../utils/environment";
 import { getPairingCodeErrorMessage } from "../utils/authUserMessages";
 import { getAuthRedirectToFromState } from "../utils/authRedirectPath";
+import { invalidateAuthenticatedSessionGeneration } from "../api/authErrorBus";
 import { GlobalInfoContext } from "../context/globalInfo";
 import { recordStartupDiagnostic } from "../utils/startupDiagnostics";
 import type { DevicePairingRequestStartResponse, RedeemDisplayPairingResponse, RedeemWorkstationPairingResponse } from "../api/authTypes";
@@ -40,6 +41,7 @@ const WorkstationPair = ({ lockedPairType }: { lockedPairType: "workstation" | "
 
   const finishPairing = useCallback(async (response: RedeemWorkstationPairingResponse | RedeemDisplayPairingResponse) => {
     recordStartupDiagnostic("auth", "pairing.completed", { deviceKind: lockedPairType });
+    invalidateAuthenticatedSessionGeneration();
     if (lockedPairType === "display") {
       const displayResponse = response as RedeemDisplayPairingResponse;
       clearWorkstationToken(); setDisplayToken(displayResponse.credential); await context?.refreshAuthBootstrap();

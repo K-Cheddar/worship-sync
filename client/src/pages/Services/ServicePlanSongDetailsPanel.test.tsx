@@ -11,8 +11,20 @@ import {
   createMockGlobalContext,
   createMockPouchDB,
 } from "../../test/mocks";
+import { setActiveContentDatabase } from "../../store/deferredItemMutations";
 import type { DBItem } from "../../types";
 import ServicePlanSongDetailsPanel from "./ServicePlanSongDetailsPanel";
+
+const activateContentDatabase = (
+  db: ReturnType<typeof createMockPouchDB>,
+  churchId = "church-1",
+  accountId = "test-user-id",
+) => setActiveContentDatabase({
+  scopeId: JSON.stringify([churchId, accountId, "test", db.name]),
+  databaseKey: "test",
+  churchId,
+  accountId,
+}, db);
 
 jest.mock("../../containers/ItemEditor/LyricsEditor", () => ({
   __esModule: true,
@@ -78,6 +90,7 @@ const renderPanel = (
   db: ReturnType<typeof createMockPouchDB>,
   onEditingChange = jest.fn(),
 ) => {
+  activateContentDatabase(db);
   const store = configureStore({
     reducer: {
       allDocs: allDocsReducer,
@@ -110,6 +123,10 @@ const renderPanel = (
 };
 
 describe("ServicePlanSongDetailsPanel", () => {
+  afterEach(() => {
+    setActiveContentDatabase(null);
+  });
+
   it("exits edit mode, updates visible details, and notifies its parent after saving", async () => {
     const put = jest.fn().mockResolvedValue({ ok: true, id: song._id, rev: "2-new" });
     const db = createMockPouchDB({
@@ -126,6 +143,7 @@ describe("ServicePlanSongDetailsPanel", () => {
     fireEvent.change(screen.getByLabelText(/Artist/i), {
       target: { value: "Phil Wickham and team" },
     });
+    activateContentDatabase(db);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
@@ -158,6 +176,7 @@ describe("ServicePlanSongDetailsPanel", () => {
     fireEvent.change(screen.getByLabelText(/Song name/i), {
       target: { value: "Pending song name" },
     });
+    activateContentDatabase(db);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(

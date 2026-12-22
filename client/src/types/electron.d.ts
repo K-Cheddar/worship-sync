@@ -78,13 +78,29 @@ export interface Display {
 }
 
 export interface WindowState {
+  /** Saved display preference, retained while that screen is disconnected. */
   displayId?: number;
+  /** Current physical placement while the native window is open. */
+  actualDisplayId?: number;
+  status?: "loading" | "ready" | "failed";
+  error?: string;
+  /** The page finished its main-frame load; initial paint is tracked separately by status. */
+  mainFrameLoaded?: boolean;
   x?: number;
   y?: number;
   width?: number;
   height?: number;
   isFullScreen?: boolean;
 }
+
+export type WindowPlacementResult =
+  | "placed"
+  | "display-unavailable"
+  | "window-not-open"
+  | "placement-failed"
+  | "window-load-failed"
+  | "shutting-down"
+  | "superseded";
 
 export interface WindowStatesInfo {
   /** Per-window state keyed by window key, each carrying whether it is open. */
@@ -174,12 +190,18 @@ export interface ElectronAPI {
   moveWindowToDisplay: (
     windowType: WindowType,
     displayId: number,
-  ) => Promise<boolean>;
+  ) => Promise<WindowPlacementResult>;
+  openWindowOnDisplay: (
+    windowType: WindowType,
+    displayId: number,
+    surface?: "projector" | "monitor" | "stream",
+  ) => Promise<WindowPlacementResult>;
   setDisplayPreference: (
     windowType: WindowType,
     displayId: number,
   ) => Promise<boolean>;
   getDisplays: () => Promise<Display[]>;
+  onDisplaysChanged?: (callback: () => void) => () => void;
   /**
    * Flash a click-through "identify" glow on the given display (e.g. on menu hover).
    * `generation` is the menu-session token used to reject stale shows after close.
@@ -206,7 +228,7 @@ export interface ElectronAPI {
   onWindowStateChanged: (callback: () => void) => () => void;
   checkForUpdates: () => Promise<{
     available: boolean;
-    updateInfo?: unknown;
+    updateInfo?: { version?: string };
     error?: string;
     message?: string;
   }>;
@@ -381,6 +403,9 @@ export interface ElectronAPI {
 }
 
 declare global {
+  /** Global alias for legacy test mocks and Window's preload bridge. */
+  type ElectronAPI = import("./electron").ElectronAPI;
+
   interface Window {
     electronAPI?: ElectronAPI;
     __ELECTRON__?: boolean;

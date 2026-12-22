@@ -40,6 +40,7 @@ import {
   type EntityListFilterState,
 } from "../components/EntityListFilters";
 import EntityRow from "../components/EntityRow";
+import TeamOwnershipField from "../components/TeamOwnershipField";
 import TeamsCrossSectionLink from "../components/TeamsCrossSectionLink";
 import TeamsReturnToolbar from "../components/TeamsReturnToolbar";
 import TeamsSectionReturnPrompt from "../components/TeamsSectionReturnPrompt";
@@ -54,6 +55,7 @@ import {
   describeDeletionImpacts,
   isActive,
   positionMatchesListQuery,
+  resolveTeamCreationSelection,
 } from "../teamsUtils";
 import {
   TEAMS_POSITION_EDIT_SEARCH_PARAM,
@@ -69,6 +71,7 @@ import { useTeamsTeamSearchParam } from "../hooks/useTeamsTeamSearchParam";
 import type { TeamsData } from "../types";
 
 type PositionDraft = {
+  teamId: string;
   name: string;
   description: string;
   icon: PositionIcon | "";
@@ -119,11 +122,13 @@ const PositionManager = ({
     [activeTeams, canEditTeam],
   );
   const [selectedTeamId, setSelectedTeamId] = useState("");
+  const [createBaselineTeamId, setCreateBaselineTeamId] = useState("");
   const [editing, setEditing] = useState<TeamPosition | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [deleting, setDeleting] = useState<TeamPosition | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [draft, setDraft] = useState<PositionDraft>({
+    teamId: "",
     name: "",
     description: "",
     icon: "",
@@ -163,11 +168,16 @@ const PositionManager = ({
     applyTeamId,
   );
 
-  // Default the selected team to the first active team once teams load.
-  const teamId = selectedTeamId || activeTeams[0]?.teamId || "";
-  const creationTeamId = canEditTeam(teamId)
-    ? teamId
-    : editableTeams[0]?.teamId || "";
+  const defaultCreationTeamId = resolveTeamCreationSelection(
+    selectedTeamId,
+    listFilters.teamIds,
+    editableTeams.map((team) => team.teamId),
+  );
+  const creationTeamId = editing
+    ? editing.teamId
+    : editableTeams.some((team) => team.teamId === draft.teamId)
+      ? draft.teamId
+      : "";
   const positionTeamId = editing?.teamId || creationTeamId;
   const canEditCurrent = editing
     ? canEditTeam(editing.teamId)
@@ -237,6 +247,7 @@ const PositionManager = ({
     setEditing(null);
     setShowCreate(false);
     setDraft({
+      teamId: "",
       name: "",
       description: "",
       icon: "",
@@ -244,6 +255,7 @@ const PositionManager = ({
       defaultMicrophoneId: "",
       defaultIemId: "",
     });
+    setCreateBaselineTeamId("");
   };
 
   useEffect(() => {
@@ -350,6 +362,12 @@ const PositionManager = ({
         ? await updateTeamPosition(churchId, wasEditing.positionId, payload)
         : await createTeamPosition(churchId, payload);
       onSaved(response.position, wasEditing ? undefined : localPositionId);
+      const hiddenByCurrentFilters = (
+        listFilters.teamIds.length > 0 && !listFilters.teamIds.includes(positionTeamId)
+      ) || !positionMatchesListQuery(response.position, listQuery);
+      if (!wasEditing && hiddenByCurrentFilters) {
+        showToast("Position created, but hidden by the current filters.", "neutral");
+      }
       if (editorSessionRef.current === editorSession) {
         if (wasEditing) {
           setEditing((current) =>
@@ -360,6 +378,7 @@ const PositionManager = ({
         }
         if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) {
           const savedDraft: PositionDraft = {
+            teamId: response.position.teamId,
             name: response.position.name,
             description: response.position.description || "",
             icon: response.position.icon || "",
@@ -389,9 +408,12 @@ const PositionManager = ({
   // disables this button.
   const currentEditorKey = editing ? editing.positionId : CREATE_SAVING_KEY;
   const isSavingCurrent = savingIds.has(currentEditorKey);
-  const draftDiffersFromSaved = editing
+  const draftDiffersFromSaved = !showCreate
+    ? false
+    : editing
     ? JSON.stringify(draft) !==
     JSON.stringify({
+      teamId: editing.teamId,
       name: editing.name,
       description: editing.description || "",
       icon: editing.icon || "",
@@ -401,6 +423,7 @@ const PositionManager = ({
     })
     : JSON.stringify(draft) !==
     JSON.stringify({
+      teamId: createBaselineTeamId,
       name: "",
       description: "",
       icon: "",
@@ -421,9 +444,9 @@ const PositionManager = ({
     editorSessionRef.current += 1;
     setShowFilters(false);
     setEditing(position);
-    setSelectedTeamId(position.teamId);
     setShowCreate(true);
     setDraft({
+      teamId: position.teamId,
       name: position.name,
       description: position.description || "",
       icon: position.icon || "",
@@ -474,11 +497,21 @@ const PositionManager = ({
       <CreatePanel
         open={showCreate}
         onOpenCreate={() => {
-          if (!creationTeamId) return;
+          if (!defaultCreationTeamId) return;
           requestDiscardAction(() => {
             setShowFilters(false);
-            setSelectedTeamId(creationTeamId);
-            reset();
+            editorSessionRef.current += 1;
+            setEditing(null);
+            setDraft({
+              teamId: defaultCreationTeamId,
+              name: "",
+              description: "",
+              icon: "",
+              qualificationAreaId: "",
+              defaultMicrophoneId: "",
+              defaultIemId: "",
+            });
+            setCreateBaselineTeamId(defaultCreationTeamId);
             setShowCreate(true);
           });
         }}
@@ -530,6 +563,9 @@ const PositionManager = ({
               <>
                 {teamPositions.length === 0 ? (
                   <p className="text-sm text-gray-300">No positions match the current filters.</p>
+                ) : null}
+                {editableTeams.length === 0 ? (
+                  <p className="text-sm text-gray-300">You don&apos;t have permission to add positions to any active team.</p>
                 ) : null}
                 {teamPositions.length > 0 && filteredTeamPositions.length === 0 ? (
                   <p className="text-sm text-gray-300">No matches.</p>
@@ -613,14 +649,18 @@ const PositionManager = ({
           />
         }
       >
-        <p className="text-xs text-gray-400">
-          Adding to{" "}
-          <span className="font-semibold text-gray-200">
-            {activeTeams.find((team) => team.teamId === positionTeamId)?.name ||
-              "a team"}
-          </span>
-          .
-        </p>
+        <TeamOwnershipField
+          teams={editing ? teams.filter((team) => team.teamId === editing.teamId) : editableTeams}
+          value={editing?.teamId || (editableTeams.some((team) => team.teamId === draft.teamId) ? draft.teamId : "")}
+          disabled={Boolean(editing) || isSavingCurrent}
+          onChange={(teamId) => setDraft((current) => ({
+            ...current,
+            teamId,
+            qualificationAreaId: "",
+            defaultMicrophoneId: "",
+            defaultIemId: "",
+          }))}
+        />
         <Input label="Name" value={draft.name} onChange={(name) => setDraft((d) => ({ ...d, name: String(name) }))} />
         <EntityIconPicker context="position" value={draft.icon || ""} onChange={(icon) => setDraft((d) => ({ ...d, icon }))} />
         <TextArea label="Description" value={draft.description || ""} textareaClassName="min-h-24" onChange={(description) => setDraft((d) => ({ ...d, description }))} />
@@ -676,9 +716,9 @@ const PositionManager = ({
                 ]}
               />
             </div>
-            {teamId ? (
+            {positionTeamId ? (
               <TeamsCrossSectionLink
-                to={buildTeamsQualificationsPath(teamId)}
+                to={buildTeamsQualificationsPath(positionTeamId)}
                 returnTo={
                   editing
                     ? {
@@ -690,7 +730,7 @@ const PositionManager = ({
                     }
                     : {
                       label: "Back to positions",
-                      pathname: buildTeamsPositionsPath(teamId),
+                      pathname: buildTeamsPositionsPath(positionTeamId),
                     }
                 }
                 className="mb-1 shrink-0"
@@ -703,7 +743,7 @@ const PositionManager = ({
             When this position needs more than one person per service, auto-fill uses this
             area&apos;s levels to avoid pairing two lowest-level people together.
           </p>
-          {teamQualificationAreaOptions.length === 0 && teamId ? (
+          {teamQualificationAreaOptions.length === 0 && positionTeamId ? (
             <p className="mt-1 text-xs text-amber-200/90">
               No qualification areas on this team yet. Use Edit qualifications to add one.
             </p>

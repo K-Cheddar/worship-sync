@@ -2,6 +2,7 @@ import PouchDB from "pouchdb-browser";
 
 import { DBItem, SongAudio } from "../types";
 import { loadSong, saveSong } from "./songPersistence";
+import type { SongV2MutationGuard } from "./songV2Writer";
 
 /**
  * Deletes the private object before removing its only durable pointer. If the
@@ -25,16 +26,18 @@ export const persistSongAudioAttachment = async ({
   songId,
   audio,
   baselineSong,
+  mutationGuard,
 }: {
   db: PouchDB.Database;
   songId: string;
   audio: SongAudio | null;
   baselineSong?: DBItem;
+  mutationGuard?: SongV2MutationGuard;
 }): Promise<DBItem> => {
   const existing = baselineSong ?? await loadSong(db, songId);
   if (existing._id !== songId) throw new Error("Cannot save audio using another song's baseline");
   const next: DBItem = { ...existing };
   next.songAudio = audio ?? undefined;
 
-  return saveSong(db, next, existing);
+  return saveSong(db, next, existing, undefined, undefined, mutationGuard);
 };

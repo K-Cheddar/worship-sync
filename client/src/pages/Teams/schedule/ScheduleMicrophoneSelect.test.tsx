@@ -81,6 +81,6 @@ describe("ScheduleMicrophoneSelect", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("combobox", { name: /Microphone for Lead/i }),
-    ).toHaveClass("max-md:min-h-[2rem]", "max-md:text-sm");
+    ).toHaveClass("max-md:min-h-[44px]", "max-md:text-sm");
   });
 });

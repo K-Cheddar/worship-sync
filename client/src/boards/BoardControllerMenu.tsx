@@ -10,6 +10,9 @@ import { useInterfaceZoom } from "../hooks/useInterfaceZoom";
 import { buildBoardDisplayRoute, buildBoardDisplayUrl } from "./boardUtils";
 import { getDisplayLabel } from "../utils/displayUtils";
 import { isElectronDisplayWindowOpen } from "../utils/isElectronDisplayWindowOpen";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
+import { useToast } from "../context/toastContext";
+import { getWindowPlacementFailureMessage } from "../utils/windowPlacementFeedback";
 import type { MenuItemType } from "../types";
 import type { WindowType } from "../types/electron";
 
@@ -31,17 +34,18 @@ export const BoardControllerMenu = ({
   const {
     isElectron,
     displays,
+    displayDiscoveryStatus,
     windowStates,
+    refreshDisplays,
     openWindow,
     closeWindow,
-    focusWindow,
-    moveWindowToDisplay,
-    setDisplayPreference,
+    openWindowOnDisplay: placeWindowOnDisplay,
     identifyDisplay,
     identifyDisplayForWindow,
     hideIdentifyDisplay,
     cancelIdentifyDisplay,
   } = useElectronWindows();
+  const { showToast } = useToast();
   const {
     getHandlers: getIdentifyHoverHandlers,
     cancel: cancelIdentifyHover,
@@ -60,7 +64,13 @@ export const BoardControllerMenu = ({
     prepareBoardDisplay();
     try {
       if (isElectron) {
-        await openWindow(windowType);
+        const opened = await openWindow(windowType);
+        if (!opened) {
+          showToast(
+            "The display window could not load. Choose Recover from the display menu to try again.",
+            "error",
+          );
+        }
       } else {
         const webRoute =
           windowType === "board" ? buildBoardDisplayRoute() : "/projector";
@@ -71,6 +81,7 @@ export const BoardControllerMenu = ({
       }
     } catch (error) {
       console.error(error);
+      showToast("The display window could not open.", "error");
     }
   };
 
@@ -85,35 +96,83 @@ export const BoardControllerMenu = ({
         return;
       }
 
-      const moved = await moveWindowToDisplay(windowType, displayId);
-      if (moved) {
-        await focusWindow(windowType);
-        return;
+      const result = await placeWindowOnDisplay(windowType, displayId);
+      const errorMessage = getWindowPlacementFailureMessage(result);
+      if (errorMessage) {
+        showToast(errorMessage, "error");
       }
-
-      await setDisplayPreference(windowType, displayId);
-      await openWindow(windowType);
     } catch (error) {
       console.error(error);
+      showToast("The window could not be opened on that display.", "error");
     }
   };
 
-  const buildDisplaySubItems = (windowType: WindowType) => [
-    {
+  const buildDisplaySubItems = (windowType: WindowType) => {
+    const lastUsedDisplay = {
       text: "Last Used Display",
       onClick: () => openWindowOnLastUsedDisplay(windowType),
       ...getIdentifyHoverHandlers((generation) => {
         void identifyDisplayForWindow?.(windowType, generation);
       }),
-    },
-    ...displays.map((display, index) => ({
-      text: getDisplayLabel(display, index),
-      onClick: () => openWindowOnDisplay(windowType, display.id),
-      ...getIdentifyHoverHandlers((generation) => {
-        void identifyDisplay?.(display.id, generation);
-      }),
-    })),
-  ];
+    };
+    if (displayDiscoveryStatus === "loading") {
+      return [lastUsedDisplay, { text: "Finding displays…", disabled: true }];
+    }
+    if (displayDiscoveryStatus === "error") {
+      return [
+        lastUsedDisplay,
+        { text: "Could not find displays", disabled: true },
+        { text: "Try again", onClick: () => void refreshDisplays() },
+      ];
+    }
+    return [
+      lastUsedDisplay,
+      ...displays.map((display, index) => ({
+        text: getDisplayLabel(display, index),
+        onClick: () => openWindowOnDisplay(windowType, display.id),
+        ...getIdentifyHoverHandlers((generation) => {
+          void identifyDisplay?.(display.id, generation);
+        }),
+      })),
+    ];
+  };
+
+  const displayOutputsAvailable = getPlatformCapabilities().displayOutputs;
+  const boardMenuItem: MenuItemType | null = !displayOutputsAvailable
+    ? null
+    : canOpenBoard || boardWindowOpen
+    ? {
+        text: boardWindowOpen ? "Close Board" : "Open Board",
+        element: (
+          <div className="flex items-center gap-2 max-md:min-h-12">
+            <Icon svg={Presentation} color="#d1d5dc" />
+            {boardWindowOpen ? "Close Board" : "Open Board"}
+          </div>
+        ),
+        ...(boardWindowOpen
+          ? {
+              onClick: async () => {
+                await closeWindow("board");
+              },
+            }
+          : isElectron
+            ? { subItems: buildDisplaySubItems("board") }
+            : {
+                onClick: async () => {
+                  await openWindowOnLastUsedDisplay("board");
+                },
+              }),
+      }
+    : {
+        text: "Open Board",
+        element: (
+          <div className="flex items-center gap-2 opacity-60 max-md:min-h-12">
+            <Icon svg={Presentation} color="#d1d5dc" />
+            Open Board
+          </div>
+        ),
+        disabled: true,
+      };
 
   const menuItems: MenuItemType[] = [
     {
@@ -125,41 +184,7 @@ export const BoardControllerMenu = ({
       ),
       to: "/",
     },
-    canOpenBoard || boardWindowOpen
-      ? {
-        text: boardWindowOpen ? "Close Board" : "Open Board",
-        element: (
-          <div className="flex items-center gap-2 max-md:min-h-12">
-            <Icon svg={Presentation} color="#d1d5dc" />
-            {boardWindowOpen ? "Close Board" : "Open Board"}
-          </div>
-        ),
-        ...(boardWindowOpen
-          ? {
-            onClick: async () => {
-              await closeWindow("board");
-            },
-          }
-          : isElectron && displays.length > 0
-            ? {
-              subItems: buildDisplaySubItems("board"),
-            }
-            : {
-              onClick: async () => {
-                await openWindowOnLastUsedDisplay("board");
-              },
-            }),
-      }
-      : {
-        text: "Open Board",
-        element: (
-          <div className="flex items-center gap-2 opacity-60 max-md:min-h-12">
-            <Icon svg={Presentation} color="#d1d5dc" />
-            Open Board
-          </div>
-        ),
-        disabled: true,
-      },
+    ...(boardMenuItem ? [boardMenuItem] : []),
     ...aboutChangelogMenuItems,
     interfaceZoomMenuItem,
   ];
@@ -170,6 +195,7 @@ export const BoardControllerMenu = ({
         menuItems={menuItems}
         align="start"
         onOpenChange={(open) => {
+          if (open && isElectron) void refreshDisplays();
           if (!open) cancelIdentifyHover();
         }}
         TriggeringButton={

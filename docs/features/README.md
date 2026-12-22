@@ -15,7 +15,7 @@ Keep these kinds of statements visibly separate:
 
 Do not mark agent-authored prose as confirmed merely because it is in this repository. Likewise, tests describe and enforce code expectations; they do not by themselves establish product approval. If a change to confirmed behavior is approved, update the contract and the regression tests that protect it in the same work.
 
-The [Teams and Services navigation contract](responsive-navigation.md) and [Church Administration navigation contract](church-administration-navigation.md) record their confirmed responsive shell organization and scope.
+The [Shared responsive application navigation contract](shared-responsive-navigation.md) records the Phase 2 primary destinations, breakpoint, visibility rules, Home and More behavior, and focused-surface exceptions. The [Teams and Services navigation contract](responsive-navigation.md) and [Church Administration navigation contract](church-administration-navigation.md) record their retained nested route-tab and desktop sidebar behavior under the shared shell.
 The [Current member identification contract](current-member-identification.md) records the confirmed identity resolution and presentation behavior for **You** markers across Teams and Services.
 The [Resources responsive browsing contract](resources.md) records the October 20, 2026 request for compact mobile browsing, shared file-type visuals, and existing permission-aware resource actions.
 The [Account Team Leads contract](account-team-leads.md) records account-scoped team leadership, personal routine email eligibility, and durable digest delivery confirmed on October 23, 2026.
@@ -65,6 +65,13 @@ Its implementation record distinguishes completed stages from remaining work.
 
 The [Song TXT import contract](song-txt-import.md) records the October 18, 2026
 request for local TXT review, draft protection, and duplicate-song decisions.
+
+The [Song Library and song creation safety contract](song-library-ux.md) records
+the December 4, 2026 Phase 1 request and December 6, 2026 Phase 3 request for
+responsive browsing and editing, song details, scoped draft recovery, reviewed
+metadata, and permission-safe service-plan attachment. Its Phase 4 additions
+record mobile lyrics/order/preview, existing-song edit recovery, and honest
+local-save versus workspace-sync feedback from the December 7, 2026 request.
 
 Focused confirmed contracts from the October 14, 2026 production correctness request: [Service countdowns](service-countdowns.md) and [Song audio and editor conflicts](song-audio-conflicts.md). These authorize only the behaviors stated there; the broader inventory remains unconfirmed.
 

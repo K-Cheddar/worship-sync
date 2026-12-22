@@ -9,11 +9,38 @@ import {
   volunteerAccountLockKeys,
   withVolunteerIdentityMutationLocks,
 } from "./volunteerIdentity.js";
+import { calendarDateInTimeZone } from "../shared/teamScheduleOccurrences.ts";
 
 const memberNotAvailable = () =>
   Object.assign(new Error("Your member record is no longer available."), { statusCode: 404 });
 
 const ACCEPT_PENDING_DISCOVERY_PAGE_SIZE = 100;
+const VOLUNTEER_RANGE_CURSOR_PREFIX = "range-v1:";
+
+const decodeVolunteerRangeCursor = (value) => {
+  if (!String(value || "").startsWith(VOLUNTEER_RANGE_CURSOR_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(String(value).slice(VOLUNTEER_RANGE_CURSOR_PREFIX.length)));
+    if (!Array.isArray(parsed) || parsed.length !== 3) return null;
+    const [startDate, endDate, scheduleId] = parsed.map((part) => String(part || ""));
+    const isDate = (part) => /^\d{4}-\d{2}-\d{2}$/.test(part) &&
+      Number.isFinite(Date.parse(`${part}T00:00:00Z`)) &&
+      new Date(`${part}T00:00:00Z`).toISOString().slice(0, 10) === part;
+    if (!isDate(startDate) || !isDate(endDate) || startDate > endDate || !scheduleId) return null;
+    return [startDate, endDate, scheduleId];
+  } catch {
+    return null;
+  }
+};
+
+const encodeVolunteerRangeCursor = (schedule) => {
+  const scheduleId = String(schedule?.documentId || schedule?.id || schedule?.scheduleId || "");
+  const startDate = String(schedule?.startDate || "");
+  const endDate = String(schedule?.endDate || "");
+  return scheduleId && startDate && endDate
+    ? `${VOLUNTEER_RANGE_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify([startDate, endDate, scheduleId]))}`
+    : scheduleId;
+};
 
 const scheduleNotAvailable = () =>
   Object.assign(new Error("That schedule is no longer available."), { statusCode: 404 });
@@ -196,18 +223,25 @@ export const createVolunteerOperations = ({
       : enqueueSchedule(scheduleId, () => mutate(null));
   };
 
-  const upcomingPrimaryTargets = (schedule, memberId, nowMs) => {
+  const upcomingPrimaryTargets = (schedule, memberId, nowMs, dateRange = null, serviceTimeZone = "UTC") => {
     const occurrenceStartsAt = new Map(
       (Array.isArray(schedule?.occurrences) ? schedule.occurrences : [])
         .map((occurrence) => [
           String(occurrence?.occurrenceId || ""),
-          Date.parse(String(occurrence?.startsAt || "")),
+          {
+            startsAt: Date.parse(String(occurrence?.startsAt || "")),
+            serviceDate: String(occurrence?.serviceDate || "") || (() => {
+              if (!Number.isFinite(Date.parse(String(occurrence?.startsAt || "")))) return "";
+              try { return calendarDateInTimeZone(occurrence.startsAt, serviceTimeZone); } catch { return ""; }
+            })(),
+          },
         ]),
     );
     const targets = [];
     Object.entries(schedule?.assignments || {}).forEach(([occurrenceId, cells]) => {
-      const startsAt = occurrenceStartsAt.get(occurrenceId);
-      if (!Number.isFinite(startsAt) || startsAt < nowMs) return;
+      const timing = occurrenceStartsAt.get(occurrenceId);
+      if (!Number.isFinite(timing?.startsAt) || timing.startsAt < nowMs) return;
+      if (dateRange && (!timing.serviceDate || timing.serviceDate < dateRange.start || timing.serviceDate > dateRange.end)) return;
       Object.entries(cells || {}).forEach(([cellKey, cell]) => {
         if (readAssignmentCellHolderId(cell) === memberId) {
           targets.push({ occurrenceId, cellKey });
@@ -231,12 +265,24 @@ export const createVolunteerOperations = ({
     actorUid: rawActorUid,
     actorId,
     afterScheduleId: rawAfterScheduleId,
+    dateRange: rawDateRange,
+    serviceTimeZone: rawTimeZone = "UTC",
     authorize,
   }) => {
     const churchId = String(rawChurchId || "").trim();
     const memberId = String(rawMemberId || "").trim();
     const actorUid = String(rawActorUid || "").trim();
     const afterScheduleId = String(rawAfterScheduleId || "").trim();
+    const dateRange = rawDateRange || null;
+    const serviceTimeZone = String(rawTimeZone || "UTC");
+    const isPlainDate = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
+      const timestamp = Date.parse(`${value}T00:00:00Z`);
+      return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
+    };
+    if (dateRange && (!isPlainDate(dateRange.start) || !isPlainDate(dateRange.end) || dateRange.start > dateRange.end || Date.parse(`${dateRange.end}T00:00:00Z`) - Date.parse(`${dateRange.start}T00:00:00Z`) >= 366 * 86400000)) {
+      throw error(400, "Choose a valid date range of 366 days or less.");
+    }
     if (!churchId || !memberId) {
       throw error(400, "A church and volunteer identity are required.");
     }
@@ -244,13 +290,22 @@ export const createVolunteerOperations = ({
       throw new Error("Schedule listing is unavailable.");
     }
 
+    const rangeCursorValues = dateRange ? decodeVolunteerRangeCursor(afterScheduleId) : null;
     const schedules = await queryDocs(
       COLLECTIONS.teamSchedules,
-      [{ field: "churchId", value: churchId }],
+      [
+        { field: "churchId", value: churchId },
+        ...(dateRange ? [
+          { field: "startDate", op: "<=", value: dateRange.end },
+          { field: "endDate", op: ">=", value: dateRange.start },
+        ] : []),
+      ],
       {
         limit: ACCEPT_PENDING_DISCOVERY_PAGE_SIZE,
+        orderByFields: dateRange ? ["startDate", "endDate"] : [],
         orderById: true,
-        startAfterId: afterScheduleId,
+        startAfterId: dateRange ? "" : afterScheduleId,
+        startAfterValues: rangeCursorValues,
         includeDocumentId: true,
       },
     );
@@ -269,7 +324,7 @@ export const createVolunteerOperations = ({
       .map(({ scheduleId, schedule }) => ({
         scheduleId,
         schedule,
-        targets: upcomingPrimaryTargets(schedule, memberId, discoveryNow),
+        targets: upcomingPrimaryTargets(schedule, memberId, discoveryNow, dateRange, serviceTimeZone),
       }))
       .filter(({ schedule, targets }) =>
         targets.some(({ occurrenceId, cellKey }) =>
@@ -278,7 +333,7 @@ export const createVolunteerOperations = ({
             memberId,
           ).response === "pending"),
       )
-      .map(({ scheduleId, targets }) => ({ scheduleId, targets }));
+      .map(({ scheduleId, schedule, targets }) => ({ scheduleId, schedule, targets }));
 
     const groupLimit = Math.max(1, Number(maxScheduleGroupsPerRequest) || 25);
     const pageGroups = groups.slice(0, groupLimit);
@@ -286,9 +341,9 @@ export const createVolunteerOperations = ({
     const moreSchedulesToScan = schedules.length === ACCEPT_PENDING_DISCOVERY_PAGE_SIZE;
     const hasMore = moreGroupsInScan || moreSchedulesToScan;
     const nextCursor = moreGroupsInScan
-      ? pageGroups.at(-1)?.scheduleId || null
+      ? (dateRange ? encodeVolunteerRangeCursor(pageGroups.at(-1)?.schedule) : pageGroups.at(-1)?.scheduleId) || null
       : moreSchedulesToScan
-        ? String(schedules.at(-1)?.documentId || schedules.at(-1)?.id || schedules.at(-1)?.scheduleId || "") || null
+        ? (dateRange ? encodeVolunteerRangeCursor(schedules.at(-1)) : String(schedules.at(-1)?.documentId || schedules.at(-1)?.id || schedules.at(-1)?.scheduleId || "")) || null
         : null;
     const db = requireFirestore();
     const result = {
@@ -402,6 +457,8 @@ export const createVolunteerOperations = ({
           schedule,
           memberId,
           Date.parse(nowIso()),
+          dateRange,
+          serviceTimeZone,
         );
         const currentTargetKeys = new Set(
           currentTargets.map(({ occurrenceId, cellKey }) => `${occurrenceId}\u0000${cellKey}`),

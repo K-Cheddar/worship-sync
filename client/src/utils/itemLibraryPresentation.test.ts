@@ -1,6 +1,7 @@
 import type { DBItem, ServiceItem } from "../types";
 import {
   formatItemAuditDate,
+  getCompactItemLibraryMetadata,
   getItemLibraryAuditDisplay,
   getItemLibrarySourceIndices,
   parseItemAuditDate,
@@ -54,6 +55,36 @@ describe("item library audit presentation and sorting", () => {
       updatedAt: new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(2026, 10, 18)),
       updatedBy: "—",
     });
+  });
+
+  it("shows sort-specific audit metadata alongside compact song details", () => {
+    const auditDisplay = { updatedAt: "Nov 2, 2026", updatedBy: "Music team" };
+    const songDetails = {
+      artistName: "Traditional",
+      songKey: "G",
+      arrangementCount: 2,
+      auditDisplay,
+    };
+
+    expect(getCompactItemLibraryMetadata({ sortField: "name", ...songDetails }))
+      .toBe("Updated Nov 2, 2026 · Traditional · Key G · 2 arrangements");
+    expect(getCompactItemLibraryMetadata({ sortField: "updatedAt", ...songDetails }))
+      .toBe("Updated Nov 2, 2026 · Traditional · Key G · 2 arrangements");
+    expect(getCompactItemLibraryMetadata({ sortField: "updatedBy", ...songDetails }))
+      .toBe("Updated Nov 2, 2026 · Music team · Traditional · Key G · 2 arrangements");
+    expect(getCompactItemLibraryMetadata({ sortField: "name", artistName: "Traditional" }))
+      .toBe("Traditional");
+    expect(getCompactItemLibraryMetadata({
+      sortField: "updatedAt",
+      auditDisplay: getItemLibraryAuditDisplay(undefined),
+      artistName: "Fixture artist",
+    })).toBe("Updated — · Fixture artist");
+    expect(getCompactItemLibraryMetadata({
+      sortField: "updatedBy",
+      auditDisplay: getItemLibraryAuditDisplay({
+        _id: "legacy-unknown", name: "Legacy", type: "free", updatedBy: "unknown",
+      } as DBItem),
+    })).toBe("Updated — · —");
   });
 
   it("sorts audit fields in either direction, keeps unknowns last, and breaks ties by name then ID", () => {

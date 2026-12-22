@@ -11,7 +11,6 @@ import Button from "../Button/Button";
 import { X } from "lucide-react";
 import { cn } from "@/utils/cnHelper";
 import { OverlayPortalProvider, useOverlayPortalContainer } from "@/components/FloatingWindow/FloatingWindowPortalContext";
-import { FLOATING_WINDOW_DOCK_Z } from "@/components/FloatingWindow/FloatingWindowZIndexContext";
 
 interface ModalProps {
   isOpen: boolean;
@@ -86,6 +85,9 @@ const Modal = ({
   const handleClose = () => { if (!busy) onClose(); };
 
   const zIndexClass = zIndexLevel === 2 ? "z-[55]" : "z-50";
+  // Unowned application dialogs stay in the application overlay layer.
+  // FloatingWindow descendants inherit their window host and stacking order.
+  const portalZIndex = zIndexLevel === 2 ? 55 : 50;
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
@@ -100,15 +102,18 @@ const Modal = ({
           data-testid="modal-overlay-host"
           data-state={isOpen ? "open" : "closed"}
           className="pointer-events-none fixed inset-0 isolate data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200"
-          style={{ zIndex: overlayPortalContainer ? (zIndexLevel === 2 ? 55 : 50) : FLOATING_WINDOW_DOCK_Z + zIndexLevel }}
+          style={{ zIndex: portalZIndex }}
         >
           <OverlayPortalProvider container={dialogHost ?? overlayPortalContainer}>
-            <DialogOverlay className={cn(zIndexClass, backdropClassName)} />
+            <DialogOverlay className={cn(zIndexClass, backdropClassName)} style={{ zIndex: portalZIndex }} />
             <DialogContent
               aria-label={ariaLabel}
               {...(descriptionId ? { "aria-describedby": descriptionId } : {})}
               aria-busy={busy || undefined}
-              onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }}
+              onEscapeKeyDown={(event) => {
+                event.preventDefault();
+                if (!busy) handleClose();
+              }}
               onInteractOutside={(event) => { if (busy) event.preventDefault(); }}
               onOpenAutoFocus={() => {
                 returnFocusRef.current = ownerDocument.activeElement as HTMLElement | null;
@@ -121,7 +126,7 @@ const Modal = ({
                   returnFocusRef.current.focus({ preventScroll: true });
                 }
               }}
-              style={{ pointerEvents: "auto" }}
+              style={{ pointerEvents: "auto", zIndex: portalZIndex }}
               className={cn(
                 "fixed left-1/2 top-1/2 flex w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border-0 bg-transparent p-0 shadow-none outline-none",
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",

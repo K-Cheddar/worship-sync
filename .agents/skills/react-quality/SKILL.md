@@ -126,3 +126,7 @@ Treat an expectation change as a behavior-contract decision, not cleanup. Before
 Record the intended state owner, effect purpose, async stale-response policy, and expected render scope when they matter. Re-read callers, consumers, parallel implementations, and affected tests before handoff.
 
 Follow the verification policy in AGENTS.md. Run focused tests for changed behavior and directly affected consumers, plus the lint, type-check, integration, or build evidence that applies to the changed boundary. The client TypeScript check is an explicit CI gate; a Vite build alone does not establish type correctness. Keep missing required evidence distinct from optional confidence checks.
+
+## Shared signed-in application toolbar
+
+Ordinary signed-in application pages must use the shared `AppToolbar` through `AppPageShell`, `AppWorkspaceShell`, or directly when they own a distinct body layout. Keep the production toolbar row at 48px plus any top safe-area inset, with a compact horizontal account summary at desktop widths. Preserve 44px touch targets on narrow touch layouts while keeping routine desktop controls near 32px. Do not reconstruct menu, account, sync, session, or church-branding behavior in page headers, and do not add per-page density variants. Specialized editor, presentation, moderation, authentication, public-viewer, and physical-display headers remain exceptions when their additional workflow controls require a distinct layout.

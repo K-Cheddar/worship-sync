@@ -3,6 +3,7 @@ const requiredJobs = [
   "monitor_settings_emulator",
   "heroku_build",
   "electron_build",
+  "android_build",
   "server_tests",
   "lint_typecheck",
 ];

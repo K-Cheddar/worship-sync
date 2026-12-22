@@ -1,0 +1,7 @@
+{
+  "id": "display-selection-recovery-2026-12-14",
+  "date": "2026-12-14",
+  "type": "fixed",
+  "title": "More reliable display selection",
+  "description": "Display menus check that a selected screen is still connected, keep each output’s saved screen through a temporary disconnect, and let you recover outputs that fail to load without restarting WorshipSync."
+}

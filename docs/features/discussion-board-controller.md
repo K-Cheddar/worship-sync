@@ -4,7 +4,7 @@
 
 **Approval source:** WorshipSync — Board Controller Mobile UX Redesign request, 2026-10-15; Board Controller Composer and Density Refinement request, 2026-10-16.
 
-**Last reviewed:** 2026-10-16
+**Last reviewed:** 2026-12-17
 
 ## Purpose
 
@@ -35,6 +35,10 @@ Moderators select a board and session, review the unified chronological activity
 - The redesign applies only to the Discussion Board Controller. Desktop keeps its existing three-panel experience and uses the same posting dock interaction as mobile.
 - No session is silently started, cleared, or reset.
 
+## Confirmed persistence decision
+
+On 2026-12-17, the product owner approved one CouchDB alias document for current and historical sessions and their posts. This makes CouchDB revision checks the boundary shared by all board writers and deletion, at the cost of larger alias writes. The owner also confirmed that `/db` remains disabled because the app has no current consumer and the security runbook treats it as privileged. These choices preserve board links, user-facing workflows, permissions, and API routes.
+
 ## Important scenarios
 
 | Scenario              | Confirmed expected behavior                                                   | Current implementation or test evidence                         | Status / open question       |
@@ -64,3 +68,17 @@ Moderators select a board and session, review the unified chronological activity
 ## Technical design notes
 
 Both destination composers remain mounted inside animated zero-height grid rows while inactive, so their local drafts survive destination switches without leaving collapsed content focusable. The posting action row is outside the feed scroll region. The page uses the visual viewport height when available so the flex layout can resize with a virtual keyboard. The existing follow-latest hook remains the authority for feed pinning.
+
+## Persistence and replication notes
+
+The public alias document is the authoritative CouchDB record for board configuration, current and historical sessions, and every post in those sessions. Session rotation, post creation/edit/withdrawal/moderation, presentation settings, soft reset, and deletion commit through the alias document's CouchDB revision. A deletion intent on that document rejects later writes while legacy child documents are cleaned; it remains available for recovery after a restart. When deletion completes, the active aggregate is revision-checked into one minimal retired lifecycle marker at the same `alias:<aliasId>` ID. The marker contains no sessions, posts, participant information, title, or presentation settings. Public resolution and every board list accept only active alias documents; local replication clears cached active board state when it receives the retirement update. The marker does not reserve public-link ownership: Firestore deletion releases the global reservation, and another authorized church can reuse the link. A stale creator cannot publish content because actual board publication must compare-and-swap the exact lifecycle revision bound to its reservation and board incarnation. The stable public alias and all operator workflows remain unchanged.
+
+CouchDB accepts a revisionless `PUT` both for a previously unused ID and for recreating a physically deleted ID, but rejects a `PUT` fenced by a deleted revision. A revisionless initialization can therefore write only a hidden lifecycle marker for a never-used ID; reuse of an application-retired alias uses its live marker revision. Publishing the actual alias aggregate requires the exact marker `_rev`, and the retired marker stays live at the alias ID so a delayed initializer conflicts. A preexisting physical tombstone cannot provide a safe creation boundary and is rejected. The recovered reservation binds the live marker revision to its board incarnation.
+
+The marker remains live and is not automatically expired or purged. In scoped databases its `database` field only lets the existing tenant replication selector receive the retirement update; Firestore remains the sole global routing index. A retired marker in one tenant database cannot route a public alias or block a different authorized tenant from claiming it. Deletion removes the current application-visible aggregate and legacy child documents. CouchDB may retain earlier revision bodies in its normal revision tree until compaction; the application does not resolve or expose those prior revisions.
+
+New aliases use aggregate schema version 2. Existing aliases are converted on their first server-side mutation: the server reads legacy session/post documents, saves them under the alias document's current `_rev`, then removes legacy child documents. Reads continue to support the old shape until conversion. The Firestore registry stores global alias ownership/routing and coordinates create/delete intent when enabled; it is not a session or post authority and no mutation lease is required.
+
+Scoped clients continue to replicate `worship-sync-$boards-<canonical-church-key>` and receive aggregate and retired lifecycle revisions through the existing CouchDB/PouchDB lifecycle. Public URLs and moderation APIs remain stable. The `/db` proxy returns HTTP 410 in every authentication mode; board registry availability no longer selects that route behavior. `/api/getDbSession` and existing legacy/scoped CouchDB authentication behavior are otherwise unchanged. See [Discussion-board migration and cutover](../security/couchdb-board-migration.md) for schema conversion, lifecycle markers, restart recovery, and deployment ordering.
+
+On Capacitor, a native SQLite `database not open` failure in the live board feed cancels the failed sync, releases the board's local PouchDB and SQLite handles, and retries with the same database name while that board session remains current. It does not remove board documents. Web and Electron retry behavior is unchanged. Authorization: current request, December 2, 2026.

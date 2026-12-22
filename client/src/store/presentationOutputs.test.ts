@@ -1,5 +1,6 @@
 import { configureStore } from "@reduxjs/toolkit";
 import {
+  clearAll,
   clearOutput,
   presentationSlice,
   RemoteOutputState,
@@ -125,6 +126,31 @@ describe("per-output transmit", () => {
   });
 });
 
+describe("scoped clear all", () => {
+  it("keeps an empty scoped clear empty while preserving genuinely unscoped clear behavior", () => {
+    const store = withExtraOutputs();
+    for (const outputId of [
+      "projector",
+      "monitor",
+      "stream",
+      "out_lobby",
+      "out_foyer_stream",
+    ]) store.dispatch(toggleOutputTransmitting(outputId));
+    store.dispatch(
+      updatePresentation({
+        ...presentation("Live", "Welcome"),
+        outputIds: ["projector", "monitor", "stream", "out_lobby", "out_foyer_stream"],
+      } as Presentation),
+    );
+
+    store.dispatch(clearAll({ outputIds: [] }));
+    expect(Object.values(outputs(store)).every((slot) => slot.info.name === "Live")).toBe(true);
+
+    store.dispatch(clearAll());
+    expect(Object.values(outputs(store)).every((slot) => slot.info.name === "")).toBe(true);
+  });
+});
+
 describe("mirror save progress", () => {
   it("tracks pending state locally and clears it when the request settles", () => {
     const store = createStore();
@@ -159,12 +185,13 @@ describe("held mirror snapshots", () => {
       boardAliasId: "",
     };
 
-    store.dispatch(
-      presentationSlice.actions.setOutputFollowing({
-        outputId: "stream",
+    store.dispatch(updateOutputsFromRemote({
+      stream: {
+        type: "stream",
         followingOutputId: "out_foyer_stream",
-      }),
-    );
+        followingOutputName: "Foyer Stream",
+      },
+    }));
     store.dispatch(
       updateOutputsFromRemote({
         out_foyer_stream: {
@@ -191,6 +218,14 @@ describe("held mirror snapshots", () => {
         snapshot,
       }),
     );
+    store.dispatch(updateOutputsFromRemote({
+      stream: {
+        type: "stream",
+        followingOutputId: "out_foyer_stream",
+        followingOutputName: "Foyer Stream",
+      },
+    }));
+    expect(outputs(store).stream.followingSnapshot).toEqual(snapshot);
 
     // The flat keys are the held source frame for older clients. A new client
     // with a snapshot must leave the destination's own stage untouched.
@@ -234,12 +269,9 @@ describe("held mirror snapshots", () => {
     );
     expect(outputs(store).stream.followingSnapshot?.info).toEqual(snapshot.info);
 
-    store.dispatch(
-      presentationSlice.actions.setOutputFollowing({
-        outputId: "stream",
-        followingOutputId: "",
-      }),
-    );
+    store.dispatch(updateOutputsFromRemote({
+      stream: { type: "stream", followingOutputId: "" },
+    }));
     expect(outputs(store).stream.info.formattedTextDisplayInfo).toEqual(
       nextStaged.formattedTextDisplayInfo,
     );
@@ -247,6 +279,125 @@ describe("held mirror snapshots", () => {
     expect(selectResolvedOutputSlot(store.getState(), "stream", "stream")).toBe(
       outputs(store).stream,
     );
+  });
+});
+
+describe("remote mirror graph reconciliation", () => {
+  it.each(["A before B", "B before A"] as const)(
+    "applies a final B-to-none and A-to-B transition with %s iteration order",
+    (order) => {
+      const store = withExtraOutputs();
+      store.dispatch(updateOutputsFromRemote({
+        out_lobby: { type: "projector", followingOutputId: "projector" },
+      }));
+
+      const finalEntries = [
+        ["projector", { type: "projector", followingOutputId: "out_lobby" }],
+        ["out_lobby", { type: "projector", followingOutputId: "" }],
+      ] as const;
+      const orderedEntries = order === "A before B"
+        ? finalEntries
+        : [...finalEntries].reverse();
+      store.dispatch(updateOutputsFromRemote({
+        outputs: Object.fromEntries(orderedEntries),
+        completeSnapshot: true,
+      }));
+
+      expect(outputs(store).projector.followingOutputId).toBe("out_lobby");
+      expect(outputs(store).out_lobby.followingOutputId).toBe("");
+    },
+  );
+
+  it("preserves omitted relationships in partial updates and accepts ordered relationship changes", () => {
+    const store = withExtraOutputs();
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: { type: "projector", followingOutputId: "projector" },
+    }));
+
+    store.dispatch(updateOutputsFromRemote({
+      projector: {
+        type: "projector",
+        info: presentation("Main update", "New source content"),
+      },
+    }));
+    expect(outputs(store).out_lobby.followingOutputId).toBe("projector");
+
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: { type: "projector", followingOutputId: "" },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("out_lobby");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+  });
+
+  it("rejects cyclic and chained candidate graphs before applying any relationship", () => {
+    const store = withExtraOutputs();
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+      out_lobby: { type: "projector", followingOutputId: "projector" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+      out_lobby: { type: "projector", followingOutputId: "monitor" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+  });
+
+  it("keeps a newer local destination stage when a remote stop carries older staged content", () => {
+    const store = withExtraOutputs();
+    const stageTime = Date.now() + 20_000;
+    const latestStage = {
+      ...presentation("Latest lobby stage", "Latest lobby words"),
+      displayType: "projector" as const,
+      time: stageTime,
+    };
+    store.dispatch(updateOutputsFromRemote({
+      projector: {
+        type: "projector",
+        info: {
+          ...presentation("Main source", "Source words"),
+          displayType: "projector",
+          time: stageTime + 10_000,
+        },
+      },
+      out_lobby: {
+        type: "projector",
+        info: {
+          ...presentation("Main source", "Source words"),
+          displayType: "projector",
+          time: stageTime + 10_000,
+        },
+        stagedInfo: latestStage,
+        followingOutputId: "projector",
+      },
+    }));
+    expect(outputs(store).out_lobby.info.name).toBe("Latest lobby stage");
+
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: {
+        type: "projector",
+        info: {
+          ...presentation("Newer source", "Newer source words"),
+          displayType: "projector",
+          time: stageTime + 30_000,
+        },
+        stagedInfo: {
+          ...presentation("Old lobby stage", "Old lobby words"),
+          displayType: "projector",
+          time: stageTime - 1_000,
+        },
+        followingOutputId: "",
+      },
+    }));
+
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.info.name).toBe("Latest lobby stage");
   });
 });
 

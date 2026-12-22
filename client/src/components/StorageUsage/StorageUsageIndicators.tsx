@@ -97,7 +97,7 @@ export const StorageUsageIndicators = ({
 }: StorageUsageIndicatorsProps) => {
   const [expanded, setExpanded] = useState(false);
   const header = (
-    <div className="flex min-h-8 items-center justify-between gap-2">
+    <div className="flex min-h-[32px] items-center justify-between gap-2">
       <div className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto whitespace-nowrap">
         <h3 className="shrink-0 text-xs font-medium text-gray-200">Storage usage</h3>
         {status === "ready" && quotas && providers.map((provider) => (

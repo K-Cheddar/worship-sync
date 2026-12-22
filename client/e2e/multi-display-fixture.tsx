@@ -291,7 +291,13 @@ for (const output of outputs) {
 }
 store.dispatch(setOutputTransmitting({ outputId: "out_tv2", value: false }));
 
-const globalInfo = { firebaseDb, churchId, churchName: "Fixture church" };
+const globalInfo = {
+  firebaseDb,
+  churchId,
+  churchName: "Fixture church",
+  userId: "isolated-fixture",
+  sharedDataReady: true,
+};
 const root = createRoot(document.getElementById("root")!);
 
 const FixtureDisplaySurface = ({

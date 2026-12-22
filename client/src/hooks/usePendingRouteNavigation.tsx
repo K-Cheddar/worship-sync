@@ -3,23 +3,30 @@ import {
   useCallback,
   useContext,
   useEffect,
+  forwardRef,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type MouseEventHandler,
   type ReactNode,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
+import { LoaderCircle } from "lucide-react";
 import {
+  Link,
   resolvePath,
   useLocation,
   useNavigate,
   useNavigationType,
+  type LinkProps,
   type NavigateOptions,
+  type To,
 } from "react-router-dom";
 
 type PendingRouteNavigation = {
   pathname: string | null;
-  request: (to: string, options?: NavigateOptions) => void;
+  request: (to: To, options?: NavigateOptions) => void | Promise<void>;
   complete: (pathname: string) => void;
   clear: () => void;
 };
@@ -46,14 +53,14 @@ export const PendingRouteNavigationProvider = ({
   const clear = useCallback(() => setPendingRoute(null), []);
 
   const request = useCallback(
-    (to: string, options?: NavigateOptions) => {
+    (to: To, options?: NavigateOptions) => {
       const pathname = resolvePath(to, location.pathname).pathname;
       if (pathname !== location.pathname) {
         setPendingRoute({ pathname, sourceKey: location.key });
       } else {
         setPendingRoute(null);
       }
-      navigate(to, options);
+      return navigate(to, options);
     },
     [location.key, location.pathname, navigate],
   );
@@ -115,6 +122,156 @@ export const isUnmodifiedLeftClick = (
   !event.altKey &&
   !event.ctrlKey &&
   !event.shiftKey;
+
+type PendingNavigationLinkProps = Omit<LinkProps, "children" | "onClick"> & {
+  children: ReactNode | ((pending: boolean) => ReactNode);
+  pendingLabel: string;
+  onClick?: MouseEventHandler<HTMLAnchorElement>;
+  renderPendingIndicator?: (pending: boolean) => ReactNode;
+};
+
+/**
+ * Internal route link that shows acceptance before starting navigation. It
+ * leaves modified clicks to the browser and uses the nearest pending-route
+ * provider when one exists, so redirects and route completion share its
+ * lifecycle.
+ */
+export const PendingNavigationLink = forwardRef<HTMLAnchorElement, PendingNavigationLinkProps>(({
+  pendingLabel,
+  children,
+  renderPendingIndicator,
+  onClick,
+  to,
+  state,
+  replace,
+  relative,
+  preventScrollReset,
+  reloadDocument,
+  viewTransition,
+  ...linkProps
+}, ref) => {
+  const context = useContext(PendingRouteNavigationContext);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [isPending, setIsPending] = useState(false);
+  const pendingRef = useRef(false);
+  const timeoutRef = useRef<number | null>(null);
+  const animationFrameRef = useRef<number | null>(null);
+  const sourceLocationKeyRef = useRef<string | null>(null);
+
+  const clearPending = useCallback(() => {
+    if (!pendingRef.current && timeoutRef.current === null && animationFrameRef.current === null) return;
+    if (timeoutRef.current !== null) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    if (animationFrameRef.current !== null) {
+      window.cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    pendingRef.current = false;
+    sourceLocationKeyRef.current = null;
+    setIsPending(false);
+  }, []);
+
+  useEffect(() => () => {
+    if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+    if (animationFrameRef.current !== null) window.cancelAnimationFrame(animationFrameRef.current);
+  }, []);
+
+  useEffect(() => {
+    const clearOnHistoryNavigation = () => clearPending();
+    window.addEventListener("popstate", clearOnHistoryNavigation);
+    return () => window.removeEventListener("popstate", clearOnHistoryNavigation);
+  }, [clearPending]);
+
+  useEffect(() => {
+    if (isPending && sourceLocationKeyRef.current !== location.key) {
+      clearPending();
+    }
+  }, [clearPending, isPending, location.key]);
+
+  const handleClick: MouseEventHandler<HTMLAnchorElement> = (event) => {
+    onClick?.(event);
+    if (event.defaultPrevented || !isUnmodifiedLeftClick(event)) return;
+    if (
+      (event.currentTarget.target && event.currentTarget.target !== "_self") ||
+      event.currentTarget.hasAttribute("download")
+    ) return;
+    if (reloadDocument) return;
+    if (pendingRef.current) {
+      event.preventDefault();
+      return;
+    }
+
+    event.preventDefault();
+    pendingRef.current = true;
+    sourceLocationKeyRef.current = location.key;
+    setIsPending(true);
+    const startNavigation = () => {
+      animationFrameRef.current = null;
+      timeoutRef.current = null;
+      if (!pendingRef.current) return;
+      try {
+        const options = {
+          state,
+          replace,
+          relative,
+          preventScrollReset,
+          viewTransition,
+        } satisfies NavigateOptions;
+        const result = context
+          ? context.request(to, options)
+          : navigate(to, options);
+        void Promise.resolve(result).catch(() => {
+          clearPending();
+          context?.clear();
+        });
+      } catch {
+        clearPending();
+        context?.clear();
+      }
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      animationFrameRef.current = window.requestAnimationFrame(startNavigation);
+    } else {
+      timeoutRef.current = window.setTimeout(startNavigation, 0);
+    }
+  };
+
+  const indicator = renderPendingIndicator
+    ? renderPendingIndicator(isPending)
+    : isPending && typeof children !== "function"
+      ? <LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin" />
+      : null;
+
+  return (
+    <Link
+      ref={ref}
+      {...linkProps}
+      to={to}
+      state={state}
+      replace={replace}
+      relative={relative}
+      preventScrollReset={preventScrollReset}
+      reloadDocument={reloadDocument}
+      viewTransition={viewTransition}
+      aria-label={linkProps["aria-label"] ?? pendingLabel}
+      aria-busy={isPending || undefined}
+      aria-disabled={isPending || undefined}
+      onClick={handleClick}
+    >
+      {indicator}
+      {typeof children === "function" ? children(isPending) : children}
+      {isPending ? (
+        <span className="sr-only" role="status" aria-live="polite">
+          Opening {pendingLabel}.
+        </span>
+      ) : null}
+    </Link>
+  );
+});
+PendingNavigationLink.displayName = "PendingNavigationLink";
 
 export const PendingRouteReady = ({ routePath }: { routePath: string }) => {
   const { pathname, complete } = usePendingRouteNavigation();

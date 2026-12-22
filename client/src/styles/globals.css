@@ -193,6 +193,38 @@
   }
 }
 
+.home-service-action {
+  min-height: 32px !important;
+}
+
+.home-quick-access-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (min-width: 640px) {
+  .home-quick-access-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .home-quick-access-grid {
+    grid-template-columns: repeat(var(--home-shortcut-columns), minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1023px) {
+  .home-service-action {
+    min-height: 44px !important;
+  }
+}
+
+@media (min-width: 1024px) {
+  .home-service-action {
+    min-height: 32px !important;
+  }
+}
+
 /**
  * Route chunk loading fallback.
  *
