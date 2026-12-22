@@ -27,6 +27,7 @@ describe("createItemSlice", () => {
         songArtist: "",
         songAlbum: "",
         songMetadata: null,
+        songCreateId: null,
         hours: 1,
         minutes: 2,
         seconds: 3,
@@ -67,6 +68,7 @@ describe("createItemSlice", () => {
         songArtist: "",
         songAlbum: "",
         songMetadata: null,
+        songCreateId: null,
         hours: 1,
         minutes: 2,
         seconds: 3,
@@ -84,5 +86,18 @@ describe("createItemSlice", () => {
       draftId: expect.any(Number),
     });
     expect(store.getState().createItem.draftId).not.toBe(0);
+  });
+  it("clears the retry identity when song content changes", () => {
+    const store = createStore({
+      createItem: {
+        ...initialCreateItemState,
+        songCreateId: "retry-id",
+        name: "Grace",
+      },
+    });
+
+    store.dispatch(createItemSlice.actions.patchCreateItemDraft({ text: "New lyrics" }));
+
+    expect(store.getState().createItem.songCreateId).toBeNull();
   });
 });

@@ -133,6 +133,7 @@ const ServicePlanCustomDocumentPicker = ({
             allDocs={documents}
             searchValue={searchValue}
             setSearchValue={setSearchValue}
+            usageContext="selection"
             onAddItem={onSelectDocument}
             addButtonLabel="Attach"
             showDelete={false}

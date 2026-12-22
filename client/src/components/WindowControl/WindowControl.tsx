@@ -5,8 +5,10 @@ import RadioButton, { RadioGroup } from "../RadioButton/RadioButton";
 import { useState, useEffect } from "react";
 import { Focus, LucideIcon } from "lucide-react";
 import cn from "classnames";
-import type { WindowType } from "../../types/electron";
+import type { WindowPlacementResult, WindowType } from "../../types/electron";
 import { getDisplayLabel } from "../../utils/displayUtils";
+import { useToast } from "../../context/toastContext";
+import { getWindowPlacementFailureMessage } from "../../utils/windowPlacementFeedback";
 
 interface WindowControlProps {
   windowType: WindowType;
@@ -34,6 +36,7 @@ const WindowControl = ({
     moveWindowToDisplay,
     setDisplayPreference,
   } = useElectronWindows();
+  const { showToast } = useToast();
 
   const [selectedDisplay, setSelectedDisplay] = useState<string>("");
 
@@ -43,8 +46,9 @@ const WindowControl = ({
   const isOpen = windowState?.isOpen ?? false;
 
   useEffect(() => {
-    if (windowState && displays.length > 0 && windowState.displayId) {
-      setSelectedDisplay(windowState.displayId.toString());
+    const displayId = windowState?.actualDisplayId ?? windowState?.displayId;
+    if (displayId !== undefined && displays.length > 0) {
+      setSelectedDisplay(displayId.toString());
     }
   }, [windowState, displays]);
 
@@ -54,10 +58,21 @@ const WindowControl = ({
 
     if (isOpen) {
       // Window is open, move it to the selected display
-      await moveWindowToDisplay(windowType, displayIdNum);
+      const result: WindowPlacementResult = await moveWindowToDisplay(
+        windowType,
+        displayIdNum,
+      );
+      const errorMessage = getWindowPlacementFailureMessage(result);
+      if (errorMessage) showToast(errorMessage, "error");
     } else {
       // Window is closed, save the preference for when it opens
-      await setDisplayPreference(windowType, displayIdNum);
+      const saved = await setDisplayPreference(windowType, displayIdNum);
+      if (!saved) {
+        showToast(
+          "That display is no longer available. Refresh the display list and try again.",
+          "error",
+        );
+      }
     }
     await refreshWindowStates();
   };
@@ -82,7 +97,13 @@ const WindowControl = ({
             isOpen ? "text-green-400" : "text-red-400",
           )}
         >
-          {isOpen ? "Open" : "Closed"}
+          {windowState?.status === "loading"
+            ? "Opening"
+            : windowState?.status === "failed"
+              ? "Needs recovery"
+              : isOpen
+                ? "Open"
+                : "Closed"}
         </span>
       </div>
 
@@ -130,12 +151,18 @@ const WindowControl = ({
           <Button
             variant="primary"
             onClick={async () => {
-              await onOpen();
+              const opened = await onOpen();
+              if (opened === false) {
+                showToast(
+                  "The display window could not load. Choose Recover to try again.",
+                  "error",
+                );
+              }
               await refreshWindowStates();
             }}
             className="w-full"
           >
-            Open
+            {windowState?.status === "failed" ? "Recover" : "Open"}
           </Button>
         )}
       </div>

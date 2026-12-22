@@ -5,6 +5,16 @@ import {
 } from "../utils/environment";
 
 export const BOARD_REMOTE_DB_NAME = "worship-sync-boards";
+export const getTenantBoardRemoteDbName = (databaseKey: string): string => {
+  const normalized = String(databaseKey || "").trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,198}$/.test(normalized)) {
+    throw new Error("The active content database is invalid.");
+  }
+  const contentName = normalized.startsWith("worship-sync-")
+    ? normalized
+    : `worship-sync-${normalized}`;
+  return `worship-sync-$boards-${contentName.slice("worship-sync-".length)}`;
+};
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
 export const BOARD_ID_PREFIX = "board:";
 export const BOARD_POST_ID_PREFIX = "post:";
@@ -150,6 +160,16 @@ export const normalizeAliasId = (value: string): string =>
 
 export const getAliasDocId = (aliasId: string): string =>
   `${BOARD_ALIAS_ID_PREFIX}${aliasId}`;
+
+export const isActiveBoardAliasDocument = (document: unknown): document is DBBoardAlias => {
+  if (!document || typeof document !== "object") return false;
+  const alias = document as Partial<DBBoardAlias>;
+  return (alias.type === "alias" || alias.docType === "board-alias") &&
+    (!alias.type || alias.type === "alias") &&
+    (!alias.docType || alias.docType === "board-alias") &&
+    typeof alias.aliasId === "string" &&
+    alias._id === getAliasDocId(alias.aliasId);
+};
 
 export const getBoardDocId = (boardId: string): string =>
   `${BOARD_ID_PREFIX}${boardId}`;

@@ -1,5 +1,6 @@
 import {
   getSettledHeapUsageMb,
+  getReplicationOptions,
   getStartupDiagnosticMode,
   resolveStartupDatabasePlan,
   shouldShowStartupDiagnosticsPanel,
@@ -8,6 +9,26 @@ import {
 } from "./startupDiagnostics";
 
 describe("startup diagnostic isolation modes", () => {
+  it("keeps browser budgets and uses bounded budgets for native SQLite", () => {
+    expect(getReplicationOptions(false)).toMatchObject({
+      content: { batch_size: 150, batches_limit: 15 },
+      contentLive: { batch_size: 40, batches_limit: 5 },
+      bible: { batch_size: 1000, batches_limit: 25 },
+      bibleLive: { batch_size: 1000, batches_limit: 25 },
+      board: { batch_size: 100, batches_limit: 10 },
+      boardLive: { batch_size: 40, batches_limit: 5 },
+    });
+    expect(getReplicationOptions(true)).toMatchObject({
+      content: { batch_size: 20, batches_limit: 2 },
+      contentLive: { batch_size: 16, batches_limit: 1 },
+      contentRetry: { batch_size: 16, batches_limit: 1 },
+      bible: { batch_size: 64, batches_limit: 1 },
+      bibleLive: { batch_size: 64, batches_limit: 1 },
+      board: { batch_size: 16, batches_limit: 1 },
+      boardLive: { batch_size: 16, batches_limit: 1 },
+    });
+  });
+
   it("defaults to diagnostics off when no mode was selected", () => {
     expect(getStartupDiagnosticMode()).toBe("off");
   });
@@ -73,5 +94,6 @@ describe("startup diagnostic isolation modes", () => {
     expect(snapshot).toHaveProperty("expensiveReplicationBatches");
     expect(snapshot).toHaveProperty("boundedRevisionWriteStatistics");
     expect(snapshot).toHaveProperty("recoveredInterruptedReplicationBatches");
+    expect(snapshot).toHaveProperty("nativeSqliteChanges");
   });
 });

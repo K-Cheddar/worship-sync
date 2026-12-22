@@ -1,4 +1,5 @@
 import * as serviceWorkerRegistration from "./serviceWorkerRegistration";
+import * as platformCapabilities from "./utils/platformCapabilities";
 
 class MockServiceWorker extends EventTarget {
   state: ServiceWorkerState;
@@ -28,11 +29,15 @@ describe("checkForUpdate", () => {
     consoleErrorSpy = jest
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
+    );
   });
 
   afterEach(() => {
     jest.runOnlyPendingTimers();
     jest.useRealTimers();
+    jest.restoreAllMocks();
     consoleErrorSpy.mockRestore();
     Object.defineProperty(navigator, "serviceWorker", {
       configurable: true,
@@ -151,5 +156,47 @@ describe("checkForUpdate", () => {
     await Promise.resolve();
 
     await expect(updatePromise).resolves.toBe("restartRequired");
+  });
+});
+
+describe("register", () => {
+  const originalServiceWorker = navigator.serviceWorker;
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: originalServiceWorker,
+    });
+  });
+
+  it("does not register a PWA service worker inside Capacitor", () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    const registerWorker = jest.fn();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: { register: registerWorker },
+    });
+
+    serviceWorkerRegistration.register();
+
+    expect(registerWorker).not.toHaveBeenCalled();
+  });
+
+  it("does not check for service-worker updates inside Capacitor", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    const getRegistration = jest.fn();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: { getRegistration },
+    });
+
+    await expect(serviceWorkerRegistration.checkForUpdate()).resolves.toBe("unavailable");
+
+    expect(getRegistration).not.toHaveBeenCalled();
   });
 });

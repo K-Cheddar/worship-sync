@@ -112,6 +112,53 @@ test("resolveRequestBootstrap returns human bootstrap for valid Bearer credentia
   assert.equal(bootstrap.database, `rtdb_${churchId}`);
 });
 
+test("scoped CouchDB roles use the actual human bootstrap for a service planner", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const req = createReq();
+  const seed = await seedActiveHumanBearerForServerTests({
+    req,
+    userId: "test_couch_service_planner_uid",
+    email: "couch-service-planner@example.com",
+    churchId: "test_couch_service_planner_church",
+    role: "member",
+    controllerAccess: "none",
+    permissions: { teams: "none", services: "edit" },
+  });
+  const bootstrap = await resolveRequestBootstrap(createReq({
+    headers: { authorization: `Bearer ${seed.humanApiToken}` },
+  }));
+  assert.equal(bootstrap?.authenticated, true);
+  assert.equal(bootstrap?.churchId, seed.churchId);
+  assert.equal(bootstrap?.database, `rtdb_${seed.churchId}`);
+  assert.equal(bootstrap?.role, "member");
+  assert.equal(bootstrap?.controllerAccess, "none");
+  assert.equal(bootstrap?.permissions?.services, "edit");
+
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { getCouchDbTenantRoles, issueCouchDbJwt, resolveCouchDbCapabilities } = await import("./couchDbJwt.js");
+  const { BIBLE_READER_ROLE } = await import("./couchDbConstants.js");
+  const resolved = resolveCouchDbCapabilities(bootstrap);
+  assert.equal(resolved.access, "view");
+  assert.equal(resolved.database, `worship-sync-rtdb_${seed.churchId}`);
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const credential = issueCouchDbJwt({
+    bootstrap,
+    privateKey,
+    keyId: "service-planner-test",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+  });
+  const payload = JSON.parse(Buffer.from(credential.token.split(".")[1], "base64url").toString("utf8"));
+  const tenantRoles = getCouchDbTenantRoles(resolved.database);
+  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member, BIBLE_READER_ROLE]);
+  assert.equal(payload["_couchdb.roles"].includes(tenantRoles.full), false);
+  assert.equal(payload["_couchdb.roles"].includes(tenantRoles.music), false);
+});
+
 test("request bootstrap shares concurrent work and resolves fresh work per request", async (t) => {
   if (skipUnlessHumanBearerSeedInMemory(t)) return;
   const seedReq = createReq();

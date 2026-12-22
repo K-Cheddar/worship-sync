@@ -5,7 +5,9 @@ const mockRequestAuthRecovery = jest.fn();
 
 jest.mock("../utils/environment", () => ({
   getApiBasePath: () => "/",
+  getApiUrl: (path: string) => `/${path.replace(/^\/+/, "")}`,
   isPackagedElectronRenderer: () => mockIsPackagedElectronRenderer(),
+  usesHumanBearerAuthentication: () => mockIsPackagedElectronRenderer(),
 }));
 
 jest.mock("../utils/authStorage", () => ({
@@ -15,6 +17,8 @@ jest.mock("../utils/authStorage", () => ({
 }));
 
 jest.mock("../api/authErrorBus", () => ({
+  getAuthenticatedSessionOwner: () => null,
+  getAuthenticatedSessionGeneration: () => 0,
   requestAuthRecovery: (...args: unknown[]) =>
     mockRequestAuthRecovery(...args),
 }));

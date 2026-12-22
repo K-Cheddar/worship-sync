@@ -1,0 +1,7 @@
+{
+  "id": "bible-setup-recovery-2026-12-14",
+  "date": "2026-12-14",
+  "type": "fixed",
+  "title": "More reliable Bible setup",
+  "description": "Bible setup now stays ready as you move between pages, and failed syncs offer a clear way to try again."
+}

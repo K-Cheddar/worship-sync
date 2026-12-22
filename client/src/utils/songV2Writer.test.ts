@@ -346,7 +346,7 @@ describe("isolated Song Schema v2 writer", () => {
     expect(measurement).not.toHaveBeenCalled();
   });
 
-  it("conflict is surfaced without reading a fresh revision or overwriting", async () => {
+  it("surfaces a concurrent revision before writing or overwriting", async () => {
     const { db, snapshot, desired, docs, put, get } = await setup();
     editSlide(desired, 1);
     const concurrent = docs.get(ids(snapshot).slide)!;
@@ -355,8 +355,10 @@ describe("isolated Song Schema v2 writer", () => {
     const error = await writeError(saveSongV2(db, snapshot, desired));
     expect(error.status).toBe(409);
     expect(error.documentId).toBe(ids(snapshot).slide);
-    expect(put).toHaveBeenCalledTimes(1);
+    // The revision-checked put is the normal CAS boundary; don't add a
+    // per-document read before every write just to predict this conflict.
     expect(get).not.toHaveBeenCalled();
+    expect(put).toHaveBeenCalledTimes(1);
     expect(docs.get(concurrent._id)?._rev).toBe("14-other");
   });
 

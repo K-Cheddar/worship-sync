@@ -35,6 +35,17 @@ describe("isTrustedControllerIpcSender", () => {
     expect(isTrustedControllerIpcSender({ id: 1 }, null)).toBe(false);
   });
 
+  it("keeps shared route persistence owned by the main controller renderer", () => {
+    const mainController = windowLike({ id: 10 });
+    const discussionBoardWindow = windowLike({ id: 20 });
+    expect(isTrustedControllerIpcSender({ id: 10 }, mainController)).toBe(true);
+    expect(isTrustedControllerIpcSender({ id: 20 }, mainController)).toBe(false);
+    // Route ownership is native-window based, so a controller route displayed
+    // by the main window remains authorized even if its current surface is paired.
+    expect(isTrustedControllerIpcSender({ id: 10 }, mainController)).toBe(true);
+    expect(discussionBoardWindow.webContents.id).toBe(20);
+  });
+
   it("allows only a live webContents from the known WorshipSync windows", () => {
     expect(
       isTrustedWorshipSyncIpcSender(

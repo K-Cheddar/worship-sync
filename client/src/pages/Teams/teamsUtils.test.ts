@@ -16,6 +16,7 @@ import {
   isServiceActive,
   isServicePastEnd,
   memberName,
+  resolveTeamCreationSelection,
   serviceDateBlockedOut,
   sortTeamRosterMembersAlphabetically,
 } from "./teamsUtils";
@@ -356,5 +357,34 @@ describe("findBlockoutRangeForDate", () => {
     expect(serviceDateBlockedOut({ blockoutDates: [] }, "2026-09-06")).toBe(
       false,
     );
+  });
+});
+describe("resolveTeamCreationSelection", () => {
+  const editable = ["worship", "av"];
+
+  it("prefers an explicitly scoped editable team", () => {
+    expect(resolveTeamCreationSelection("av", ["worship"], editable)).toBe("av");
+  });
+
+  it("uses a single editable team from the list filter", () => {
+    expect(resolveTeamCreationSelection("", ["av"], editable)).toBe("av");
+  });
+
+  it("does not choose from multiple filtered teams", () => {
+    expect(resolveTeamCreationSelection("", ["worship", "av"], editable)).toBe("");
+  });
+
+  it("uses the only editable team when there is no stronger context", () => {
+    expect(resolveTeamCreationSelection("", [], ["worship"])).toBe("worship");
+  });
+
+  it("rejects archived or unauthorized scoped and filtered teams", () => {
+    expect(resolveTeamCreationSelection("archived", [], editable)).toBe("");
+    expect(resolveTeamCreationSelection("unauthorized", [], editable)).toBe("");
+    expect(resolveTeamCreationSelection("", ["unauthorized"], editable)).toBe("");
+  });
+
+  it("requires an explicit choice when no editable teams exist", () => {
+    expect(resolveTeamCreationSelection("", ["worship"], [])).toBe("");
   });
 });

@@ -9,4 +9,5 @@ export const prepareContentDatabaseRecovery = jest.fn(async ({ baseDatabaseName 
 export const retryContentDatabaseRecovery = jest.fn();
 export const runContentDatabaseRecovery = jest.fn();
 export const setContentDatabaseRecoveryDeferred = jest.fn();
+export const supportsContentDatabaseStructuralRecovery = (adapter: string) => adapter === "idb";
 export const tryAcquireContentRecoveryLock = jest.fn().mockResolvedValue(null);

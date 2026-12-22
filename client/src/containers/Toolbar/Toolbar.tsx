@@ -125,6 +125,18 @@ const Toolbar = ({
   const { access } = useContext(GlobalInfoContext) || {};
   const dispatch = useDispatch();
   const { mode, setMode } = usePresentationControllerMode();
+  const overlayControllerPanel = useSelector(
+    (state) =>
+      variant === "overlay"
+        ? state.undoable.present.preferences.overlayControllerPanel
+        : null,
+  );
+  const hasOverlaySecondaryContent =
+    variant === "overlay" &&
+    (access === "full" ||
+      (overlayControllerPanel === "credits" &&
+        !isViewOnlyAccess(access) &&
+        access !== "music"));
 
   const updateEditingScope = useCallback((scope: SlideEditingScope) => {
     setEditingScope(scope);
@@ -263,6 +275,7 @@ const Toolbar = ({
       className={cn(
         "flex min-h-0 w-full min-w-0 flex-1 items-center px-2",
         "[&_[data-slot=input]]:!h-8 [&_[data-slot=input]]:!min-h-8 [&_[data-slot=select-trigger]]:!h-8 [&_[data-slot=select-trigger]]:!min-h-8",
+        "max-md:[&_[data-slot=input]]:!h-11 max-md:[&_[data-slot=input]]:!min-h-11 max-md:[&_[data-slot=select-trigger]]:!h-11 max-md:[&_[data-slot=select-trigger]]:!min-h-11",
         (mode === "present" || isLyricsEditorOpen) && "hidden",
       )}
     >
@@ -397,7 +410,7 @@ const Toolbar = ({
   return (
     <ErrorBoundary>
       {variant !== "overlay" ? (
-        <div className={cn(className, "flex items-stretch")}>
+        <div className={cn(className, "toolbar-density flex items-stretch")}>
           <div className="flex min-w-0 flex-1 flex-col" data-testid="toolbar-left-column">
             <div
               className="flex w-full min-w-0 items-center"
@@ -436,14 +449,17 @@ const Toolbar = ({
             )}
           </div>
           <div
-            className="ml-auto flex shrink-0 items-center border-l-2 border-gray-500 px-2"
+            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2"
             data-testid="toolbar-user-section"
           >
-            <UserSection variant={mode === "present" ? "compact" : "default"} />
+            <UserSection
+              variant={mode === "present" ? "compact" : "responsiveCompact"}
+              fillHeight={!isMobile}
+            />
           </div>
         </div>
       ) : (
-        <div className={cn(className, "flex items-stretch")}>
+        <div className={cn(className, "toolbar-density flex items-stretch")}>
           <div className="flex min-w-0 flex-1 flex-col">
             <div
               className="flex min-w-0 items-center"
@@ -466,7 +482,7 @@ const Toolbar = ({
                 />
               </div>
             </div>
-            {mode === "edit" && (
+            {mode === "edit" && hasOverlaySecondaryContent && (
               <>
                 <div className="w-full border-t border-gray-600" />
                 <div
@@ -483,10 +499,13 @@ const Toolbar = ({
             )}
           </div>
           <div
-            className="ml-auto flex shrink-0 items-center border-l-2 border-gray-500 px-2"
+            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2"
             data-testid="toolbar-user-section"
           >
-            <UserSection variant={mode === "present" ? "compact" : "default"} />
+            <UserSection
+              variant={mode === "present" ? "compact" : "responsiveCompact"}
+              fillHeight={!isMobile}
+            />
           </div>
         </div>
       )}

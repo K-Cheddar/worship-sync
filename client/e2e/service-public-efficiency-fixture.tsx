@@ -43,6 +43,11 @@ const snapshot: PublicServiceFlowSnapshot = {
   },
 };
 
+const teamSnapshot: PublicServiceFlowSnapshot = {
+  ...snapshot,
+  servingTeams: [{ teamId: "worship", teamName: "Worship Team", members: [] }],
+};
+
 const FixtureRoutes = () => {
   const navigate = useNavigate();
 
@@ -56,6 +61,13 @@ const FixtureRoutes = () => {
   return (
     <Routes>
       <Route path="/viewer" element={<ServicePublicView snapshot={snapshot} />} />
+      <Route path="/viewer-teams" element={<ServicePublicView snapshot={teamSnapshot} />} />
+      <Route path="/embedded" element={(
+        <main className="min-h-screen w-full bg-gray-950 p-4 text-white">
+          <h1>Parent service page</h1>
+          <ServicePublicView snapshot={teamSnapshot} embedded hideServiceIdentity />
+        </main>
+      )} />
       <Route path="/home" element={<main><h1>Demo Home</h1></main>} />
       <Route path="*" element={<main><h1>Demo Home</h1></main>} />
     </Routes>
@@ -64,7 +76,7 @@ const FixtureRoutes = () => {
 
 declare global {
   interface Window {
-    setServicePublicFixtureRoute?: (path: "/viewer" | "/home") => void;
+    setServicePublicFixtureRoute?: (path: "/viewer" | "/viewer-teams" | "/embedded" | "/home") => void;
   }
 }
 

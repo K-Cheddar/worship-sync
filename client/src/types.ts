@@ -33,9 +33,15 @@ export type ServiceItem = {
     | string;
 };
 
+export type LibraryUsageContext =
+  | "standalone-song-library"
+  | "controller-item-library"
+  | "selection";
+
 export type MenuSubItemType = {
   text: string;
   onClick?: () => void;
+  disabled?: boolean;
   /** Pointer/keyboard focus handlers, e.g. to flash a display "identify" glow on hover. */
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
@@ -44,6 +50,7 @@ export type MenuSubItemType = {
 };
 
 export type MenuItemType = {
+  separator?: boolean;
   text?: string;
   onClick?: () => void;
   to?: string;
@@ -1378,10 +1385,18 @@ export type DBBoardAlias = {
   type: "alias";
   docType?: DocType;
   aliasId: string;
+  incarnationId?: string;
   title: string;
   database: string;
   currentBoardId: string;
   history: string[];
+  schemaVersion?: number;
+  sessions?: DBBoardSession[];
+  legacyCleanupPending?: boolean;
+  deletionPending?: boolean;
+  deletionCurrentBoardId?: string;
+  deletionRetryable?: boolean;
+  deletionStartedAt?: number;
   presentationFontScale?: number;
   createdAt: number;
   updatedAt: number;
@@ -1397,6 +1412,11 @@ export type DBBoard = {
   database: string;
   createdAt: number;
   archived: boolean;
+};
+
+export type DBBoardSession = DBBoard & {
+  archivedAt?: number;
+  posts: DBBoardPost[];
 };
 
 export type DBBoardPost = {

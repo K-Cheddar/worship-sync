@@ -9,6 +9,7 @@ import LocalVideoCaptureManager from "./components/LocalVideoCaptureManager/Loca
 import LocalVideoListWarmPublisher from "./components/LocalVideoListWarmPublisher/LocalVideoListWarmPublisher";
 import { TransferProvider } from "./context/transferContext";
 import DesktopVideoDownloadManager from "./components/DesktopVideoDownloadManager/DesktopVideoDownloadManager";
+import { isCapacitorNative } from "./utils/environment";
 import {
   getStartupDiagnosticMode,
   isStartupDiagnosticsActive,
@@ -22,6 +23,7 @@ const needsLocalVideoListWarming = (pathname: string) =>
 
 const ControllerContextWrapper = ({ children }: { children?: ReactNode }) => {
   const { pathname } = useLocation();
+  const isNativeMobile = isCapacitorNative();
   const warmsLocalVideoList = !children && needsLocalVideoListWarming(pathname);
   const skipStartupManagers = isStartupDiagnosticsActive() &&
     ["skip-databases", "replication-only"].includes(getStartupDiagnosticMode());
@@ -52,16 +54,18 @@ const ControllerContextWrapper = ({ children }: { children?: ReactNode }) => {
   return (
     <ControllerInfoProvider>
       <TransferProvider>
-        <DesktopVideoDownloadManager>
-          <LocalImageUploadManager />
-          <LocalMediaCloudShareManager />
-          {warmsLocalVideoList ? (
-            <LocalVideoListWarmPublisher />
-          ) : null}
-          {!window.__ELECTRON__ && <LocalVideoCaptureManager />}
-          <LocalVideoIssueManager />
-          {children ?? <Outlet />}
-        </DesktopVideoDownloadManager>
+        {!isNativeMobile ? (
+          <DesktopVideoDownloadManager>
+            <LocalImageUploadManager />
+            <LocalMediaCloudShareManager />
+            {warmsLocalVideoList ? (
+              <LocalVideoListWarmPublisher />
+            ) : null}
+            {!window.__ELECTRON__ && <LocalVideoCaptureManager />}
+            <LocalVideoIssueManager />
+            {children ?? <Outlet />}
+          </DesktopVideoDownloadManager>
+        ) : (children ?? <Outlet />)}
       </TransferProvider>
     </ControllerInfoProvider>
   );

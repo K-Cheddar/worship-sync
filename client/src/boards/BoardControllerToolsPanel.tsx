@@ -4,6 +4,7 @@ import Button from "../components/Button/Button";
 import DeleteModal from "../components/Modal/DeleteModal";
 import Select from "../components/Select/Select";
 import {
+  BoardCleanupError,
   hardResetBoardAlias,
   resetRestreamSession,
   softResetBoardAlias,
@@ -11,7 +12,7 @@ import {
 import BoardPresentationFontScaleControl from "./BoardPresentationFontScaleControl";
 import { BoardShareLinkGroup } from "./BoardShareLinkGroup";
 import { getBoardLabel } from "./boardUtils";
-import type { DBBoard, DBBoardAlias, Option } from "../types";
+import type { DBBoard, DBBoardAlias, DBBoardPost, Option } from "../types";
 import type { UseRestreamSessionResult } from "./useRestreamSession";
 
 export type BoardToolsPanelBodyProps = {
@@ -33,6 +34,11 @@ export type BoardToolsPanelBodyProps = {
   runAction: (action: () => Promise<void>) => Promise<void>;
   isActing: boolean;
   showToast: (message: string, variant: "success" | "error") => void;
+  refreshBoardState: (aliasId: string) => Promise<{
+    aliases: DBBoardAlias[];
+    alias: DBBoardAlias | null;
+    posts: DBBoardPost[];
+  } | null>;
 };
 
 export const BoardToolsPanelBody = ({
@@ -54,6 +60,7 @@ export const BoardToolsPanelBody = ({
   runAction,
   isActing,
   showToast,
+  refreshBoardState,
 }: BoardToolsPanelBodyProps) => {
   const [restreamResetOpen, setRestreamResetOpen] = useState(false);
   const [isConfirmingRestreamReset, setIsConfirmingRestreamReset] =
@@ -201,7 +208,37 @@ export const BoardToolsPanelBody = ({
               aria-describedby="board-session-clear-hint"
               onClick={() =>
                 runAction(async () => {
-                  await softResetBoardAlias(selectedAlias.aliasId);
+                  try {
+                    await softResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
+                  } catch (error) {
+                    const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                    if (!refreshed) {
+                      showToast("Could not confirm whether posts were cleared. Refresh the board before trying again.", "error");
+                      return;
+                    }
+                    if (error instanceof BoardCleanupError && error.outcome === "pending") {
+                      showToast(error.message, "error");
+                    } else if (error instanceof BoardCleanupError && error.outcome === "uncertain") {
+                      showToast(
+                        refreshed.alias && refreshed.posts.length
+                          ? "Some posts remain. Try clearing them again."
+                          : "The board has been refreshed. Check the current session before trying again.",
+                        "error",
+                      );
+                    } else {
+                      showToast(error instanceof Error ? error.message : "Could not clear posts. Refresh the board and try again.", "error");
+                    }
+                    return;
+                  }
+                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                  if (!refreshed) {
+                    showToast("Posts were cleared, but the board view changed before it could refresh. Refresh the board to review it.", "error");
+                    return;
+                  }
+                  if (refreshed.alias && refreshed.posts.length) {
+                    showToast("Some posts remain. Try clearing them again.", "error");
+                    return;
+                  }
                   showToast("All posts removed.", "success");
                 })
               }
@@ -224,8 +261,12 @@ export const BoardToolsPanelBody = ({
               aria-describedby="board-session-new-hint"
               onClick={() =>
                 runAction(async () => {
-                  await hardResetBoardAlias(selectedAlias.aliasId);
-                  setSelectedBoardId("");
+                  await hardResetBoardAlias(selectedAlias.aliasId, selectedAlias.currentBoardId);
+                  const refreshed = await refreshBoardState(selectedAlias.aliasId);
+                  if (!refreshed) {
+                    showToast("A new session started, but the board view changed before it could update. Refresh the board to review the current session.", "error");
+                    return;
+                  }
                   showToast("New session started.", "success");
                 })
               }

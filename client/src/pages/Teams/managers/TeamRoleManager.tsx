@@ -23,12 +23,13 @@ import {
   type EntityListFilterState,
 } from "../components/EntityListFilters";
 import EntityRow from "../components/EntityRow";
+import TeamOwnershipField from "../components/TeamOwnershipField";
 import TeamsReturnToolbar from "../components/TeamsReturnToolbar";
 import TeamsSectionReturnPrompt from "../components/TeamsSectionReturnPrompt";
 import FormActionButtons from "../components/FormActionButtons";
 import EntityFormDangerActions from "../components/EntityFormDangerActions";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
-import { isActive, roleMatchesListQuery } from "../teamsUtils";
+import { isActive, resolveTeamCreationSelection, roleMatchesListQuery } from "../teamsUtils";
 import { TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 import { useTeamsReturnNavigation } from "../hooks/useTeamsReturnNavigation";
 import { useTeamsUnsavedChanges } from "../hooks/useTeamsUnsavedChanges";
@@ -65,6 +66,7 @@ const TeamRoleManager = ({
     [activeTeams, canEditTeam],
   );
   const [selectedTeamId, setSelectedTeamId] = useState("");
+  const [createBaselineTeamId, setCreateBaselineTeamId] = useState("");
   const [editing, setEditing] = useState<TeamRole | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [deleting, setDeleting] = useState<TeamRole | null>(null);
@@ -98,10 +100,14 @@ const TeamRoleManager = ({
     applyTeamId,
   );
 
-  const teamId = selectedTeamId || activeTeams[0]?.teamId || "";
-  const creationTeamId = canEditTeam(teamId)
-    ? teamId
-    : editableTeams[0]?.teamId || "";
+  const defaultCreationTeamId = resolveTeamCreationSelection(
+    selectedTeamId,
+    listFilters.teamIds,
+    editableTeams.map((team) => team.teamId),
+  );
+  const creationTeamId = showCreate
+    ? (editableTeams.some((team) => team.teamId === draft.teamId) ? draft.teamId : "")
+    : defaultCreationTeamId;
   const canEditCurrent = editing
     ? canEditTeam(editing.teamId)
     : Boolean(creationTeamId && canEditTeam(creationTeamId));
@@ -118,7 +124,8 @@ const TeamRoleManager = ({
     editorSessionRef.current += 1;
     setEditing(null);
     setShowCreate(false);
-    setDraft({ teamId: creationTeamId, name: "", description: "", icon: "" });
+    setDraft({ teamId: "", name: "", description: "", icon: "" });
+    setCreateBaselineTeamId("");
   };
 
   const cancelEditing = () => {
@@ -134,7 +141,6 @@ const TeamRoleManager = ({
     editorSessionRef.current += 1;
     setShowFilters(false);
     setEditing(role);
-    setSelectedTeamId(role.teamId);
     setShowCreate(true);
     setDraft({
       teamId: role.teamId,
@@ -262,7 +268,7 @@ const TeamRoleManager = ({
         icon: editing.icon || "",
       })
       : JSON.stringify(draft) !==
-      JSON.stringify({ teamId: creationTeamId, name: "", description: "", icon: "" });
+      JSON.stringify({ teamId: createBaselineTeamId, name: "", description: "", icon: "" });
   const pendingSaveDraft = saveDraftSnapshotsRef.current.get(currentEditorKey);
   const hasPendingChanges = draftDiffersFromSaved && !(
     isSavingCurrent &&
@@ -276,11 +282,13 @@ const TeamRoleManager = ({
       <CreatePanel
         open={showCreate}
         onOpenCreate={() => {
-          if (!creationTeamId) return;
+          if (!defaultCreationTeamId) return;
           requestDiscardAction(() => {
             setShowFilters(false);
-            setSelectedTeamId(creationTeamId);
-            reset();
+            editorSessionRef.current += 1;
+            setEditing(null);
+            setDraft({ teamId: defaultCreationTeamId, name: "", description: "", icon: "" });
+            setCreateBaselineTeamId(defaultCreationTeamId);
             setShowCreate(true);
           });
         }}
@@ -321,6 +329,9 @@ const TeamRoleManager = ({
               <>
                 {teamRoles.length === 0 ? (
                   <p className="text-sm text-gray-300">No roles match the current filters.</p>
+                ) : null}
+                {editableTeams.length === 0 ? (
+                  <p className="text-sm text-gray-300">You don&apos;t have permission to add roles to any active team.</p>
                 ) : null}
                 {teamRoles.length > 0 && filteredTeamRoles.length === 0 ? (
                   <p className="text-sm text-gray-300">No matches.</p>
@@ -390,14 +401,12 @@ const TeamRoleManager = ({
           />
         }
       >
-        <p className="text-xs text-gray-400">
-          Adding to{" "}
-          <span className="font-semibold text-gray-200">
-            {activeTeams.find((team) => team.teamId === (editing?.teamId || creationTeamId))?.name ||
-              "a team"}
-          </span>
-          .
-        </p>
+        <TeamOwnershipField
+          teams={editing ? teams.filter((team) => team.teamId === editing.teamId) : editableTeams}
+          value={editing?.teamId || (editableTeams.some((team) => team.teamId === draft.teamId) ? draft.teamId : "")}
+          disabled={Boolean(editing) || isSavingCurrent}
+          onChange={(teamId) => setDraft((current) => ({ ...current, teamId }))}
+        />
         <Input
           label="Name"
           value={draft.name}

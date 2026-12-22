@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">WorshipSync</string>
+    <string name="title_activity_main">WorshipSync</string>
+    <string name="package_name">net.worshipsync.app</string>
+    <string name="custom_url_scheme">net.worshipsync.app</string>
+</resources>

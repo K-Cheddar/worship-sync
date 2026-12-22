@@ -189,7 +189,9 @@ const makeMatchMedia = (matches: boolean): typeof window.matchMedia =>
     dispatchEvent: jest.fn(),
   })) as unknown as typeof window.matchMedia;
 
-const renderPage = () =>
+const renderPage = (
+  initialEntry: string | { pathname: string; state?: unknown } = "/teams-and-services/plans",
+) =>
   render(
     <GlobalInfoContext.Provider
       value={
@@ -199,9 +201,10 @@ const renderPage = () =>
       }
     >
       <ToastProvider>
-        <MemoryRouter initialEntries={["/teams-and-services/plans"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
             <Route path="/teams-and-services/plans" element={<TeamsPlansPage />} />
+            <Route path="/teams-and-services/services" element={<TeamsPlansPage />} />
             <Route
               path="/teams-and-services/schedules"
               element={<div>Schedules page</div>}
@@ -359,6 +362,41 @@ describe("TeamsPlansPage", () => {
     expect(mockGetServicePlan).toHaveBeenCalledWith("church-1", "sabbath@2026-10-10");
   });
 
+  it("opens the specific service plan requested by the Home dashboard", async () => {
+    mockListServicePlans.mockResolvedValue({
+      success: true,
+      servicePlans: [{
+        planKey: "sabbath@2026-10-10",
+        serviceId: "sabbath",
+        date: "2026-10-10",
+        startsAt: "2026-10-10T14:00:00.000Z",
+        name: "Saved Sabbath plan",
+      }],
+    });
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: "church-1::sabbath@2026-10-10",
+        churchId: "church-1",
+        planKey: "sabbath@2026-10-10",
+        serviceId: "sabbath",
+        date: "2026-10-10",
+        startsAt: "2026-10-10T14:00:00.000Z",
+        timezone: "America/New_York",
+        name: "Saved Sabbath plan",
+        sections: [],
+      } as never,
+    });
+
+    renderPage({
+      pathname: "/teams-and-services/services",
+      state: { openServicePlan: { churchId: "church-1", planKey: "sabbath@2026-10-10" } },
+    });
+
+    expect(await screen.findByRole("heading", { name: "Saved Sabbath plan" })).toBeInTheDocument();
+    expect(mockGetServicePlan).toHaveBeenCalledWith("church-1", "sabbath@2026-10-10");
+  });
+
   it("shows one compact editable custom range input and opens its calendar", async () => {
     jest.useFakeTimers({ advanceTimers: true });
     jest.setSystemTime(new Date("2026-10-02T12:00:00.000Z"));
@@ -366,7 +404,7 @@ describe("TeamsPlansPage", () => {
     renderPage();
 
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(await screen.findByRole("button", { name: /^Custom$/i }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: /^Custom$/i }));
 
     const customRangeInput = screen.getByRole("textbox", { name: "Custom date range" });
     expect(customRangeInput).toBeInTheDocument();
@@ -389,7 +427,7 @@ describe("TeamsPlansPage", () => {
     renderPage();
 
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(await screen.findByRole("button", { name: /^Custom$/i }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: /^Custom$/i }));
     const input = screen.getByRole("textbox", { name: "Custom date range" }) as HTMLInputElement;
     const initialValue = input.value;
     await user.click(input);
@@ -417,7 +455,7 @@ describe("TeamsPlansPage", () => {
     expect(within(results).queryByRole("button", { name: "Service filter" })).not.toBeInTheDocument();
     expect(within(results).queryByRole("button", { name: "Range preset: Upcoming" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    expect(screen.getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
+    expect(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
     expect(screen.queryByText("Add plan")).not.toBeInTheDocument();
     const planTiles = await screen.findAllByRole("button", { name: /Add plan for /i });
     expect(planTiles.length).toBeGreaterThan(0);
@@ -1358,7 +1396,7 @@ describe("TeamsPlansPage", () => {
     renderPage();
 
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(screen.getByRole("button", { name: "Custom" }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Custom" }));
     const rangeInput = screen.getByRole("textbox", { name: "Custom date range" });
     const originalCustomRange = (rangeInput as HTMLInputElement).value;
     await user.click(screen.getByRole("button", { name: "Service filter" }));
@@ -1418,7 +1456,7 @@ describe("TeamsPlansPage", () => {
     // Upcoming now targets the month of the next future service (August here).
     // Select July to keep this test focused on the same-day marker contract.
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(screen.getByRole("button", { name: "This month" }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "This month" }));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();

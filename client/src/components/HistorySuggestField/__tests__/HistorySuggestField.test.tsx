@@ -225,8 +225,8 @@ describe("HistorySuggestField", () => {
 
       const rows = screen.getAllByTestId("history-suggestion-row");
       expect(rows).toHaveLength(2);
-      expect(rows[0]).toHaveClass("min-h-8");
-      expect(rows[1]).toHaveClass("min-h-8");
+      expect(rows[0]).toHaveClass("min-h-[32px]");
+      expect(rows[1]).toHaveClass("min-h-[32px]");
     });
 
     it("shows suggestions sorted alphabetically when empty", () => {

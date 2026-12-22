@@ -13,6 +13,7 @@ export type DisplayBoundsLike = {
 export type DisplayLike = {
   id: number;
   bounds: DisplayBoundsLike;
+  workArea?: DisplayBoundsLike;
 };
 
 export const findDisplayById = <T extends DisplayLike>(
@@ -47,12 +48,78 @@ export const pickFallbackDisplay = <T extends DisplayLike>(
   windowType: string,
   primary: T,
 ): T => {
-  if (displays.length > 1) {
-    if (windowType === "projector") return displays[1];
-    if (windowType === "monitor" || windowType === "board") {
-      return displays.length > 2 ? displays[2] : displays[1];
-    }
-    return displays[1];
+  const connectedPrimary = findDisplayById(displays, primary.id) ?? primary;
+  const secondaryDisplays = displays.filter(
+    (display) => display.id !== connectedPrimary.id,
+  );
+  if (secondaryDisplays.length === 0) return connectedPrimary;
+  if (windowType === "monitor" || windowType === "board") {
+    return secondaryDisplays[1] ?? secondaryDisplays[0];
   }
-  return primary;
+  return secondaryDisplays[0];
+};
+
+const MIN_VISIBLE_WIDTH = 100;
+const MIN_VISIBLE_HEIGHT = 80;
+
+export const hasMeaningfulWorkAreaIntersection = (
+  bounds: DisplayBoundsLike,
+  workArea: DisplayBoundsLike,
+): boolean => {
+  const intersectionWidth = Math.max(
+    0,
+    Math.min(bounds.x + bounds.width, workArea.x + workArea.width) -
+      Math.max(bounds.x, workArea.x),
+  );
+  const intersectionHeight = Math.max(
+    0,
+    Math.min(bounds.y + bounds.height, workArea.y + workArea.height) -
+      Math.max(bounds.y, workArea.y),
+  );
+  return (
+    intersectionWidth >= Math.min(MIN_VISIBLE_WIDTH, bounds.width) &&
+    intersectionHeight >= Math.min(MIN_VISIBLE_HEIGHT, bounds.height)
+  );
+};
+
+/** Keep accessible saved controller bounds; otherwise place them on a connected work area. */
+export const getAccessibleMainWindowBounds = <T extends DisplayLike>(
+  savedBounds: DisplayBoundsLike | undefined,
+  displays: T[],
+  primaryDisplay: T,
+): DisplayBoundsLike | undefined => {
+  if (
+    !savedBounds ||
+    !Number.isFinite(savedBounds.x) ||
+    !Number.isFinite(savedBounds.y) ||
+    !Number.isFinite(savedBounds.width) ||
+    !Number.isFinite(savedBounds.height) ||
+    savedBounds.width <= 0 ||
+    savedBounds.height <= 0
+  ) {
+    return undefined;
+  }
+
+  if (
+    displays.some((display) =>
+      hasMeaningfulWorkAreaIntersection(
+        savedBounds,
+        display.workArea ?? display.bounds,
+      ),
+    )
+  ) {
+    return savedBounds;
+  }
+
+  const destination =
+    findDisplayById(displays, primaryDisplay.id) ?? displays[0] ?? primaryDisplay;
+  const workArea = destination.workArea ?? destination.bounds;
+  const width = Math.min(savedBounds.width, workArea.width);
+  const height = Math.min(savedBounds.height, workArea.height);
+  return {
+    x: workArea.x,
+    y: workArea.y,
+    width,
+    height,
+  };
 };

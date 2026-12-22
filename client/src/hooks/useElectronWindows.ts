@@ -1,48 +1,116 @@
-import { useState, useEffect, useCallback } from "react";
-import type { Display, WindowStatesInfo, WindowType } from "../types/electron";
+import { useState, useEffect, useCallback, useRef } from "react";
+import type {
+  Display,
+  WindowPlacementResult,
+  WindowStatesInfo,
+  WindowType,
+} from "../types/electron";
+
+export type DisplayDiscoveryStatus = "loading" | "ready" | "error";
 
 export const useElectronWindows = () => {
-  const [isElectron, setIsElectron] = useState(false);
+  // The preload bridge is installed before the renderer starts. Its presence
+  // is the synchronous runtime signal, so a delayed or failed IPC probe cannot
+  // route an Electron menu into browser-style direct launch behavior.
+  const isElectron = Boolean(window.electronAPI);
   const [displays, setDisplays] = useState<Display[]>([]);
+  const [displayDiscoveryStatus, setDisplayDiscoveryStatus] =
+    useState<DisplayDiscoveryStatus>(() =>
+      window.electronAPI ? "loading" : "ready",
+    );
   const [windowStates, setWindowStates] = useState<WindowStatesInfo | null>(
     null,
   );
-
-  useEffect(() => {
-    const checkElectron = async () => {
-      if (window.electronAPI) {
-        const electronResult = await window.electronAPI.isElectron();
-        setIsElectron(electronResult);
-      }
-    };
-    checkElectron();
-  }, []);
+  const displayRequestRef = useRef(0);
+  const windowStateRequestRef = useRef(0);
+  const displayRetryCountRef = useRef(0);
+  const displayRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshDisplays = useCallback(async () => {
-    if (window.electronAPI) {
-      const displaysList = await window.electronAPI.getDisplays();
+    const electronAPI = window.electronAPI;
+    if (!electronAPI) return false;
+
+    if (displayRetryTimerRef.current) {
+      clearTimeout(displayRetryTimerRef.current);
+      displayRetryTimerRef.current = null;
+    }
+    const requestId = ++displayRequestRef.current;
+    setDisplayDiscoveryStatus("loading");
+    try {
+      const displaysList = await electronAPI.getDisplays();
+      if (requestId !== displayRequestRef.current) return false;
+      if (!Array.isArray(displaysList) || displaysList.length === 0) {
+        throw new Error("No displays were returned.");
+      }
       setDisplays(displaysList);
+      setDisplayDiscoveryStatus("ready");
+      displayRetryCountRef.current = 0;
+      if (displayRetryTimerRef.current) {
+        clearTimeout(displayRetryTimerRef.current);
+        displayRetryTimerRef.current = null;
+      }
+      return true;
+    } catch {
+      if (requestId !== displayRequestRef.current) return false;
+      setDisplayDiscoveryStatus("error");
+      if (displayRetryCountRef.current < 3 && !displayRetryTimerRef.current) {
+        displayRetryCountRef.current += 1;
+        const delayMs = 500 * 2 ** (displayRetryCountRef.current - 1);
+        displayRetryTimerRef.current = setTimeout(() => {
+          displayRetryTimerRef.current = null;
+          void refreshDisplays();
+        }, delayMs);
+      }
+      return false;
     }
   }, []);
 
   /** `windowKeys` asks about display outputs this machine may never have opened. */
   const refreshWindowStates = useCallback(async (windowKeys?: string[]) => {
-    if (window.electronAPI) {
-      const states = await window.electronAPI.getWindowStates(windowKeys);
+    const electronAPI = window.electronAPI;
+    if (!electronAPI) return false;
+    const requestId = ++windowStateRequestRef.current;
+    try {
+      const states = await electronAPI.getWindowStates(windowKeys);
+      if (requestId !== windowStateRequestRef.current) return false;
       setWindowStates(states);
+      return true;
+    } catch {
+      // Retain the last known state after a rejected or stale IPC request.
+      return false;
     }
   }, []);
 
   useEffect(() => {
     if (isElectron) {
-      refreshDisplays();
-      refreshWindowStates();
+      void refreshDisplays();
+      void refreshWindowStates();
     }
   }, [isElectron, refreshDisplays, refreshWindowStates]);
 
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI?.onDisplaysChanged) return;
+
+    const unsubscribe = window.electronAPI.onDisplaysChanged(() => {
+      displayRetryCountRef.current = 0;
+      void refreshDisplays();
+      void refreshWindowStates();
+    });
+    return unsubscribe;
+  }, [isElectron, refreshDisplays, refreshWindowStates]);
+
+  useEffect(() => () => {
+    displayRequestRef.current += 1;
+    windowStateRequestRef.current += 1;
+    if (displayRetryTimerRef.current) {
+      clearTimeout(displayRetryTimerRef.current);
+      displayRetryTimerRef.current = null;
+    }
+  }, []);
+
   // Listen for window state changes from Electron
   useEffect(() => {
-    if (!window.electronAPI?.onWindowStateChanged) return;
+    if (!isElectron || !window.electronAPI?.onWindowStateChanged) return;
 
     const unsubscribe = window.electronAPI.onWindowStateChanged(() => {
       refreshWindowStates();
@@ -51,7 +119,7 @@ export const useElectronWindows = () => {
     return () => {
       unsubscribe();
     };
-  }, [refreshWindowStates]);
+  }, [isElectron, refreshWindowStates]);
 
   // Generic window management functions
   const openWindow = useCallback(
@@ -106,14 +174,40 @@ export const useElectronWindows = () => {
   const moveWindowToDisplay = useCallback(
     async (windowType: WindowType, displayId: number) => {
       if (window.electronAPI) {
-        const result = await window.electronAPI.moveWindowToDisplay(
+        try {
+          const result = await window.electronAPI.moveWindowToDisplay(
+            windowType,
+            displayId,
+          );
+          await refreshWindowStates();
+          return result;
+        } catch {
+          return "placement-failed";
+        }
+      }
+      return "window-not-open";
+    },
+    [refreshWindowStates],
+  );
+
+  const openWindowOnDisplay = useCallback(
+    async (
+      windowType: WindowType,
+      displayId: number,
+      surface?: "projector" | "monitor" | "stream",
+    ): Promise<WindowPlacementResult> => {
+      if (!window.electronAPI) return "window-not-open";
+      try {
+        const result = await window.electronAPI.openWindowOnDisplay(
           windowType,
           displayId,
+          surface,
         );
         await refreshWindowStates();
         return result;
+      } catch {
+        return "placement-failed";
       }
-      return false;
     },
     [refreshWindowStates],
   );
@@ -173,6 +267,7 @@ export const useElectronWindows = () => {
   return {
     isElectron,
     displays,
+    displayDiscoveryStatus,
     windowStates,
     refreshDisplays,
     refreshWindowStates,
@@ -182,6 +277,7 @@ export const useElectronWindows = () => {
     focusWindow,
     toggleWindowFullscreen,
     moveWindowToDisplay,
+      openWindowOnDisplay,
     setDisplayPreference,
     identifyDisplay,
     identifyDisplayForWindow,

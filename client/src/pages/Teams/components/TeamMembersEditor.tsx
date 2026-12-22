@@ -147,7 +147,6 @@ const TeamMembersEditor = ({
                         type="button"
                         variant="secondary"
                         iconSize="sm"
-                        className="min-h-9 max-md:min-h-11"
                         aria-label={`Manage ${name}${memberId === selfMemberId ? ", You" : ""}`}
                         onClick={() => onManageMember(member)}
                       >
@@ -163,7 +162,6 @@ const TeamMembersEditor = ({
                             svg={MoreHorizontal}
                             iconSize="sm"
                             padding="p-2"
-                            className="min-h-9 min-w-9 max-md:min-h-11 max-md:min-w-11"
                             aria-label={`Actions for ${name}${memberId === selfMemberId ? ", You" : ""}`}
                           />
                         </DropdownMenuTrigger>
@@ -189,7 +187,7 @@ const TeamMembersEditor = ({
           <Button
             type="button"
             variant="textLink"
-            className="min-h-9 max-md:min-h-11"
+            className="min-h-[32px] max-md:min-h-[44px]"
             aria-expanded={showAllMembers}
             onClick={() => setShowAllMembers((current) => !current)}
           >
@@ -208,7 +206,6 @@ const TeamMembersEditor = ({
             aria-controls={suggestionsId}
             aria-autocomplete="list"
             className="scroll-mb-28"
-            inputClassName="max-md:min-h-11"
           />
           {isAdding ? <p role="status" className="text-sm text-gray-300">Adding member...</p> : null}
           {searchMode === "scoped" && queryLength > 0 && queryLength < minimumQueryLength ? (
@@ -219,7 +216,7 @@ const TeamMembersEditor = ({
             <div className="flex flex-wrap items-center gap-2">
               <p role="alert" className="text-sm text-red-300">{searchError}</p>
               {onRetrySearch ? (
-                <Button type="button" variant="tertiary" className="min-h-9 max-md:min-h-11" onClick={onRetrySearch}>
+                <Button type="button" variant="tertiary" onClick={onRetrySearch}>
                   Try again
                 </Button>
               ) : null}
@@ -248,7 +245,6 @@ const TeamMembersEditor = ({
                     variant="secondary"
                     svg={Plus}
                     iconSize="sm"
-                    className="min-h-9 max-md:min-h-11"
                     aria-label={`Add ${name} to team${candidate.memberId === selfMemberId ? ", You" : ""}`}
                     disabled={isAdding}
                     isLoading={addingMemberId === candidate.memberId}
@@ -267,7 +263,7 @@ const TeamMembersEditor = ({
             <p className="text-sm text-gray-400">Showing the first 20 matches. Refine your search to narrow the list.</p>
           ) : null}
           {onCreateMember ? (
-            <Button type="button" variant="tertiary" svg={UserPlus} className="min-h-9 max-md:min-h-11" onClick={onCreateMember}>
+            <Button type="button" variant="tertiary" svg={UserPlus} onClick={onCreateMember}>
               Create new member
             </Button>
           ) : null}

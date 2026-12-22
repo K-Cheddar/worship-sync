@@ -15,9 +15,10 @@ import { setDisplayMirrorSettingsForChurch } from "./displayMirrorSettingsSlice"
 import type { Presentation } from "../types";
 
 const mockWriteActiveMirrorRelation = jest.fn();
+const mockWriteDisplayMirrorHoldSnapshot = jest.fn().mockResolvedValue(true);
 jest.mock("../utils/displayMirrorRelationWriter", () => ({
   writeActiveDisplayMirrorRelation: (...args: unknown[]) => mockWriteActiveMirrorRelation(...args),
-  writeDisplayMirrorHoldSnapshot: jest.fn().mockResolvedValue(true),
+  writeDisplayMirrorHoldSnapshot: (...args: unknown[]) => mockWriteDisplayMirrorHoldSnapshot(...args),
   clearRemoteOutputAndHoldFollowers: jest.fn().mockResolvedValue(true),
   readActiveDisplayMirrorRelation: jest.fn().mockResolvedValue(null),
 }));
@@ -69,10 +70,30 @@ describe("presentation output registry lifecycle", () => {
       serviceRuntime: false,
       serviceManagement: false,
     };
-    mockWriteActiveMirrorRelation.mockReset().mockImplementation(async () => {
+    mockWriteActiveMirrorRelation.mockReset().mockImplementation(async (
+      _db: unknown,
+      _churchId: unknown,
+      destinationId: string,
+      followingOutputId: string,
+      _expectedFollowingOutputId: string,
+      _controllerId: string | undefined,
+      followingOutputName?: string,
+    ) => {
       globalFireDbInfo.writeCapabilities.presentation = false;
-      return { status: "committed", operationId: "test-operation", revision: 1 };
+      return {
+        status: "committed",
+        operationId: "test-operation",
+        revision: 1,
+        outputs: {
+          [destinationId]: {
+            type: "projector",
+            followingOutputId,
+            followingOutputName,
+          },
+        },
+      };
     });
+    mockWriteDisplayMirrorHoldSnapshot.mockReset().mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -86,6 +107,104 @@ describe("presentation output registry lifecycle", () => {
       serviceRuntime: false,
       serviceManagement: false,
     };
+  });
+
+  it("does not read staged content from a new church after a mirror transaction starts", async () => {
+    const databaseA = {} as never;
+    const databaseB = {} as never;
+    globalFireDbInfo.churchId = "church-a";
+    globalFireDbInfo.db = databaseA;
+    globalFireDbInfo.writeCapabilities.presentation = true;
+    loadRegistry();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        out_tv2: {
+          configured: true,
+          sourceIds: ["projector"],
+          preferredSourceId: "projector",
+        },
+      },
+    }));
+    store.dispatch(setOutputTransmitting({ outputId: "out_tv2", value: true }));
+    store.dispatch(updatePresentation({
+      type: "song",
+      name: "Church A staged",
+      slide: { id: "church-a-stage", name: "Church A staged", type: "Verse", boxes: [] },
+      outputIds: ["out_tv2"],
+    } as Presentation));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalFireDbInfo.writeCapabilities.presentation = true;
+
+    let finishTransaction!: (result: {
+      status: "committed";
+      operationId: string;
+      revision: number;
+      outputs: Record<string, unknown>;
+    }) => void;
+    const delayedTransaction = new Promise<{
+      status: "committed";
+      operationId: string;
+      revision: number;
+      outputs: Record<string, unknown>;
+    }>((resolve) => { finishTransaction = resolve; });
+    let readStagedState!: () => unknown;
+    let operationIsCurrent!: () => boolean;
+    mockWriteActiveMirrorRelation.mockImplementationOnce(async (...args: unknown[]) => {
+      readStagedState = args[7] as () => unknown;
+      operationIsCurrent = args[8] as () => boolean;
+      return delayedTransaction;
+    });
+
+    store.dispatch(setOutputFollowing({
+      outputId: "out_tv2",
+      controllerId: "aux-lobby",
+      followingOutputId: "projector",
+      followingOutputName: "Main",
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(readStagedState()).toMatchObject({ info: { name: "Church A staged" } });
+
+    globalFireDbInfo.churchId = "church-b";
+    globalFireDbInfo.db = databaseB;
+    globalFireDbInfo.writeCapabilities.presentation = false;
+    store.dispatch({ type: "RESET" });
+    store.dispatch(setDisplayOutputsForChurch({ churchId: "church-b", data: registry }));
+    store.dispatch(setControllerProfilesForChurch({
+      churchId: "church-b",
+      data: controllerProfiles,
+    }));
+    store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church-b", data: null }));
+    store.dispatch(setOutputTransmitting({ outputId: "out_tv2", value: true }));
+    store.dispatch(updatePresentation({
+      type: "song",
+      name: "Church B staged",
+      slide: { id: "church-b-stage", name: "Church B staged", type: "Verse", boxes: [] },
+      outputIds: ["out_tv2"],
+    } as Presentation));
+
+    expect(operationIsCurrent()).toBe(false);
+    // A retry uses the operation guard before it can call this store-backed
+    // reader, even though Church B reuses the same built-in display IDs.
+    if (operationIsCurrent()) readStagedState();
+    finishTransaction({
+      status: "committed",
+      operationId: "late-church-a-ack",
+      revision: 1,
+      outputs: {
+        out_tv2: {
+          type: "projector",
+          followingOutputId: "projector",
+          info: { name: "Church A staged" },
+        },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(store.getState().presentation.outputs.out_tv2).toMatchObject({
+      followingOutputId: "",
+      info: { name: "Church B staged" },
+    });
   });
 
   it("creates slots from the registry and keeps them across controller navigation", () => {
@@ -352,6 +471,53 @@ describe("presentation output registry lifecycle", () => {
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source live");
   });
 
+  it("keeps held frames and reconciles them from wrapped remote snapshots", async () => {
+    loadRegistry();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_source: {
+        type: "projector",
+        info: { displayType: "projector", name: "Held source frame", type: "song", slide: null, time: 20 },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "Lobby stage", type: "song", slide: null, time: 10 },
+        followingOutputId: "out_source",
+        followingOutputName: "Source",
+      },
+    }));
+    const heldSnapshot = store.getState().presentation.outputs.out_tv2.followingSnapshot;
+    expect(heldSnapshot?.info.name).toBe("Held source frame");
+
+    globalFireDbInfo.writeCapabilities.presentation = true;
+    store.dispatch(updateOutputsFromRemote({
+      outputs: {
+        out_tv2: {
+          type: "projector",
+          followingOutputId: "out_source",
+          followingOutputName: "Source",
+        },
+      },
+      completeSnapshot: true,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot).toEqual(heldSnapshot);
+    expect(mockWriteDisplayMirrorHoldSnapshot).toHaveBeenCalledWith(
+      globalFireDbInfo.db,
+      "church-a",
+      "out_tv2",
+      "out_source",
+      heldSnapshot,
+      "Source",
+    );
+  });
+
   it("captures the current source frame if its configured relationship is removed", async () => {
     const withSource = [
       ...registry,
@@ -539,6 +705,7 @@ describe("presentation output registry lifecycle", () => {
       followingOutputId: "out_source",
       followingOutputName: "Lobby Source",
     }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source frame");
 
     store.dispatch(setDisplayOutputsForChurch({ churchId: "church-a", data: registry }));

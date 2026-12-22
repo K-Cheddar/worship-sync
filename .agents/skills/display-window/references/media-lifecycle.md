@@ -8,8 +8,9 @@ backgrounds. Browser/stream paths, `showBackground: false` monitor paths, HLS
 without a finite cache rendition, and local capture retain the existing
 `LaneFullFrameMedia` behavior.
 
-The current default policy is 24 finite file-video surfaces per output
-runtime. Candidates are selected
+The finite file-video surface policy is 8 for constrained, 14 for normal, and
+24 for high-performance output runtimes. Current callers use the normal class
+unless they provide an explicit policy. Candidates are selected
 deterministically in this order: current media, videos in the current item,
 nearby service items, then remaining service videos. Current A/B transition
 identities are protected from normal budget eviction. Duplicate media identities
@@ -79,5 +80,7 @@ The manifest is preparation metadata, not presentation state. It changes when
 the selected outline's structural media composition changes, not on slide
 advances, playback positions, or timer ticks. Unsupported versions and
 malformed entries are ignored so the normal poster/video fallback remains
-authoritative. This architecture does not add LAN pixel streaming, a new video
-player, a backend worker, or a change to the 24-surface pool budget.
+authoritative. Cache warming keeps the existing three-download concurrency
+limit across requests and splits renderer requests at the 50-URL IPC limit.
+This architecture does not add LAN pixel streaming, a new video player, a
+backend worker, or a change to the 8/14/24-surface policy.

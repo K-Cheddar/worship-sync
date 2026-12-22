@@ -1,6 +1,7 @@
 import {
-  getApiBasePath,
+  getApiUrl,
   isPackagedElectronRenderer,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
 import type { VolunteerAvailabilityRequest, VolunteerBulkResult } from "../pages/myScheduleOperations";
 import {
@@ -10,6 +11,8 @@ import {
   getDisplayToken,
 } from "../utils/authStorage";
 import {
+  getAuthenticatedSessionOwner,
+  getAuthenticatedSessionGeneration,
   isAuthenticatedSessionExpected,
   notifyAuthError,
   requestAuthRecovery,
@@ -206,7 +209,7 @@ export const authenticatedApiFetch = (
   setHeader("Content-Type", "application/json");
   mergeHeaders(options.headers);
   mergeHeaders(extraHeaders);
-  if (isPackagedElectronRenderer() && humanToken) {
+  if (usesHumanBearerAuthentication() && humanToken) {
     setHeader("Authorization", `Bearer ${humanToken}`);
   }
   if (workstationToken) setHeader("x-workstation-token", workstationToken);
@@ -214,11 +217,36 @@ export const authenticatedApiFetch = (
     setHeader("x-csrf-token", csrfToken);
   }
 
-  return fetch(`${getApiBasePath()}${path}`, {
+  return fetch(getApiUrl(path), {
     credentials: "include",
     ...options,
     headers,
   });
+};
+
+/** Retry a direct authenticated API request after refreshing a native bearer. */
+export const authenticatedApiFetchWithRecovery = async (
+  path: string,
+  options: RequestInit = {},
+  extraHeaders?: Record<string, string>,
+): Promise<Response> => {
+  const sessionOwner = getAuthenticatedSessionOwner();
+  const sessionGeneration = getAuthenticatedSessionGeneration();
+  const response = await authenticatedApiFetch(path, options, extraHeaders);
+  if (
+    response.status !== 401 ||
+    !usesHumanBearerAuthentication() ||
+    !isAuthenticatedSessionExpected() ||
+    getAuthenticatedSessionGeneration() !== sessionGeneration
+  ) {
+    return response;
+  }
+  if (!(await requestAuthRecovery(sessionOwner, sessionGeneration))) return response;
+  if (
+    getAuthenticatedSessionOwner() !== sessionOwner ||
+    getAuthenticatedSessionGeneration() !== sessionGeneration
+  ) return response;
+  return authenticatedApiFetch(path, options, extraHeaders);
 };
 
 const performApiRequest = async <T>(
@@ -260,6 +288,9 @@ export const apiFetch = async <T>(
   extraHeaders?: Record<string, string>,
   config: ApiFetchConfig = {},
 ) => {
+  const sessionOwner = getAuthenticatedSessionOwner();
+  const sessionGeneration = getAuthenticatedSessionGeneration();
+  const authenticatedSessionExpected = isAuthenticatedSessionExpected();
   const runFetch = () => performApiRequest<T>(path, options, extraHeaders);
 
   let { response, data } = await runFetch();
@@ -268,18 +299,23 @@ export const apiFetch = async <T>(
   let recoverySucceeded = false;
   let sessionVerification: SessionVerification | "not_attempted" =
     "not_attempted";
-  const authenticatedSessionExpected = isAuthenticatedSessionExpected();
-
   if (
     !response.ok &&
     response.status === 401 &&
     config.authRecovery !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     recoveryAttempted = true;
-    recoverySucceeded = await requestAuthRecovery();
-    if (recoverySucceeded) {
+    recoverySucceeded = await requestAuthRecovery(sessionOwner, sessionGeneration);
+    if (
+      recoverySucceeded &&
+      getAuthenticatedSessionOwner() === sessionOwner &&
+      getAuthenticatedSessionGeneration() === sessionGeneration
+    ) {
       ({ response, data } = await runFetch());
+    } else {
+      recoverySucceeded = false;
     }
   }
 
@@ -302,13 +338,18 @@ export const apiFetch = async <T>(
     data?.code === "AUTH_CSRF_MISMATCH" &&
     isMutatingRequest &&
     config.authRecovery !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     logAuthDiagnostic("warn", "auth_api_csrf_recovery_attempted", {
       ...csrfRecoveryContext,
     });
-    const recovered = await requestAuthRecovery();
-    if (recovered) {
+    const recovered = await requestAuthRecovery(sessionOwner, sessionGeneration);
+    if (
+      recovered &&
+      getAuthenticatedSessionOwner() === sessionOwner &&
+      getAuthenticatedSessionGeneration() === sessionGeneration
+    ) {
       try {
         ({ response, data } = await runFetch());
       } catch (error) {
@@ -344,7 +385,9 @@ export const apiFetch = async <T>(
     !response.ok &&
     response.status === 401 &&
     config.notifyAuthError !== false &&
-    authenticatedSessionExpected
+    authenticatedSessionExpected &&
+    getAuthenticatedSessionOwner() === sessionOwner &&
+    getAuthenticatedSessionGeneration() === sessionGeneration
   ) {
     sessionVerification = await verifyCurrentAppSession();
   }
@@ -353,6 +396,8 @@ export const apiFetch = async <T>(
     if (response.status === 401 && config.notifyAuthError !== false) {
       const promptConfirmed =
         isAuthenticatedSessionExpected() &&
+        getAuthenticatedSessionOwner() === sessionOwner &&
+        getAuthenticatedSessionGeneration() === sessionGeneration &&
         sessionVerification === "unauthenticated";
       logAuthDiagnostic(
         promptConfirmed ? "error" : "warn",
@@ -908,6 +953,7 @@ export const createHumanSession = async (
 
 export const startDesktopAuth = async (body: {
   provider: DesktopAuthProvider;
+  clientType?: "electron" | "capacitor";
   deviceId: string;
   userAgent: string;
   platform: string;
@@ -2077,7 +2123,7 @@ export type MyScheduleOccurrence = {
   name: string;
   /** Every service this occurrence covers; more than one when combined. */
   serviceIds: string[];
-  /** Calendar date (YYYY-MM-DD) — how plans are keyed. */
+  /** Scheduled church date (YYYY-MM-DD). A moved service can keep its original plan key. */
   date: string;
   /** ISO start of the service; "" when the id carries no timestamp. */
   startsAt: string;
@@ -2085,12 +2131,12 @@ export type MyScheduleOccurrence = {
   serving: MyScheduleServing[];
   /**
    * Order of service for this date, or null when no plan exists yet.
-   * Not gated on the plan being "published" — that flag is a side effect of
-   * minting share links, and this reader is signed in and assigned to the
-   * service rather than an anonymous link holder. Public URLs are included
-   * only when the plan is already published.
+   * Assigned volunteers can see the projected content without public sharing.
+   * Only signed-in readers receive existing published URLs.
    */
   plan: MySchedulePlan | null;
+  /** Summary response hint, resolved without returning plan sections. */
+  hasPlan?: boolean;
   /** All saved plans matched to a combined occurrence; absent on older servers. */
   plans?: MySchedulePlan[];
 };
@@ -2105,13 +2151,37 @@ export type MyScheduleOccurrence = {
  *
  * `member` is null when this account has claimed no roster record.
  */
-export const getMyTeamAssignments = async (churchId: string) =>
-  apiFetch<{
+export const getMyTeamAssignments = async (
+  churchId: string,
+  options: { start?: string; end?: string; occurrenceId?: string; summary?: boolean; upcoming?: boolean;
+    detail?: "roster" | "plan"; includePlanAvailability?: boolean; search?: string;
+    scheduleId?: string; verificationCellKey?: string } = {},
+) => {
+  const query = new URLSearchParams();
+  if (options.start) query.set("start", options.start);
+  if (options.end) query.set("end", options.end);
+  if (options.occurrenceId) query.set("occurrenceId", options.occurrenceId);
+  if (options.scheduleId) query.set("scheduleId", options.scheduleId);
+  if (options.verificationCellKey) query.set("verificationCellKey", options.verificationCellKey);
+  if (options.summary) query.set("summary", "true");
+  if (options.upcoming) query.set("upcoming", "true");
+  if (options.detail) query.set("detail", options.detail);
+  if (options.includePlanAvailability) query.set("includePlanAvailability", "true");
+  if (options.search?.trim()) query.set("search", options.search.trim().slice(0, 120));
+  const suffix = query.size ? `?${query.toString()}` : "";
+  return apiFetch<{
     success: boolean;
     serviceTimeZone?: string;
+    range?: { start: string; end: string } | null;
     member: TeamRosterMember | null;
     occurrences: MyScheduleOccurrence[];
-  }>(`api/churches/${churchId}/my-team-assignments`);
+    assignmentVerification?: {
+      status: "assigned" | "removed" | "reassigned" | "unavailable";
+      response?: "pending" | "accepted" | "declined";
+      scheduleId?: string;
+    };
+  }>(`api/churches/${churchId}/my-team-assignments${suffix}`);
+};
 
 /**
  * Answer an assignment from an emailed link, with no session.
@@ -2255,12 +2325,16 @@ export type AcceptPendingAssignmentsResponse = {
 export const acceptPendingMyAssignments = async (
   churchId: string,
   afterScheduleId?: string | null,
+  dateRange?: { start: string; end: string },
 ) =>
   apiFetch<AcceptPendingAssignmentsResponse>(
     `api/churches/${churchId}/my-assignments/accept-pending`,
     {
       method: "POST",
-      body: JSON.stringify(afterScheduleId ? { afterScheduleId } : {}),
+      body: JSON.stringify({
+        ...(afterScheduleId ? { afterScheduleId } : {}),
+        ...(dateRange ? { dateRange } : {}),
+      }),
     },
   );
 export const acceptMyUnansweredAssignments = (churchId: string, afterScheduleId?: string) => apiFetch<VolunteerBulkResult>(

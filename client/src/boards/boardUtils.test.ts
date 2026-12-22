@@ -3,6 +3,7 @@ import {
   buildBoardPublicUrl,
   buildWorshipSyncModeratorBoardPostAuthorId,
   filterHighlightedBoardPosts,
+  getTenantBoardRemoteDbName,
   filterHighlightedRestreamMessages,
   countHighlightedPresentationItems,
   filterVisibleBoardPosts,
@@ -23,6 +24,14 @@ import {
   sortBoardPostsAscending,
 } from "./boardUtils";
 import { DBBoardPost } from "../types";
+
+describe("getTenantBoardRemoteDbName", () => {
+  it("derives only the canonical tenant database and preserves existing aliases", () => {
+    expect(getTenantBoardRemoteDbName("Church-A")).toBe("worship-sync-$boards-church-a");
+    expect(getTenantBoardRemoteDbName("worship-sync-church-a")).toBe("worship-sync-$boards-church-a");
+    expect(() => getTenantBoardRemoteDbName("../other")).toThrow("active content database is invalid");
+  });
+});
 
 const createPost = (overrides: Partial<DBBoardPost>): DBBoardPost => ({
   _id: "post:board-a:1",

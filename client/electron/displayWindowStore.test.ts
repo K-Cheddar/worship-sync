@@ -6,6 +6,12 @@ import {
   requestDisplayWindowClose,
   hasDisplayWindow,
   clearDisplayWindows,
+  getDisplayWindowStatus,
+  waitForDisplayWindowReadiness,
+  markDisplayWindowMainFrameLoaded,
+  markDisplayWindowReady,
+  markDisplayWindowFailed,
+  addDisplayWindowCleanup,
 } from "./displayWindowStore";
 
 describe("displayWindowStore", () => {
@@ -98,5 +104,112 @@ describe("displayWindowStore", () => {
     expect(requestDisplayWindowClose("projector")).toBe(false);
     setDisplayWindow("projector", null);
     expect(requestDisplayWindowClose("projector")).toBe(false);
+  });
+
+  it("tracks successful main-frame loading separately from initial paint", async () => {
+    const window = { id: "projector" };
+    setDisplayWindow("projector", window);
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "loading",
+      mainFrameLoaded: false,
+    });
+    const readiness = waitForDisplayWindowReadiness("projector", window);
+    expect(markDisplayWindowMainFrameLoaded("projector", window)).toBe(true);
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "loading",
+      mainFrameLoaded: true,
+    });
+    expect(markDisplayWindowReady("projector", window)).toBe(true);
+    await expect(readiness).resolves.toBe("ready");
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "ready",
+      mainFrameLoaded: true,
+    });
+    expect(markDisplayWindowFailed("projector", window, "renderer gone")).toBe(true);
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "failed",
+      mainFrameLoaded: true,
+      error: "renderer gone",
+    });
+  });
+
+  it("keeps a failed readiness lifecycle terminal when an obsolete ready callback arrives", async () => {
+    const window = { id: "failed-projector" };
+    setDisplayWindow("projector", window);
+    const readiness = waitForDisplayWindowReadiness("projector", window);
+
+    expect(markDisplayWindowFailed("projector", window, "renderer gone")).toBe(true);
+    await expect(readiness).resolves.toBe("failed");
+    expect(markDisplayWindowReady("projector", window)).toBe(false);
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "failed",
+      mainFrameLoaded: false,
+      error: "renderer gone",
+    });
+  });
+
+  it("starts a fresh loading lifecycle when a failed window is replaced for recovery", async () => {
+    const failedWindow = { id: "failed-projector" };
+    const recoveredWindow = { id: "recovered-projector" };
+    setDisplayWindow("projector", failedWindow);
+    const failedReadiness = waitForDisplayWindowReadiness("projector", failedWindow);
+    expect(markDisplayWindowFailed("projector", failedWindow, "renderer gone")).toBe(true);
+
+    setDisplayWindow("projector", recoveredWindow);
+
+    await expect(failedReadiness).resolves.toBe("failed");
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "loading",
+      mainFrameLoaded: false,
+    });
+    const recoveredReadiness = waitForDisplayWindowReadiness(
+      "projector",
+      recoveredWindow,
+    );
+    expect(markDisplayWindowMainFrameLoaded("projector", recoveredWindow)).toBe(true);
+    expect(markDisplayWindowReady("projector", recoveredWindow)).toBe(true);
+    await expect(recoveredReadiness).resolves.toBe("ready");
+  });
+
+  it("releases obsolete listeners and prevents an old startup result changing a replacement", async () => {
+    const oldWindow = { id: "old" };
+    const replacement = { id: "replacement" };
+    const cleanup = jest.fn();
+    setDisplayWindow("projector", oldWindow);
+    addDisplayWindowCleanup("projector", oldWindow, cleanup);
+    const oldReadiness = waitForDisplayWindowReadiness("projector", oldWindow);
+
+    setDisplayWindow("projector", replacement);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    await expect(oldReadiness).resolves.toBe("closed");
+    expect(markDisplayWindowFailed("projector", oldWindow, "late crash")).toBe(false);
+    expect(markDisplayWindowReady("projector", replacement)).toBe(true);
+    expect(getDisplayWindowStatus("projector")).toEqual({
+      status: "ready",
+      mainFrameLoaded: false,
+    });
+  });
+
+  it("resolves startup as closed when an operator closes before readiness", async () => {
+    const window = { id: "starting" };
+    setDisplayWindow("projector", window);
+    const readiness = waitForDisplayWindowReadiness("projector", window);
+    expect(clearDisplayWindowIfMatches("projector", window)).toBe(true);
+    await expect(readiness).resolves.toBe("closed");
+  });
+
+  it("continues cleanup when a destroyed native window rejects one cleanup", () => {
+    const window = { id: "destroyed" };
+    const throwingCleanup = jest.fn(() => {
+      throw new Error("native window destroyed");
+    });
+    const remainingCleanup = jest.fn();
+    setDisplayWindow("projector", window);
+    addDisplayWindowCleanup("projector", window, throwingCleanup);
+    addDisplayWindowCleanup("projector", window, remainingCleanup);
+
+    expect(() => setDisplayWindow("projector", null)).not.toThrow();
+    expect(throwingCleanup).toHaveBeenCalledTimes(1);
+    expect(remainingCleanup).toHaveBeenCalledTimes(1);
   });
 });

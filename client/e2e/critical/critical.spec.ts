@@ -558,6 +558,10 @@ async function navigateToDisplays(page: Page) {
   await expect(page).toHaveURL(/#\/controller\/displays(?:$|\?)/, { timeout: 45_000 });
   await expect(page.getByRole("heading", { name: "Displays", exact: true })).toBeVisible();
   const monitorRow = page.getByRole("listitem").filter({ has: page.getByText("Monitor", { exact: true }) });
+  await expect(monitorRow).toBeVisible();
+  const monitorCardBounds = await monitorRow.boundingBox();
+  expect(monitorCardBounds?.width ?? 0).toBeGreaterThan(0);
+  expect(monitorCardBounds?.height ?? 0).toBeGreaterThan(0);
   const clockSwitch = monitorRow.getByRole("switch", { name: "Clock:" });
   const timerSwitch = monitorRow.getByRole("switch", { name: "Timer:" });
   await expect(clockSwitch).toBeVisible();

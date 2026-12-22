@@ -134,6 +134,7 @@ import type { ToastVariant } from "../../components/Toast/Toast";
 import { type VirtualMediaGridHandle } from "./VirtualMediaGrid";
 import { getCanvaMediaSource, hasValidCanvaRefreshMetadata } from "./canvaMediaSource";
 import {
+  hasMediaReferencesToDeletedRows,
   hasSupersededMediaReferences,
   replaceMediaReferencesForReplacement,
 } from "../../utils/mediaReferenceSweep";
@@ -1655,6 +1656,48 @@ export function useMediaLibraryController({
               failedDocIds: sweep.failedDocIds,
               message: sweep.message,
               rollbackStatus: sweep.rollbackStatus,
+            });
+            sweepFailed = true;
+            failedRows.push(requestedRow);
+            completed = true;
+            break;
+          }
+
+          let referencesRemain: boolean;
+          try {
+            referencesRemain = await hasMediaReferencesToDeletedRows(
+              db,
+              new Set([requestedRow.id]),
+              [authoritative.item],
+            );
+          } catch (error) {
+            const rollbackStatus = await sweep.rollback?.() ?? "uncertain";
+            console.error("Could not verify saved references before Media removal:", {
+              mediaId: requestedRow.id,
+              rollbackStatus,
+              error,
+            });
+            sweepFailed = true;
+            failedRows.push(requestedRow);
+            completed = true;
+            break;
+          }
+          if (!canContinue()) {
+            const rollbackStatus = await sweep.rollback?.() ?? "uncertain";
+            if (rollbackStatus === "uncertain") {
+              console.error("Media deletion stopped after the church session changed; reference rollback was uncertain:", {
+                mediaId: requestedRow.id,
+              });
+            }
+            stoppedForSessionChange = true;
+            completed = true;
+            break;
+          }
+          if (referencesRemain) {
+            const rollbackStatus = await sweep.rollback?.() ?? "uncertain";
+            console.error("A saved item still refers to this media; library deletion was stopped:", {
+              mediaId: requestedRow.id,
+              rollbackStatus,
             });
             sweepFailed = true;
             failedRows.push(requestedRow);

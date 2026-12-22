@@ -708,7 +708,9 @@ describe("localImageAssets IndexedDB lifecycle", () => {
       get: jest.fn().mockResolvedValue({ _id: "media-library-meta", schemaVersion: 2 }),
       allDocs: jest.fn().mockResolvedValue({
         rows: [{ doc: itemWithAsset("item-1", "referenced") }],
+        update_seq: 1,
       }),
+      info: jest.fn().mockResolvedValue({ update_seq: 1 }),
     } as unknown as PouchDB.Database;
 
     await expect(
@@ -730,7 +732,8 @@ describe("localImageAssets IndexedDB lifecycle", () => {
         arrangementId: "arr-1",
         id: "slide-1",
         boxes: [{ mediaInfo: { localImage: { id: "v2-referenced" } } }],
-      } }] }),
+      } }], update_seq: 1 }),
+      info: jest.fn().mockResolvedValue({ update_seq: 1 }),
     } as unknown as PouchDB.Database;
 
     await expect(cleanupOrphanedLocalImages({ db, workspaceId: "church-1", minimumAgeMs: 0 })).resolves.toBe(0);
@@ -751,7 +754,9 @@ describe("localImageAssets IndexedDB lifecycle", () => {
           },
           { doc: { _id: "media-library-meta", schemaVersion: 2 } },
         ],
+        update_seq: 1,
       }),
+      info: jest.fn().mockResolvedValue({ update_seq: 1 }),
     } as unknown as PouchDB.Database;
 
     await expect(
@@ -774,7 +779,8 @@ describe("localImageAssets IndexedDB lifecycle", () => {
       allDocs: jest.fn().mockResolvedValue({ rows: [{ doc: {
         _id: "media",
         list: [{ id: "old", localImage: { id: "legacy-only-reference" } }],
-      } }] }),
+      } }], update_seq: 1 }),
+      info: jest.fn().mockResolvedValue({ update_seq: 1 }),
     } as unknown as PouchDB.Database;
 
     await expect(cleanupOrphanedLocalImages({ db, workspaceId: "church-1", minimumAgeMs: 0 })).resolves.toBeNull();
@@ -789,7 +795,9 @@ describe("localImageAssets IndexedDB lifecycle", () => {
     const db = {
       allDocs: jest.fn().mockResolvedValue({
         rows: [{ doc: itemWithAsset("remaining", "shared") }],
+        update_seq: 1,
       }),
+      info: jest.fn().mockResolvedValue({ update_seq: 1 }),
     } as unknown as PouchDB.Database;
     const beforeDelete = jest.fn().mockResolvedValue(undefined);
 
@@ -800,5 +808,39 @@ describe("localImageAssets IndexedDB lifecycle", () => {
     expect(beforeDelete).toHaveBeenCalledWith("only-deleted");
     await expect(getLocalImage("shared")).resolves.toBeDefined();
     await expect(getLocalImage("only-deleted")).resolves.toBeUndefined();
+  });
+
+  it("preserves a referenced local image when its reference scan changes before cleanup", async () => {
+    await saveLocalImage(storedImage("racing-reference"));
+    const db = {
+      get: jest.fn().mockResolvedValue({ _id: "media-library-meta", schemaVersion: 2 }),
+      allDocs: jest.fn().mockResolvedValue({
+        rows: [{ doc: itemWithAsset("item-before-scan", "racing-reference") }],
+        update_seq: 1,
+      }),
+      info: jest.fn().mockResolvedValue({ update_seq: 2 }),
+    } as unknown as PouchDB.Database;
+
+    await expect(
+      cleanupOrphanedLocalImages({ db, workspaceId: "church-1", minimumAgeMs: 0 }),
+    ).resolves.toBeNull();
+    await expect(getLocalImage("racing-reference")).resolves.toBeDefined();
+  });
+
+  it("keeps a deleted item's local image when a new reference appears at the deletion boundary", async () => {
+    await saveLocalImage(storedImage("new-reference"));
+    let updateSeq = 1;
+    const db = {
+      allDocs: jest.fn().mockResolvedValue({ rows: [], update_seq: 1 }),
+      info: jest.fn(async () => ({ update_seq: updateSeq })),
+    } as unknown as PouchDB.Database;
+    const beforeDelete = jest.fn(async () => { updateSeq = 2; });
+
+    await expect(cleanupLocalImagesForDeletedItem({
+      db,
+      item: itemWithAsset("deleted-item", "new-reference"),
+      beforeDelete,
+    })).resolves.toBe(0);
+    await expect(getLocalImage("new-reference")).resolves.toBeDefined();
   });
 });

@@ -59,7 +59,13 @@ const getPresenceRouteLabel = (presenceRoute?: string | null) => {
   return "Display";
 };
 
-const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" | "responsiveCompact" }) => {
+const UserSection = ({
+  variant = "default",
+  fillHeight = false,
+}: {
+  variant?: "default" | "compact" | "responsiveCompact" | "toolbarCompact";
+  fillHeight?: boolean;
+}) => {
   const {
     user,
     userEmail,
@@ -239,6 +245,17 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     return label;
   })();
 
+  const accountTriggerClassName =
+    variant === "toolbarCompact"
+      ? `${fillHeight ? "h-full" : "h-auto"} min-h-[44px]! max-lg:min-h-[44px]! max-lg:min-w-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!`
+      : variant === "compact"
+      ? fillHeight
+        ? "h-full min-h-0! max-md:min-h-[44px]! max-md:min-w-[44px]! rounded-md p-0! font-normal"
+        : "h-auto min-h-0! rounded-md p-0! font-normal"
+      : variant === "responsiveCompact"
+        ? `${fillHeight ? "h-full" : "h-auto"} min-h-[44px]! max-lg:min-h-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!`
+        : "h-auto min-h-0! max-md:min-h-0! rounded-md font-normal";
+
   const accountBlock = (
     <PopoverPanel
       open={isAccountPopoverOpen}
@@ -249,14 +266,10 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
           variant="tertiary"
           gap="gap-2"
           padding="py-0.5 px-1"
-          className={variant === "compact"
-            ? "h-auto min-h-0! rounded-md p-0! font-normal"
-            : variant === "responsiveCompact"
-              ? "h-auto min-h-[44px]! max-lg:min-h-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!"
-              : "h-auto min-h-0! max-md:min-h-0! rounded-md font-normal"}
+          className={accountTriggerClassName}
           aria-label={accountAriaLabel}
         >
-          {variant === "compact" ? (
+          {variant === "compact" || variant === "toolbarCompact" ? (
             <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
               {syncPending ? (
                 <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
@@ -686,7 +699,13 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     </PopoverPanel>
   );
 
-  return <div className="flex min-w-0 items-center text-white">{accountBlock}</div>;
+  return (
+    <div
+      className={`flex min-w-0 items-center text-white ${fillHeight ? "h-full" : ""}`}
+    >
+      {accountBlock}
+    </div>
+  );
 };
 
 export default UserSection;

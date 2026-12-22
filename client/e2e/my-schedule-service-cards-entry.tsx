@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { Check } from "lucide-react";
 import Icon from "../src/components/Icon/Icon";
 import MySchedule from "../src/pages/MySchedule";
@@ -7,10 +8,7 @@ import ServiceOccurrenceCard, {
   SERVICE_OCCURRENCE_GRID_CLASS_NAME,
 } from "../src/components/ServiceOccurrenceCard/ServiceOccurrenceCard";
 import type { MyScheduleOccurrence } from "../src/api/auth";
-import type {
-  MyScheduleMember,
-  PersonalScheduleAccess,
-} from "../src/pages/myScheduleOperations";
+import { GlobalInfoContext } from "../src/context/globalInfo";
 import "../src/index.css";
 
 const startsAt = (week: number) =>
@@ -43,48 +41,8 @@ const fixtureOccurrences = Array.from({ length: 6 }, (_, index) => {
   } as unknown as MyScheduleOccurrence;
 });
 
-const fixtureMember: MyScheduleMember = {
-  memberId: "fixture-member",
-  churchId: "fixture-church",
-  firstName: "Jordan",
-  lastName: "Ray",
-  blockoutDates: [],
-  updatedAt: "2098-01-01T00:00:00.000Z",
-};
-
-const access: PersonalScheduleAccess = {
-  churchId: "fixture-church",
-  memberId: "fixture-member",
-  churchName: "Fixture Church",
-  operations: {
-    load: async () => ({
-      success: true,
-      member: fixtureMember,
-      serviceTimeZone: "UTC",
-      occurrences: fixtureOccurrences,
-    }),
-    respond: async ({ response }) => ({ success: true, response }),
-    saveBlockouts: async (blockoutDates) => ({
-      success: true,
-      member: { ...fixtureMember, blockoutDates },
-    }),
-    acceptUnanswered: async () => ({
-      success: true,
-      newlyAccepted: 0,
-      alreadyAccepted: 0,
-      alreadyDeclined: 0,
-      skipped: 0,
-      failedScheduleCount: 0,
-      schedules: [],
-      authorizationChanged: false,
-      hasMore: false,
-      nextCursor: null,
-    }),
-  },
-};
-
 const PlanCardPreview = () => (
-  <section className="mx-auto w-full max-w-[90rem] px-3 pt-3">
+  <section data-testid="plan-card-preview" className="mx-auto w-full max-w-[90rem] px-3 pt-3">
     <h1 className="mb-2 text-sm font-semibold text-gray-100">Plans card preview</h1>
     <ul aria-label="Plans service card preview" className={SERVICE_OCCURRENCE_GRID_CLASS_NAME}>
       <ServiceOccurrenceCard
@@ -128,8 +86,18 @@ const PlanCardPreview = () => (
 );
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
-  <>
-    <PlanCardPreview />
-    <MySchedule access={access} />
-  </>,
+  <MemoryRouter initialEntries={["/my-schedule"]}>
+    <GlobalInfoContext.Provider value={{
+      loginState: "success",
+      sessionKind: "human",
+      userId: "fixture-user",
+      churchId: "fixture-church",
+      churchName: "Fixture Church",
+      role: "admin",
+      canViewServices: true,
+    } as never}>
+      <PlanCardPreview />
+      <MySchedule />
+    </GlobalInfoContext.Provider>
+  </MemoryRouter>,
 );

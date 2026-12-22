@@ -1,5 +1,10 @@
 import { getDisplayHomePath } from "./displaySurface";
 import { hasControllerAccess, isControllerViewOnly } from "./accessTiers";
+import {
+  getPlatformRouteFallback,
+  isPlatformPathAvailable,
+  type PlatformCapabilities,
+} from "./platformCapabilities";
 
 type LoginState =
   | "idle"
@@ -17,7 +22,7 @@ type TeamsPermission = "none" | "view" | "edit" | null | undefined;
 type TeamScopedPermission = "view" | "edit";
 type ServicesPermission = "none" | "view" | "edit" | null | undefined;
 
-type RouteSessionContext = {
+export type RouteSessionContext = {
   loginState?: LoginState;
   sessionKind?: SessionKind;
   access?: Access;
@@ -28,6 +33,8 @@ type RouteSessionContext = {
     services?: ServicesPermission;
     teamScopes?: Record<string, TeamScopedPermission>;
   } | null;
+  canViewTeams?: boolean;
+  canViewServices?: boolean;
   operatorName?: string | null;
   displaySurfaceType?: string | null;
   displayOutputId?: string | null;
@@ -38,6 +45,8 @@ type RouteSessionContext = {
 const GUEST_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
 const GUEST_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
+  "/song-library",
   "/overlay-controller",
   "/credits-editor",
 ]);
@@ -49,7 +58,11 @@ export const isTeamsWorkspacePath = (pathname: string): boolean =>
   pathname === "/teams-and-services" ||
   pathname.startsWith("/teams-and-services/");
 
-const CONTROLLER_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
+const CONTROLLER_ALLOWED_PREFIXES = [
+  "/controller",
+  "/aux-controller",
+  "/song-library",
+];
 const CONTROLLER_ALLOWED_EXACT = new Set([
   "/overlay-controller",
   "/credits-editor",
@@ -58,9 +71,15 @@ const CONTROLLER_ALLOWED_EXACT = new Set([
 export const isControllerSurfacePath = (pathname: string): boolean =>
   matchesAllowedRoute(pathname, CONTROLLER_ALLOWED_EXACT, CONTROLLER_ALLOWED_PREFIXES);
 
-const HUMAN_ALLOWED_PREFIXES = ["/controller", "/account", "/aux-controller"];
+const HUMAN_ALLOWED_PREFIXES = [
+  "/controller",
+  "/account",
+  "/aux-controller",
+  "/song-library",
+];
 const HUMAN_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
   "/resources",
   // Reachable by every authenticated human: an admin who is also
   // on a roster uses it, and omitting it made Electron route restore fall back
@@ -85,7 +104,11 @@ const HUMAN_ALLOWED_EXACT = new Set([
 // access-blocked before it can redirect.
 const TEAMS_ALLOWED_PREFIXES = ["/teams", "/teams-and-services"];
 
-const WORKSTATION_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
+const WORKSTATION_ALLOWED_PREFIXES = [
+  "/controller",
+  "/aux-controller",
+  "/song-library",
+];
 
 /** Output / audience surfaces a workstation may open before an operator name is set. */
 export const WORKSTATION_DISPLAY_SURFACE_EXACT = new Set([
@@ -103,6 +126,7 @@ export const isWorkstationDisplaySurfacePath = (pathname: string): boolean =>
 
 const WORKSTATION_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
   "/overlay-controller",
   "/credits-editor",
   "/boards/controller",
@@ -179,7 +203,9 @@ const hasServicePlansViewAccess = (context: RouteSessionContext) =>
 export const isRouteAllowedForSession = (
   pathname: string,
   context: RouteSessionContext,
+  capabilities?: PlatformCapabilities,
 ): boolean => {
+  if (!isPlatformPathAvailable(pathname, capabilities)) return false;
   if (!pathname || pathname === "/") {
     return false;
   }
@@ -292,6 +318,7 @@ export const getDefaultRouteForSession = (
 export const getAllowedRouteOrDefault = (
   to: string | null | undefined,
   context: RouteSessionContext,
+  capabilities?: PlatformCapabilities,
 ): string => {
   if (!to || to === "/") {
     return getDefaultRouteForSession(context);
@@ -302,7 +329,10 @@ export const getAllowedRouteOrDefault = (
   const destinationPath = searchIndex === -1 ? beforeHash : beforeHash.slice(0, searchIndex);
   const searchSuffix = searchIndex === -1 ? "" : beforeHash.slice(searchIndex);
   const hashSuffix = hashIndex === -1 ? "" : to.slice(hashIndex);
-  if (isRouteAllowedForSession(destinationPath, context)) {
+  if (!isPlatformPathAvailable(destinationPath, capabilities)) {
+    return getPlatformRouteFallback(destinationPath);
+  }
+  if (isRouteAllowedForSession(destinationPath, context, capabilities)) {
     return `${destinationPath}${searchSuffix}${hashSuffix}`;
   }
   return getDefaultRouteForSession(context);

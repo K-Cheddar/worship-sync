@@ -451,7 +451,7 @@ const TransmitHandler = ({
           data-testid="discussion-board-header"
           onClick={toggleBoardSection}
           className={cn(
-            "flex h-8 min-h-8 w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 text-xs font-semibold transition-colors",
+            "flex h-8 min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 text-xs font-semibold transition-colors",
             isMobile && "h-[44px] min-h-[44px]",
             isBoardSectionOpen && "border-b border-white/10",
             "hover:bg-black/40 active:bg-black/50",
@@ -515,10 +515,10 @@ const TransmitHandler = ({
     );
   }, [dispatch, isTransmitting, visibleOutputs]);
 
-  // Clear All follows this controller's assigned, enabled push displays only.
+  // Clear All follows the same eligible display scope as this panel's Live All.
   const clearableOutputIds = useMemo(
-    () => ownedOutputs.map((output) => output.id),
-    [ownedOutputs],
+    () => visibleOutputs.map((output) => output.id),
+    [visibleOutputs],
   );
 
   const handleClearAll = useCallback(() => {

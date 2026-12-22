@@ -63,7 +63,8 @@ describe("sweepMediaReferencesBeforeDelete", () => {
         if (doc) return doc;
         throw Object.assign(new Error("missing"), { status: 404 });
       }),
-      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }] })),
+      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }], update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
       put: jest.fn(async (doc: any) => {
         putCount += 1;
         if (putCount === 2) throw Object.assign(new Error("disk error"), { id: item._id });
@@ -91,7 +92,8 @@ describe("sweepMediaReferencesBeforeDelete", () => {
         if (id === QUICK_LINKS_POUCH_ID) throw quickLinksError;
         throw Object.assign(new Error("missing"), { status: 404 });
       }),
-      allDocs: jest.fn(async () => ({ rows: [] })),
+      allDocs: jest.fn(async () => ({ rows: [], update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
       put: jest.fn(async () => ({ rev: "2" })),
     } as unknown as PouchDB.Database);
 
@@ -138,7 +140,8 @@ describe("sweepMediaReferencesBeforeDelete", () => {
         throw Object.assign(new Error("missing"), { status: 404 });
       }),
       put,
-      allDocs: jest.fn(async () => ({ rows: [{ id: mediaDoc._id, doc: mediaDoc }] })),
+      allDocs: jest.fn(async () => ({ rows: [{ id: mediaDoc._id, doc: mediaDoc }], update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     const deletedRow = {
@@ -236,7 +239,9 @@ describe("sweepMediaReferencesBeforeDelete", () => {
       put,
       allDocs: jest.fn(async () => ({
         rows: [{ id: item._id, doc: item }],
+        update_seq: 1,
       })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     const result = await sweepMediaReferencesBeforeDelete(
@@ -311,7 +316,8 @@ describe("replaceMediaReferencesForReplacement", () => {
         docs.set(doc._id, doc);
         return { ok: true, id: doc._id, rev: "2-saved" };
       }),
-      allDocs: jest.fn(async () => ({ rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })) })),
+      allDocs: jest.fn(async () => ({ rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })), update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     const result = await replaceMediaReferencesForReplacement(db, { oldMedia, newMedia });
@@ -459,7 +465,9 @@ describe("replaceMediaReferencesForReplacement", () => {
       put,
       allDocs: jest.fn(async () => ({
         rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })),
+        update_seq: 1,
       })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     const result = await replaceMediaReferencesForReplacement(db, {
@@ -522,7 +530,8 @@ describe("replaceMediaReferencesForReplacement", () => {
     let putCount = 0;
     const db = {
       get: jest.fn(async (id: string) => docs.get(id)),
-      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }] })),
+      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }], update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
       put: jest.fn(async (doc: any) => {
         putCount += 1;
         if (putCount === 2) throw new Error("conflict");
@@ -601,7 +610,9 @@ describe("replaceMediaReferencesForReplacement", () => {
       put,
       allDocs: jest.fn(async () => ({
         rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })),
+        update_seq: 1,
       })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     const result = await replaceMediaReferencesForReplacement(db, { oldMedia, newMedia });
@@ -648,7 +659,8 @@ describe("replaceMediaReferencesForReplacement", () => {
     let putCount = 0;
     const db = {
       get: jest.fn(async (id: string) => docs.get(id)),
-      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }] })),
+      allDocs: jest.fn(async () => ({ rows: [{ id: item._id, doc: item }], update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
       put: jest.fn(async (doc: any) => {
         putCount += 1;
         if (putCount === 2) throw new Error("conflict");
@@ -675,7 +687,8 @@ describe("replaceMediaReferencesForReplacement", () => {
       ["item-stale", { _id: "item-stale", type: "free", slides: [{ boxes: [{ mediaInfo: oldMedia, background: oldMedia.background }] }] }],
     ]);
     const db = {
-      allDocs: jest.fn(async () => ({ rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })) })),
+      allDocs: jest.fn(async () => ({ rows: [...docs.values()].map((doc) => ({ id: doc._id, doc })), update_seq: 1 })),
+      info: jest.fn(async () => ({ update_seq: 1 })),
     } as unknown as PouchDB.Database;
 
     await expect(hasSupersededMediaReferences(db, oldMedia, currentMedia)).resolves.toBe(true);

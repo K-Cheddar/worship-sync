@@ -52,6 +52,11 @@ import {
 import { createVolunteerOperations } from "./volunteerOperations.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
+  TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION,
+  scheduleAssignedMemberIds,
+  withScheduleAssignmentIndex,
+} from "./scheduleAssignmentIndex.js";
+import {
   ASSIGNMENT_TOKEN_TTL_MS,
   createAssignmentResponseToken,
   readAssignmentResponseToken,
@@ -822,20 +827,36 @@ export const createTeamsAuthHandlers = ({
     if (churchId !== req.params.churchId) throw httpError(403, "Access required");
     const actorUid = session.user?.uid;
     if (!actorUid) throw httpError(401, "Authentication required");
-    const truncatedCollections = [];
-    const members = await listTeamCollectionForChurch(
-      COLLECTIONS.teamRosterMembers, "memberId", churchId,
-      { truncatedCollections },
+    const linkedMembers = await queryDocs(
+      COLLECTIONS.teamRosterMembers,
+      [
+        { field: "churchId", value: churchId },
+        { field: "userId", value: actorUid },
+      ],
+      { limit: 0 },
     );
+    const activeLinkedMembers = linkedMembers.filter((row) => !row.archivedAt);
+    const canonicalMembers = activeLinkedMembers.length === 1 && activeLinkedMembers[0]?.memberId
+      ? await queryDocs(
+        COLLECTIONS.teamRosterMembers,
+        [
+          { field: "churchId", value: churchId },
+          { field: "memberId", value: activeLinkedMembers[0].memberId },
+        ],
+        { limit: 0 },
+      )
+      : [];
+    const members = [...new Map(
+      [...linkedMembers, ...canonicalMembers].map((row) => [row.id, row]),
+    ).values()];
     const memberId = resolveSelfMemberId({
       churchId, userId: actorUid, members,
-      truncated: truncatedCollections.includes(COLLECTIONS.teamRosterMembers),
     });
-    if (!memberId && (truncatedCollections.length || members.some((row) => row.userId === actorUid && !row.archivedAt))) {
+    if (!memberId && activeLinkedMembers.length > 0) {
       throw httpError(409, "Your account's team member link could not be resolved. Ask an administrator to correct the links for your account.");
     }
     return { churchId, actorUid, memberId: memberId || "",
-      hasArchivedLinkedMember: members.some((row) => row.userId === actorUid && row.archivedAt) };
+      hasArchivedLinkedMember: linkedMembers.some((row) => row.archivedAt) };
   };
 
   const projectVolunteerMember = (member, access) => access === "personal" ? {
@@ -953,9 +974,12 @@ export const createTeamsAuthHandlers = ({
 
   const acceptUnansweredVolunteerAssignments = async (identity, body) => {
     const { churchId } = identity;
+    const church = await getDoc(COLLECTIONS.churches, churchId);
     const result = await runAcceptPendingAssignments({
       ...identity,
-      afterScheduleId: normalizeShortText(body?.afterScheduleId, { max: 200 }),
+      afterScheduleId: normalizeShortText(body?.afterScheduleId, { max: 512 }),
+      dateRange: body?.dateRange,
+      serviceTimeZone: isValidPortableTimeZone(church?.serviceTimeZone) ? church.serviceTimeZone : "UTC",
     });
     // Each schedule has already committed independently. Message previews,
     // SSE invalidation, and the coalesced leader digest are best-effort
@@ -1009,52 +1033,313 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
+  // A moved service keeps its original plan key. Validate the logical date
+  // against the saved service/group, independently of the displayed start.
+  const volunteerPlanIdentity = (occurrence, date) => {
+    const declaredDate = String(occurrence.logicalOccurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1];
+    const logicalDate = occurrence.originalServiceDate || declaredDate || date;
+    if (!isValidPortablePlainDate(logicalDate)) return null;
+    if (occurrence.serviceId && !occurrence.serviceIds.includes(occurrence.serviceId)) return null;
+    // Use the stored-date path. Passing a plan list would enable the
+    // exact-start shortcut used by the editor's assignment lookup.
+    const key = getServicePlanKeyForOccurrence({ ...occurrence, serviceDate: logicalDate });
+    if (!key || key.includes("/")) return null;
+    const groupKey = key.startsWith("group:") ? key : "";
+    const individualKeys = groupKey
+      ? occurrence.serviceIds
+        .filter((id) => !id.includes("/") && !id.startsWith("group:"))
+        .map((id) => logicalOccurrenceIdForService(id, logicalDate))
+      : [key];
+    return { groupKey, logicalDate, individualKeys };
+  };
+
+  const normalizeVolunteerScheduleRange = (rawRange) => {
+    if (!rawRange) return null;
+    const start = String(rawRange.start || "");
+    const end = String(rawRange.end || "");
+    if (!isValidPortablePlainDate(start) || !isValidPortablePlainDate(end) || start > end) {
+      throw httpError(400, "Choose a valid schedule date range.");
+    }
+    const span = Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`);
+    if (!Number.isFinite(span) || span >= 366 * 86400000) {
+      throw httpError(400, "Choose a date range of 366 days or less.");
+    }
+    return { start, end };
+  };
+
+  const listVolunteerSchedulesForRange = async (churchId, memberId, range, useAssignmentIndex) => {
+    const schedules = [];
+    let startAfterValues = null;
+    let page;
+    do {
+      page = await queryDocs(COLLECTIONS.teamSchedules, [
+        { field: "churchId", value: churchId },
+        ...(useAssignmentIndex ? [{ field: "assignedMemberIds", op: "array-contains", value: memberId }] : []),
+        { field: "startDate", op: "<=", value: range.end },
+        { field: "endDate", op: ">=", value: range.start },
+      ], {
+        limit: TEAM_COLLECTION_QUERY_LIMIT,
+        orderByFields: ["startDate", "endDate"],
+        orderById: true,
+        startAfterValues,
+        includeDocumentId: true,
+      });
+      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      const last = page.at(-1);
+      startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
+        ? [last.startDate, last.endDate, String(last.documentId || last.id || "")]
+        : null;
+    } while (startAfterValues);
+    return schedules;
+  };
+
   // Shared read boundary; the caller supplies a server-resolved identity.
-  const getVolunteerSchedule = async ({ churchId, memberId, actorUid, access }) => {
+  const getVolunteerSchedule = async ({ churchId, memberId, actorUid, access, range: rawRange, occurrenceId: rawOccurrenceId, scheduleId: rawScheduleId, verificationCellKey: rawVerificationCellKey, summaryOnly = false, upcomingOnly = false, detailMode = "", includePlanAvailability = false, searchQuery: rawSearchQuery = "" }) => {
+    const occurrenceId = String(rawOccurrenceId || "").trim().slice(0, 200);
+    const range = occurrenceId ? null : normalizeVolunteerScheduleRange(rawRange);
+    const scheduleId = normalizeShortText(rawScheduleId, { max: 160 });
+    const verificationCellKey = normalizeShortText(rawVerificationCellKey, { max: 200 });
+    const detail = detailMode === "roster" || detailMode === "plan" ? detailMode : "";
+    const searchQuery = String(rawSearchQuery || "").trim().slice(0, 120).toLocaleLowerCase();
+    const searching = Boolean(searchQuery);
+    const loadRoster = searching || (!summaryOnly && detail !== "plan") || detail === "roster";
+    const loadPlanDetails = searching || (!summaryOnly && detail !== "roster") || detail === "plan";
+    const loadPlanAvailability = loadPlanDetails || (!searching && includePlanAvailability);
     const church = await getDoc(COLLECTIONS.churches, churchId);
     const serviceTimeZone = isValidPortableTimeZone(church?.serviceTimeZone)
       ? church.serviceTimeZone
       : "UTC";
 
-    const members = await listTeamCollectionForChurch(
-      COLLECTIONS.teamRosterMembers,
-      "memberId",
-      churchId,
-    );
-    const member = members.find((row) => row.memberId === memberId && !row.archivedAt && (!actorUid || row.userId === actorUid));
+    if (!memberId && actorUid) {
+      return { success: true, churchName: church?.name || "", serviceTimeZone, member: null, occurrences: [] };
+    }
+
+    const memberRecord = memberId
+      ? await getDoc(COLLECTIONS.teamRosterMembers, memberId)
+      : null;
+    const member = memberRecord &&
+        memberRecord.churchId === churchId &&
+        (!memberRecord.memberId || memberRecord.memberId === memberId) &&
+        !memberRecord.archivedAt &&
+        (!actorUid || memberRecord.userId === actorUid)
+      ? { memberId, ...memberRecord }
+      : null;
     if (!member) {
       return { success: true, serviceTimeZone, member: null, occurrences: [] };
     }
 
-    const [schedules, positions, teams] = await Promise.all([
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamSchedules,
-        "scheduleId",
-        churchId,
+    let schedules;
+    if (occurrenceId) {
+      if (scheduleId) {
+        const exact = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+        schedules = exact?.churchId === churchId
+          ? [{ scheduleId, ...exact }]
+          : [];
+        const targetCell = exact?.assignments?.[occurrenceId]?.[verificationCellKey];
+        const targetStillAssigned = verificationCellKey &&
+          readAssignmentCellHolderId(targetCell) === member.memberId;
+        if (exact?.churchId === churchId && (!exact.occurrences?.some((item) => item?.occurrenceId === occurrenceId) ||
+            (verificationCellKey && !targetStillAssigned))) {
+          const related = await queryDocs(COLLECTIONS.teamSchedules, [
+            { field: "churchId", value: churchId },
+            { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
+          ], { limit: 100, includeDocumentId: true });
+          const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
+          related.forEach((schedule) => {
+            const id = schedule.documentId || schedule.id;
+            if (id !== scheduleId) byId.set(id, { scheduleId: id, ...schedule });
+          });
+          schedules = [...byId.values()];
+        }
+      } else {
+        schedules = (await queryDocs(COLLECTIONS.teamSchedules, [
+          { field: "churchId", value: churchId },
+          { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
+        ], { limit: 100, includeDocumentId: true }))
+          .map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule }));
+      }
+    } else if (upcomingOnly) {
+      const today = calendarDateInTimeZone(new Date(), serviceTimeZone);
+      const coverage = await getDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, churchId);
+      const indexReady = coverage?.status === "ready" && coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION;
+      schedules = await listVolunteerFutureSchedulesFromIndex(churchId, indexReady ? member.memberId : "", today);
+    } else if (range) {
+      const coverage = await getDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, churchId);
+      const indexReady = coverage?.status === "ready" && coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION;
+      schedules = await listVolunteerSchedulesForRange(churchId, member.memberId, range, indexReady);
+    } else {
+      const coverage = await getDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, churchId);
+      schedules = coverage?.status === "ready" && coverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION
+        ? await listVolunteerSchedulesFromIndexes(churchId, member.memberId)
+        : await listVolunteerSchedulesFromTeamsFallback(churchId, member);
+    }
+
+    /** occurrenceId -> { startsAt, serving[], plan } */
+    const byOccurrence = new Map();
+    const planRequests = [];
+    /**
+     * Identity comes from the schedule's own occurrence record, not from
+     * parsing the id. A combined occurrence is `group:<groupId>@<date>`, so
+     * the id carries neither a serviceId nor an ISO start — reading the
+     * record gives the real `startsAt` and every service it covers.
+     */
+    const ensureOccurrence = (occurrenceId, schedule) => {
+      let entry = byOccurrence.get(occurrenceId);
+      if (!entry) {
+        const record = occurrenceRecordsBySchedule.get(schedule)?.get(occurrenceId) ||
+          (schedule.occurrences || []).find(
+            (item) => item?.occurrenceId === occurrenceId,
+          );
+        const startsAt = record?.startsAt || "";
+        const serviceIds = normalizeIdArray(
+          Array.isArray(record?.serviceIds) && record.serviceIds.length
+            ? record.serviceIds
+            : [record?.serviceId || String(occurrenceId).split("@")[0]],
+        );
+        const occurrence = { ...record, occurrenceId, serviceIds };
+        const identityDate = String(occurrenceId).match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+        const date = isValidPortablePlainDate(record?.serviceDate)
+          ? record.serviceDate
+          : isValidPortablePlainDate(identityDate)
+            ? identityDate
+          : resolveOccurrenceIdentity({
+              ...occurrence,
+              serviceDate: "",
+              logicalOccurrenceId: "",
+            }, serviceTimeZone)?.serviceDate || "";
+        if (upcomingOnly) {
+          const startInstant = Date.parse(startsAt);
+          const today = calendarDateInTimeZone(new Date(), serviceTimeZone);
+          if (Number.isFinite(startInstant) ? startInstant < Date.now() : !date || date < today) return null;
+        }
+        if (range && (date < range.start || date > range.end)) return null;
+        if (rawOccurrenceId && occurrenceId !== rawOccurrenceId) return null;
+        entry = {
+          occurrenceId,
+          serviceIds,
+          // Display name for the service, taken from the schedule's own
+          // occurrence record — already joined with " & " when several
+          // services share a combined date — so the client need not
+          // rebuild it.
+          name: String(record?.name || "").trim(),
+          // `serviceDate` is the saved church-calendar date. Legacy records
+          // resolve through the shared occurrence identity and church timezone.
+          date,
+          startsAt,
+          serving: [],
+          plan: null,
+          plans: [],
+          ...(loadPlanAvailability ? { hasPlan: false } : {}),
+        };
+        byOccurrence.set(occurrenceId, entry);
+        const identity = loadPlanAvailability ? volunteerPlanIdentity(occurrence, date) : null;
+        if (identity) planRequests.push({ entry, ...identity });
+      }
+      return entry;
+    };
+
+    // First pass: only occurrences this person is on. Everything else stays
+    // invisible — this endpoint must never become a roster read.
+    const occurrenceRecordsBySchedule = new Map();
+    schedules.forEach((schedule) => {
+      if (schedule.archivedAt || schedule.published === false) return;
+      const occurrenceRecords = new Map(
+        (schedule.occurrences || []).map((item) => [item?.occurrenceId, item]),
+      );
+      occurrenceRecordsBySchedule.set(schedule, occurrenceRecords);
+      Object.entries(schedule.assignments || {}).forEach(
+        ([occurrenceId, cells]) => {
+          Object.entries(cells || {}).forEach(([columnKey, cell]) => {
+            if (!assignmentCellMemberIds(cell).includes(member.memberId)) {
+              return;
+            }
+            ensureOccurrence(occurrenceId, schedule);
+          });
+        },
+      );
+    });
+
+    // Co-serving schedules are discovered only from the already date-filtered
+    // personal occurrences. This keeps roster joins inside the selected period.
+    if (loadRoster && (range || occurrenceId) && byOccurrence.size) {
+      const scheduleById = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
+      const selectedOccurrenceIds = [...byOccurrence.keys()];
+      for (let offset = 0; offset < selectedOccurrenceIds.length; offset += 30) {
+        const batch = selectedOccurrenceIds.slice(offset, offset + 30);
+        let cursor = "";
+        let page;
+        do {
+          page = await queryDocs(COLLECTIONS.teamSchedules, [
+            { field: "churchId", value: churchId },
+            { field: "occurrenceIds", op: "array-contains-any", value: batch },
+          ], { limit: TEAM_COLLECTION_QUERY_LIMIT, orderById: true, startAfterId: cursor, includeDocumentId: true });
+          page.forEach((schedule) => {
+            const id = schedule.documentId || schedule.id;
+            scheduleById.set(id, { scheduleId: id, ...schedule });
+          });
+          cursor = page.length === TEAM_COLLECTION_QUERY_LIMIT
+            ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+            : "";
+        } while (cursor);
+      }
+      schedules = [...scheduleById.values()];
+    }
+
+    const occurrenceSchedules = schedules.filter((schedule) =>
+      !schedule.archivedAt && schedule.published !== false &&
+      Object.keys(schedule.assignments || {}).some((occurrenceId) =>
+        byOccurrence.has(occurrenceId),
       ),
-      listTeamCollectionForChurch(
+    );
+    const teammateMemberIds = new Set();
+    const relevantPositionIds = new Set();
+    occurrenceSchedules.forEach((schedule) => {
+      Object.entries(schedule.assignments || {}).forEach(([occurrenceId, cells]) => {
+        if (!byOccurrence.has(occurrenceId)) return;
+        Object.entries(cells || {}).forEach(([columnKey, cell]) => {
+          if (!loadRoster && !assignmentCellMemberIds(cell).includes(member.memberId)) return;
+          const [positionId] = String(columnKey).split("::");
+          if (positionId) relevantPositionIds.add(positionId);
+          assignmentCellMemberIds(cell).forEach((assignedId) => {
+            if (!loadRoster && assignedId !== member.memberId) return;
+            if (assignedId !== member.memberId) teammateMemberIds.add(assignedId);
+          });
+        });
+      });
+    });
+    const teamIds = [...new Set(occurrenceSchedules.map((schedule) => schedule.teamId).filter(Boolean))];
+    const [teammates, positions, teams] = await Promise.all([
+      listTeamEntitiesByDocumentIdsForChurch(
+        COLLECTIONS.teamRosterMembers,
+        "memberId",
+        churchId,
+        [...teammateMemberIds],
+      ),
+      listTeamEntitiesByDocumentIdsForChurch(
         COLLECTIONS.teamPositions,
         "positionId",
         churchId,
+        [...relevantPositionIds],
       ),
-      listTeamCollectionForChurch(
+      listTeamEntitiesByDocumentIdsForChurch(
         COLLECTIONS.teams,
         "teamId",
         churchId,
+        teamIds,
       ),
     ]);
+    const members = [member, ...teammates];
+    const memberById = new Map(members.map((row) => [row.memberId, row]));
     const positionNameById = new Map(
       positions.map((position) => [position.positionId, position.name]),
     );
     const teamNameById = new Map(
       teams.map((team) => [team.teamId, team.name]),
     );
-    // `members` is the church roster already fetched to find this person.
-    const memberById = new Map(members.map((row) => [row.memberId, row]));
 
-    // Same display convention as the public schedule link the church
-    // already emails out: first name, plus last initial only when two
-    // people share one. Reused so the two views never disagree.
+    // Match the public schedule's disambiguation against people who appear
+    // together on these occurrences. Unrelated roster names do not affect the
+    // volunteer-visible serving list.
     const firstNameCounts = new Map();
     members.forEach((row) => {
       const firstName = String(row.firstName || "")
@@ -1072,76 +1357,6 @@ export const createTeamsAuthHandlers = ({
         .map(([name]) => name),
     );
 
-    /** occurrenceId -> { startsAt, serving[], plan } */
-    const byOccurrence = new Map();
-    /**
-     * Identity comes from the schedule's own occurrence record, not from
-     * parsing the id. A combined occurrence is `group:<groupId>@<date>`, so
-     * the id carries neither a serviceId nor an ISO start — reading the
-     * record gives the real `startsAt` and every service it covers.
-     */
-    const ensureOccurrence = (occurrenceId, schedule) => {
-      let entry = byOccurrence.get(occurrenceId);
-      if (!entry) {
-        const record = (schedule.occurrences || []).find(
-          (item) => item?.occurrenceId === occurrenceId,
-        );
-        const startsAt = record?.startsAt || "";
-        const serviceIds =
-          record?.serviceIds?.length > 0
-            ? record.serviceIds
-            : [record?.serviceId || String(occurrenceId).split("@")[0]].filter(Boolean);
-        const date = isValidPortablePlainDate(record?.serviceDate)
-          ? record.serviceDate
-          : resolveOccurrenceIdentity(
-              {
-                ...record,
-                occurrenceId,
-                serviceId: record?.serviceId || serviceIds[0] || "",
-                serviceIds,
-                // Invalid legacy values must not prevent resolving from the
-                // occurrence's established church-calendar identity.
-                serviceDate: "",
-              },
-              serviceTimeZone,
-            )?.serviceDate || "";
-        entry = {
-          occurrenceId,
-          serviceIds,
-          // Display name for the service, taken from the schedule's own
-          // occurrence record — already joined with " & " when several
-          // services share a combined date — so the client need not
-          // rebuild it.
-          name: String(record?.name || "").trim(),
-          // `serviceDate` is the saved church-calendar date. Legacy records
-          // resolve through the shared occurrence identity and church timezone.
-          date,
-          startsAt,
-          serving: [],
-          plan: null,
-          plans: [],
-        };
-        byOccurrence.set(occurrenceId, entry);
-      }
-      return entry;
-    };
-
-    // First pass: only occurrences this person is on. Everything else stays
-    // invisible — this endpoint must never become a roster read.
-    schedules.forEach((schedule) => {
-      if (schedule.archivedAt || schedule.published === false) return;
-      Object.entries(schedule.assignments || {}).forEach(
-        ([occurrenceId, cells]) => {
-          Object.entries(cells || {}).forEach(([columnKey, cell]) => {
-            if (!assignmentCellMemberIds(cell).includes(member.memberId)) {
-              return;
-            }
-            ensureOccurrence(occurrenceId, schedule);
-          });
-        },
-      );
-    });
-
     // Second pass: the full serving roster for those services, this person
     // included and flagged. One list rather than "mine" and "theirs" so it
     // reads like the public schedule, with their own row highlighted.
@@ -1152,6 +1367,7 @@ export const createTeamsAuthHandlers = ({
           const entry = byOccurrence.get(occurrenceId);
           if (!entry) return;
           Object.entries(cells || {}).forEach(([columnKey, cell]) => {
+            if (!loadRoster && !assignmentCellMemberIds(cell).includes(member.memberId)) return;
             const [positionId] = String(columnKey).split("::");
             const primaryId =
               typeof cell === "string" ? cell : cell?.primaryMemberId;
@@ -1201,36 +1417,49 @@ export const createTeamsAuthHandlers = ({
     // "someone clicked copy/view once", not "approved for sharing". Gating
     // on it would hide every plan from churches that never use share links.
     //
-    // The public link gate stays as it is — that URL is unauthenticated,
-    // whereas this reader is signed in and already assigned to the service.
-    const plans = await listTeamCollectionForChurch(
-      COLLECTIONS.servicePlans,
-      "planId",
-      churchId,
-    );
-    // Keyed on (serviceId, date) — the identity that survives services being
-    // combined or un-combined. Keying on `startsAt` alone was wrong twice
-    // over: two services can start at the same instant and overwrite each
-    // other, and a combined occurrence id is `group:<groupId>@<date>`, whose
-    // suffix is a calendar date that never equals an ISO `plan.startsAt`.
-    const planByServiceDate = new Map();
-    plans.forEach((plan) => {
-      if (!plan?.serviceId || !plan?.date) return;
-      planByServiceDate.set(`${plan.serviceId}@${plan.date}`, plan);
-    });
+    // Check all groups together before requesting individual documents.
+    // A saved group plan, even an empty one, is the only applicable plan.
+    const plansByDocumentId = new Map();
+    const readPlanKeys = async (keys) => {
+      const ids = [...new Set(keys)].map((key) => buildServicePlanDocId(churchId, key));
+      for (let offset = 0; offset < ids.length; offset += 30) {
+        const batch = ids.slice(offset, offset + 30);
+        const rows = await queryDocs(
+          COLLECTIONS.servicePlans,
+          [{ field: "__name__", op: "in", value: batch }],
+          { limit: batch.length, includeDocumentId: true },
+        );
+        for (const row of rows) {
+          if (row.churchId === churchId) plansByDocumentId.set(row.documentId, row);
+        }
+      }
+    };
+    await readPlanKeys(planRequests.map(({ groupKey }) => groupKey).filter(Boolean));
+    const matchingPlan = ({ entry, logicalDate, groupKey }, key) => {
+      const plan = plansByDocumentId.get(buildServicePlanDocId(churchId, key));
+      if (!plan || (plan.planKey && plan.planKey !== key)) return null;
+      if (plan.date !== logicalDate && plan.date !== entry.date) return null;
+      if (!entry.serviceIds.includes(plan.serviceId)) return null;
+      if (plan.groupId) {
+        return logicalOccurrenceIdForGroup(plan.groupId, logicalDate) === key ? plan : null;
+      }
+      if (key === groupKey) return plan.planKey === key ? plan : null;
+      return logicalOccurrenceIdForService(plan.serviceId, logicalDate) === key ? plan : null;
+    };
+    const requiredIndividuals = [];
+    for (const request of planRequests) {
+      if (request.groupKey) request.groupPlan = matchingPlan(request, request.groupKey);
+      if (!request.groupPlan) requiredIndividuals.push(...request.individualKeys);
+    }
+    await readPlanKeys(requiredIndividuals);
 
-    byOccurrence.forEach((entry) => {
-      const matchingPlans = [
-        ...new Map(
-          entry.serviceIds
-            .map((serviceId) =>
-              planByServiceDate.get(`${serviceId}@${entry.date}`),
-            )
-            .filter(Boolean)
-            .map((plan) => [plan.planId, plan]),
-        ).values(),
-      ];
-      entry.plans = matchingPlans.map((plan) => {
+    for (const request of planRequests) {
+      const { entry, groupPlan, individualKeys } = request;
+      const matchingPlans = groupPlan
+        ? [groupPlan]
+        : individualKeys.map((key) => matchingPlan(request, key)).filter(Boolean);
+      entry.hasPlan = matchingPlans.length > 0;
+      entry.plans = loadPlanDetails ? matchingPlans.map((plan) => {
         // Share URLs only when already published. Assigned volunteers already
         // see the plan content here; the public link lets them open or copy
         // the same share view the service plan editor exposes. Do not mint
@@ -1250,7 +1479,7 @@ export const createTeamsAuthHandlers = ({
               }
             : undefined;
         return {
-          planId: plan.planId,
+          planId: plan.planId || plan.documentId,
           serviceId: plan.serviceId,
           name: plan.name || "",
           published,
@@ -1265,13 +1494,12 @@ export const createTeamsAuthHandlers = ({
             })),
           })),
         };
-      });
-      // Keep the original field for older clients and preserve its prior
-      // first-matching-service behavior.
+      }) : [];
+      // Older clients get the group plan or the first matching individual plan.
       entry.plan = entry.plans[0] || null;
-    });
+    }
 
-    const occurrences = [...byOccurrence.values()].sort((a, b) =>
+    let occurrences = [...byOccurrence.values()].sort((a, b) =>
       a.startsAt.localeCompare(b.startsAt),
     );
     occurrences.forEach((entry) => {
@@ -1290,8 +1518,74 @@ export const createTeamsAuthHandlers = ({
         entry.plans.forEach((plan) => delete plan.publicUrls);
       });
     }
+    if (searching) {
+      const matches = (entry) => {
+        const localizedDate = Number.isFinite(Date.parse(entry.startsAt))
+          ? new Date(entry.startsAt).toLocaleDateString("en-US", { timeZone: serviceTimeZone, month: "short", day: "numeric", year: "numeric" })
+          : "";
+        const text = [entry.name, entry.date, entry.startsAt, localizedDate, ...(entry.serviceIds || []),
+          ...(entry.serving || []).flatMap((person) => [person.name, person.teamName, person.positionName]),
+          ...(entry.plans || []).flatMap((plan) => [plan.name,
+            ...(plan.sections || []).flatMap((section) => [section.name,
+              ...(section.elements || []).map((element) => element.title),
+            ]),
+          ]),
+        ].join(" ").toLocaleLowerCase();
+        return text.includes(searchQuery);
+      };
+      occurrences = occurrences.filter(matches).map((entry) => ({
+        ...entry,
+        serving: entry.serving.filter((person) => person.isMe),
+        plan: null,
+        plans: [],
+      }));
+    } else if (summaryOnly) {
+      occurrences = occurrences.map((entry) => ({
+        ...entry,
+        serving: entry.serving.filter((person) => person.isMe),
+        plan: null,
+        plans: [],
+      }));
+    }
+    let assignmentVerification;
+    if (occurrenceId && scheduleId && verificationCellKey) {
+      const target = schedules.find((schedule) => schedule.scheduleId === scheduleId);
+      const targetUsable = target && !target.archivedAt && target.published !== false;
+      if (!targetUsable) {
+        assignmentVerification = { status: "unavailable" };
+      } else {
+        const occurrenceExists = (target.occurrences || []).some((item) => item?.occurrenceId === occurrenceId);
+        const cell = target.assignments?.[occurrenceId]?.[verificationCellKey];
+        const primaryId = typeof cell === "string" ? cell : cell?.primaryMemberId;
+        const currentAssignment = occurrences.find((entry) => entry.occurrenceId === occurrenceId)?.serving.find((person) =>
+          person.isMe && person.isPrimary && person.scheduleId === scheduleId && person.columnKey === verificationCellKey,
+        );
+        const reassigned = schedules.some((schedule) => schedule.scheduleId !== scheduleId &&
+          !schedule.archivedAt && schedule.published !== false &&
+          readAssignmentCellHolderId(schedule.assignments?.[occurrenceId]?.[verificationCellKey]) === member.memberId);
+        if (!occurrenceExists && primaryId === member.memberId) {
+          assignmentVerification = { status: "unavailable" };
+        } else if (!occurrenceExists) {
+          assignmentVerification = { status: reassigned ? "reassigned" : "removed" };
+        } else if (primaryId !== member.memberId) {
+          assignmentVerification = { status: reassigned ? "reassigned" : "removed" };
+        } else if (currentAssignment) {
+          assignmentVerification = {
+            status: "assigned",
+            response: currentAssignment.response || "pending",
+            scheduleId,
+          };
+        } else {
+          assignmentVerification = { status: "unavailable" };
+        }
+      }
+    }
     const visibleMember = projectVolunteerMember(member, access);
-    return { success: true, churchName: church?.name || "", serviceTimeZone, member: visibleMember, occurrences };
+    return {
+      success: true, churchName: church?.name || "", serviceTimeZone, range,
+      member: visibleMember, occurrences,
+      ...(assignmentVerification ? { assignmentVerification } : {}),
+    };
   };
 
   /**
@@ -1680,7 +1974,7 @@ export const createTeamsAuthHandlers = ({
     const db = requireFirestore();
     const buildSchedule = (current) => {
       const now = nowIso();
-      return {
+      return withScheduleAssignmentIndex({
         ...(current || {}),
         ...payload,
         scheduleId,
@@ -1694,7 +1988,7 @@ export const createTeamsAuthHandlers = ({
               ...(current.createdByUid ? { createdByUid: current.createdByUid } : {}),
             }
           : { createdAt: now, createdByUid: adminUserId }),
-      };
+      }, timeZone);
     };
     const ownershipSignature = (schedule) =>
       [...occurrenceOwnershipEntries(schedule?.occurrences || [], timeZone).entries()]
@@ -3071,6 +3365,50 @@ export const createTeamsAuthHandlers = ({
     }
   };
 
+  const getExpectedServicePlanIdentity = (body) => {
+    const hasInstanceId = Object.prototype.hasOwnProperty.call(
+      body || {},
+      "expectedPlanInstanceId",
+    );
+    const hasCreatedAt = Object.prototype.hasOwnProperty.call(
+      body || {},
+      "expectedPlanCreatedAt",
+    );
+    if (!hasInstanceId && !hasCreatedAt) return null;
+    if (!hasInstanceId || !hasCreatedAt) {
+      throw httpError(400, "The selected service plan identity is incomplete.");
+    }
+    const rawInstanceId = body.expectedPlanInstanceId;
+    const rawCreatedAt = body.expectedPlanCreatedAt;
+    const instanceId = rawInstanceId == null
+      ? null
+      : normalizeShortText(rawInstanceId, { max: 160 });
+    const createdAt = rawCreatedAt == null
+      ? null
+      : normalizeShortText(rawCreatedAt, { max: 100 });
+    if ((rawInstanceId != null && !instanceId) || (rawCreatedAt != null && !createdAt)) {
+      throw httpError(400, "The selected service plan identity is invalid.");
+    }
+    return { instanceId, createdAt };
+  };
+
+  const assertServicePlanDestinationIdentity = (existing, expectedIdentity) => {
+    if (!expectedIdentity) return;
+    if (!existing) {
+      const error = httpError(404, "The selected service plan was deleted.");
+      error.code = "SERVICE_PLAN_DESTINATION_INVALIDATED";
+      error.servicePlanDestinationInvalidated = true;
+      throw error;
+    }
+    if ((existing.planInstanceId || null) !== expectedIdentity.instanceId ||
+      (existing.createdAt || null) !== expectedIdentity.createdAt) {
+      const error = httpError(409, "The selected service plan was replaced.");
+      error.code = "SERVICE_PLAN_DESTINATION_INVALIDATED";
+      error.servicePlanDestinationInvalidated = true;
+      throw error;
+    }
+  };
+
   const buildServicePlanSaveDocument = ({
     existing,
     payload,
@@ -3092,6 +3430,13 @@ export const createTeamsAuthHandlers = ({
     return {
       ...contentPayload,
       planId: docId,
+      // A legacy plan without an instance ID keeps that legacy identity for
+      // its whole lifetime. Assigning a fresh ID on its first edit makes a
+      // persisted quick-attachment retry look like a replacement after an
+      // acknowledgement is lost. New plan creation still gets a unique ID.
+      planInstanceId: existing
+        ? existing.planInstanceId || null
+        : createId("servicePlanInstance"),
       pushedToOutlineAt: existing?.pushedToOutlineAt || null,
       published: Boolean(existing?.published),
       ...(existing
@@ -5272,6 +5617,178 @@ export const createTeamsAuthHandlers = ({
       );
   };
 
+  const listVolunteerAssignedSchedulesFromIndex = async (churchId, memberId) => {
+    const schedules = [];
+    let startAfterId = "";
+    let page;
+    do {
+      page = await queryDocs(
+        COLLECTIONS.teamSchedules,
+        [
+          { field: "churchId", value: churchId },
+          { field: "assignedMemberIds", op: "array-contains", value: memberId },
+        ],
+        {
+          limit: TEAM_COLLECTION_QUERY_LIMIT,
+          orderById: true,
+          startAfterId,
+          includeDocumentId: true,
+        },
+      );
+      schedules.push(...page.map((schedule) => ({
+        scheduleId: schedule.documentId || schedule.id,
+        ...schedule,
+      })));
+      startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+        ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+        : "";
+    } while (startAfterId);
+    return schedules;
+  };
+
+  const listVolunteerFutureSchedulesFromIndex = async (churchId, memberId, today) => {
+    const schedules = [];
+    let startAfterValues = null;
+    let page;
+    do {
+      page = await queryDocs(COLLECTIONS.teamSchedules, [
+        { field: "churchId", value: churchId },
+        ...(memberId ? [{ field: "assignedMemberIds", op: "array-contains", value: memberId }] : []),
+        { field: "endDate", op: ">=", value: today },
+      ], {
+        limit: TEAM_COLLECTION_QUERY_LIMIT,
+        orderByFields: ["endDate"],
+        orderById: true,
+        startAfterValues,
+        includeDocumentId: true,
+      });
+      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      const last = page.at(-1);
+      startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
+        ? [last.endDate, String(last.documentId || last.id || "")]
+        : null;
+    } while (startAfterValues);
+    return schedules;
+  };
+
+  const listVolunteerSchedulesFromIndexes = async (churchId, memberId) => {
+    const assignedSchedules = await listVolunteerAssignedSchedulesFromIndex(churchId, memberId);
+    const occurrenceIds = [...new Set(assignedSchedules
+      .filter((schedule) => !schedule.archivedAt && schedule.published !== false)
+      .flatMap((schedule) => Object.entries(schedule.assignments || {})
+        .filter(([, cells]) => Object.values(cells || {}).some((cell) =>
+          assignmentCellMemberIds(cell).includes(memberId),
+        ))
+        .map(([occurrenceId]) => occurrenceId),
+      ))].filter(Boolean);
+    if (!occurrenceIds.length) return assignedSchedules;
+
+    const scheduleById = new Map(assignedSchedules.map((schedule) => [
+      schedule.scheduleId,
+      schedule,
+    ]));
+    for (let offset = 0; offset < occurrenceIds.length; offset += 30) {
+      const batch = occurrenceIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(
+          COLLECTIONS.teamSchedules,
+          [
+            { field: "churchId", value: churchId },
+            { field: "occurrenceIds", op: "array-contains-any", value: batch },
+          ],
+          {
+            limit: TEAM_COLLECTION_QUERY_LIMIT,
+            orderById: true,
+            startAfterId,
+            includeDocumentId: true,
+          },
+        );
+        page.forEach((schedule) => {
+          const scheduleId = schedule.documentId || schedule.id;
+          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+
+    return [...scheduleById.values()].sort((left, right) =>
+      new Date(left.createdAt || 0).getTime() - new Date(right.createdAt || 0).getTime(),
+    );
+  };
+
+  const listVolunteerSchedulesFromTeamsFallback = async (churchId, member) => {
+    const teamIds = await collectMemberTeamIds(member, churchId);
+    const scheduleById = new Map();
+    for (let offset = 0; offset < teamIds.length; offset += 30) {
+      const batch = teamIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(
+          COLLECTIONS.teamSchedules,
+          [
+            { field: "churchId", value: churchId },
+            { field: "teamId", op: "in", value: batch },
+          ],
+          {
+            limit: TEAM_COLLECTION_QUERY_LIMIT,
+            orderById: true,
+            startAfterId,
+            includeDocumentId: true,
+          },
+        );
+        page.forEach((schedule) => {
+          const scheduleId = schedule.documentId || schedule.id;
+          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+
+    // Keep guests and newly indexed assignments discoverable during backfill
+    // without scanning every schedule in the church.
+    const assignedSchedules = await listVolunteerAssignedSchedulesFromIndex(
+      churchId,
+      member.memberId,
+    );
+    assignedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+    return [...scheduleById.values()].sort((left, right) =>
+      new Date(left.createdAt || 0).getTime() - new Date(right.createdAt || 0).getTime(),
+    );
+  };
+
+  const listTeamEntitiesByDocumentIdsForChurch = async (
+    collectionName,
+    idField,
+    churchId,
+    ids,
+  ) => {
+    const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+    const entities = [];
+    for (let offset = 0; offset < uniqueIds.length; offset += 30) {
+      const batch = uniqueIds.slice(offset, offset + 30);
+      const page = await queryDocs(
+        collectionName,
+        [
+          { field: "churchId", value: churchId },
+          { field: idField, op: "in", value: batch },
+        ],
+        { limit: 0, includeDocumentId: true },
+      );
+      entities.push(...page.map((entity) => ({
+        ...entity,
+        [idField]: entity[idField] || entity.documentId || entity.id,
+      })));
+    }
+    return entities;
+  };
+
   // Positions carry an explicit `order` so admins can arrange them; the schedule
   // columns follow this same order. Positions without an order (legacy/just
   // created) fall back to creation order, which is how they already arrive here.
@@ -7107,7 +7624,11 @@ export const createTeamsAuthHandlers = ({
         current.assignments,
       );
       if (!changed) return;
-      const patch = { assignments: nextAssignments, ...touch };
+      const patch = {
+        assignments: nextAssignments,
+        assignedMemberIds: scheduleAssignedMemberIds(nextAssignments),
+        ...touch,
+      };
       if (transaction) transaction.update(ref, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
     };
@@ -11337,6 +11858,7 @@ export const createTeamsAuthHandlers = ({
         const nextSchedule = {
           ...current,
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           guests,
           responses: prunedResponsesForAssignments(
             current.responses,
@@ -11457,6 +11979,7 @@ export const createTeamsAuthHandlers = ({
       }
       const update = {
         assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(assignments),
         guests: resolvedGuest.guests,
         // Re-derived against the new map so an answer cannot outlive the slot
         // it was about. Without this, clearing someone and putting them back
@@ -11534,6 +12057,7 @@ export const createTeamsAuthHandlers = ({
         guests,
         ...(remove ? {
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           responses: prunedResponsesForAssignments(schedule.responses, assignments),
         } : {}),
         updatedAt: nowIso(),
@@ -11752,6 +12276,7 @@ export const createTeamsAuthHandlers = ({
         const result = await applyBatch(schedule, team, candidateSchedules);
         const update = {
           assignments: result.assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
           responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
           updatedAt: nowIso(),
           updatedByUid: adminUserId,
@@ -11797,6 +12322,7 @@ export const createTeamsAuthHandlers = ({
       const result = await applyBatch(schedule, team, candidateSchedules);
       const update = {
         assignments: result.assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
         responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
         updatedAt: nowIso(),
         updatedByUid: adminUserId,
@@ -11926,6 +12452,7 @@ export const createTeamsAuthHandlers = ({
         scheduleId,
         {
           assignments,
+          assignedMemberIds: scheduleAssignedMemberIds(assignments),
           updatedAt: nowIso(),
           updatedByUid: adminUserId,
         },
@@ -12041,6 +12568,7 @@ export const createTeamsAuthHandlers = ({
       });
       const update = {
         assignments,
+        assignedMemberIds: scheduleAssignedMemberIds(assignments),
         updatedAt: nowIso(),
         updatedByUid: adminUserId,
       };
@@ -16621,7 +17149,7 @@ export const createTeamsAuthHandlers = ({
                   importedGuests.forEach((guest) => {
                     if (!guestIds.has(guest.guestId)) guests.push(guest);
                   });
-                  return {
+                  return withScheduleAssignmentIndex({
                     ...current,
                     name: payload.name,
                     serviceIds: [
@@ -16643,7 +17171,7 @@ export const createTeamsAuthHandlers = ({
                     guests,
                     updatedAt: nowIso(),
                     updatedByUid: admin.user.uid,
-                  };
+                  }, timeZone);
                 };
                 const db = requireFirestore();
                 if (db) {
@@ -18381,7 +18909,21 @@ export const createTeamsAuthHandlers = ({
     async getMyTeamAssignments(req, res) {
       try {
         const identity = await resolveHumanVolunteer(req);
-        return res.json(await getVolunteerSchedule(identity));
+        const range = req.query?.start && req.query?.end
+          ? { start: req.query.start, end: req.query.end }
+          : null;
+        return res.json(await getVolunteerSchedule({
+          ...identity,
+          range,
+          occurrenceId: req.query?.occurrenceId,
+          scheduleId: req.query?.scheduleId,
+          verificationCellKey: req.query?.verificationCellKey,
+          summaryOnly: req.query?.summary === "true",
+          upcomingOnly: req.query?.upcoming === "true",
+          detailMode: req.query?.detail,
+          includePlanAvailability: req.query?.includePlanAvailability === "true",
+          searchQuery: req.query?.search,
+        }));
       } catch (error) {
         return sendTeamsJsonError(
           res,
@@ -21024,7 +21566,7 @@ export const createTeamsAuthHandlers = ({
             if (!changed) return { schedule: existing, updated: false };
             const now = nowIso();
             return {
-              schedule: {
+              schedule: withScheduleAssignmentIndex({
                 ...existing,
                 serviceIds,
                 occurrences: nextOccurrences,
@@ -21032,7 +21574,7 @@ export const createTeamsAuthHandlers = ({
                 iemAssignments,
                 updatedAt: now,
                 updatedByUid: admin.user.uid,
-              },
+              }, timeZone),
               updated: true,
             };
           };
@@ -21074,7 +21616,7 @@ export const createTeamsAuthHandlers = ({
               }
               if (selected) throw ownershipError("The selected schedule changed while this period was opening. Refresh and try again.");
               const now = nowIso();
-              const document = {
+              const document = withScheduleAssignmentIndex({
                 ...payload,
                 published: false,
                 scheduleId,
@@ -21084,7 +21626,7 @@ export const createTeamsAuthHandlers = ({
                 updatedByUid: admin.user.uid,
                 createdAt: now,
                 createdByUid: admin.user.uid,
-              };
+              }, timeZone);
               await assertAndWriteScheduleOccurrenceOwners({
                 churchId,
                 teamId: payload.teamId,
@@ -21133,7 +21675,7 @@ export const createTeamsAuthHandlers = ({
               }
               if (selected) throw ownershipError("The selected schedule changed while this period was opening. Refresh and try again.");
               const now = nowIso();
-              const document = {
+              const document = withScheduleAssignmentIndex({
                 ...payload,
                 published: false,
                 scheduleId,
@@ -21143,7 +21685,7 @@ export const createTeamsAuthHandlers = ({
                 updatedByUid: admin.user.uid,
                 createdAt: now,
                 createdByUid: admin.user.uid,
-              };
+              }, timeZone);
               await assertAndWriteScheduleOccurrenceOwners({
                 churchId,
                 teamId: payload.teamId,
@@ -22107,6 +22649,7 @@ export const createTeamsAuthHandlers = ({
           planKey,
         });
         const baseRevision = getServicePlanBaseRevision(req.body?.baseRevision);
+        const expectedPlanIdentity = getExpectedServicePlanIdentity(req.body);
         const now = nowIso();
         const db = requireFirestore();
         let servicePlan;
@@ -22117,6 +22660,7 @@ export const createTeamsAuthHandlers = ({
             const current = snapshot.exists
               ? { planId: snapshot.id, ...snapshot.data() }
               : null;
+            assertServicePlanDestinationIdentity(current, expectedPlanIdentity);
             assertServicePlanRevision(current, baseRevision);
             const nextPlan = buildServicePlanSaveDocument({
               existing: current,
@@ -22129,6 +22673,7 @@ export const createTeamsAuthHandlers = ({
             return { ...current, ...nextPlan };
           });
         } else {
+          assertServicePlanDestinationIdentity(existing, expectedPlanIdentity);
           assertServicePlanRevision(existing, baseRevision);
           const nextPlan = buildServicePlanSaveDocument({
             existing,
@@ -22155,6 +22700,13 @@ export const createTeamsAuthHandlers = ({
           servicePlan: withoutServicePlanSecrets(servicePlan),
         });
       } catch (error) {
+        if (error?.servicePlanDestinationInvalidated) {
+          return res.status(error.statusCode || 409).json({
+            success: false,
+            code: "SERVICE_PLAN_DESTINATION_INVALIDATED",
+            errorMessage: error.message,
+          });
+        }
         if (error?.servicePlanConflict) {
           return res.status(409).json({
             success: false,
@@ -24026,6 +24578,7 @@ export const createTeamsAuthHandlers = ({
           return {
             additionalPositionSlots,
             assignments,
+            assignedMemberIds: scheduleAssignedMemberIds(assignments),
             microphoneAssignments,
             iemAssignments,
             updatedAt: nowIso(),

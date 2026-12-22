@@ -4,7 +4,6 @@ import reducer, {
   selectOutputFollowing,
   selectOutputSlot,
   selectResolvedOutputSlot,
-  setOutputFollowing,
   syncOutputSlots,
   updateOutputsFromRemote,
   updatePresentation,
@@ -68,7 +67,12 @@ const send = (
 const follow = (state: PresentationState, outputId: string, sourceId: string) =>
   reducer(
     state,
-    setOutputFollowing({ outputId, followingOutputId: sourceId }),
+    updateOutputsFromRemote({
+      [outputId]: {
+        type: state.outputs[outputId]?.type,
+        followingOutputId: sourceId,
+      },
+    }),
   ) as PresentationState;
 
 describe("resolving a followed display", () => {

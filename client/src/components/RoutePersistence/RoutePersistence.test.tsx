@@ -1,5 +1,11 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import AuthGate from "../AuthGate";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { createMockGlobalContext } from "../../test/mocks";
@@ -16,6 +22,13 @@ const LocationProbe = () => {
       <div data-testid="path">{location.pathname}</div>
       <div data-testid="from">{from || "none"}</div>
     </>
+  );
+};
+
+const RouteNavigationProbe = () => {
+  const navigate = useNavigate();
+  return (
+    <button onClick={() => navigate("/boards/display")}>Open board display</button>
   );
 };
 
@@ -172,6 +185,47 @@ describe("RoutePersistence", () => {
         "/aux-controller/ctrl_lobby",
       );
     });
+    expect(getLastRoute).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a dedicated Discussion Board window replace controller startup routing", async () => {
+    let savedControllerRoute = "/controller/songs";
+    const getLastRoute = jest.fn().mockResolvedValue(null);
+    // The native handler rejects saves from audience windows.
+    const saveLastRoute = jest.fn().mockImplementation(async (route: string) => {
+      if (route !== "/boards/display") savedControllerRoute = route;
+      return route !== "/boards/display";
+    });
+    window.electronAPI = {
+      getLastRoute,
+      saveLastRoute,
+    } as unknown as NonNullable<typeof window.electronAPI>;
+
+    render(
+      <GlobalInfoContext.Provider
+        value={createMockGlobalContext({ loginState: "success" }) as any}
+      >
+        <MemoryRouter initialEntries={["/home"]}>
+          <RoutePersistence />
+          <Routes>
+            <Route path="/home" element={<RouteNavigationProbe />} />
+            <Route path="/boards/display" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => {
+      jest.advanceTimersByTime(100);
+    });
+    await waitFor(() => expect(getLastRoute).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      screen.getByRole("button", { name: "Open board display" }).click();
+    });
+    await waitFor(() =>
+      expect(saveLastRoute).toHaveBeenCalledWith("/boards/display"),
+    );
+    expect(savedControllerRoute).toBe("/controller/songs");
     expect(getLastRoute).toHaveBeenCalledTimes(1);
   });
 });

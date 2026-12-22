@@ -1,5 +1,6 @@
 import type { MyScheduleOperations, PersonalScheduleAccess } from "../pages/myScheduleOperations";
 import { clearVolunteerIngress, readVolunteerIngress } from "../public/volunteerIngress";
+import { getApiUrl } from "../utils/environment";
 
 export type VolunteerSession = { csrfToken: string; churchId: string; memberId: string; expiresAt: number };
 // Personal access failures must not invoke the human-session sign-in toast.
@@ -10,7 +11,7 @@ export class VolunteerApiError extends Error {
   }
 }
 export const volunteerRequest = async <T>(path: string, body?: unknown, csrfToken = "", signal?: AbortSignal): Promise<T> => {
-  const response = await fetch(`/api/volunteer/${path}`, {
+  const response = await fetch(getApiUrl(`api/volunteer/${path}`), {
     method: body === undefined ? "GET" : "POST", credentials: "include", cache: "no-store",
     referrerPolicy: "no-referrer", signal,
     headers: { "Content-Type": "application/json", "x-volunteer-csrf": csrfToken },
@@ -106,9 +107,25 @@ export const openVolunteerSession = async (): Promise<VolunteerSession> => {
 export const personalScheduleAccess = (session: VolunteerSession): PersonalScheduleAccess => {
   const request = <T>(path: string, body?: unknown) => volunteerRequest<T>(path, body, session.csrfToken);
   const operations: MyScheduleOperations = {
-    load: () => request("schedule"), respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
+    load: (range, occurrenceId, options) => {
+      const query = new URLSearchParams();
+      if (range?.start) query.set("start", range.start);
+      if (range?.end) query.set("end", range.end);
+      if (occurrenceId) query.set("occurrenceId", occurrenceId);
+      if (options?.scheduleId) query.set("scheduleId", options.scheduleId);
+      if (options?.verificationCellKey) query.set("verificationCellKey", options.verificationCellKey);
+      if (options?.summary) query.set("summary", "true");
+      if (options?.includePlanAvailability) query.set("includePlanAvailability", "true");
+      if (options?.upcoming) query.set("upcoming", "true");
+      if (options?.detail) query.set("detail", options.detail);
+      if (options?.search?.trim()) query.set("search", options.search.trim().slice(0, 120));
+      return request<Awaited<ReturnType<MyScheduleOperations["load"]>>>(`schedule${query.size ? `?${query.toString()}` : ""}`);
+    }, respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
     saveBlockouts: (blockoutDates, expectedUpdatedAt) => request("blockouts", { blockoutDates, expectedUpdatedAt }),
-    acceptUnanswered: (afterScheduleId) => request("accept-unanswered", afterScheduleId ? { afterScheduleId } : {}),
+    acceptUnanswered: (afterScheduleId, dateRange) => request("accept-unanswered", {
+      ...(afterScheduleId ? { afterScheduleId } : {}),
+      ...(dateRange ? { dateRange } : {}),
+    }),
   };
   return { churchId: session.churchId, memberId: session.memberId, operations };
 };

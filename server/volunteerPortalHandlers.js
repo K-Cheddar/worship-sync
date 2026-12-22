@@ -166,7 +166,24 @@ export const createVolunteerPortalHandlers = ({
       return res.json({ success: true, csrfToken: session.csrfToken, expiresAt: session.expiresAt,
         churchId: session.churchId, memberId: session.memberId });
     }),
-    getVolunteerPersonalSchedule: handle(async (req, res) => res.json(await getSchedule(await sessionIdentity(req)))),
+    getVolunteerPersonalSchedule: handle(async (req, res) => {
+      const identity = await sessionIdentity(req);
+      const range = req.query?.start && req.query?.end
+        ? { start: req.query.start, end: req.query.end }
+        : null;
+      return res.json(await getSchedule({
+        ...identity,
+        range,
+        occurrenceId: req.query?.occurrenceId,
+        scheduleId: req.query?.scheduleId,
+        verificationCellKey: req.query?.verificationCellKey,
+        summaryOnly: req.query?.summary === "true",
+        upcomingOnly: req.query?.upcoming === "true",
+        detailMode: req.query?.detail,
+        includePlanAvailability: req.query?.includePlanAvailability === "true",
+        searchQuery: req.query?.search,
+      }));
+    }),
     respondToVolunteerPersonalAssignment: handle(async (req, res) => res.json(await respond(await sessionIdentity(req, true), req.body))),
     acceptVolunteerPersonalUnanswered: handle(async (req, res) => res.json(await acceptUnanswered(await sessionIdentity(req, true), req.body))),
     saveVolunteerPersonalBlockouts: handle(async (req, res) => res.json(await saveBlockouts(await sessionIdentity(req, true), req.body))),

@@ -1,5 +1,5 @@
 import versionInfo from "../version.json";
-import { getApiBasePath } from "./environment";
+import { getApiUrl } from "./environment";
 
 // localStorage keys
 export const VERSION_STORAGE_KEY = "worshipSync_currentVersion";
@@ -13,7 +13,7 @@ export const getChangelogForVersion = async (
   currentVersion?: string,
 ): Promise<string | null> => {
   try {
-    const response = await fetch(`${getApiBasePath()}api/changelog`);
+    const response = await fetch(getApiUrl("api/changelog"));
     if (!response.ok) {
       throw new Error("Failed to fetch changelog");
     }
@@ -183,9 +183,23 @@ export const cacheChangelog = (version: string, changelog: string): void => {
 
 export const getBuildTimeVersion = () => versionInfo.version || "1.0.0";
 
+export type CouchDbAuthMode = "legacy" | "scoped";
+
 export type ServerVersionInfo = {
   version: string;
   minSupportedWebVersion: string | null;
+  couchDbAuthMode: CouchDbAuthMode | null;
+};
+
+export const getCouchDbAuthModeMismatch = (
+  clientMode: CouchDbAuthMode,
+  serverMode: CouchDbAuthMode | null,
+) => {
+  if (!serverMode) {
+    return "This server does not advertise its CouchDB authentication mode. Update the server and client so their CouchDB authentication settings can be checked.";
+  }
+  if (clientMode === serverMode) return null;
+  return `CouchDB authentication is misconfigured: this client expects ${clientMode} mode, but the server uses ${serverMode} mode. Set COUCHDB_AUTH_MODE and VITE_COUCHDB_AUTH_MODE to the same value, then deploy a matching client and server.`;
 };
 
 /**
@@ -194,7 +208,7 @@ export type ServerVersionInfo = {
  */
 export const getServerVersionInfo = async (): Promise<ServerVersionInfo | null> => {
   try {
-    const response = await fetch(`${getApiBasePath()}api/version`, {
+    const response = await fetch(getApiUrl("api/version"), {
       cache: "no-store",
     });
     if (!response.ok) return null;
@@ -203,6 +217,9 @@ export const getServerVersionInfo = async (): Promise<ServerVersionInfo | null> 
     return {
       version: data.version,
       minSupportedWebVersion: data.minSupportedWebVersion ?? null,
+      couchDbAuthMode: data.couchDbAuthMode === "legacy" || data.couchDbAuthMode === "scoped"
+        ? data.couchDbAuthMode
+        : null,
     };
   } catch {
     return null;

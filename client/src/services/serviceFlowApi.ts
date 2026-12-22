@@ -1,8 +1,8 @@
-import { getApiBasePath } from "../utils/environment";
+import { getApiUrl } from "../utils/environment";
 import type { PublicServiceFlowSnapshot } from "./serviceFlowTypes";
 
 const getPublicServiceUrl = (shareId: string) =>
-  `${getApiBasePath()}api/service-plan/public?token=${encodeURIComponent(shareId)}`;
+  getApiUrl(`api/service-plan/public?token=${encodeURIComponent(shareId)}`);
 
 /**
  * A load failure that means the link itself no longer grants access — the plan
@@ -47,4 +47,4 @@ export const getPublicServiceFlow = async (shareId: string): Promise<PublicServi
 };
 
 export const getPublicServiceFlowStreamUrl = (shareId: string) =>
-  `${getApiBasePath()}api/service-plan/public/stream?token=${encodeURIComponent(shareId)}`;
+  getApiUrl(`api/service-plan/public/stream?token=${encodeURIComponent(shareId)}`);

@@ -173,6 +173,7 @@ const Bible = () => {
     bibleDb,
     bibleDbProgress,
     bibleStartupFailure,
+    retryBibleSetup,
     isMobile = false,
   } = useContext(ControllerInfoContext) || {};
   const bibleProgressValue = bibleDbProgress ?? null;
@@ -937,9 +938,9 @@ const Bible = () => {
               <Button
                 variant="cta"
                 padding="px-4 py-2"
-                onClick={() => window.location.reload()}
+                onClick={() => retryBibleSetup?.()}
               >
-                Reload WorshipSync
+                Try again
               </Button>
             </div>
           ) : (

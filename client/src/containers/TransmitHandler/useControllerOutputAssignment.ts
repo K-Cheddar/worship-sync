@@ -149,7 +149,99 @@ const useControllerOutputAssignment = () => {
     ],
   );
 
-  return { assignOutput, isPending, profilesLoaded, outputsLoaded, canConfigure };
+  /** Cleanup after registry deletion, including disabled controller profiles. */
+  const removeDeletedOutputAssignment = useCallback(
+    async (profileId: string, outputId: string) => {
+      if (!canConfigure || !profilesLoaded || !outputsLoaded || !firebaseDb || !churchId) {
+        return false;
+      }
+      const key = `${profileId}:${outputId}`;
+      if (pendingKeysRef.current.has(key)) return false;
+      const state = store.getState();
+      const profile = selectControllerProfiles(state).find(
+        (candidate) => candidate.id === profileId,
+      );
+      if (!profile) return true;
+      if (
+        !profile.outputIds.includes(outputId) &&
+        !profile.defaultSendOutputIds.includes(outputId)
+      ) return true;
+
+      const outputs = selectDisplayOutputs(state).filter((output) =>
+        isPushOutputType(output.type),
+      );
+      const startedFor = ownerRef.current;
+      const remoteRevision = selectControllerProfilesRemoteRevision(state);
+      const isCurrentOperationOwner = () =>
+        ownerRef.current.generation === startedFor.generation &&
+        (ownerRef.current.access === "full" || ownerRef.current.access === "music") &&
+        ownerRef.current.sharedDataReady === true;
+      const canCommit = () => {
+        if (!isCurrentOperationOwner()) return false;
+        const latest = store.getState();
+        return Boolean(
+          selectControllerProfiles(latest).some((candidate) => candidate.id === profileId) &&
+          latest.controllerProfiles?.isLoaded &&
+          latest.controllerProfiles.syncedChurchId === churchId &&
+          latest.displayOutputs?.isLoaded &&
+          latest.displayOutputs.syncedChurchId === churchId
+        );
+      };
+      pendingKeysRef.current.add(key);
+      setPendingKeys((current) => new Set(current).add(key));
+      try {
+        const savedProfile = await writeControllerOutputAssignment(
+          firebaseDb,
+          churchId,
+          profile,
+          outputId,
+          false,
+          outputs,
+          canCommit,
+        );
+        if (!savedProfile) {
+          if (isCurrentOperationOwner()) {
+            showToast(
+              "Couldn't finish removing this display from controller settings. Check your connection and try again.",
+              "error",
+            );
+          }
+          return false;
+        }
+        if (
+          isCurrentOperationOwner() &&
+          canCommit() &&
+          selectControllerProfilesRemoteRevision(store.getState()) === remoteRevision
+        ) {
+          dispatch(
+            setControllerProfileOutputAssignment({
+              id: profileId,
+              outputId,
+              assigned: false,
+            }),
+          );
+        }
+        return true;
+      } finally {
+        pendingKeysRef.current.delete(key);
+        setPendingKeys((current) => {
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [canConfigure, churchId, dispatch, firebaseDb, outputsLoaded, profilesLoaded, showToast, store],
+  );
+
+  return {
+    assignOutput,
+    removeDeletedOutputAssignment,
+    isPending,
+    profilesLoaded,
+    outputsLoaded,
+    canConfigure,
+  };
 };
 
 export default useControllerOutputAssignment;
