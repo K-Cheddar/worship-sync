@@ -73,6 +73,12 @@ const PopoverAnchor = ({
   return <PopoverPrimitive.Anchor data-slot="popover-anchor" {...props} />;
 };
 
+const PopoverArrow = ({
+  ...props
+}: React.ComponentProps<typeof PopoverPrimitive.Arrow>) => {
+  return <PopoverPrimitive.Arrow data-slot="popover-arrow" {...props} />;
+};
+
 const PopoverClose = PopoverPrimitive.Close;
 
-export { Popover, PopoverTrigger, PopoverContent, PopoverAnchor, PopoverClose };
+export { Popover, PopoverTrigger, PopoverContent, PopoverAnchor, PopoverArrow, PopoverClose };

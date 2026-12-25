@@ -3211,6 +3211,17 @@ const normalizeLinkedMethods = (methods) => {
   return Array.from(unique.values()).sort();
 };
 
+const normalizeAcknowledgedFeatureHints = (featureHints) => {
+  if (!Array.isArray(featureHints)) return [];
+  const unique = new Set();
+  for (const candidate of featureHints) {
+    const featureId = String(candidate || "").trim();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/.test(featureId)) continue;
+    unique.add(featureId);
+  }
+  return Array.from(unique).slice(-100);
+};
+
 const extractLinkedMethodsFromAuthRecord = (record) => {
   const methods = new Set();
   for (const provider of record?.providerData || []) {
@@ -4295,6 +4306,9 @@ const buildHumanBootstrap = async ({
       primaryEmail: user.primaryEmail || user.email,
       linkedMethods: normalizeLinkedMethods(user.linkedMethods || []),
       displayName: String(profileDisplayName || "").trim(),
+      acknowledgedFeatureHints: normalizeAcknowledgedFeatureHints(
+        user.acknowledgedFeatureHints,
+      ),
     },
     device: {
       deviceId: device?.deviceId || null,
@@ -9616,6 +9630,51 @@ export const authHandlers = {
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {
         errorMessage: error.message || "Could not update your profile.",
+      }));
+    }
+  },
+
+  async acknowledgeOwnFeatureHint(req, res) {
+    try {
+      await assertCsrf(req);
+      const session = await requireHumanSession(req);
+      const featureId = String(req.body?.featureId || "").trim();
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/.test(featureId)) {
+        throw httpError(400, "A valid versioned feature identifier is required.");
+      }
+      const db = requireFirestore();
+      let acknowledgedFeatureHints;
+      if (db) {
+        const userRef = db.collection(COLLECTIONS.users).doc(session.user.uid);
+        acknowledgedFeatureHints = await db.runTransaction(async (transaction) => {
+          const snapshot = await transaction.get(userRef);
+          if (!snapshot.exists) throw httpError(404, "User profile not found.");
+          const current = normalizeAcknowledgedFeatureHints(
+            snapshot.data()?.acknowledgedFeatureHints,
+          );
+          if (current.includes(featureId)) return current;
+          const next = normalizeAcknowledgedFeatureHints([...current, featureId]);
+          transaction.set(userRef, { acknowledgedFeatureHints: next }, { merge: true });
+          return next;
+        });
+      } else {
+        const user = await getUserByUid(session.user.uid);
+        if (!user) throw httpError(404, "User profile not found.");
+        acknowledgedFeatureHints = normalizeAcknowledgedFeatureHints([
+          ...(user.acknowledgedFeatureHints || []),
+          featureId,
+        ]);
+        await setDoc(
+          COLLECTIONS.users,
+          session.user.uid,
+          { acknowledgedFeatureHints },
+          { merge: true },
+        );
+      }
+      return res.json({ success: true, acknowledgedFeatureHints });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json(serializeAuthError(error, {
+        errorMessage: error.message || "Could not save this feature acknowledgement.",
       }));
     }
   },

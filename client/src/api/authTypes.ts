@@ -152,6 +152,7 @@ export type AuthBootstrap = {
     displayName: string;
     primaryEmail?: string;
     linkedMethods?: string[];
+    acknowledgedFeatureHints?: string[];
   } | null;
   device?: {
     deviceId: string | null;

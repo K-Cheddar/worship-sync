@@ -74,7 +74,7 @@ Startup continues using the existing WorshipSync bootstrap presentation and real
 
 ## Boundaries
 
-This contract covers responsive navigation and ordinary-app entry surfaces. It does not change access tiers, route authorization, content persistence or synchronization, service planning, presentation rendering, dedicated display output, native OAuth, or Phase 3 Song Library/editor workflows. Home shortcut preferences use the separate local-only setting described above.
+This contract covers responsive navigation and ordinary-app entry surfaces. It does not change access tiers, route authorization, Home shortcut persistence or synchronization, service planning, presentation rendering, dedicated display output, native OAuth, or Phase 3 Song Library/editor workflows. Home shortcut preferences use the separate local-only setting described above; feature-hint acknowledgements are account-level profile metadata.
 
 ## Product decisions
 
@@ -87,6 +87,8 @@ This contract covers responsive navigation and ordinary-app entry surfaces. It d
 **2026-12-14 - Personalize responsive Home.** Lead with relevant service responsibilities and actionable tasks, then customizable permission-aware Quick access, preserving desktop Home and the established navigation shell. Shortcut preferences remain local and scoped to church plus account, workstation, or demo owner. **Approval source:** WorshipSync Personalized Home Dashboard request.
 
 **2026-12-15 - Unify responsive Home and personalize ordinary navigation.** Use one compact Home dashboard at every width and one organized All tools / More directory at `/more`. Desktop exposes All tools beside Customize; mobile keeps More in bottom navigation. Users can customize up to three ordinary bottom-navigation destinations between fixed Home and More. Recommended destinations remain Services, Songs, and My Schedule; unavailable selections stay saved, and the shared directory keeps removed destinations accessible. **Approval source:** WorshipSync — Home Dashboard and Unified Tool Directory Refinement request, refining the Unified Home Dashboard and Customizable Navigation request.
+
+**2026-12-24 - Discover Home customization without interrupting work.** Show eligible users a compact hint on the existing Customize button until they acknowledge it, use that button, or explicitly customize Home. Store the versioned acknowledgement on the existing user profile so it follows human accounts across devices and churches; use a local owner-scoped fallback while offline. Preserve recommended defaults. **Approval source:** Implement a discreet, first-visit feature discovery experience for the new WorshipSync home screen request.
 
 ## Verification references
 

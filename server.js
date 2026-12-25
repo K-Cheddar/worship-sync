@@ -1212,6 +1212,10 @@ app.post(
 );
 app.post("/api/auth/profile", authHandlers.updateOwnProfile);
 app.post(
+  "/api/auth/feature-hints/acknowledge",
+  authHandlers.acknowledgeOwnFeatureHint,
+);
+app.post(
   "/api/auth/notification-preferences",
   authHandlers.updateOwnNotificationPreferences,
 );

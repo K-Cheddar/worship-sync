@@ -7,6 +7,7 @@ import type { TeamScheduleOccurrence } from "../../api/authTypes";
 import AssignmentResponseRow from "../../components/AssignmentResponseRow";
 import AssignmentResponseRecovery from "../../components/AssignmentResponseRecovery";
 import Button from "../../components/Button/Button";
+import FeatureHint from "../../components/FeatureHint/FeatureHint";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
 import { useSelector } from "../../hooks";
@@ -55,6 +56,8 @@ import {
   HOME_PREFERENCES_CHANGED_EVENT,
   readHomeNavigationPreference,
   readHomeShortcutPreference,
+  acknowledgeHomeFeatureHint,
+  hasAcknowledgedHomeFeatureHint,
   writeHomePreferences,
 } from "./homeShortcutPreference";
 import { mergeShortcutSelectionPreservingHidden } from "./homeShortcutPreferences";
@@ -71,6 +74,7 @@ type RequestState<T> = {
 
 const EMPTY_SERVICES: ServiceTime[] = [];
 const HOME_ASSIGNMENT_ROW_LIMIT = 3;
+const HOME_CUSTOMIZATION_FEATURE_ID = "home-customization-v1";
 
 type ShortcutSlot = { id: string; entry: HomeShortcutCatalogEntry } | { id: string; loading: true };
 
@@ -341,7 +345,9 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const hiddenPreferenceIds = selectedIds.filter((id) => !catalogById.has(id));
   const controllerShortcutsLoading = !controllerRegistryReady && info?.sessionKind === "workstation" &&
     !preference.initialized && recommendedIds.length === 0;
+  const customizeButtonRef = useRef<HTMLButtonElement | HTMLAnchorElement>(null);
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const acknowledgedHintOwnersRef = useRef(new Set<string>());
   const [plansState, setPlansState] = useState<RequestState<ServicePlanSummary[]> | null>(null);
   const [assignmentsState, setAssignmentsState] = useState<RequestState<{
     occurrences: MyScheduleOccurrence[];
@@ -617,6 +623,29 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
   const upcomingServicePlan = scheduledService ? upcomingPlan : futurePlanFallback;
 
   const canSaveShortcuts = Boolean(preferenceKey);
+  const hasExplicitHomeCustomization = preference.initialized || navigationPreference.initialized;
+  const hintAcknowledged = Boolean(
+    info?.acknowledgedFeatureHints?.includes(HOME_CUSTOMIZATION_FEATURE_ID) ||
+    hasAcknowledgedHomeFeatureHint(identity, HOME_CUSTOMIZATION_FEATURE_ID),
+  );
+  const featureHintEligible = Boolean(
+    canSaveShortcuts &&
+    info?.bootstrapStatus === "ready" &&
+    controllerRegistryReady &&
+    !customizeOpen &&
+    !hasExplicitHomeCustomization &&
+    !hintAcknowledged,
+  );
+  const acknowledgeCustomizationHint = () => {
+    const acknowledgementOwner = identity.sessionKind === "human"
+      ? identity.userId
+      : preferenceKey;
+    const acknowledgementKey = `${acknowledgementOwner ?? "unresolved"}:${HOME_CUSTOMIZATION_FEATURE_ID}`;
+    if (acknowledgedHintOwnersRef.current.has(acknowledgementKey)) return;
+    acknowledgedHintOwnersRef.current.add(acknowledgementKey);
+    acknowledgeHomeFeatureHint(identity, HOME_CUSTOMIZATION_FEATURE_ID);
+    void info?.acknowledgeFeatureHint?.(HOME_CUSTOMIZATION_FEATURE_ID);
+  };
   const saveShortcuts = (visibleSelectedIds: string[], visibleNavigationIds: string[], resetShortcuts: boolean, resetNavigation: boolean) => {
     if (!preferenceKey) return false;
     const visibleIds = new Set(catalog.filter((entry) => entry.includeInQuickAccess).map((entry) => entry.id));
@@ -658,9 +687,38 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
               {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="size-3.5 animate-spin" /> : <Grid2X2 aria-hidden className="size-3.5" />}All tools</>}
             </PendingNavigationLink>
             {canSaveShortcuts ? (
-              <Button type="button" variant="tertiary" className="min-h-[44px] px-2 text-xs min-[1024px]:min-h-[32px]" onClick={() => setCustomizeOpen(true)}>
-                <Pencil aria-hidden className="mr-1.5 size-3.5" />Customize
-              </Button>
+              <FeatureHint
+                featureId={HOME_CUSTOMIZATION_FEATURE_ID}
+                anchorRef={customizeButtonRef}
+                anchor={(
+                  <Button
+                    ref={customizeButtonRef}
+                    type="button"
+                    variant="tertiary"
+                    className="min-h-[44px] px-2 text-xs min-[1024px]:min-h-[32px]"
+                    onClick={() => {
+                      if (featureHintEligible) acknowledgeCustomizationHint();
+                      setCustomizeOpen(true);
+                    }}
+                  >
+                    <Pencil aria-hidden className="mr-1.5 size-3.5" />Customize
+                  </Button>
+                )}
+                title="Make it yours"
+                description={(
+                  <>
+                    <p className="hidden min-[1024px]:block">
+                      Personalize your home screen with the shortcuts and sections that matter to you.
+                    </p>
+                    <p className="min-[1024px]:hidden">
+                      Personalize your home screen with the shortcuts and sections that matter to you. You can also choose which destinations appear in mobile navigation.
+                    </p>
+                  </>
+                )}
+                eligible={featureHintEligible}
+                open={featureHintEligible}
+                onAcknowledge={acknowledgeCustomizationHint}
+              />
             ) : null}
           </div>
         </div>

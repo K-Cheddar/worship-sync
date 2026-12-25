@@ -12,6 +12,7 @@ const root = process.cwd();
 const buildDirectory = await mkdtemp(join(tmpdir(), "worshipsync-home-launcher-"));
 const outputDirectory = join(buildDirectory, "dist");
 const screenshotDirectory = process.env.WORSHIPSYNC_HOME_SCREENSHOT_DIR;
+const featureHintScreenshotDirectory = process.env.WORSHIPSYNC_FEATURE_HINT_SCREENSHOT_DIR;
 const virtualModules = new Map([
   ["\0home-launcher-menu", `import React from "react"; export default function HomeToolbarMenu(){return React.createElement("button", {"aria-label":"Open menu"}, "Menu");}`],
   ["\0home-launcher-user", `import React from "react"; export default function UserSection(){return React.createElement("div", null, "Account");}`],
@@ -128,6 +129,28 @@ try {
     throw error;
   }
   await page.getByRole("heading", { name: "What's happening" }).waitFor();
+  const featureHint = page.getByRole("group", { name: "Make it yours" });
+  await featureHint.waitFor();
+  assert.ok(await featureHint.getByText(/mobile navigation/i).isVisible(), "phone hint should mention mobile navigation customization");
+  if (featureHintScreenshotDirectory) {
+    await mkdir(featureHintScreenshotDirectory, { recursive: true });
+    await page.screenshot({ path: join(featureHintScreenshotDirectory, "home-feature-hint-mobile.png"), animations: "disabled" });
+  }
+  for (const width of [320, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.ok(await featureHint.isVisible(), `the hint should remain visible at ${width}px`);
+    const hintBounds = await featureHint.boundingBox();
+    assert.ok(hintBounds && hintBounds.x >= 0 && hintBounds.x + hintBounds.width <= width,
+      `the hint should remain within the ${width}px viewport: ${JSON.stringify(hintBounds)}`);
+    if (width === 1440) {
+      assert.ok(await featureHint.getByText("Personalize your home screen with the shortcuts and sections that matter to you.", { exact: true }).isVisible(), "desktop hint should retain the requested copy");
+      assert.equal(await featureHint.getByText(/mobile navigation/i).isVisible(), false, "desktop hint should omit mobile-only guidance");
+      if (featureHintScreenshotDirectory) {
+        await page.screenshot({ path: join(featureHintScreenshotDirectory, "home-feature-hint-desktop.png"), animations: "disabled" });
+      }
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
   const serviceCard = page.getByRole("heading", { name: "Sunday Worship" }).locator("xpath=ancestor::section");
   assert.equal(await page.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment information should share one card");
   assert.equal(await serviceCard.getByText("Keys").count(), 1);
