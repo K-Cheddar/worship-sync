@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import type { WindowType } from "./windowState";
 import type { LocalAssetMetadata } from "./localAssetStore";
+import type {
+  ViewMediaInFolderReference,
+  ViewMediaInFolderResult,
+} from "../src/types/mediaReveal";
 import type { PreparedVideoMetrics } from "../src/types/electron";
 import type { ResourcePolicy } from "./resourceGovernor";
 import type { ChatTaskbarScope, ChatTaskbarUnreadState } from "./chatTaskbar";
@@ -181,6 +185,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPreparedVideoSources: () => ipcRenderer.invoke("get-prepared-video-sources"),
   getLocalMediaPath: (url: string) =>
     ipcRenderer.invoke("get-local-media-path", url),
+  showMediaInFolder: (reference: ViewMediaInFolderReference) =>
+    ipcRenderer.invoke("show-media-in-folder", reference) as Promise<ViewMediaInFolderResult>,
   cleanupUnusedMedia: (usedUrls: string[]) =>
     ipcRenderer.invoke("cleanup-unused-media", usedUrls),
   syncMediaCache: (mediaUrls: string[]) =>

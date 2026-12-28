@@ -82,6 +82,7 @@ import { VideoDownloader } from "./videoDownloader";
 import { VideoDownloadPreferencesStore } from "./videoDownloadPreferences";
 import { resolveVideoToolPaths } from "./videoDownloaderBinaries";
 import { registerVideoDownloaderIpc } from "./videoDownloaderIpc";
+import { registerMediaRevealIpc } from "./mediaRevealIpc";
 import {
   DESKTOP_AUTH_CALLBACK_CHANNEL,
   WORSHIPSYNC_PROTOCOL_SCHEME,
@@ -2233,6 +2234,14 @@ ipcMain.handle("delete-local-asset", async (event, assetId: string) => {
   assertControllerIpcSender(event.sender);
   if (!localAssetStore) return false;
   return localAssetStore.delete(assetId);
+});
+
+registerMediaRevealIpc({
+  ipcMain,
+  assertControllerSender: assertControllerIpcSender,
+  getLocalAssetStore: () => localAssetStore ?? null,
+  getMediaCacheManager: () => mediaCacheManager ?? null,
+  showItemInFolder: (path) => shell.showItemInFolder(path),
 });
 
 // Media cache IPC handlers

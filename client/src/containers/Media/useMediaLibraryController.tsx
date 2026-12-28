@@ -381,6 +381,9 @@ export function useMediaLibraryController({
     isInitialized: mediaStoreInitialized,
     loadStatus: mediaLoadStatus,
   } = useSelector((state: RootState) => state.media);
+  const mediaCacheMap = useSelector(
+    (state: RootState) => state.mediaCacheMap?.map ?? {},
+  );
   const currentMediaListRef = useRef(list);
   const currentMediaFoldersRef = useRef(folders);
   const canvaItemCreationsRef = useRef(new Map<string, Promise<PresentationViewAction>>());
@@ -1102,6 +1105,8 @@ export function useMediaLibraryController({
                 : undefined,
             }
           : undefined,
+      deviceId,
+      mediaCacheMap,
       notify: notifyMediaAction,
       onItemSlideBackgroundFeedback: triggerSlideBackgroundFeedback,
     });
@@ -1154,6 +1159,8 @@ export function useMediaLibraryController({
     selectedMedia,
     selectedMediaIds,
     list,
+    deviceId,
+    mediaCacheMap,
     dispatch,
     itemSlideContext,
     isProjectorTransmitting,

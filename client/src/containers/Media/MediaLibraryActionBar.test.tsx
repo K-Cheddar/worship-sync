@@ -91,6 +91,40 @@ describe("MediaLibraryActionBar", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
+  it("keeps overflow-only actions in More actions and closes after selection", async () => {
+    const user = userEvent.setup();
+    const onClick = jest.fn();
+    const action: MediaLibraryBarAction = {
+      id: "view-in-folder",
+      label: "View in folder",
+      overflowOnly: true,
+      closeOnSelect: true,
+      onClick,
+    };
+
+    render(
+      <MediaLibraryActionBar
+        detailsRow={<div>Selected media</div>}
+        showFolderActions={false}
+        folderNew={null}
+        showFolderRenameDelete={false}
+        showMediaRename={false}
+        onDeleteFolder={jest.fn()}
+        mediaActions={[action]}
+        showMoveSelect={false}
+        moveSelectOptions={[]}
+        onMoveTo={jest.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "View in folder" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "View in folder" }));
+
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
   it("shows Done and calls handler when multi-select done is enabled", async () => {
     const user = userEvent.setup();
     const onMultiSelectDone = jest.fn();

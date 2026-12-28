@@ -257,6 +257,9 @@ const MediaModal = ({
   onStorageUsageRefreshReady,
 }: MediaModalProps) => {
   const dispatch = useDispatch();
+  const mediaCacheMap = useSelector(
+    (state: RootState) => state.mediaCacheMap?.map ?? {},
+  );
   const location = useLocation();
   const { showToast } = useToast();
   const { db } = useContext(ControllerInfoContext) || {};
@@ -659,6 +662,8 @@ const MediaModal = ({
       hasMultipleSelection: modalSelectedMediaIds.size > 1,
       selectedCount: modalSelectedMediaIds.size,
       dispatch,
+      deviceId: getOrCreateDeviceId(),
+      mediaCacheMap,
       onDeleteSingle: () => {
         handleModalDeleteClick(modalSelectedMedia);
       },
@@ -727,6 +732,7 @@ const MediaModal = ({
     selectedOverlay,
     modalSelectedMedia,
     modalSelectedMediaIds,
+    mediaCacheMap,
     fullList,
     dispatch,
     handleModalDeleteClick,

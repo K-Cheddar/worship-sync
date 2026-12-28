@@ -1,6 +1,10 @@
 // Re-export WindowType from windowState for use in React code
 // The actual type is defined in electron/windowState.ts
 import type { ResourcePolicy } from "../../electron/resourceGovernor";
+import type {
+  ViewMediaInFolderReference,
+  ViewMediaInFolderResult,
+} from "./mediaReveal";
 /**
  * Key identifying a display window. The original surfaces keep "projector",
  * "monitor", and "board"; a window opened for a display output uses that
@@ -270,6 +274,10 @@ export interface ElectronAPI {
   getMediaCacheMap: () => Promise<Record<string, string>>;
   getPreparedVideoSources?: () => Promise<PreparedVideoSourceInfo[]>;
   getLocalMediaPath: (url: string) => Promise<string | null>;
+  /** Optional so older Electron builds can omit this capability safely. */
+  showMediaInFolder?: (
+    reference: ViewMediaInFolderReference,
+  ) => Promise<ViewMediaInFolderResult>;
   cleanupUnusedMedia: (usedUrls: string[]) => Promise<void>;
   syncMediaCache: (
     mediaUrls: string[],
