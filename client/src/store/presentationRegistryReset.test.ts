@@ -7,6 +7,7 @@ import {
   selectOutputFollowingName,
   selectResolvedOutputSlot,
   setOutputFollowing,
+  presentationSlice,
   setOutputTransmitting,
   updateOutputsFromRemote,
   updatePresentation,
@@ -631,6 +632,155 @@ describe("presentation output registry lifecycle", () => {
       showBackground: true,
       localVideoAudioEnabled: true,
       localVideoVolume: 42,
+    });
+  });
+
+  it("clears a stale held appearance when an authoritative update confirms the source is allowed", () => {
+    const withSource = [
+      ...registry,
+      {
+        id: "out_source",
+        type: "projector",
+        name: "Source",
+        order: 4,
+        settings: { showBackground: true },
+      },
+    ];
+    loadRegistry(withSource);
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        out_tv2: {
+          configured: true,
+          sourceIds: ["out_source"],
+          preferredSourceId: "out_source",
+        },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_source: {
+        type: "projector",
+        info: { displayType: "projector", name: "Source live", type: "song", slide: null, time: 20 },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "TV2 stage", type: "song", slide: null, time: 10 },
+        followingOutputId: "out_source",
+        followingOutputName: "Source",
+      },
+    }));
+
+    const source = store.getState().presentation.outputs.out_source;
+    const staleSnapshot = {
+      id: source.id,
+      type: source.type,
+      info: source.info,
+      prevInfo: source.prevInfo,
+      itemContentBlocked: source.itemContentBlocked,
+      itemContentBlockedTime: source.itemContentBlockedTime,
+      boardAliasId: source.boardAliasId,
+      capturedAt: 42,
+      renderSettings: {
+        showClock: false,
+        showTimer: false,
+        clockFontSize: 75,
+        timerFontSize: 75,
+        showNextSlide: false,
+        showBackground: false,
+        transitionDurationMs: 500,
+      },
+    };
+    store.dispatch(presentationSlice.actions.restoreOutputFollowing({
+      outputId: "out_tv2",
+      followingOutputId: "out_source",
+      followingOutputName: "Source",
+      followingSnapshot: staleSnapshot,
+    }));
+    expect(selectDisplayRenderIdentity(store.getState(), "out_tv2").heldRenderSettings?.showBackground).toBe(false);
+
+    // A newer remote frame says the relation is valid and includes an old held
+    // snapshot. The sync middleware strips that frame, so the reducer must
+    // distinguish the explicit clear from an omitted snapshot field.
+    store.dispatch(updateOutputsFromRemote({
+      out_tv2: {
+        type: "projector",
+        followingOutputId: "out_source",
+        followingOutputName: "Source",
+        followingSnapshot: staleSnapshot,
+      },
+    }));
+
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot).toBeUndefined();
+    expect(selectDisplayRenderIdentity(store.getState(), "out_tv2")).toMatchObject({
+      renderingOutputId: "out_source",
+      isHoldingSnapshot: false,
+    });
+  });
+
+  it("clears a stale held appearance on the built-in output update path", () => {
+    loadRegistry();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        monitor: {
+          configured: true,
+          sourceIds: ["projector"],
+          preferredSourceId: "projector",
+        },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      projector: {
+        type: "projector",
+        info: { displayType: "projector", name: "Source live", type: "song", slide: null, time: 20 },
+      },
+      monitor: {
+        type: "monitor",
+        info: { displayType: "monitor", name: "Monitor stage", type: "song", slide: null, time: 10 },
+        followingOutputId: "projector",
+        followingOutputName: "Main",
+      },
+    }));
+
+    const source = store.getState().presentation.outputs.projector;
+    const staleSnapshot = {
+      id: source.id,
+      type: source.type,
+      info: source.info,
+      prevInfo: source.prevInfo,
+      itemContentBlocked: source.itemContentBlocked,
+      itemContentBlockedTime: source.itemContentBlockedTime,
+      boardAliasId: source.boardAliasId,
+      capturedAt: 42,
+      renderSettings: {
+        showClock: false,
+        showTimer: false,
+        clockFontSize: 75,
+        timerFontSize: 75,
+        showNextSlide: false,
+        showBackground: false,
+        transitionDurationMs: 500,
+      },
+    };
+    store.dispatch(presentationSlice.actions.restoreOutputFollowing({
+      outputId: "monitor",
+      followingOutputId: "projector",
+      followingOutputName: "Main",
+      followingSnapshot: staleSnapshot,
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      monitor: {
+        type: "monitor",
+        followingOutputId: "projector",
+        followingOutputName: "Main",
+        followingSnapshot: staleSnapshot,
+      },
+    }));
+
+    expect(store.getState().presentation.outputs.monitor.followingSnapshot).toBeUndefined();
+    expect(selectDisplayRenderIdentity(store.getState(), "monitor")).toMatchObject({
+      renderingOutputId: "projector",
+      isHoldingSnapshot: false,
     });
   });
 

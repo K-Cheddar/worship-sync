@@ -2440,10 +2440,17 @@ export const presentationSlice = createSlice({
             } else if (next !== id) {
               const source = state.outputs[next];
               const hasFollowers = hasFollowersInFinalGraph(id);
-              const snapshot = data.followingSnapshot === undefined &&
+              // Sparse updates preserve an existing hold; an own property with
+              // undefined is the middleware's explicit clear after validation.
+              const snapshot =
+                !Object.prototype.hasOwnProperty.call(data, "followingSnapshot") &&
                 next === builtIn.followingOutputId
-                ? builtIn.followingSnapshot
-                : normalizeRemoteMirrorSnapshot(data.followingSnapshot, next, builtIn.type);
+                  ? builtIn.followingSnapshot
+                  : normalizeRemoteMirrorSnapshot(
+                      data.followingSnapshot,
+                      next,
+                      builtIn.type,
+                    );
               if (
                 source &&
                 isSupportedDisplayMirrorTypePair(builtIn.type, source.type)
@@ -2623,10 +2630,15 @@ export const presentationSlice = createSlice({
           } else if (next !== slot.id) {
             const source = state.outputs[next];
             const hasFollowers = hasFollowersInFinalGraph(id);
-            const snapshot = data.followingSnapshot === undefined &&
+            const snapshot =
+              !Object.prototype.hasOwnProperty.call(data, "followingSnapshot") &&
               next === slot.followingOutputId
-              ? slot.followingSnapshot
-              : normalizeRemoteMirrorSnapshot(data.followingSnapshot, next, slot.type);
+                ? slot.followingSnapshot
+                : normalizeRemoteMirrorSnapshot(
+                    data.followingSnapshot,
+                    next,
+                    slot.type,
+                  );
             if (
               source &&
               isSupportedDisplayMirrorTypePair(slot.type, source.type)

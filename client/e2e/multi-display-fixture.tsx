@@ -187,6 +187,8 @@ const box = (id: string, words: string): Box => ({
   fontColor: "#ffffff",
   align: "center" as const,
 });
+const fixtureImageBackground =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Crect width='200' height='200' fill='%23f97316'/%3E%3C/svg%3E";
 const info = (name: string, time: number, displayType: "projector" | "monitor" | "stream" = "projector") => ({
   displayType,
   type: "song",
@@ -228,6 +230,14 @@ const presentationOutputs = Object.fromEntries([
       ...projectorInfo.slide.boxes[0],
       mediaInfo: videoMedia,
     };
+    projectorInfo.slide.boxes.push({
+      ...box("Sanctuary image background", ""),
+      background: fixtureImageBackground,
+      width: 300,
+      height: 300,
+      x: 100,
+      y: 100,
+    });
     const mediaKey = getVideoBackgroundMediaKey(videoMedia);
     const videoPlayback: VideoBackgroundPlaybackCue = {
       mediaKey: mediaKey!,
@@ -331,7 +341,7 @@ const FixtureDisplaySurface = ({
         time={displayInfo.time}
         prevTime={renderSlot.prevInfo.time}
         showClockTimer
-        shouldAnimate={false}
+        shouldAnimate
         shouldPlayVideo
         monitorLayoutMode={displayType === "monitor" ? "full-monitor" : "content-only"}
         videoPlayback={displayInfo.videoPlayback}

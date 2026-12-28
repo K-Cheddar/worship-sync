@@ -390,6 +390,155 @@ try {
       };
       await openMirrorControls("out_tvs");
       await openMirrorControls("out_tv2");
+      const projectorImageBackground = projectorSurface.locator(
+        'img.display-box-background[src^="data:image/svg+xml"]',
+      );
+      const tvImageBackground = tvSurface.locator(
+        'img.display-box-background[src^="data:image/svg+xml"]',
+      );
+      assert.equal(await projectorImageBackground.count(), 1, `${runtime}: the enabled source paints its image background`);
+      assert.equal(await tvImageBackground.count(), 0, `${runtime}: a background-disabled destination hides its staged image`);
+      const tvsMirrorProjector = destinationCard.getByRole("button", { name: "Mirror Sanctuary" });
+      await tvsMirrorProjector.click();
+      await page.waitForFunction(() =>
+        window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "projector",
+      );
+      await page.waitForFunction(() => {
+        const stage = document.querySelector('[data-testid="fixture-display-out_tvs"]');
+        return stage?.querySelector('img.display-box-background[src^="data:image/svg+xml"]') &&
+          stage.querySelector('video[data-testid="hls-video-player"]');
+      }, null, { timeout: 8000 });
+      assert.equal(await tvImageBackground.count(), 1, `${runtime}: the mirrored output paints the source image background`);
+      assert.equal(
+        await tvSurface.getAttribute("data-render-source"),
+        "projector",
+        `${runtime}: the physical destination keeps its identity while rendering the source profile`,
+      );
+      const registryBeforeMirror = await page.evaluate(async (path) =>
+        window.__multiDisplayReadRemote(path),
+      `churches/multi-display-${runtime.toLowerCase()}-fixture/data/displayOutputs`);
+      assert.equal(registryBeforeMirror.out_tvs.settings.showBackground, false, `${runtime}: mirroring does not persistently enable the destination background setting`);
+      assert.equal(registryBeforeMirror.projector.settings.showBackground, true, `${runtime}: mirroring leaves the source background setting intact`);
+
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({
+          type: "displayOutputs/setDisplayOutputSettings",
+          payload: { id: "projector", settings: { showBackground: false } },
+        });
+      });
+      await tv2Card.getByRole("button", { name: "Mirror Sanctuary" }).click();
+      await page.waitForFunction(() =>
+        window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "projector",
+      );
+      await page.waitForFunction(() => {
+        const stage = document.querySelector('[data-testid="fixture-display-out_tv2"]');
+        return !stage?.querySelector('img.display-box-background[src^="data:image/svg+xml"]') &&
+          !stage?.querySelector('video[data-testid="hls-video-player"]');
+      }, null, { timeout: 8000 });
+      assert.equal(await tv2Surface.locator('img.display-box-background[src^="data:image/svg+xml"]').count(), 0, `${runtime}: a background-enabled destination adopts the source's disabled setting`);
+      await tv2Card.getByRole("button", { name: "Stop mirroring" }).click();
+      await page.waitForFunction(() =>
+        window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "",
+      );
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({
+          type: "displayOutputs/setDisplayOutputSettings",
+          payload: { id: "projector", settings: { showBackground: true } },
+        });
+      });
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="fixture-display-out_tvs"]')
+          ?.querySelector('img.display-box-background[src^="data:image/svg+xml"]'),
+      );
+
+      // A remote display can retain a held frame locally across a reconnect
+      // even after the church registry says the relation is allowed again.
+      // Reconcile an authoritative active relation carrying that old frame and
+      // prove the already-mounted output adopts the source's live appearance.
+      const remainingHeldBackground = await page.evaluate(() => {
+        const state = window.__multiDisplayStore.getState();
+        const source = state.presentation.outputs.projector;
+        const staleSnapshot = {
+          id: source.id,
+          type: source.type,
+          info: source.info,
+          prevInfo: source.prevInfo,
+          itemContentBlocked: source.itemContentBlocked,
+          itemContentBlockedTime: source.itemContentBlockedTime,
+          boardAliasId: source.boardAliasId,
+          capturedAt: Date.now(),
+          renderSettings: {
+            showClock: false,
+            showTimer: false,
+            clockFontSize: 75,
+            timerFontSize: 75,
+            showNextSlide: false,
+            showBackground: false,
+            transitionDurationMs: 500,
+          },
+        };
+        window.__multiDisplayStore.dispatch({
+          type: "presentation/restoreOutputFollowing",
+          payload: {
+            outputId: "out_tvs",
+            followingOutputId: "projector",
+            followingOutputName: "Sanctuary",
+            followingSnapshot: staleSnapshot,
+          },
+        });
+        window.__multiDisplayStore.dispatch({
+          type: "presentation/updateOutputsFromRemote",
+          payload: {
+            out_tvs: {
+              type: "projector",
+              followingOutputId: "projector",
+              followingOutputName: "Sanctuary",
+              followingSnapshot: staleSnapshot,
+            },
+          },
+        });
+        return window.__multiDisplayStore.getState().presentation.outputs.out_tvs
+          ?.followingSnapshot?.renderSettings?.showBackground;
+      });
+      assert.equal(remainingHeldBackground, undefined, `${runtime}: allowed remote relation reconciliation clears the stale held setting synchronously`);
+      await page.waitForFunction(() => {
+        const slot = window.__multiDisplayStore.getState().presentation.outputs.out_tvs;
+        const stage = document.querySelector('[data-testid="fixture-display-out_tvs"]');
+        return !slot?.followingSnapshot &&
+          stage?.querySelector('img.display-box-background[src^="data:image/svg+xml"]');
+      }, null, { timeout: 3000 });
+      assert.equal(await tvImageBackground.count(), 1, `${runtime}: an allowed remote relation clears a stale held appearance in the mounted output`);
+
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({
+          type: "displayOutputs/setDisplayOutputSettings",
+          payload: { id: "projector", settings: { showBackground: false } },
+        });
+      });
+      await page.waitForFunction(() => {
+        const stage = document.querySelector('[data-testid="fixture-display-out_tvs"]');
+        return !stage?.querySelector('img.display-box-background[src^="data:image/svg+xml"]') &&
+          !stage?.querySelector('video[data-testid="hls-video-player"]');
+      }, null, { timeout: 8000 });
+      assert.equal(await tvImageBackground.count(), 0, `${runtime}: source changes hide the mirrored image background`);
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({
+          type: "displayOutputs/setDisplayOutputSettings",
+          payload: { id: "projector", settings: { showBackground: true } },
+        });
+      });
+      await page.waitForFunction(() => {
+        const stage = document.querySelector('[data-testid="fixture-display-out_tvs"]');
+        return stage?.querySelector('img.display-box-background[src^="data:image/svg+xml"]') &&
+          stage.querySelector('video[data-testid="hls-video-player"]');
+      }, null, { timeout: 10000 });
+      assert.equal(await tvImageBackground.count(), 1, `${runtime}: source changes restore the mirrored image background`);
+      await destinationCard.getByRole("button", { name: "Stop mirroring" }).click();
+      await page.waitForFunction(() =>
+        window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "",
+      );
+      assert.equal(await tvImageBackground.count(), 0, `${runtime}: stopping mirroring restores the destination's hidden background`);
+      assert.equal(await tvSurface.getAttribute("data-rendered-name"), "TVs staged message", `${runtime}: stopping mirroring restores independently staged content`);
       const mirrorAction = page.getByRole("button", { name: /^Mirror Stage/ });
       assert.equal(await mirrorAction.count(), 2, `${runtime}: both configured destinations have an independent mirror action`);
       const tv2MirrorAction = tv2Card.getByRole("button", { name: "Mirror Stage" });
