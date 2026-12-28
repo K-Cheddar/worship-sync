@@ -882,14 +882,22 @@ const ServicePlanEditor = ({
       },
       coalesceKey?: string,
     ) => {
+      const sectionsChanged =
+        changes.sections !== undefined && changes.sections !== sections;
+      const planNameChanged =
+        changes.planName !== undefined && changes.planName !== planName;
+      const sourceImportChanged =
+        "sourceImport" in changes && changes.sourceImport !== sourceImport;
+      if (!sectionsChanged && !planNameChanged && !sourceImportChanged) return;
+
       recordDraftHistory(coalesceKey);
-      if (changes.sections) setSections(changes.sections);
-      if (changes.planName !== undefined) setPlanName(changes.planName);
-      if ("sourceImport" in changes) setSourceImport(changes.sourceImport);
-      notifyPlanTimingChange(changes.sections ?? sections, plan);
+      if (sectionsChanged) setSections(changes.sections!);
+      if (planNameChanged) setPlanName(changes.planName!);
+      if (sourceImportChanged) setSourceImport(changes.sourceImport);
+      if (sectionsChanged) notifyPlanTimingChange(changes.sections!, plan);
       markDraftChanged();
     },
-    [markDraftChanged, notifyPlanTimingChange, plan, recordDraftHistory, sections],
+    [markDraftChanged, notifyPlanTimingChange, plan, planName, recordDraftHistory, sections, sourceImport],
   );
 
   const updateDraftSections = useCallback(
@@ -3139,11 +3147,15 @@ const ServicePlanEditor = ({
   const isManualLive = isServicePlanManualLive(plan);
   const isTimelineAdjusted = isServicePlanTimelineAdjusted(plan);
   const isLiveOverridden = isServicePlanLiveOverridden(plan);
+  const timingContentKey = useMemo(
+    () => servicePlanTimingContentKey(sections),
+    [sections],
+  );
   const liveTimingKey = JSON.stringify({
     startsAt: plan?.startsAt,
     timezone: plan?.timezone,
     publicLive: plan?.publicLive,
-    sections: servicePlanTimingContentKey(sections),
+    sections: timingContentKey,
   });
   const livePlanSourceRef = useRef({ plan, sections, occurrence, planTimezone });
   livePlanSourceRef.current = { plan, sections, occurrence, planTimezone };

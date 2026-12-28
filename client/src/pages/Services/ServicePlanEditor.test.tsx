@@ -4505,6 +4505,47 @@ SMC Worship Experience
     expect(screen.getByRole("button", { name: "Redo" })).toBeDisabled();
   });
 
+  it("does not record or autosave unchanged timing fields during an edit session", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        ...planWithTwoSections,
+        sections: [{
+          id: "section-1",
+          name: "Worship",
+          elements: [{
+            id: "timed-item",
+            type: "free",
+            title: plainTextToRichText("Welcome"),
+            startTime: "09:03",
+            durationMinutes: 3,
+            durationSeconds: 185,
+          }],
+        }],
+      },
+    });
+    const user = userEvent.setup();
+    renderEditor();
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    const time = await screen.findByLabelText(/^Time/i);
+    fireEvent.focus(time);
+    fireEvent.blur(time);
+    const duration = screen.getByLabelText(/^Duration/i);
+    fireEvent.focus(duration);
+    fireEvent.blur(duration);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 1_300));
+    });
+    expect(mockSaveServicePlan).not.toHaveBeenCalled();
+  });
+
   it("collapses a typing burst on one field into a single undo step", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,

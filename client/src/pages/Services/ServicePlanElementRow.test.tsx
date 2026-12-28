@@ -205,7 +205,10 @@ const renderRow = (
     roleNotesFilter?: string;
     teamNoteOptions?: ServicePlanTeamNoteOption[];
     roleNoteOptions?: ServicePlanRoleNoteOption[];
+    scheduledPositionOptions?: ServicePlanRoleNoteOption[];
     onUpdate?: jest.Mock;
+    onDurationChange?: jest.Mock;
+    onStartTimeChange?: jest.Mock;
     onSelect?: jest.Mock;
     onViewSongLyrics?: jest.Mock;
     onOpenContent?: jest.Mock;
@@ -237,8 +240,8 @@ const renderRow = (
           onRemove={jest.fn()}
           onUpdate={overrides.onUpdate ?? jest.fn()}
           onSelect={overrides.onSelect}
-          onDurationChange={jest.fn()}
-          onStartTimeChange={jest.fn()}
+          onDurationChange={overrides.onDurationChange ?? jest.fn()}
+          onStartTimeChange={overrides.onStartTimeChange ?? jest.fn()}
           assignedToHistoryValues={[]}
           toneIndex={overrides.toneIndex}
           isServiceDay={overrides.isServiceDay ?? false}
@@ -250,6 +253,7 @@ const renderRow = (
           roleNotesFilter={overrides.roleNotesFilter}
           teamNoteOptions={overrides.teamNoteOptions}
           roleNoteOptions={overrides.roleNoteOptions}
+          scheduledPositionOptions={overrides.scheduledPositionOptions}
           onViewSongLyrics={overrides.onViewSongLyrics}
           onOpenContent={overrides.onOpenContent}
           onReviewImportAmbiguity={overrides.onReviewImportAmbiguity}
@@ -404,6 +408,21 @@ describe("ServicePlanElementRow", () => {
     window.matchMedia = originalMatchMedia;
   });
 
+  it("does not emit an unchanged seconds-based duration on blur", () => {
+    const onDurationChange = jest.fn();
+    renderRow({
+      onDurationChange,
+      element: { ...baseElement, durationMinutes: 3, durationSeconds: 185 },
+    });
+
+    const duration = screen.getByPlaceholderText("5 min");
+    expect(duration).toHaveValue("3:05");
+    fireEvent.focus(duration);
+    fireEvent.blur(duration);
+
+    expect(onDurationChange).not.toHaveBeenCalled();
+  });
+
   it("keeps content and notes in separate contextual Add menus", async () => {
     const user = userEvent.setup();
     renderRow({ teamNoteOptions: [{ teamId: "band", label: "Band" }] });
@@ -419,6 +438,25 @@ describe("ServicePlanElementRow", () => {
     expect(
       screen.getByRole("menuitem", { name: /Team-specific note/i }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps scheduled-role editing available through the visible item actions menu", async () => {
+    const user = userEvent.setup();
+    renderRow({
+      scheduledPositionOptions: [{
+        positionId: "keys",
+        roleName: "Keys",
+        label: "Keys",
+        teamId: "band",
+        teamName: "Band",
+      }],
+    });
+
+    await user.click(screen.getByRole("button", {
+      name: "More actions for Pastoral Greetings",
+    }));
+    await user.hover(await screen.findByRole("menuitem", { name: /Scheduled roles/i }));
+    expect(await screen.findByRole("menuitem", { name: "Keys" })).toBeVisible();
   });
 
   // Covers the menu-to-popover handoff: picking Scripture should leave the
