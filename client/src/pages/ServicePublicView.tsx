@@ -54,6 +54,10 @@ import {
 
 const servicePublicItemDomId = (itemId: string) => `service-item-${itemId}`;
 
+/** Shared by the standalone Current Service Viewer and its loading frame. */
+export const CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS =
+  "max-w-3xl lg:max-w-4xl xl:max-w-5xl 2xl:max-w-6xl";
+
 /**
  * Ignore scroll events from our own smooth scroll so they do not pause
  * follow. Smooth-scroll duration scales with distance, so this is a settle
@@ -240,11 +244,13 @@ const PublicServingTeamsPanel = memo(({
   secondaryColor,
   theme,
   hasStickyPageHeader,
+  allowMicrophoneLabelWrapping,
 }: {
   teams: PublicServiceFlowServingTeam[];
   secondaryColor?: string | null;
   theme: ServicePublicTheme;
   hasStickyPageHeader: boolean;
+  allowMicrophoneLabelWrapping: boolean;
 }) => (
   <aside
     className={cn(
@@ -304,6 +310,7 @@ const PublicServingTeamsPanel = memo(({
                     <ServicePlanMicrophoneChip
                       key={microphone.id}
                       microphone={microphone}
+                      allowWrapping={allowMicrophoneLabelWrapping}
                       theme={theme}
                     />
                   ))}
@@ -326,6 +333,8 @@ const PublicServingTeamsPanel = memo(({
 
 export type ServicePublicViewProps = {
   snapshot: PublicServiceFlowSnapshot;
+  /** Keeps public and embedded layouts standard while widening the standalone viewer. */
+  layoutVariant?: "public" | "current-service-viewer";
   scrollbarWidth?: ScrollbarWidth;
   pageHeader?: ReactNode;
   connection?: PublicServiceConnection;
@@ -353,6 +362,7 @@ export type ServicePublicViewProps = {
  */
 const ServicePublicView = ({
   snapshot,
+  layoutVariant = "public",
   scrollbarWidth = "thin",
   pageHeader,
   connection = "connected",
@@ -624,12 +634,18 @@ const ServicePublicView = ({
   const servingTeams = !isGeneralView ? snapshot.servingTeams || [] : [];
   const hasServingTeams = servingTeams.length > 0;
   const hasStickyPageHeader = !embedded && Boolean(pageHeader);
+  const allowMicrophoneLabelWrapping = layoutVariant === "current-service-viewer";
+  const readingWidthClassName = hasServingTeams
+    ? "max-w-6xl"
+    : layoutVariant === "current-service-viewer"
+      ? CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS
+      : "max-w-3xl";
 
   const body = (
     <>
       <div data-testid="service-public-reading-width" className={cn(
         embedded ? "mx-auto w-full px-0 pb-4 pt-0" : "mx-auto w-full px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6",
-        hasServingTeams ? "max-w-6xl" : "max-w-3xl",
+        readingWidthClassName,
       )}>
         <div className={cn(hasServingTeams && "lg:grid lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start lg:gap-4")}>
           <div className="min-w-0">
@@ -869,10 +885,10 @@ const ServicePublicView = ({
                               ) : null}
                             </div>
                             <div className="min-w-0">
-                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
                                 <h3
                                   className={cn(
-                                    "text-sm font-semibold leading-snug sm:text-[15px]",
+                                    "min-w-0 [overflow-wrap:anywhere] text-sm font-semibold leading-snug sm:text-[15px]",
                                     chrome.title,
                                   )}
                                 >
@@ -891,7 +907,7 @@ const ServicePublicView = ({
                                   </span>
                                 ) : null}
                                 {item.creditName ? (
-                                  <p className={cn("ml-auto text-xs", chrome.credit)}>
+                                  <p className={cn("ml-auto min-w-0 max-w-full text-right [overflow-wrap:anywhere] text-xs", chrome.credit)}>
                                     Led by{" "}
                                     <span className={cn("text-sm font-medium sm:text-[15px]", chrome.creditName)}>
                                       {item.creditName}
@@ -940,6 +956,7 @@ const ServicePublicView = ({
                                           <ServicePlanMicrophoneChip
                                             key={assignment.microphone.id}
                                             microphone={assignment.microphone}
+                                            allowWrapping={allowMicrophoneLabelWrapping}
                                             className="gap-1.5 rounded-full px-2 py-1 text-xs font-medium"
                                             iconClassName="size-4"
                                             details={[
@@ -991,6 +1008,7 @@ const ServicePublicView = ({
                 secondaryColor={churchSecondaryColor}
                 theme={theme}
                 hasStickyPageHeader={hasStickyPageHeader}
+                allowMicrophoneLabelWrapping={allowMicrophoneLabelWrapping}
               />
             </div>
           ) : null}

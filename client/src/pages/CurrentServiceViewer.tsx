@@ -48,7 +48,9 @@ import {
 import { getServicePlanKey } from "../utils/servicePlanKeys";
 import { calendarDateInTimeZone, serviceDateTimeInTimeZone } from "../utils/teamScheduleOccurrences";
 import { formatPlainDate, parsePlainDate } from "../utils/plainDate";
-import ServicePublicView from "./ServicePublicView";
+import ServicePublicView, {
+  CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS,
+} from "./ServicePublicView";
 import { buildServicePlanFlowSnapshot } from "./buildServicePlanFlowSnapshot";
 import type { Option } from "../types";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
@@ -625,7 +627,10 @@ const CurrentServiceViewerFrame = ({
 }) => (
   <main className="h-dvh overflow-x-hidden overflow-y-auto bg-neutral-950 text-neutral-100">
     {topBar}
-    <div className="mx-auto max-w-3xl px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6">
+    <div
+      data-testid="current-service-viewer-content"
+      className={`mx-auto w-full ${CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS} px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6`}
+    >
       {children}
     </div>
   </main>
@@ -769,6 +774,7 @@ const CurrentServiceViewer = () => {
   if (hasPlanContent) {
     return (
       <ServicePublicView
+        layoutVariant="current-service-viewer"
         scrollbarWidth={scrollbarWidth}
         snapshot={
           data.publicSnapshot ??

@@ -739,6 +739,12 @@ describe("CurrentServiceViewer", () => {
     renderViewer([morningService]);
 
     expect(screen.getByRole("status", { name: "Loading service" })).toBeInTheDocument();
+    expect(screen.getByTestId("current-service-viewer-content")).toHaveClass(
+      "max-w-3xl",
+      "lg:max-w-4xl",
+      "xl:max-w-5xl",
+      "2xl:max-w-6xl",
+    );
     expectCurrentServiceToolbar();
   });
 
@@ -763,6 +769,12 @@ describe("CurrentServiceViewer", () => {
     renderViewer([morningService]);
 
     expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(screen.getByTestId("service-public-reading-width")).toHaveClass(
+      "max-w-3xl",
+      "lg:max-w-4xl",
+      "xl:max-w-5xl",
+      "2xl:max-w-6xl",
+    );
     expect(getServicePlanViewer).toHaveBeenCalledTimes(1);
     expect(getServicePlanViewer).toHaveBeenCalledWith("church-1", "svc-1@2026-09-13");
   });

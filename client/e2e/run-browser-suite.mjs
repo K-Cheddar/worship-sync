@@ -16,6 +16,7 @@ const allowedSuites = new Set([
   "service-plan-refresh.mjs",
   "unavailable-source-thumbnail-layering.mjs",
   "service-public-efficiency.mjs",
+  "current-service-viewer-layout.mjs",
   "availability-workspace.mjs",
   "team-availability-intake.mjs",
 ]);
