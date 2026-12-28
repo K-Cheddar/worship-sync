@@ -95,6 +95,8 @@ export interface WindowState {
   width?: number;
   height?: number;
   isFullScreen?: boolean;
+  /** Explicit per-workstation override; absent means the surface default. */
+  alwaysOnTopPreference?: boolean;
 }
 
 export type WindowPlacementResult =
@@ -203,6 +205,10 @@ export interface ElectronAPI {
   setDisplayPreference: (
     windowType: WindowType,
     displayId: number,
+  ) => Promise<boolean>;
+  setWindowAlwaysOnTop: (
+    windowType: WindowType,
+    enabled: boolean,
   ) => Promise<boolean>;
   getDisplays: () => Promise<Display[]>;
   onDisplaysChanged?: (callback: () => void) => () => void;

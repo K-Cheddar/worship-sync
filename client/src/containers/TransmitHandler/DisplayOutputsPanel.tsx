@@ -220,6 +220,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     openWindow,
     closeWindow,
     openWindowOnDisplay,
+    setWindowAlwaysOnTop,
   } = useElectronWindows();
 
   // Paired screens, so an operator can override settings for one screen from
@@ -985,6 +986,40 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                     <p className="mt-2 text-xs text-gray-400">
                       Pull display · reads from its configured church source and is not assigned to a controller.
                     </p>
+                  )}
+
+                  {isElectron && (
+                    <div className="mt-2 space-y-1 border-t border-white/10 pt-2">
+                      <Toggle
+                        label="Always on top"
+                        labelClassName="text-xs"
+                        value={
+                          windowStates?.displays?.[output.id]
+                            ?.alwaysOnTopPreference ??
+                          (output.type !== "stream")
+                        }
+                        onChange={(value) => {
+                          void setWindowAlwaysOnTop(output.id, value)
+                            .then((saved) => {
+                              if (!saved) {
+                                showToast(
+                                  "Couldn't update that display setting.",
+                                  "error",
+                                );
+                              }
+                            })
+                            .catch(() =>
+                              showToast(
+                                "Couldn't update that display setting.",
+                                "error",
+                              ),
+                            );
+                        }}
+                      />
+                      <p className="text-xs text-gray-400">
+                        Keep this display above other windows and the system taskbar while fullscreen.
+                      </p>
+                    </div>
                   )}
 
                   {getApplicableSettingKeys(output.type).length > 0 &&

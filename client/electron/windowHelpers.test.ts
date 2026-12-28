@@ -8,6 +8,11 @@ import {
   setupSharedSessionWindowOpenHandler,
   shouldUseSharedSessionChildWindow,
   focusWindow,
+  applyAlwaysOnTopPolicy,
+  getAlwaysOnTopLevel,
+  getDefaultAlwaysOnTopForSurface,
+  resolveAlwaysOnTopForSurface,
+  setupAlwaysOnTopPolicy,
   placeWindowOnDisplay,
   waitForFullScreenState,
   setupReadyToShow,
@@ -31,6 +36,7 @@ type NativeTestWindow = EventEmitter & {
 
 const makeNativeWindow = (options: {
   initialDisplayId?: number;
+  initialFullScreen?: boolean;
   onSetBounds?: () => void;
 } = {}): NativeTestWindow => {
   const window = new EventEmitter() as NativeTestWindow;
@@ -38,7 +44,7 @@ const makeNativeWindow = (options: {
   const webContents = new EventEmitter() as NativeTestWindow["webContents"];
   webContents.isDestroyed = () => destroyed;
   window.webContents = webContents;
-  let fullScreen = true;
+  let fullScreen = options.initialFullScreen ?? true;
   let bounds = {
     x: options.initialDisplayId === 3 ? 3840 : options.initialDisplayId === 2 ? 1920 : 0,
     y: 0,
@@ -96,6 +102,101 @@ jest.mock("electron", () => ({
     openExternal: jest.fn(),
   },
 }));
+
+describe("display always-on-top policy", () => {
+  it.each([
+    ["projector", true],
+    ["monitor", true],
+    ["board", true],
+    ["stream", false],
+    [undefined, false],
+  ])("uses the role default for surface %s", (surface, enabled) => {
+    expect(getDefaultAlwaysOnTopForSurface(surface)).toBe(enabled);
+  });
+
+  it("lets a local preference override each surface default", () => {
+    expect(resolveAlwaysOnTopForSurface("projector", false)).toBe(false);
+    expect(resolveAlwaysOnTopForSurface("stream", true)).toBe(true);
+    expect(resolveAlwaysOnTopForSurface("monitor", undefined)).toBe(true);
+  });
+
+  it("uses the first Windows level above the taskbar and floating elsewhere", () => {
+    expect(getAlwaysOnTopLevel("win32")).toBe("pop-up-menu");
+    expect(getAlwaysOnTopLevel("darwin")).toBe("floating");
+    expect(getAlwaysOnTopLevel("linux")).toBe("floating");
+  });
+
+  it("keeps a protected display above the taskbar after readiness and restores policy across fullscreen changes", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow({ initialFullScreen: false });
+      const applyPolicy = () => applyAlwaysOnTopPolicy(window as any, true);
+      const cleanupPolicy = setupAlwaysOnTopPolicy(
+        window as any,
+        () => true,
+      );
+      const cleanupReady = setupReadyToShow(
+        window as any,
+        "projector",
+        { saveWindowState: jest.fn() },
+        { applyAlwaysOnTopPolicy: applyPolicy },
+      );
+
+      window.emit("ready-to-show");
+      window.webContents.emit("did-finish-load");
+      await jest.advanceTimersByTimeAsync(5);
+
+      expect(window.isFullScreen()).toBe(true);
+      expect(window.setAlwaysOnTop).toHaveBeenCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+
+      window.setFullScreen(false);
+      await jest.advanceTimersByTimeAsync(5);
+      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(false);
+
+      window.setFullScreen(true);
+      await jest.advanceTimersByTimeAsync(5);
+      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+      cleanupReady();
+      cleanupPolicy();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not let an old focus request raise a replaced window", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow({ initialFullScreen: false });
+      let isCurrent = true;
+      const focus = focusWindow(
+        window as any,
+        () => true,
+        () => isCurrent,
+      );
+      isCurrent = false;
+      await jest.advanceTimersByTimeAsync(5);
+
+      await expect(focus).resolves.toBe(false);
+      expect(window.setAlwaysOnTop).not.toHaveBeenCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+      expect(window.focus).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
 
 describe("createDisplayWindow", () => {
   beforeEach(() => {
@@ -481,6 +582,31 @@ describe("native display placement", () => {
     expect(savePreference).toHaveBeenCalledWith(target.id);
   });
 
+  it("disables stacking while moving between monitors and restores it after reentering fullscreen", async () => {
+    const window = makeNativeWindow({ initialDisplayId: 1 });
+    const cleanupPolicy = setupAlwaysOnTopPolicy(window as any, () => true);
+    const savePreference = jest.fn();
+
+    await expect(
+      placeWindowOnDisplay(
+        window as any,
+        2,
+        (id) => nativeDisplays.find((display) => display.id === id) as any,
+        () => (window.getBounds().x === 0 ? 1 : 2),
+        () => true,
+        savePreference,
+      ),
+    ).resolves.toBe("placed");
+
+    expect(window.setAlwaysOnTop).toHaveBeenCalledWith(false);
+    expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(
+      true,
+      getAlwaysOnTopLevel(),
+    );
+    expect(savePreference).toHaveBeenCalledWith(2);
+    cleanupPolicy();
+  });
+
   it("does not replace the saved physical preference when the target monitor disconnects", async () => {
     let targetAvailable = true;
     const window = makeNativeWindow({
@@ -608,12 +734,19 @@ describe("native display placement", () => {
     expect(savePreference).not.toHaveBeenCalled();
   });
 
-  it("focuses an already fullscreen audience display without toggling it", async () => {
+  it("keeps a focused fullscreen display above other windows", async () => {
     const window = makeNativeWindow({ initialDisplayId: 1 });
-    await expect(focusWindow(window as any)).resolves.toBe(true);
+    await expect(
+      focusWindow(window as any, () => true),
+    ).resolves.toBe(true);
     expect(window.isFullScreen()).toBe(true);
     expect(window.show).toHaveBeenCalledTimes(1);
     expect(window.focus).toHaveBeenCalledTimes(1);
+    expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(
+      true,
+      getAlwaysOnTopLevel(),
+    );
+    expect(window.moveTop).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -647,7 +780,7 @@ describe("setupDisplayWindowFailureListeners", () => {
     expect(cleanup).not.toThrow();
   });
 
-  it("waits for both main-frame load and initial paint and clears always-on-top after fullscreen failure", async () => {
+  it("waits for both main-frame load and initial paint and does not protect a failed fullscreen window", async () => {
     jest.useFakeTimers();
     try {
       const window = makeNativeWindow();
@@ -676,8 +809,11 @@ describe("setupDisplayWindowFailureListeners", () => {
       expect(onFailure).toHaveBeenCalledWith(
         "The display could not enter fullscreen.",
       );
-      expect(window.setAlwaysOnTop).toHaveBeenNthCalledWith(1, true);
-      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(false);
+      expect(window.setAlwaysOnTop).not.toHaveBeenCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+      expect(window.setAlwaysOnTop).toHaveBeenCalledWith(false);
       cleanup();
       expect(window.listenerCount("ready-to-show")).toBe(0);
       expect(window.webContents.listenerCount("did-finish-load")).toBe(0);

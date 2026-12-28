@@ -264,6 +264,19 @@ export const useElectronWindows = () => {
     [refreshWindowStates],
   );
 
+  const setWindowAlwaysOnTop = useCallback(
+    async (windowType: WindowType, enabled: boolean) => {
+      if (!window.electronAPI) return false;
+      const result = await window.electronAPI.setWindowAlwaysOnTop(
+        windowType,
+        enabled,
+      );
+      await refreshWindowStates();
+      return result;
+    },
+    [refreshWindowStates],
+  );
+
   return {
     isElectron,
     displays,
@@ -283,5 +296,6 @@ export const useElectronWindows = () => {
     identifyDisplayForWindow,
     hideIdentifyDisplay,
     cancelIdentifyDisplay,
+    setWindowAlwaysOnTop,
   };
 };

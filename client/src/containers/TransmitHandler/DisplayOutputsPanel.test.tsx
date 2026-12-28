@@ -162,12 +162,70 @@ beforeEach(() => {
   showToast.mockClear();
 });
 
+afterEach(() => {
+  delete window.electronAPI;
+});
+
 describe("DisplayOutputsPanel", () => {
   it("lists the push outputs an operator can send content to", () => {
     renderPanel(createStore());
     expect(screen.getByDisplayValue("Main")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stage")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stream")).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "Keep this display above other windows and the system taskbar while fullscreen.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the local always-on-top policy only in Electron and applies changes immediately", async () => {
+    const user = userEvent.setup();
+    const setWindowAlwaysOnTop = jest.fn().mockResolvedValue(true);
+    Object.defineProperty(window, "electronAPI", {
+      configurable: true,
+      value: {
+        getDisplays: jest.fn().mockResolvedValue([
+          {
+            id: 1,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+            scaleFactor: 1,
+            rotation: 0,
+            internal: true,
+          },
+        ]),
+        getWindowStates: jest.fn().mockResolvedValue({
+          displays: {
+            projector: { isOpen: false, alwaysOnTopPreference: false },
+            monitor: { isOpen: false, alwaysOnTopPreference: true },
+            stream: { isOpen: false, alwaysOnTopPreference: false },
+          },
+        }),
+        onWindowStateChanged: jest.fn(() => () => undefined),
+        onDisplaysChanged: jest.fn(() => () => undefined),
+        setWindowAlwaysOnTop,
+      },
+    });
+
+    renderPanel(createStore());
+    const toggles = await screen.findAllByRole("switch", {
+      name: "Always on top:",
+    });
+    expect(toggles).toHaveLength(3);
+    expect(toggles[0]).toHaveAttribute("aria-checked", "false");
+    expect(toggles[1]).toHaveAttribute("aria-checked", "true");
+    expect(toggles[2]).toHaveAttribute("aria-checked", "false");
+
+    await user.click(toggles[2]);
+    await waitFor(() =>
+      expect(setWindowAlwaysOnTop).toHaveBeenCalledWith("stream", true),
+    );
+    expect(
+      screen.getAllByText(
+        "Keep this display above other windows and the system taskbar while fullscreen.",
+      ),
+    ).toHaveLength(3);
   });
 
   it("keeps display configuration writes unavailable to view-only operators", () => {

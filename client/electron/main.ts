@@ -45,6 +45,9 @@ import {
   setupWindowEventListeners,
   setupReadyToShow,
   focusWindow,
+  applyAlwaysOnTopPolicy,
+  resolveAlwaysOnTopForSurface,
+  setupAlwaysOnTopPolicy,
   placeWindowOnDisplay,
   setupDisplayWindowFailureListeners,
   loadDisplayWindow,
@@ -721,6 +724,42 @@ const getActualDisplayId = (window: BrowserWindow): number | undefined => {
   return screen.getDisplayMatching(window.getBounds()).id;
 };
 
+const getSurfaceForWindow = (
+  windowKey: string,
+  requestedSurface?: string,
+): string | undefined => {
+  const route = getRouteForWindow(
+    windowKey,
+    requestedSurface ?? windowStateManager.getState(windowKey).surface,
+  );
+  if (route?.startsWith("/projector-full")) return "projector";
+  if (route?.startsWith("/monitor")) return "monitor";
+  if (route?.startsWith("/stream")) return "stream";
+  if (route?.startsWith("/boards/display")) return "board";
+  return undefined;
+};
+
+const getAlwaysOnTopForWindow = (
+  windowKey: string,
+  requestedSurface?: string,
+): boolean => {
+  const state = windowStateManager.getState(windowKey);
+  return resolveAlwaysOnTopForSurface(
+    getSurfaceForWindow(windowKey, requestedSurface),
+    state.alwaysOnTopPreference,
+  );
+};
+
+const focusDisplayWindow = (
+  windowKey: string,
+  window: BrowserWindow | null,
+): Promise<boolean> =>
+  focusWindow(
+    window,
+    () => getAlwaysOnTopForWindow(windowKey),
+    () => getWindowByType(windowKey) === window,
+  );
+
 const createWindowForKey = (
   windowKey: string,
   surface?: string,
@@ -735,7 +774,9 @@ const createWindowForKey = (
       !shouldRebuildWindowForSurface(previousSurface, surface) &&
       lifecycle?.status !== "failed"
     ) {
-      if (lifecycle?.status === "ready") void focusWindow(existing);
+      if (lifecycle?.status === "ready") {
+        void focusDisplayWindow(windowKey, existing);
+      }
       return true;
     }
     // The display changed render profile, so this window is on the wrong route.
@@ -768,6 +809,11 @@ const createWindowForKey = (
 
   windowStateManager.rememberSurface(windowKey, surface);
   setDisplayWindow(windowKey, newWindow);
+  let alwaysOnTopCleanup = () => undefined;
+  alwaysOnTopCleanup = setupAlwaysOnTopPolicy(newWindow, () =>
+    getAlwaysOnTopForWindow(windowKey, surface),
+  );
+  addDisplayWindowCleanup(windowKey, newWindow, alwaysOnTopCleanup);
   setupContextMenu(newWindow.webContents);
   notifyWindowStateChanged();
 
@@ -777,6 +823,7 @@ const createWindowForKey = (
   const failWindow = (message: string) => {
     if (markDisplayWindowFailed(windowKey, newWindow, message)) {
       readyCleanup();
+      alwaysOnTopCleanup();
       failureCleanup();
       notifyWindowStateChanged();
     }
@@ -784,6 +831,11 @@ const createWindowForKey = (
   readyCleanup = setupReadyToShow(newWindow, windowKey, windowStateManager, {
     isCurrentWindow,
     saveWindowState: !initialDisplay,
+    applyAlwaysOnTopPolicy: () =>
+      applyAlwaysOnTopPolicy(
+        newWindow,
+        getAlwaysOnTopForWindow(windowKey, surface),
+      ),
     ...(initialDisplay
       ? {
           validatePlacement: () =>
@@ -1798,7 +1850,7 @@ ipcMain.handle("close-window", (_event, windowType: WindowType) => {
 
 ipcMain.handle("focus-window", (_event, windowType: WindowType) => {
   const window = getWindowByType(windowType);
-  return focusWindow(window);
+  return focusDisplayWindow(windowType, window);
 });
 
 ipcMain.handle("toggle-window-fullscreen", (_event, windowType: WindowType) => {
@@ -2091,7 +2143,7 @@ ipcMain.handle(
       )
     ) {
       const result = await moveWindowToDisplay(window, windowType, displayId);
-      if (result === "placed") await focusWindow(window);
+      if (result === "placed") await focusDisplayWindow(windowType, window);
       return result;
     }
 
@@ -2153,6 +2205,28 @@ ipcMain.handle(
   },
 );
 
+ipcMain.handle(
+  "set-window-always-on-top",
+  (event, windowType: WindowType, enabled: boolean) => {
+    assertControllerIpcSender(event.sender);
+    if (
+      isAppClosing ||
+      typeof windowType !== "string" ||
+      !windowType ||
+      typeof enabled !== "boolean"
+    ) {
+      return false;
+    }
+    windowStateManager.setAlwaysOnTopPreference(windowType, enabled);
+    const window = getWindowByType(windowType);
+    if (window && !window.isDestroyed()) {
+      applyAlwaysOnTopPolicy(window, getAlwaysOnTopForWindow(windowType));
+    }
+    notifyWindowStateChanged();
+    return true;
+  },
+);
+
 /**
  * State for every display window the renderer might show a control for.
  *
@@ -2163,6 +2237,7 @@ ipcMain.handle(
 ipcMain.handle("get-window-states", (_event, windowKeys?: string[]) => {
   const keys = new Set<string>([
     ...BUILT_IN_WINDOW_KEYS,
+    ...windowStateManager.listKeys(),
     ...listDisplayWindowKeys(),
     ...(Array.isArray(windowKeys) ? windowKeys : []),
   ]);

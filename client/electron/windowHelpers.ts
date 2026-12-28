@@ -190,13 +190,79 @@ interface WindowConfig {
 export const FULLSCREEN_TRANSITION_TIMEOUT_MS = 5_000;
 export const DISPLAY_WINDOW_STARTUP_TIMEOUT_MS = 30_000;
 
+export type AlwaysOnTopLevel = "floating" | "pop-up-menu";
+
+/**
+ * Electron's `floating` level is below the Windows taskbar. `pop-up-menu` is
+ * the first supported Windows level above it; other platforms keep the normal
+ * floating level used for always-on-top windows.
+ */
+export const getAlwaysOnTopLevel = (
+  platform: NodeJS.Platform = process.platform,
+): AlwaysOnTopLevel => (platform === "win32" ? "pop-up-menu" : "floating");
+
+/** Display roles come from the route/profile, never from the operator's label. */
+export const getDefaultAlwaysOnTopForSurface = (
+  surface?: string,
+): boolean =>
+  surface === "projector" ||
+  surface === "monitor" ||
+  surface === "board";
+
+export const resolveAlwaysOnTopForSurface = (
+  surface: string | undefined,
+  preference?: boolean,
+): boolean =>
+  typeof preference === "boolean"
+    ? preference
+    : getDefaultAlwaysOnTopForSurface(surface);
+
 const setAlwaysOnTopSafely = (window: BrowserWindow, value: boolean): void => {
   if (window.isDestroyed()) return;
   try {
-    window.setAlwaysOnTop(value);
+    if (value) {
+      window.setAlwaysOnTop(true, getAlwaysOnTopLevel());
+    } else {
+      window.setAlwaysOnTop(false);
+    }
   } catch {
     // Native window teardown can race a pending fullscreen completion.
   }
+};
+
+/** Apply the configured preference only while this native window is fullscreen. */
+export const applyAlwaysOnTopPolicy = (
+  window: BrowserWindow,
+  enabled: boolean,
+): boolean => {
+  const shouldBeOnTop =
+    !window.isDestroyed() && enabled && window.isFullScreen();
+  setAlwaysOnTopSafely(window, shouldBeOnTop);
+  return shouldBeOnTop;
+};
+
+/** Keep fullscreen transitions aligned with the current local preference. */
+export const setupAlwaysOnTopPolicy = (
+  window: BrowserWindow,
+  getEnabled: () => boolean,
+): (() => void) => {
+  if (window.isDestroyed()) return () => undefined;
+  const onFullScreenChanged = () => {
+    applyAlwaysOnTopPolicy(window, getEnabled());
+  };
+  window.on("enter-full-screen", onFullScreenChanged);
+  window.on("leave-full-screen", onFullScreenChanged);
+  onFullScreenChanged();
+  return () => {
+    try {
+      if (!window.isDestroyed()) {
+        window.removeListener("enter-full-screen", onFullScreenChanged);
+        window.removeListener("leave-full-screen", onFullScreenChanged);
+      }
+    } catch {
+      // Window teardown can race lifecycle cleanup.
+    }
+  };
 };
 
 type PlacementOperation = {
@@ -502,13 +568,13 @@ export const setupReadyToShow = (
     isCurrentWindow?: () => boolean;
     saveWindowState?: boolean;
     validatePlacement?: () => boolean;
+    applyAlwaysOnTopPolicy?: () => void;
     onMainFrameLoaded?: () => void;
     onReady?: () => void;
     onFailure?: (message: string) => void;
   } = {},
 ): (() => void) => {
   let disposed = false;
-  let topTimer: ReturnType<typeof setTimeout> | null = null;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
   let hasMainFrameLoaded = false;
   let hasInitialPaint = false;
@@ -517,10 +583,6 @@ export const setupReadyToShow = (
   const webContents = window.webContents;
   const isCurrent = () => !disposed && (options.isCurrentWindow?.() ?? true);
   const turnAlwaysOnTopOff = () => {
-    if (topTimer !== null) {
-      clearTimeout(topTimer);
-      topTimer = null;
-    }
     setAlwaysOnTopSafely(window, false);
   };
   const onMainFrameLoaded = () => {
@@ -554,7 +616,6 @@ export const setupReadyToShow = (
           options.onFailure?.("The selected display is no longer available.");
           return;
         }
-        setAlwaysOnTopSafely(window, true);
         window.show();
         window.focus();
         window.moveTop();
@@ -575,16 +636,12 @@ export const setupReadyToShow = (
           options.onFailure?.("The selected display is no longer available.");
           return;
         }
+        options.applyAlwaysOnTopPolicy?.();
+        window.moveTop();
         if (options.saveWindowState !== false) {
           windowStateManager.saveWindowState(windowType, window);
         }
         options.onReady?.();
-        topTimer = setTimeout(() => {
-          topTimer = null;
-          if (!window.isDestroyed() && isCurrent()) {
-            setAlwaysOnTopSafely(window, false);
-          }
-        }, 100);
       } catch (error) {
         turnAlwaysOnTopOff();
         options.onFailure?.(
@@ -620,31 +677,25 @@ export const setupReadyToShow = (
       clearTimeout(startupTimer);
       startupTimer = null;
     }
-    if (topTimer !== null) {
-      clearTimeout(topTimer);
-      topTimer = null;
-    }
     turnAlwaysOnTopOff();
   };
 };
 
 export const focusWindow = async (
   window: BrowserWindow | null,
+  getAlwaysOnTopEnabled: () => boolean = () => true,
+  isCurrentWindow: () => boolean = () => true,
 ): Promise<boolean> => {
-  if (!window || window.isDestroyed()) return false;
+  if (!window || window.isDestroyed() || !isCurrentWindow()) return false;
 
   if (!window.isFullScreen() && !(await waitForFullScreenState(window, true))) {
     return false;
   }
-  if (window.isDestroyed()) return false;
-  window.setAlwaysOnTop(true);
+  if (window.isDestroyed() || !isCurrentWindow()) return false;
+  applyAlwaysOnTopPolicy(window, getAlwaysOnTopEnabled());
   window.show();
   window.focus();
   window.moveTop();
-
-  setTimeout(() => {
-    setAlwaysOnTopSafely(window, false);
-  }, 100);
 
   return true;
 };

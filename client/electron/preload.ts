@@ -72,6 +72,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("open-window-on-display", windowType, displayId, surface),
   setDisplayPreference: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("set-display-preference", windowType, displayId),
+  setWindowAlwaysOnTop: (windowType: WindowType, enabled: boolean) =>
+    ipcRenderer.invoke("set-window-always-on-top", windowType, enabled),
   getDisplays: () => ipcRenderer.invoke("get-displays"),
   onDisplaysChanged: (callback: () => void) =>
     displayTopologySubscription.subscribe(callback),

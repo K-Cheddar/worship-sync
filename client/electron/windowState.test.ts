@@ -24,6 +24,8 @@ jest.mock("node:fs", () => ({
     mockWriteFileSync(...args),
 }));
 
+// The mock factories close over the initialized fixtures above.
+// eslint-disable-next-line import/first
 import { WindowStateManager } from "./windowState";
 
 const display = (id: number, x: number) => ({
@@ -68,6 +70,31 @@ describe("WindowStateManager", () => {
     expect(manager.setDisplayPreference("projector", 2)).toBe(false);
     expect(manager.getState("projector")).toEqual({});
     expect(mockWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  it("persists a local always-on-top override and restores it after restart", () => {
+    const manager = new WindowStateManager();
+    manager.rememberSurface("lobby-display", "monitor");
+    manager.setAlwaysOnTopPreference("lobby-display", false);
+
+    expect(manager.getState("lobby-display")).toEqual({
+      surface: "monitor",
+      alwaysOnTopPreference: false,
+    });
+    expect(JSON.parse(mockFileText ?? "{}")).toEqual({
+      displays: {
+        "lobby-display": {
+          surface: "monitor",
+          alwaysOnTopPreference: false,
+        },
+      },
+    });
+
+    const restored = new WindowStateManager();
+    expect(restored.getState("lobby-display")).toEqual({
+      surface: "monitor",
+      alwaysOnTopPreference: false,
+    });
   });
 
   it("saves normal controller bounds separately from maximized state", () => {
