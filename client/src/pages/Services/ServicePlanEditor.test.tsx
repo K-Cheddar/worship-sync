@@ -4853,6 +4853,153 @@ SMC Worship Experience
     expect(screen.getByRole("button", { name: /^Edit$/i })).toBeInTheDocument();
   });
 
+  it("resets shared, team, and role note editors across edit sessions without losing edits", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: "church-1::service-1@2026-07-26",
+        churchId: "church-1",
+        planKey: "service-1@2026-07-26",
+        serviceId: "service-1",
+        date: "2026-07-26",
+        name: "Easter Sunday",
+        sections: [
+          {
+            id: "section-1",
+            name: "Worship",
+            elements: [
+              {
+                id: "opening",
+                type: "free",
+                title: plainTextToRichText("Opening"),
+                notes: plainTextToRichText("Shared opening note"),
+                teamNotes: [
+                  {
+                    id: "band-note",
+                    label: "Band",
+                    note: plainTextToRichText("Band cue"),
+                  },
+                  {
+                    id: "camera-note",
+                    scope: "role",
+                    positionId: "camera",
+                    label: "Camera",
+                    note: plainTextToRichText("Camera cue"),
+                  },
+                ],
+              },
+              {
+                id: "message",
+                type: "free",
+                title: plainTextToRichText("Message"),
+                notes: plainTextToRichText("Shared message note"),
+              },
+            ],
+          },
+          {
+            id: "section-2",
+            name: "Post-service",
+            elements: [
+              {
+                id: "closing",
+                type: "free",
+                title: plainTextToRichText("Closing"),
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const user = userEvent.setup();
+    renderEditor({
+      teams: [
+        {
+          teamId: "team-media",
+          churchId: "church-1",
+          name: "Media Team",
+          memberIds: [],
+        },
+      ],
+      positions: [
+        {
+          positionId: "camera",
+          churchId: "church-1",
+          teamId: "team-media",
+          name: "Camera",
+        },
+      ],
+    });
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    for (const trigger of screen.getAllByRole("button", { name: /Expand notes/i })) {
+      await user.click(trigger);
+    }
+    await user.click(screen.getByRole("button", { name: /Expand Band/i }));
+    await user.click(screen.getByRole("button", { name: /Expand Camera/i }));
+    await user.click(screen.getAllByRole("button", { name: "Collapse section" })[1]);
+
+    mockSaveServicePlan.mockClear();
+    const sharedNotes = screen.getAllByRole("textbox", { name: "Notes" });
+    expect(sharedNotes).toHaveLength(2);
+    await user.click(sharedNotes[0]);
+    await user.keyboard(" Revised");
+    await user.click(screen.getByRole("textbox", { name: "Band note" }));
+    await user.keyboard(" Revised");
+    const cameraNote = screen.getByRole("textbox", { name: /Camera note/i });
+    await user.click(cameraNote);
+    await user.keyboard(" Revised");
+
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2),
+    );
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand section" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })[0]).toHaveTextContent("Revised");
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toHaveTextContent("Revised");
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toHaveTextContent("Revised");
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Band note" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Camera note/i })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(mockSaveServicePlan).toHaveBeenCalled(), {
+      timeout: 2_500,
+    });
+    const saved = mockSaveServicePlan.mock.calls.at(-1)![2];
+    expect(richTextToPlainText(saved.sections[0].elements[0].notes)).toContain("Revised");
+    expect(
+      richTextToPlainText(
+        saved.sections[0].elements[0].teamNotes?.find((note) => note.id === "band-note")?.note,
+      ),
+    ).toContain("Revised");
+    expect(
+      richTextToPlainText(
+        saved.sections[0].elements[0].teamNotes?.find((note) => note.id === "camera-note")?.note,
+      ),
+    ).toContain("Revised");
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand section" })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Band note" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Camera note/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /Expand notes/i })[0]);
+    expect(await screen.findByRole("textbox", { name: "Notes" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await user.click(screen.getAllByRole("button", { name: /Expand notes/i })[0]);
+    expect(await screen.findByRole("textbox", { name: "Notes" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
   it("autosaves note typing without requiring the editor to blur", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
