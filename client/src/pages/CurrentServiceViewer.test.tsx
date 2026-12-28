@@ -15,6 +15,7 @@ import { buildServicePlanFlowSnapshot } from "./buildServicePlanFlowSnapshot";
 import type { TeamScheduleOccurrence } from "../api/authTypes";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
 import { GlobalInfoContext } from "../context/globalInfo";
+import { ToastProvider } from "../context/toastContext";
 import { createMockGlobalContext } from "../test/mocks";
 import store from "../store/store";
 import { initiateServices } from "../store/serviceTimesSlice";
@@ -23,6 +24,7 @@ import {
 } from "../api/auth";
 import { useChat } from "../chat/ChatContext";
 import { useServicePlanLiveSync } from "./Services/useServicePlanLiveSync";
+import { setServerTimeOffset } from "../utils/serverTime";
 
 jest.mock("../api/auth", () => ({
   getServicePlanViewer: jest.fn(),
@@ -113,6 +115,15 @@ const service = (id: string, dateTimeISO: string): ServiceTime => ({
 
 const morningService = service("svc-1", "2026-09-13T13:00:00.000Z");
 const tomorrowService = service("svc-2", "2026-09-14T13:00:00.000Z");
+const tenAmService = service("morning-view", "2026-09-13T14:00:00.000Z");
+const sixPmService = service("evening-view", "2026-09-13T22:00:00.000Z");
+
+const viewerPlanForKey = (planKey: string, name = planKey): ServicePlan => ({
+  ...plan,
+  planKey,
+  serviceId: planKey.split("@")[0],
+  name,
+});
 
 const mockedUseChat = jest.mocked(useChat);
 
@@ -134,9 +145,11 @@ const renderViewer = (
       <GlobalInfoContext.Provider
         value={context as ContextType<typeof GlobalInfoContext>}
       >
-        <MemoryRouter>
-          <CurrentServiceViewer />
-        </MemoryRouter>
+        <ToastProvider>
+          <MemoryRouter>
+            <CurrentServiceViewer />
+          </MemoryRouter>
+        </ToastProvider>
       </GlobalInfoContext.Provider>
     </Provider>,
   );
@@ -238,6 +251,7 @@ describe("CurrentServiceViewer", () => {
     store.dispatch(initiateServices([]));
     jest.mocked(getServicePlanViewer).mockReset();
     jest.mocked(useServicePlanLiveSync).mockReset();
+    act(() => setServerTimeOffset(0));
     jest.restoreAllMocks();
     jest.useRealTimers();
   });
@@ -1195,7 +1209,7 @@ describe("CurrentServiceViewer", () => {
       });
       return <Provider store={store}>
         <GlobalInfoContext.Provider value={context as ContextType<typeof GlobalInfoContext>}>
-          <MemoryRouter><CurrentServiceViewer /></MemoryRouter>
+          <ToastProvider><MemoryRouter><CurrentServiceViewer /></MemoryRouter></ToastProvider>
         </GlobalInfoContext.Provider>
       </Provider>;
     };
@@ -1446,29 +1460,449 @@ describe("CurrentServiceViewer", () => {
     expect(screen.getByRole("heading", { name: "svc-2@2026-09-14" })).toBeInTheDocument();
   });
 
-  it("rechecks the automatic choice when the scheduled start arrives", () => {
+  it("keeps the morning display pinned and updates its recommendation at the midpoint", () => {
     jest.useFakeTimers();
-    let nowMs = Date.parse("2026-09-13T08:00:00.000Z");
-    jest.spyOn(Date, "now").mockImplementation(() => nowMs);
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
     const result = {
       current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
     };
     const Harness = () => {
-      result.current = useCurrentServiceViewerSelection([
-        service("morning", "2026-09-13T08:01:00.000Z"),
-      ]);
+      result.current = useCurrentServiceViewerSelection([tenAmService, sixPmService]);
       return null;
     };
 
     render(<Harness />);
-    expect(result.current?.automaticResolution.reason).toBe("upcoming-today");
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("morning-view");
 
     act(() => {
-      nowMs += 60_000;
+      jest.advanceTimersByTime(3 * 60 * 60_000);
+    });
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("morning-view");
+
+    act(() => {
+      jest.advanceTimersByTime(2 * 60 * 60_000 + 29 * 60_000);
+    });
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.handoverPairKey).toBeNull();
+
+    act(() => {
       jest.advanceTimersByTime(60_000);
     });
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("evening-view");
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.handoverPairKey).not.toBeNull();
+  });
 
-    expect(result.current?.automaticResolution.reason).toBe("in-progress");
+  it("offers a persistent midpoint handover, keeps live refreshes on the displayed plan, and switches on request", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    const eveningPlan = viewerPlanForKey("evening-view@2026-09-13", "Evening Service");
+    const updatedMorningPlan = viewerPlanForKey(
+      "morning-view@2026-09-13",
+      "Updated Morning Service",
+    );
+    let morningPlanUpdated = false;
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: planKey === eveningPlan.planKey
+        ? eveningPlan
+        : morningPlanUpdated
+          ? updatedMorningPlan
+          : viewerPlanForKey("morning-view@2026-09-13", "Sunday Service"),
+      snapshot: null,
+    }));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    renderViewer([tenAmService, sixPmService]);
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(getServicePlanViewer).toHaveBeenCalledTimes(1);
+    expect(getServicePlanViewer).toHaveBeenLastCalledWith(
+      "church-1",
+      "morning-view@2026-09-13",
+    );
+
+    act(() => jest.advanceTimersByTime(3 * 60 * 60_000));
+    expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+
+    act(() => jest.advanceTimersByTime(2 * 60 * 60_000 + 30 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    expect(screen.getByText(/evening-view/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(jest.mocked(getServicePlanViewer).mock.calls.every(
+      ([, planKey]) => planKey === "morning-view@2026-09-13",
+    )).toBe(true);
+    act(() => jest.advanceTimersByTime(15_000));
+    expect(screen.getByText("Next service available")).toBeInTheDocument();
+
+    const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
+    const requestsBeforeLiveUpdate = jest.mocked(getServicePlanViewer).mock.calls.length;
+    morningPlanUpdated = true;
+    act(() => onMessage?.({
+      type: "service-plan-updated",
+      planKey: "morning-view@2026-09-13",
+    }));
+    expect(await screen.findByRole("heading", { name: "Updated Morning Service" })).toBeInTheDocument();
+    expect(screen.getByText("Next service available")).toBeInTheDocument();
+    expect(getServicePlanViewer).toHaveBeenCalledTimes(requestsBeforeLiveUpdate + 1);
+
+    await user.click(screen.getByRole("button", { name: "Switch service" }));
+    expect(await screen.findByRole("heading", { name: "Evening Service" })).toBeInTheDocument();
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    expect(getServicePlanViewer).toHaveBeenLastCalledWith(
+      "church-1",
+      "evening-view@2026-09-13",
+    );
+  });
+
+  it("starts a fresh Viewer on the recommendation after the midpoint", async () => {
+    jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-09-13T19:30:00.000Z"));
+    const eveningPlan = viewerPlanForKey("evening-view@2026-09-13", "Evening Service");
+    jest.mocked(getServicePlanViewer).mockResolvedValue({
+      success: true,
+      plan: eveningPlan,
+      snapshot: null,
+    });
+
+    renderViewer([tenAmService, sixPmService]);
+
+    expect(await screen.findByRole("heading", { name: "Evening Service" })).toBeInTheDocument();
+    expect(getServicePlanViewer).toHaveBeenCalledWith(
+      "church-1",
+      "evening-view@2026-09-13",
+    );
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+  });
+
+  it("clears a handover notification and selection when the church scope changes", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: viewerPlanForKey(
+        planKey,
+        planKey.startsWith("evening-view") ? "Evening Service" : "Sunday Service",
+      ),
+      snapshot: null,
+    }));
+    store.dispatch(initiateServices([tenAmService, sixPmService]));
+    const renderForChurch = (churchId: string) => {
+      const context = createMockGlobalContext({
+        churchId,
+        churchName: "Test Church",
+        canViewServices: true,
+        canViewTeams: false,
+        sessionKind: "human",
+      });
+      return (
+        <Provider store={store}>
+          <GlobalInfoContext.Provider value={context as ContextType<typeof GlobalInfoContext>}>
+            <ToastProvider><MemoryRouter><CurrentServiceViewer /></MemoryRouter></ToastProvider>
+          </GlobalInfoContext.Provider>
+        </Provider>
+      );
+    };
+    const view = render(renderForChurch("church-one"));
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(5 * 60 * 60_000 + 30 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+
+    view.rerender(renderForChurch("church-two"));
+    expect(await screen.findByRole("heading", { name: "Evening Service" })).toBeInTheDocument();
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    expect(getServicePlanViewer).toHaveBeenLastCalledWith(
+      "church-two",
+      "evening-view@2026-09-13",
+    );
+    expect(screen.queryByRole("button", { name: "Switch service" })).not.toBeInTheDocument();
+  });
+
+  it("respects a manual service choice and Return to Current selects the live recommendation", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    const afternoonService = service("afternoon-manual", "2026-09-13T18:00:00.000Z");
+    const laterService = service("later-manual", "2026-09-13T22:00:00.000Z");
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: viewerPlanForKey(
+        planKey,
+        planKey.startsWith("later-manual")
+          ? "Evening Service"
+          : planKey.startsWith("afternoon-manual")
+            ? "Afternoon Service"
+            : "Sunday Service",
+      ),
+      snapshot: null,
+    }));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    renderViewer([tenAmService, afternoonService, laterService]);
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: /Choose a service/ }));
+    await user.click(await screen.findByRole("option", { name: /later-manual/ }));
+    expect(await screen.findByRole("heading", { name: "Evening Service" })).toBeInTheDocument();
+
+    act(() => jest.advanceTimersByTime(3 * 60 * 60_000 + 30 * 60_000));
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /return to current service/i }));
+    expect(await screen.findByRole("heading", { name: "Afternoon Service" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /return to current service/i })).not.toBeInTheDocument();
+
+    act(() => jest.advanceTimersByTime(4 * 60 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Afternoon Service" })).toBeInTheDocument();
+  });
+
+  it("stays on the displayed occurrence after Stay here and does not repeat that pair", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: viewerPlanForKey(planKey, "Sunday Service"),
+      snapshot: null,
+    }));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    renderViewer([tenAmService, sixPmService]);
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(5 * 60 * 60_000 + 30 * 60_000));
+
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stay here" }));
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(60 * 60_000));
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(jest.mocked(getServicePlanViewer).mock.calls.every(
+      ([, planKey]) => planKey === "morning-view@2026-09-13",
+    )).toBe(true);
+  });
+
+  it("treats closing a handover notification as staying on the displayed service", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: viewerPlanForKey(planKey, "Sunday Service"),
+      snapshot: null,
+    }));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    renderViewer([tenAmService, sixPmService]);
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(5 * 60 * 60_000 + 30 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close toast" }));
+    act(() => jest.advanceTimersByTime(200));
+
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(jest.mocked(getServicePlanViewer).mock.calls.every(
+      ([, planKey]) => planKey === "morning-view@2026-09-13",
+    )).toBe(true);
+  });
+
+  it("prompts again when a later distinct service is recommended", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    const afternoonService = service("afternoon-view", "2026-09-13T18:00:00.000Z");
+    const laterEveningService = service("later-evening-view", "2026-09-13T22:00:00.000Z");
+    jest.mocked(getServicePlanViewer).mockImplementation(async (_churchId, planKey) => ({
+      success: true,
+      plan: viewerPlanForKey(planKey, "Sunday Service"),
+      snapshot: null,
+    }));
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    renderViewer([tenAmService, afternoonService, laterEveningService]);
+    expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(3 * 60 * 60_000 + 30 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    expect(screen.getByText(/afternoon-view/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stay here" }));
+    expect(screen.queryByText("Next service available")).not.toBeInTheDocument();
+
+    act(() => jest.advanceTimersByTime(4 * 60 * 60_000));
+    expect(await screen.findByText("Next service available")).toBeInTheDocument();
+    expect(screen.getByText(/later-evening-view/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
+    expect(jest.mocked(getServicePlanViewer).mock.calls.every(
+      ([, planKey]) => planKey === "morning-view@2026-09-13",
+    )).toBe(true);
+  });
+
+  it("keeps the selected occurrence across midnight and rolling occurrence-window changes", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = ({ services }: { services: ServiceTime[] }) => {
+      result.current = useCurrentServiceViewerSelection(services);
+      return null;
+    };
+
+    render(<Harness services={[tenAmService]} />);
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    for (let day = 0; day < 4; day += 1) {
+      act(() => jest.advanceTimersByTime(24 * 60 * 60_000));
+      expect(result.current?.occurrence?.occurrenceId).toBe("morning-view@2026-09-13");
+    }
+    expect(result.current?.occurrences.some(
+      (candidate) => candidate.occurrenceId === "morning-view@2026-09-13",
+    )).toBe(false);
+  });
+
+  it("keeps the displayed occurrence through reconnect, resume, and a server clock correction", () => {
+    jest.useFakeTimers();
+    let clientNowMs = Date.parse("2026-09-13T14:00:00.000Z");
+    jest.spyOn(Date, "now").mockImplementation(() => clientNowMs);
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = () => {
+      result.current = useCurrentServiceViewerSelection([tenAmService, sixPmService]);
+      return null;
+    };
+    const setVisibility = (visibility: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visibility,
+      });
+    };
+
+    render(<Harness />);
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    act(() => setServerTimeOffset(6 * 60 * 60_000));
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("evening-view");
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+
+    act(() => {
+      window.dispatchEvent(new Event("offline"));
+      clientNowMs += 10_001;
+      window.dispatchEvent(new Event("online"));
+      setVisibility("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      clientNowMs += 10_001;
+      setVisibility("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("evening-view");
+  });
+
+  it("retains a pin during transient service loading and falls back after authoritative removal", () => {
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = ({
+      services,
+      initialized,
+    }: {
+      services: ServiceTime[];
+      initialized: boolean;
+    }) => {
+      result.current = useCurrentServiceViewerSelection(services, initialized);
+      return null;
+    };
+    jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-09-13T14:00:00.000Z"));
+    const { rerender } = render(
+      <Harness services={[tenAmService, sixPmService]} initialized />,
+    );
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+
+    rerender(<Harness services={[sixPmService]} initialized={false} />);
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+    expect(result.current?.recoveryNotice).toBeNull();
+
+    rerender(<Harness services={[sixPmService]} initialized />);
+    expect(result.current?.occurrence?.serviceId).toBe("evening-view");
+    expect(result.current?.recoveryNotice).toMatchObject({
+      previousName: "morning-view",
+      nextName: "evening-view",
+    });
+  });
+
+  it("replaces a pin only when its original occurrence has been rescheduled", () => {
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = ({ services }: { services: ServiceTime[] }) => {
+      result.current = useCurrentServiceViewerSelection(services);
+      return null;
+    };
+    jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-09-13T14:00:00.000Z"));
+    const { rerender } = render(<Harness services={[tenAmService, sixPmService]} />);
+    expect(result.current?.occurrence?.startsAt).toBe(tenAmService.dateTimeISO);
+
+    const rescheduled = service("morning-view", "2026-09-13T15:00:00.000Z");
+    rerender(<Harness services={[rescheduled, sixPmService]} />);
+    expect(result.current?.occurrence?.occurrenceId).toBe("morning-view@2026-09-13");
+    expect(result.current?.occurrence?.startsAt).toBe(rescheduled.dateTimeISO);
+    expect(result.current?.recoveryNotice?.nextName).toBe("morning-view");
+  });
+
+  it("rejects a handover action after its recommended occurrence is removed", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(Date.parse("2026-09-13T14:00:00.000Z"));
+    const afternoonService = service("afternoon-stale", "2026-09-13T18:00:00.000Z");
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = ({ services }: { services: ServiceTime[] }) => {
+      result.current = useCurrentServiceViewerSelection(services);
+      return null;
+    };
+    const { rerender } = render(
+      <Harness services={[tenAmService, afternoonService, sixPmService]} />,
+    );
+    act(() => jest.advanceTimersByTime(3 * 60 * 60_000 + 30 * 60_000));
+    const stalePairKey = result.current?.handoverPairKey;
+    const staleSwitchAction = result.current?.switchToRecommendation;
+    expect(stalePairKey).not.toBeNull();
+
+    rerender(<Harness services={[tenAmService, sixPmService]} />);
+    expect(result.current?.recommendedOccurrence?.serviceId).toBe("morning-view");
+    expect(staleSwitchAction?.(stalePairKey ?? "")).toBe(false);
+    expect(result.current?.occurrence?.serviceId).toBe("morning-view");
+  });
+
+  it("resets a manual selection and dismissed handover pair when the session scope changes", () => {
+    const result = {
+      current: null as ReturnType<typeof useCurrentServiceViewerSelection> | null,
+    };
+    const Harness = ({ scopeKey }: { scopeKey: string }) => {
+      result.current = useCurrentServiceViewerSelection(
+        [tenAmService, sixPmService],
+        true,
+        scopeKey,
+      );
+      return null;
+    };
+    jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-09-13T19:30:00.000Z"));
+    const { rerender } = render(<Harness scopeKey="church-one:user-one" />);
+    expect(result.current?.occurrence?.serviceId).toBe("evening-view");
+    const morningOccurrence = result.current?.occurrences.find(
+      (candidate) => candidate.serviceId === "morning-view",
+    );
+    act(() => result.current?.selectOccurrence(morningOccurrence?.occurrenceId ?? ""));
+    expect(result.current?.selectedOccurrenceId).toBe(morningOccurrence?.occurrenceId);
+
+    rerender(<Harness scopeKey="church-two:user-two" />);
+    expect(result.current?.occurrence?.serviceId).toBe("evening-view");
+    expect(result.current?.selectedOccurrenceId).toBeNull();
+    expect(result.current?.showReturnToCurrent).toBe(false);
   });
 
   it("shows authorized Team Chat with the shared unread count and opens shared chat", async () => {
