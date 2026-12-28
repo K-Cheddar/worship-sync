@@ -4320,6 +4320,57 @@ SMC Worship Experience
     expect(planList.scrollTop).toBe(80);
   });
 
+  it("keeps the mobile header compact through upward scroll and edit mode until the plan returns to the top", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    const user = userEvent.setup();
+    renderEditor();
+
+    const planList = await screen.findByRole("region", {
+      name: "Service plan",
+    });
+    expect(screen.getByText("Jul 26, 2026")).toBeVisible();
+
+    planList.scrollTop = 80;
+    fireEvent.wheel(planList, { deltaY: 80 });
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+
+    planList.scrollTop = 160;
+    fireEvent.scroll(planList);
+    planList.scrollTop = 100;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+
+    planList.scrollTop = 180;
+    fireEvent.scroll(planList);
+    planList.scrollTop = 110;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("button", { name: /^Done$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(110);
+
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    expect(screen.getByRole("button", { name: /^Edit$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(110);
+
+    planList.scrollTop = 3;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    planList.scrollTop = 1;
+    fireEvent.scroll(planList);
+
+    expect(screen.queryByRole("button", { name: "Show service details" })).not.toBeInTheDocument();
+    expect(screen.getByText("Jul 26, 2026")).toBeVisible();
+    expect(planList.scrollTop).toBe(1);
+  });
+
   it("opens in edit mode when the entry point requests it", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,

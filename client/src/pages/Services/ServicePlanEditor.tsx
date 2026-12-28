@@ -250,6 +250,7 @@ import {
 import { roleNoteMatchesServicePlanTeam } from "./servicePlanRoleNoteTeam";
 
 const SERVICE_PLAN_LIST_SCROLL_ID = "service-plan-list";
+const SERVICE_PLAN_HEADER_TOP_THRESHOLD = 2;
 
 const servicePlanTimingContentKey = (sections: ServicePlanSection[] | null | undefined) =>
   JSON.stringify(
@@ -813,7 +814,6 @@ const ServicePlanEditor = ({
   const servicePlanScrollRef = useRef<HTMLDivElement | null>(null);
   const servicePlanScrollTopRef = useRef(0);
   const servicePlanScrollIntentUntilRef = useRef(0);
-  const servicePlanUpwardScrollRef = useRef(0);
   const isDesktopLayout = useMediaQuery("(min-width: 1024px)");
   const isMobileHeaderCompact = compactServiceHeader && !isDesktopLayout;
   const planTabPlanKeyRef = useRef(planKey);
@@ -3735,7 +3735,6 @@ const ServicePlanEditor = ({
   useEffect(() => {
     setCompactServiceHeader(false);
     servicePlanScrollTopRef.current = servicePlanScrollRef.current?.scrollTop ?? 0;
-    servicePlanUpwardScrollRef.current = 0;
   }, [planKey]);
 
   const noteServicePlanScrollIntent = () => {
@@ -3758,20 +3757,16 @@ const ServicePlanEditor = ({
     const hasOpenOverlay = document.querySelector(
       '[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]',
     );
-    if (Date.now() > servicePlanScrollIntentUntilRef.current || hasFocusedEditor || hasOpenOverlay) {
-      servicePlanUpwardScrollRef.current = 0;
+    if (hasFocusedEditor || hasOpenOverlay) return;
+
+    if (next <= SERVICE_PLAN_HEADER_TOP_THRESHOLD) {
+      if (compactServiceHeader) setCompactServiceHeader(false);
       return;
     }
 
-    if (delta > 0) {
-      servicePlanUpwardScrollRef.current = 0;
-      if (next > 48) setCompactServiceHeader(true);
-    } else if (delta < 0) {
-      servicePlanUpwardScrollRef.current += Math.abs(delta);
-      if (next <= 0 || servicePlanUpwardScrollRef.current >= 48) {
-        servicePlanUpwardScrollRef.current = 0;
-        setCompactServiceHeader(false);
-      }
+    if (Date.now() > servicePlanScrollIntentUntilRef.current) return;
+    if (delta > 0 && next > 48 && !compactServiceHeader) {
+      setCompactServiceHeader(true);
     }
   };
 
