@@ -11,7 +11,8 @@ type ServiceTimesState = {
 
 export type ServiceGroupMutation = {
   primary:
-    | { mode: "add" | "update"; service: ServiceTime }
+    | { mode: "add"; service: ServiceTime }
+    | { mode: "update"; service: Partial<ServiceTime> & Pick<ServiceTime, "id"> }
     | { mode: "delete"; id: string };
   partnerUpdates: Array<{ id: string; serviceGroupId?: string }>;
   /** Every selected partner needed to keep the primary's requested group valid. */

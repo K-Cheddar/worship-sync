@@ -6,6 +6,7 @@ import type {
   TeamService,
 } from "../../api/authTypes";
 import {
+  buildServiceTimeUpdate,
   buildTeamsDataFromBootstrap,
   buildIntakeAvailabilityServiceOptions,
   filterBlockoutDatesForScheduleRange,
@@ -20,6 +21,58 @@ import {
   serviceDateBlockedOut,
   sortTeamRosterMembersAlphabetically,
 } from "./teamsUtils";
+
+describe("buildServiceTimeUpdate countdown appearance", () => {
+  it("initializes a new service with the Service Times appearance defaults", () => {
+    expect(buildServiceTimeUpdate({ name: "Sunday Worship" })).toMatchObject({
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+
+  it("preserves the existing appearance values when updating service metadata", () => {
+    const existing = {
+      id: "service-1",
+      name: "Sunday Worship",
+      timerType: "countdown" as const,
+      reccurence: "weekly" as const,
+      color: "#123456",
+      background: "transparent",
+      position: "center" as const,
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    };
+
+    expect(buildServiceTimeUpdate({ name: "Updated Worship" }, existing)).toMatchObject({
+      color: "#123456",
+      background: "transparent",
+      position: "center",
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    });
+  });
+
+  it("retains initialized appearance when a failed new service is retried", () => {
+    const firstAttempt = buildServiceTimeUpdate({ name: "Retry Service" });
+    const retry = buildServiceTimeUpdate({ name: "Retry Service" }, firstAttempt);
+
+    expect(retry).toMatchObject({
+      id: firstAttempt.id,
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+});
 
 describe("Teams bootstrap normalization", () => {
   it("preserves a truncated marker for fail-closed member assignment labels", () => {

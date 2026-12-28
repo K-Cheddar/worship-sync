@@ -164,6 +164,57 @@ afterEach(() => {
 });
 
 describe("ServiceManager combined services", () => {
+  it("creates a service with defaults without opening the countdown appearance editor", async () => {
+    const user = userEvent.setup();
+    renderManager([sundayMorning, sundayLate, midweek]);
+
+    await user.click(screen.getAllByRole("button", { name: "Create service" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "New Service");
+    await user.click(serviceFormSaveButton());
+
+    const [add] = findActions(mockDispatch.mock.calls, "serviceTimes/addService");
+    expect(add?.payload).toMatchObject({
+      name: "New Service",
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+
+  it("does not include countdown appearance in unrelated metadata edits", async () => {
+    const user = userEvent.setup();
+    const customized = service({
+      serviceId: "first",
+      name: "First Service",
+      color: "#123456",
+      background: "transparent",
+      position: "center",
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    });
+    renderManager([customized, sundayLate, midweek]);
+
+    await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "First Service Updated" },
+    });
+    await user.click(serviceFormSaveButton());
+
+    const update = findActions(mockDispatch.mock.calls, "serviceTimes/updateService")[0];
+    const changes = (update?.payload as { changes: Record<string, unknown> }).changes;
+    expect(changes).toMatchObject({ name: "First Service Updated" });
+    expect(changes).not.toHaveProperty("color");
+    expect(changes).not.toHaveProperty("background");
+    expect(changes).not.toHaveProperty("position");
+    expect(changes).not.toHaveProperty("nameFontSize");
+    expect(changes).not.toHaveProperty("timeFontSize");
+    expect(changes).not.toHaveProperty("shouldShowName");
+  });
+
   it("reloads an absolute one-time service in church local time without shifting it on save", async () => {
     const user = userEvent.setup();
     renderManager([service({ serviceId: "book-launch", name: "Book Launch 2026", reccurence: "one_time", dateTimeISO: "2026-11-07T21:30:00.000Z" })]);
@@ -479,6 +530,14 @@ describe("ServiceManager combined services", () => {
     expect(firstMutation.primary.mode).toBe("add");
     const groupId = firstMutation.primary.service.serviceGroupId;
     expect(groupId).toBeTruthy();
+    expect(firstMutation.primary.service).toMatchObject({
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
 
     expect(firstMutation.partnerUpdates).toEqual([
       { id: "first", serviceGroupId: groupId },

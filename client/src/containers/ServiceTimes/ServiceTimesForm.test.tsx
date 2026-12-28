@@ -26,7 +26,16 @@ it("persists controller-created one-time services as explicit church-timezone in
   const save = jest.fn();
   render(<ServiceTimesForm editingId={null} initialValues={initialValues} onSave={save} onCancel={jest.fn()} />);
   await userEvent.click(screen.getByRole("button", { name: "Add" }));
-  expect(save).toHaveBeenCalledWith(expect.objectContaining({ reccurence: "one_time", dateTimeISO: "2026-11-07T21:30:00.000Z" }));
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({
+    reccurence: "one_time",
+    dateTimeISO: "2026-11-07T21:30:00.000Z",
+    color: "#ffffff",
+    background: "#000000a1",
+    position: "top-right",
+    nameFontSize: 12,
+    timeFontSize: 35,
+    shouldShowName: true,
+  }));
 });
 
 it("requires the authoritative church timezone for one-time creation", () => {
