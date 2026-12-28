@@ -141,6 +141,93 @@ describe("ServicePublicView equipment assignments", () => {
     expect(localStorage.getItem("worshipsyncServicePublicTheme")).toBe("light");
   });
 
+  it("keeps a strong, layout-stable live accent around long item content in both themes", async () => {
+    const nowMs = Date.parse("2026-09-25T18:01:00.000Z");
+    jest.spyOn(Date, "now").mockReturnValue(nowMs);
+    const longTitle = "Opening song with a deliberately long title that wraps on narrow screens";
+    const snapshotFor = (currentItemId: string): PublicServiceFlowSnapshot => ({
+      ...detailedSnapshot,
+      churchPrimaryColor: "#f59e0b",
+      serverNowMs: nowMs,
+      service: {
+        ...detailedSnapshot.service,
+        startsAt: "2026-09-25T18:00:00.000Z",
+        timelineStartsAt: "2026-09-25T18:00:00.000Z",
+        timezone: "UTC",
+        sections: [{
+          id: "worship",
+          title: "Worship",
+          items: [
+            {
+              ...detailedSnapshot.service.sections[0].items[0],
+              title: longTitle,
+              notes: {
+                blocks: [{ type: "paragraph", spans: [{ text: "Keep the intro brief." }] }],
+              },
+              resources: [
+                { type: "song", title: "Opening Song" },
+                { type: "scripture", title: "Psalm 100:1–5" },
+                { type: "text", title: "Call sheet", detail: "Bring the spare cable." },
+              ],
+            },
+            { id: "closing-song", title: "Closing song", durationSeconds: 180, notes: { blocks: [] } },
+          ],
+        }],
+        live: { mode: "manual", currentItemId },
+      },
+    });
+    const user = userEvent.setup();
+    const { rerender } = render(<ServicePublicView snapshot={snapshotFor("opening-song")} />);
+    const findServiceItem = (title: string) => {
+      const serviceList = screen.getAllByRole("list").find((list) =>
+        within(list).queryByRole("heading", { name: title }),
+      );
+      expect(serviceList).toBeDefined();
+      return within(serviceList!).getAllByRole("listitem").find((item) =>
+        within(item).queryByRole("heading", { name: title }),
+      )!;
+    };
+    const openingItem = findServiceItem(longTitle);
+
+    expect(openingItem).toHaveClass(
+      "border-l-2",
+      "border-l-transparent",
+      "bg-emerald-500/15",
+      "ring-emerald-400/40",
+      "before:w-[5px]",
+      "before:bg-emerald-400",
+    );
+    expect(within(openingItem).getByText("Opening Song")).toBeInTheDocument();
+    expect(within(openingItem).getByText("Psalm 100:1–5")).toBeInTheDocument();
+    expect(within(openingItem).getByRole("button", { name: "View Notes: Call sheet" })).toBeInTheDocument();
+    expect(within(openingItem).getByText("Keep the intro brief.")).toBeInTheDocument();
+    const liveBadge = within(openingItem).getByText("LIVE");
+    expect(liveBadge).toHaveClass("text-xs", "font-semibold", "leading-none");
+    expect(liveBadge).toContainHTML(
+      'class="size-1.5 shrink-0 rounded-full bg-emerald-300" aria-hidden="true"',
+    );
+
+    await user.click(screen.getByRole("button", { name: "Switch to light mode" }));
+    expect(openingItem).toHaveClass(
+      "border-l-2",
+      "bg-emerald-100/70",
+      "ring-emerald-600/40",
+      "before:w-[5px]",
+      "before:bg-emerald-700",
+    );
+    expect(within(openingItem).getByText("LIVE")).toHaveClass("bg-emerald-100", "text-emerald-800");
+    expect(within(openingItem).getByText("LIVE")).toContainHTML(
+      'class="size-1.5 shrink-0 rounded-full bg-emerald-700" aria-hidden="true"',
+    );
+
+    rerender(<ServicePublicView snapshot={snapshotFor("closing-song")} />);
+    const closingItem = findServiceItem("Closing song");
+    expect(within(closingItem).getByText("LIVE")).toBeInTheDocument();
+    expect(closingItem).toHaveClass("border-l-2", "bg-emerald-100/70", "before:w-[5px]");
+    expect(openingItem).not.toHaveClass("before:w-[5px]", "bg-emerald-100/70");
+    expect(openingItem).toHaveStyle({ borderLeftColor: "#f59e0b" });
+  });
+
   it("shows remote live-adjusted times in both themes and keeps planned times neutral", async () => {
     const nowMs = Date.parse("2026-09-25T18:01:00.000Z");
     jest.spyOn(Date, "now").mockReturnValue(nowMs);

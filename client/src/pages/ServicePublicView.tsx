@@ -828,7 +828,12 @@ const ServicePublicView = ({
                             "scroll-mt-16 border-b border-l-2 px-3 py-2 last:border-b-0 sm:px-3.5 sm:py-2.5",
                             chrome.itemBorder,
                             !isCurrent && !churchPrimaryColor && "border-l-transparent",
-                            isCurrent && (theme === "light" ? "border-l-emerald-600 bg-emerald-50 ring-1 ring-inset ring-emerald-200" : "border-l-emerald-400/80 bg-emerald-500/5 ring-1 ring-inset ring-emerald-500/20"),
+                            isCurrent && cn(
+                              "relative border-l-transparent before:pointer-events-none before:absolute before:inset-y-0 before:left-0 before:w-[5px] before:content-['']",
+                              theme === "light"
+                                ? "bg-emerald-100/70 ring-1 ring-inset ring-emerald-600/40 before:bg-emerald-700"
+                                : "bg-emerald-500/15 ring-1 ring-inset ring-emerald-400/40 before:bg-emerald-400",
+                            ),
                             isPast && chrome.past,
                           )}
                           style={
@@ -870,8 +875,15 @@ const ServicePublicView = ({
                                   {item.title}
                                 </h3>
                                 {isCurrent ? (
-                                  <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide", theme === "light" ? "bg-emerald-100 text-emerald-700" : "bg-emerald-400/15 text-emerald-200")}>
-                                    Live
+                                  <span className={cn("inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-semibold uppercase leading-none tracking-wide", theme === "light" ? "bg-emerald-100 text-emerald-800" : "bg-emerald-400/20 text-emerald-100")}>
+                                    <span
+                                      className={cn(
+                                        "size-1.5 shrink-0 rounded-full",
+                                        theme === "light" ? "bg-emerald-700" : "bg-emerald-300",
+                                      )}
+                                      aria-hidden="true"
+                                    />
+                                    LIVE
                                   </span>
                                 ) : null}
                                 {item.creditName ? (
