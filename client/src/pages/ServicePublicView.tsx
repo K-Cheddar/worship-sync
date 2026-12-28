@@ -21,7 +21,11 @@ import type { PublicServiceConnection } from "../services/usePublicServiceFlow";
 import type { ScrollbarWidth } from "../types";
 import { cn } from "../utils/cnHelper";
 import { formatServicePlanDuration } from "./Services/servicePlanDuration";
-import { SERVICE_PLAN_SONG_ICON_CLASS } from "./Services/servicePlanChipStyles";
+import {
+  SERVICE_PLAN_RESOURCE_CHIP_CLASS,
+  SERVICE_PLAN_RESOURCE_ICON_CLASS,
+  SERVICE_PLAN_SONG_ICON_CLASS,
+} from "./Services/servicePlanChipStyles";
 import { SERVICE_PLAN_SCRIPTURE_ICON_CLASS } from "./Services/ServicePlanScripturePopover";
 import { getServicePlanResourceDefinition } from "./Services/servicePlanResources";
 import { ServicePlanMicrophoneChip } from "../components/ServicePlanMicrophoneChip";
@@ -182,13 +186,13 @@ const PublicResourceReferences = ({
           const canPreview = Boolean(resource.url || resource.detail);
           const content = (
             <>
-              <ResourceIcon className={cn("size-3.5 shrink-0", definition.toneClassName)} aria-hidden />
+              <ResourceIcon className={cn(SERVICE_PLAN_RESOURCE_ICON_CLASS, definition.toneClassName)} aria-hidden />
               <span className="min-w-0 break-words [overflow-wrap:anywhere]">{resource.title}</span>
-              {canPreview ? <Eye className="size-3 shrink-0 opacity-70" aria-hidden /> : null}
+              {canPreview ? <Eye className={cn(SERVICE_PLAN_RESOURCE_ICON_CLASS, "opacity-70")} aria-hidden /> : null}
             </>
           );
           const className = cn(
-            "inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-2 py-0.5 text-left text-xs leading-5",
+            SERVICE_PLAN_RESOURCE_CHIP_CLASS,
             theme === "light"
               ? "border-slate-300 bg-white/80 hover:border-cyan-600 hover:bg-cyan-50"
               : "border-neutral-700 bg-neutral-900/80 hover:border-cyan-500/70 hover:bg-neutral-800",

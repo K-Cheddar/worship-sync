@@ -107,6 +107,7 @@ import ServicePlanSongSuggestionPopover from "./ServicePlanSongSuggestionPopover
 import { roleNoteMatchesServicePlanTeam } from "./servicePlanRoleNoteTeam";
 import {
   SERVICE_PLAN_ATTACHMENT_CHIP_CLASS,
+  SERVICE_PLAN_RESOURCE_ICON_CLASS,
   SERVICE_PLAN_SCRIPTURE_CHIP_CLASS,
   SERVICE_PLAN_SONG_CHIP_CLASS,
   SERVICE_PLAN_SONG_ICON_CLASS,
@@ -141,7 +142,7 @@ import { getServicePlanSongReferencesUpdate } from "./servicePlanSongAttachmentU
 export const elementDndId = (elementId: string) => `element:${elementId}`;
 
 const SERVICE_PLAN_REMOVE_ATTACHMENT_BUTTON_CLASS =
-  "h-full max-h-full w-7 shrink-0 cursor-pointer items-center justify-center border-0 leading-none max-md:min-h-0";
+  "h-full max-h-full min-h-0 w-[1.75rem] max-md:w-[2rem] shrink-0 cursor-pointer items-center justify-center border-0 leading-none";
 
 /** Stable DOM id for scrolling the plan list to a live element. */
 export const servicePlanElementDomId = (elementId: string) =>
@@ -1268,6 +1269,7 @@ const ServicePlanElementRowContent = ({
   const [expandedTeamNoteIds, setExpandedTeamNoteIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const previousEditingModeRef = useRef(isEditing);
   const [songPickerOpen, setSongPickerOpen] = useState(false);
   const [songPickerStartInCreate, setSongPickerStartInCreate] = useState(false);
   /** When set, the library picker replaces that song index; otherwise it appends. */
@@ -1295,6 +1297,16 @@ const ServicePlanElementRowContent = ({
   const formattedDuration = formatServicePlanDuration(element);
   const formattedDurationDisplay = formattedDuration.replace(/ min$/, "m");
   const [durationText, setDurationText] = useState(formattedDuration);
+
+  useEffect(() => {
+    const wasEditing = previousEditingModeRef.current;
+    previousEditingModeRef.current = isEditing;
+    if (wasEditing === isEditing) return;
+
+    setNotesEditorOpen(false);
+    setNotesExpanded(false);
+    setExpandedTeamNoteIds(new Set());
+  }, [isEditing]);
 
   useEffect(() => {
     setDurationText(formattedDuration);
@@ -1904,7 +1916,8 @@ const ServicePlanElementRowContent = ({
             <>
               <Icon
                 svg={Music}
-                size="xs"
+                size={14}
+                mobileSize={16}
                 className={cn(
                   "shrink-0",
                   isSongUnlinked
@@ -1937,8 +1950,8 @@ const ServicePlanElementRowContent = ({
             <button
               type="button"
               className={cn(
-                "box-border flex !h-[2rem] !min-h-0 min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded py-0 text-left leading-none focus-visible:outline-none focus-visible:ring-1",
-                placement === "summary" && "px-1.5",
+                "box-border flex h-full min-h-0 min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded py-0 text-left leading-none focus-visible:outline-none focus-visible:ring-1",
+                placement === "summary" && "px-2",
                 isSongUnlinked
                   ? "hover:bg-amber-400/10 focus-visible:ring-amber-300"
                   : "hover:bg-cyan-500/10 focus-visible:ring-cyan-400",
@@ -1963,7 +1976,7 @@ const ServicePlanElementRowContent = ({
               {songChipContent}
             </button>
           ) : (
-            <span className={cn("flex h-[2rem] min-w-0 items-center gap-0.5", placement === "summary" && "self-stretch px-1.5")}>
+            <span className={cn("flex h-full min-w-0 items-center gap-[0.25rem]", placement === "summary" && "self-stretch px-2")}>
               {songChipContent}
             </span>
           );
@@ -2078,8 +2091,8 @@ const ServicePlanElementRowContent = ({
                   <button
                     type="button"
                     className={cn(
-                      "flex h-[2rem] min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300",
-                      placement === "summary" && "px-1.5",
+                      "flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300",
+                      placement === "summary" && "px-2",
                     )}
                     aria-label={`Edit scripture ${scriptureLabel}`}
                     onClick={(event) => {
@@ -2088,7 +2101,8 @@ const ServicePlanElementRowContent = ({
                   >
                     <Icon
                       svg={BookOpen}
-                      size="xs"
+                      size={14}
+                      mobileSize={16}
                       className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)}
                     />
                     <span className="min-w-0 flex-1 truncate leading-5">{scriptureLabel}</span>
@@ -2097,12 +2111,13 @@ const ServicePlanElementRowContent = ({
               />
             ) : (
               <span className={cn(
-                "flex h-[2rem] min-w-0 items-center gap-0.5",
-                placement === "summary" && "self-stretch px-1.5",
+                "flex h-full min-w-0 items-center gap-[0.25rem]",
+                placement === "summary" && "self-stretch px-2",
               )}>
                 <Icon
                   svg={BookOpen}
-                  size="xs"
+                  size={14}
+                  mobileSize={16}
                   className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)}
                 />
                 <span className="min-w-0 flex-1 truncate leading-5">{scriptureLabel}</span>
@@ -2153,20 +2168,20 @@ const ServicePlanElementRowContent = ({
                   anchor={(
                     <button
                       type="button"
-                      className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300"
+                      className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300"
                       aria-label={`Edit scripture ${additionalScripture.label}`}
                       onClick={(event) => {
                         if (usesContentPanel) openContent(event.currentTarget);
                       }}
                     >
-                      <Icon svg={BookOpen} size="xs" className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)} />
+                      <Icon svg={BookOpen} size={14} mobileSize={16} className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)} />
                       <span className="min-w-0 flex-1 truncate leading-5">{additionalScripture.label}</span>
                     </button>
                   )}
                 />
               ) : (
-                <span className="flex h-[2rem] min-w-0 items-center gap-0.5">
-                  <Icon svg={BookOpen} size="xs" className={SERVICE_PLAN_SCRIPTURE_ICON_CLASS} />
+                <span className="flex h-full min-w-0 items-center gap-[0.25rem]">
+                  <Icon svg={BookOpen} size={14} mobileSize={16} className={SERVICE_PLAN_SCRIPTURE_ICON_CLASS} />
                   <span className="min-w-0 flex-1 truncate leading-5">{additionalScripture.label}</span>
                 </span>
               )}
@@ -2214,8 +2229,8 @@ const ServicePlanElementRowContent = ({
               <button
                 type="button"
                 className={cn(
-                  "box-border flex h-[2rem] min-w-0 flex-1 cursor-pointer items-center gap-1 overflow-hidden rounded text-left leading-none hover:bg-cyan-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300",
-                  placement === "summary" && "px-1.5",
+                  "box-border flex h-full min-w-0 flex-1 cursor-pointer items-center gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-cyan-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300",
+                  placement === "summary" && "px-2",
                 )}
                 aria-label={allowEdit ? `Manage content for ${itemLabel}` : `Preview ${resourceLabel}`}
                 title={resourceLabel}
@@ -2235,7 +2250,7 @@ const ServicePlanElementRowContent = ({
                   }
                 }}
               >
-                <ResourceIcon className={cn("size-3.5 shrink-0", definition.toneClassName)} aria-hidden />
+                <ResourceIcon className={cn(SERVICE_PLAN_RESOURCE_ICON_CLASS, definition.toneClassName)} aria-hidden />
                 <span className="min-w-0 flex-1 truncate leading-5">{resourceLabel}</span>
               </button>
               {allowEdit ? (

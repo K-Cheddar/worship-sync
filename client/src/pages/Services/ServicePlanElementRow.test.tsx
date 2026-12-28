@@ -1325,8 +1325,41 @@ describe("ServicePlanElementRow", () => {
       },
     });
 
-    expect(screen.getByRole("button", { name: "Remove resource Notes" })).toBeInTheDocument();
+    const remove = screen.getByRole("button", { name: "Remove resource Notes" });
+    expect(remove).toBeInTheDocument();
+    expect(remove).toHaveClass("min-h-0", "w-[1.75rem]", "max-md:w-[2rem]");
+    // eslint-disable-next-line testing-library/no-node-access -- The parent is the shared rendered attachment chip.
+    expect(remove.parentElement).toHaveClass(
+      "!h-[2rem]", "max-h-[2rem]!", "min-h-0!", "max-md:text-sm",
+    );
     expect(screen.getAllByRole("button", { name: "Manage content for Pastoral Greetings" })).toHaveLength(2);
+  });
+
+  it("keeps read-only service-plan resource chips fixed at desktop and mobile target heights", async () => {
+    const user = userEvent.setup();
+    renderRow({
+      canEdit: false,
+      isEditing: false,
+      element: {
+        ...baseElement,
+        resources: [
+          { id: "notes", type: "url", title: "Notes", url: "https://example.com/notes" },
+          { id: "agenda", type: "text", title: "Agenda", data: { text: "Plan notes" } },
+        ],
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: "View content for Pastoral Greetings" }));
+    const previews = await screen.findAllByRole("button", { name: "Preview Notes" });
+    expect(previews).toHaveLength(2);
+    const preview = previews[1];
+    // eslint-disable-next-line testing-library/no-node-access -- The parent is the shared rendered attachment chip.
+    expect(preview.parentElement).toHaveClass(
+      "h-[1.75rem]", "max-h-[1.75rem]", "max-md:h-[2rem]", "max-md:max-h-[2rem]",
+      "gap-[0.25rem]", "px-[0.5rem]", "max-md:text-sm",
+    );
+    // eslint-disable-next-line testing-library/no-node-access -- The decorative SVG size is part of the compact chip layout.
+    expect(preview.querySelector("svg")).toHaveClass("size-[14px]", "max-md:size-[16px]");
   });
 
   it("previews titled and untitled linked resources in view mode without selecting the row", async () => {

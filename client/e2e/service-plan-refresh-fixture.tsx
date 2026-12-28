@@ -44,7 +44,19 @@ const makePlan = (): ServicePlan => ({
     name: "Order of Worship",
     elements: Array.from({ length: 48 }, (_, index) => {
       const number = index + 1;
-      return makeElement(`item-${number}`, `Plan item ${number}`);
+      const element = makeElement(`item-${number}`, `Plan item ${number}`);
+      return number === 1
+        ? {
+            ...element,
+            resources: [
+              { id: "song-resource", type: "song", title: "A long song title that needs to wrap inside the controller service plan chip" },
+              { id: "scripture-resource", type: "scripture", title: "Psalm 100:1–5" },
+              { id: "audio-resource", type: "audio", title: "Reference audio" },
+              { id: "document-resource", type: "document", title: "Volunteer call sheet" },
+              { id: "link-resource", type: "url", title: "Rehearsal stream", url: "https://example.com/rehearsal" },
+            ],
+          }
+        : element;
     }),
   }],
 });

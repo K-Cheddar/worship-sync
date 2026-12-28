@@ -38,7 +38,87 @@ try {
   const readingItem = page
     .getByRole("heading", { name: "Plan item 25" })
     .locator("xpath=../..");
+  const controllerChipSelector = 'button[class*="min-h-[1.75rem]"], span[class*="min-h-[1.75rem]"]';
+  const controllerChipSizingSamples = [];
+  for (const width of [320, 360, 390, 767, 768, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 760 });
+    await page.reload();
+    await readingItem.waitFor();
+    await page.waitForFunction(() => {
+      const windowElement = document.querySelector("[data-testid='floating-window']");
+      return windowElement && getComputedStyle(windowElement).transform === "none";
+    });
+    const measured = await page.evaluate((selector) => ({
+      viewportWidth: window.innerWidth,
+      documentWidth: document.documentElement.scrollWidth,
+      chips: Array.from(document.querySelectorAll(selector)).map((element) => {
+        const style = getComputedStyle(element);
+        const bounds = element.getBoundingClientRect();
+        const icon = element.querySelector("svg");
+        return {
+          tag: element.tagName.toLowerCase(),
+          title: element.textContent?.trim() || "",
+          height: bounds.height,
+          fontSize: style.fontSize,
+          paddingLeft: style.paddingLeft,
+          paddingRight: style.paddingRight,
+          gap: style.columnGap,
+          iconSize: icon ? icon.getBoundingClientRect().width : null,
+          left: bounds.left,
+          right: bounds.right,
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
+        };
+      }),
+    }), controllerChipSelector);
+    const mobile = width < 768;
+    const minimumHeight = mobile ? 32 : 28;
+    const fontSize = mobile ? "14px" : "12px";
+    const iconSize = mobile ? 16 : 14;
+    assert.equal(measured.chips.length, 5, `${width}px controller should render all five content chips`);
+    assert.equal(measured.documentWidth, width, `${width}px controller should not overflow horizontally`);
+    assert.ok(measured.chips.some((chip) => chip.tag === "button"), "previewable Controller resources should remain interactive");
+    assert.ok(measured.chips.some((chip) => chip.tag === "span"), "non-previewable Controller resources should remain read-only");
+    for (const chip of measured.chips) {
+      assert.ok(chip.height >= minimumHeight, `${width}px Controller ${chip.title} should be at least ${minimumHeight}px tall: ${JSON.stringify(chip)}`);
+      assert.equal(chip.fontSize, fontSize, `${width}px Controller ${chip.title} font size`);
+      assert.equal(chip.paddingLeft, "8px", `${width}px Controller ${chip.title} left padding`);
+      assert.equal(chip.paddingRight, "8px", `${width}px Controller ${chip.title} right padding`);
+      assert.equal(chip.gap, "4px", `${width}px Controller ${chip.title} internal gap`);
+      assert.equal(chip.iconSize, iconSize, `${width}px Controller ${chip.title} icon size`);
+      assert.ok(chip.left >= 0 && chip.right <= width, `${width}px Controller ${chip.title} should fit the viewport`);
+      assert.ok(chip.scrollWidth <= chip.clientWidth + 1, `${width}px Controller ${chip.title} should wrap without internal overflow`);
+    }
+    if (width === 320) {
+      const longSongChip = measured.chips.find((chip) => chip.title.startsWith("A long song title"));
+      assert.ok(longSongChip && longSongChip.height > minimumHeight, "long Controller resource titles should wrap and grow naturally on a narrow phone");
+    }
+    const normalChip = measured.chips.find((chip) => chip.title === "Psalm 100:1–5");
+    const longTitleChip = measured.chips.find((chip) => chip.title.startsWith("A long song title"));
+    controllerChipSizingSamples.push({
+      viewportWidth: width,
+      documentWidth: measured.documentWidth,
+      chipCount: measured.chips.length,
+      interactiveCount: measured.chips.filter((chip) => chip.tag === "button").length,
+      readOnlyCount: measured.chips.filter((chip) => chip.tag === "span").length,
+      normalChip: normalChip && {
+        height: normalChip.height,
+        fontSize: normalChip.fontSize,
+        iconSize: normalChip.iconSize,
+        horizontalPadding: normalChip.paddingLeft,
+        gap: normalChip.gap,
+      },
+      longTitleHeight: longTitleChip?.height,
+    });
+  }
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.reload();
   await readingItem.waitFor();
+  await page.waitForFunction(() => {
+    const windowElement = document.querySelector("[data-testid='floating-window']");
+    return windowElement && getComputedStyle(windowElement).transform === "none";
+  });
+
   const beforeTop = await readingItem.evaluate((element) => {
     const floatingWindow = element.closest('[data-testid="floating-window"]');
     const scrollContainer = floatingWindow?.querySelector(".overflow-y-auto");
@@ -67,7 +147,7 @@ try {
     `the visible Controller item moved from ${anchoredTop}px to ${afterTop}px after an in-place plan refresh`,
   );
   assert.equal(await notes.evaluate((element) => element.open), true, "expanded notes should stay open during the update");
-  console.log("PASS real FloatingWindow and ControllerServicePlanView preserve the visible item and expanded notes after insertion above it");
+  console.log("PASS real ControllerServicePlanView resource chips met computed dimensions and preserve reading position after insertion");
 
   const nextItem = page
     .getByRole("heading", { name: "Plan item 26" })
@@ -91,6 +171,7 @@ try {
   );
   assert.deepEqual(pageErrors, [], "the controller fixture should not emit browser errors");
   console.log("PASS real ControllerServicePlanView retains a nearby reading position when its visible item is deleted");
+  console.log(JSON.stringify({ controllerChipSizingSamples }, null, 2));
 } finally {
   await browser.close();
   await server.close();
