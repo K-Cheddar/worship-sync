@@ -35,6 +35,7 @@ export const createAppWindowWebPreferences = (
   nodeIntegration: false,
   contextIsolation: true,
   sandbox: false,
+  spellcheck: role === "controller",
   backgroundThrottling: getBackgroundThrottlingForRole(role),
 });
 

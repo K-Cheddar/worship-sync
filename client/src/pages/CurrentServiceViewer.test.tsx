@@ -276,6 +276,37 @@ describe("CurrentServiceViewer", () => {
     expect(screen.queryByText("Avery Volunteer")).not.toBeInTheDocument();
   });
 
+  it("keeps a restored Notes filter visible in the Current Service Viewer status row", () => {
+    localStorage.setItem("worshipsyncServicePublicNotesTeam", "Worship Team");
+    const snapshot = {
+      ...buildServicePlanFlowSnapshot({
+        plan,
+        startsAt: "2026-09-13T13:00:00.000Z",
+        churchName: "Test Church",
+      }),
+      roles: [{
+        positionId: "lead",
+        label: "Lead vocal",
+        teamId: "worship",
+        teamName: "Worship Team",
+      }],
+    };
+
+    render(
+      <ServicePublicView
+        layoutVariant="current-service-viewer"
+        snapshot={snapshot}
+        pageHeader={<div role="toolbar" aria-label="Current service toolbar" />}
+      />,
+    );
+    localStorage.removeItem("worshipsyncServicePublicNotesTeam");
+
+    expect(screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by team: Worship Team",
+    })).toBeInTheDocument();
+    expect(screen.getByRole("toolbar", { name: "Current service toolbar" })).toBeInTheDocument();
+  });
+
   it("subscribes with Services access when broad Teams access is unavailable", async () => {
     jest
       .spyOn(Date, "now")

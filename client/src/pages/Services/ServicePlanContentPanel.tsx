@@ -738,9 +738,9 @@ const ServicePlanContentPanel = ({
         </Button>
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-gray-100">{resourceEditorLabel(resourceEditorMode)}</h3>
-          <Input label="Title (optional)" value={resourceTitle} onChange={(value) => setResourceTitle(String(value))} placeholder="Resource title (optional)" autoFocus />
+          <Input label="Title (optional)" value={resourceTitle} onChange={(value) => setResourceTitle(String(value))} placeholder="Resource title (optional)" autoFocus spellCheck autoCorrect="off" />
           {resourceEditorMode !== "text" ? (
-            <Input label={resourceEditorMode === "url" ? "URL" : "URL (optional)"} value={resourceUrl} onChange={(value) => setResourceUrl(String(value))} placeholder="https://…" />
+            <Input label={resourceEditorMode === "url" ? "URL" : "URL (optional)"} value={resourceUrl} onChange={(value) => setResourceUrl(String(value))} placeholder="https://…" spellCheck={false} autoCorrect="off" />
           ) : null}
           {resourceEditorMode === "text" ? (
             <RichTextEditor

@@ -5,7 +5,10 @@ import type {
   ViewMediaInFolderReference,
   ViewMediaInFolderResult,
 } from "../src/types/mediaReveal";
-import type { PreparedVideoMetrics } from "../src/types/electron";
+import type {
+  ElectronFindInPageResult,
+  PreparedVideoMetrics,
+} from "../src/types/electron";
 import type { ResourcePolicy } from "./resourceGovernor";
 import type { ChatTaskbarScope, ChatTaskbarUnreadState } from "./chatTaskbar";
 import { createSharedEventSubscription } from "./rendererSubscription";
@@ -36,6 +39,13 @@ const displayTopologySubscription = createSharedEventSubscription<void>((publish
   return () => ipcRenderer.removeListener("displays-changed", listener);
 });
 
+const findInPageResultsSubscription = createSharedEventSubscription<ElectronFindInPageResult>((publish) => {
+  const listener = (_: Electron.IpcRendererEvent, value: unknown) =>
+    publish(value as ElectronFindInPageResult);
+  ipcRenderer.on("find-in-page-result", listener);
+  return () => ipcRenderer.removeListener("find-in-page-result", listener);
+});
+
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld("electronAPI", {
@@ -43,6 +53,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPlatform: () => ipcRenderer.invoke("get-platform"),
   isElectron: () => ipcRenderer.invoke("is-electron"),
   isDev: () => ipcRenderer.invoke("is-dev"),
+  findInPage: (request: {
+    query: string;
+    sessionId: string;
+    forward: boolean;
+    findNext: boolean;
+  }) => ipcRenderer.invoke("find-in-page", request),
+  stopFindInPage: (sessionId: string) =>
+    ipcRenderer.invoke("stop-find-in-page", sessionId),
+  onFindInPageResults: (callback: (result: ElectronFindInPageResult) => void) =>
+    findInPageResultsSubscription.subscribe(callback),
   openExternalUrl: (url: string, options?: { allowArbitraryHttps?: boolean }) =>
     ipcRenderer.invoke("open-external-url", url, options),
   fetchGeniusLyrics: (url: string) =>

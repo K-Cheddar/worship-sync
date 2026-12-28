@@ -410,6 +410,13 @@ const editorTree = ({
 const renderEditor = (props: RenderEditorProps = {}) =>
   render(editorTree(props));
 
+const getShareSubmenuTrigger = () => {
+  const items = screen.getAllByRole("menuitem");
+  const trigger = items.find((item) => item.textContent?.trim().startsWith("Share"));
+  if (!trigger) throw new Error("The compact Share menu item was not rendered.");
+  return trigger;
+};
+
 const renderEditorWithDb = (
   db: PouchDB.Database,
   props: RenderEditorProps = {},
@@ -1804,8 +1811,7 @@ describe("ServicePlanEditor", () => {
     ).not.toBeInTheDocument();
   });
 
-  // Role notes uses a drill-in panel (not a side submenu) so the picker stays
-  // fully visible when the plan actions menu is flush against the viewport edge.
+  // Notes uses a drill-in panel so filters stay fully visible at the viewport edge.
   it("opens role notes as a drill-in panel in the plan actions menu", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
@@ -1865,7 +1871,10 @@ describe("ServicePlanEditor", () => {
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
-      await screen.findByRole("menuitem", { name: /Role notes/i }),
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Filter by role/i }),
     );
 
     expect(
@@ -1882,6 +1891,31 @@ describe("ServicePlanEditor", () => {
     expect(
       await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
     ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("menuitem", { name: /Filter by role/i }));
+    await user.click(
+      within(screen.getByRole("region", { name: "Role options" })).getByRole("button", {
+        name: "Camera",
+      }),
+    );
+    const roleIndicator = await screen.findByRole("button", {
+      name: "Open Notes filters: Notes filtered by role: Camera",
+    });
+    expect(roleIndicator).toHaveAttribute(
+      "title",
+      "Notes filtered by role: Camera",
+    );
+    await user.click(roleIndicator);
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by role: Camera",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
   });
 
   it("shows previous and next plan controls in the chrome when navigation is provided", async () => {
@@ -4314,6 +4348,28 @@ SMC Worship Experience
     expect(screen.getByRole("region", { name: "Service plan" })).toBe(planList);
     expect(planList.scrollTop).toBe(80);
 
+    await user.click(screen.getByRole("button", { name: /Plan actions/i }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }));
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(80);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", {
+      name: "Open Notes filters: Notes hidden",
+    }));
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toHaveAttribute("data-state", "checked");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes hidden",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(80);
+
     await user.click(showDetails);
     expect(screen.getByLabelText("Service summary")).toBeInTheDocument();
     expect(screen.getByText("Jul 26, 2026")).toBeVisible();
@@ -5136,6 +5192,9 @@ SMC Worship Experience
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
       await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
     );
     await waitFor(() => {
@@ -5151,6 +5210,7 @@ SMC Worship Experience
 
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: /Plan actions/i }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
     const hideNotesMenuItem = await screen.findByRole("menuitemcheckbox", {
       name: /^Hide notes$/i,
     });
@@ -5217,6 +5277,9 @@ SMC Worship Experience
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
       await screen.findByRole("menuitemradio", { name: /^Band$/i }),
     );
 
@@ -5229,6 +5292,26 @@ SMC Worship Experience
     expect(
       screen.getByRole("button", { name: /Expand notes/i }),
     ).toBeInTheDocument();
+
+    const teamIndicator = screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by team: Band",
+    });
+    expect(teamIndicator).toHaveAttribute(
+      "title",
+      "Notes filtered by team: Band",
+    );
+    await user.click(teamIndicator);
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by team: Band",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
+    expect(screen.getByRole("button", { name: /Expand Media Team/i })).toBeInTheDocument();
   });
 
   it("keeps the plan-level Add item control available while sections collapse", async () => {
@@ -5677,12 +5760,17 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor({ occurrence: todayOccurrence });
+    await screen.findByText("Welcome");
 
     // Header Share is md+ only (`hidden md:inline-flex`); below that (and in
     // jsdom, where the base `hidden` rule wins) share stays in Plan actions.
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    expect(
+      await screen.findByRole("menuitem", { name: /Save as template/i }),
+    ).toBeInTheDocument();
+    await user.click(getShareSubmenuTrigger());
     const planActionsMenu = screen.getByRole("menu");
     expect(planActionsMenu).toHaveClass(
       "w-80",
@@ -5729,9 +5817,6 @@ SMC Worship Experience
       screen.queryByRole("menuitem", { name: /^Email$/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("menuitem", { name: /Save as template/i }),
-    ).toBeInTheDocument();
-    expect(
       screen.getByRole("menuitem", { name: /Disable shared links/i }),
     ).toBeInTheDocument();
     // The pair is symmetric now: a published plan says so instead of only
@@ -5765,6 +5850,7 @@ SMC Worship Experience
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       screen.getByRole("button", { name: /Email simple view/i }),
     );
@@ -5772,7 +5858,6 @@ SMC Worship Experience
       await screen.findByText(/current simple service plan link/i),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-
     await user.keyboard("{Escape}");
 
     await user.click(
@@ -5948,10 +6033,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor({ occurrence: todayOccurrence });
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
 
     // Previously the only way to publish was to copy a link you did not want.
     // Worded as enable/disable because many plans can be published at once —
@@ -6715,10 +6802,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor();
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /Copy detailed view link/i }),
     );
@@ -6773,10 +6862,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor();
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /View simple view/i }),
     );
@@ -6837,6 +6928,7 @@ SMC Worship Experience
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /Email detailed view/i }),
     );

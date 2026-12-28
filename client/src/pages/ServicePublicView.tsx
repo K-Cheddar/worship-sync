@@ -1,13 +1,24 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Eye, LocateFixed, Maximize2, Mic2, Minimize2, Moon, Music, Radio, RefreshCw, Sun } from "lucide-react";
+import { BookOpen, ChevronLeft, ChevronRight, Eye, LocateFixed, Maximize2, Mic2, Minimize2, Moon, MoreHorizontal, Music, Radio, RefreshCw, Search, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import Button from "../components/Button/Button";
 import { ChurchLogoImg } from "../components/ChurchLogoImg";
 import ContentPreviewDialog from "../components/ContentPreview/ContentPreviewDialog";
 import type { ContentPreviewResource } from "../components/ContentPreview/contentPreview";
 import ProfileImagePreview from "../components/ProfileImagePreview/ProfileImagePreview";
-import Select from "../components/Select/Select";
-import ServicePlanRolePicker from "../components/ServicePlanRolePicker";
+import NotesFilterIndicator from "../components/NotesFilterIndicator/NotesFilterIndicator";
+import ServicePlanRolePickerContent, { servicePlanRoleOptionDisplayLabel } from "../components/ServicePlanRolePickerContent";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../components/ui/DropdownMenu";
+import {
+  ServicePlanNotesFilterMenuContent,
+  ServicePlanNotesMenuItem,
+} from "../components/ServicePlanNotesMenu/ServicePlanNotesMenu";
 import ServiceFlowRichText from "../components/ServiceFlowRichText/ServiceFlowRichText";
 import { getServiceFlowProgress, type TimedServiceFlowItem } from "../services/serviceFlowProgress";
 import type {
@@ -41,6 +52,12 @@ import {
 import { publicPageScrollClassName } from "./Teams/teamsStyles";
 import { normalizeHexColor } from "../utils/richTextColorContrast";
 import useFollowLiveScroll from "../hooks/useFollowLiveScroll";
+import { usePageFullscreen } from "../hooks/usePageFullscreen";
+import { usePageFind } from "../components/PageFind/PageFind";
+import {
+  readServicePlanHideNotes,
+  writeServicePlanHideNotes,
+} from "./Services/servicePlanViewPreferences";
 import {
   buildServiceFlowRoleOptions,
   buildServiceFlowTeamLabels,
@@ -380,7 +397,14 @@ const ServicePublicView = ({
   const selectedTeam = filterPreference?.teamName ?? localSelectedTeam;
   const selectedRoles = filterPreference?.positionIds ?? localSelectedRoles;
   const [theme, setTheme] = useState<ServicePublicTheme>(readServicePublicTheme);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [hideNotes, setHideNotes] = useState(readServicePlanHideNotes);
+  const [pageMenuOpen, setPageMenuOpen] = useState(false);
+  const [pageMenuView, setPageMenuView] = useState<"root" | "notes" | "roleNotes">("root");
+  const { isFullscreen, canToggleFullscreen, toggleFullscreen } = usePageFullscreen();
+  const pageFind = usePageFind(JSON.stringify([
+    snapshot.service.shareId,
+    snapshot.service.startsAt,
+  ]));
   const servicePlanScrollRef = useRef<HTMLElement | null>(null);
   const setServicePlanScrollContainer = useCallback((element: HTMLElement | null) => {
     servicePlanScrollRef.current = element;
@@ -396,23 +420,8 @@ const ServicePublicView = ({
   }, [theme]);
 
   useEffect(() => {
-    const handleFullscreenChange = () => {
-      setIsFullscreen(document.fullscreenElement !== null);
-    };
-    handleFullscreenChange();
-    document.addEventListener("fullscreenchange", handleFullscreenChange);
-    return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
-  }, []);
-
-  const toggleFullscreen = () => {
-    // Use the tracked state as a fallback for browsers that update the
-    // fullscreen UI before exposing fullscreenElement to the click handler.
-    if (isFullscreen || document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => undefined);
-      return;
-    }
-    void document.documentElement.requestFullscreen().catch(() => undefined);
-  };
+    if (!pageMenuOpen) setPageMenuView("root");
+  }, [pageMenuOpen]);
 
   const serverOffsetMs = useMemo(() => snapshot.serverNowMs - Date.now(), [snapshot]);
   const serviceWithControllerLiveItem = useMemo(() => {
@@ -537,6 +546,21 @@ const ServicePublicView = ({
     updateFilterPreference({ teamName: selectedTeam, positionIds });
   };
 
+  const handleHideNotesChange = (hide: boolean) => {
+    setHideNotes(hide);
+    writeServicePlanHideNotes(hide);
+  };
+
+  const handleAllNotes = () => {
+    updateFilterPreference({ teamName: "", positionIds: [] });
+    handleHideNotesChange(false);
+  };
+
+  const openNotesFilterMenu = () => {
+    setPageMenuView("notes");
+    setPageMenuOpen(true);
+  };
+
   const jumpToCurrent = () => {
     resumeFollowing();
   };
@@ -563,6 +587,34 @@ const ServicePublicView = ({
   const statusBadgeClassName = statusBadgeClassNameByKind[statusKind];
   const showTeamNotesFilter = !isGeneralView && teamLabels.length > 0;
   const showRoleNotesFilter = !isGeneralView && roleOptions.length > 0;
+  const effectiveSelectedTeam = showTeamNotesFilter && teamLabels.includes(selectedTeam)
+    ? selectedTeam
+    : "";
+  const selectedRoleLabels = (showRoleNotesFilter ? selectedRoles : [])
+    .map((positionId) => roleOptions.find((role) => role.positionId === positionId))
+    .filter((role) => role !== undefined)
+    .map((role) => servicePlanRoleOptionDisplayLabel(role, roleOptions));
+  const notesPreferenceLabel = hideNotes
+    ? "Hidden"
+    : selectedRoleLabels.length === 1
+      ? selectedRoleLabels[0]
+      : selectedRoleLabels.length > 1
+        ? `${selectedRoleLabels.length} roles`
+        : effectiveSelectedTeam || "All";
+  const activeNotesFilterLabel = hideNotes
+    ? "Notes hidden"
+    : selectedRoleLabels.length
+      ? `Notes: ${selectedRoleLabels[0]}${selectedRoleLabels.length > 1 ? ` +${selectedRoleLabels.length - 1}` : ""}`
+      : effectiveSelectedTeam
+        ? `Notes: ${effectiveSelectedTeam}`
+        : null;
+  const activeNotesFilterDescription = hideNotes
+    ? "Notes hidden"
+    : selectedRoleLabels.length
+      ? `Notes filtered by role: ${selectedRoleLabels.join(", ")}`
+      : effectiveSelectedTeam
+        ? `Notes filtered by team: ${effectiveSelectedTeam}`
+        : "";
   const churchPrimaryColor = normalizePublicBrandHex(
     String(snapshot.churchPrimaryColor || ""),
   );
@@ -641,8 +693,71 @@ const ServicePublicView = ({
       ? CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS
       : "max-w-3xl";
 
+  const pageMenuContent = pageMenuView === "notes" ? (
+    <ServicePlanNotesFilterMenuContent
+      teamValue={effectiveSelectedTeam || "__everyone__"}
+      teamOptions={showTeamNotesFilter
+        ? [
+            { value: "__everyone__", label: "All teams" },
+            ...teamLabels.map((team) => ({ value: team, label: team })),
+          ]
+        : []}
+      hideNotes={hideNotes}
+      showRoleNotes={showRoleNotesFilter}
+      onTeamChange={handleTeamNotesFilterChange}
+      onHideNotesChange={handleHideNotesChange}
+      onAllNotes={handleAllNotes}
+      onBack={() => setPageMenuView("root")}
+      onOpenRoleNotes={() => setPageMenuView("roleNotes")}
+    />
+  ) : pageMenuView === "roleNotes" ? (
+    <>
+      <DropdownMenuItem onSelect={(event) => {
+        event.preventDefault();
+        setPageMenuView("notes");
+      }}>
+        <ChevronLeft aria-hidden className="size-4 text-gray-400" />
+        Back
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <ServicePlanRolePickerContent
+        multi
+        value={selectedRoles}
+        onValueChange={handleRoleNotesFilterChange}
+        onSelectionComplete={() => setPageMenuOpen(false)}
+        options={roleOptions}
+        scrollbarWidth={scrollbarWidth}
+        teamFilterStorageKey={rolePickerTeamFilterStorageKey}
+        lockedTeamName={effectiveSelectedTeam || undefined}
+      />
+    </>
+  ) : (
+    <>
+      <ServicePlanNotesMenuItem
+        summary={notesPreferenceLabel}
+        onOpen={() => setPageMenuView("notes")}
+      />
+      {(pageFind.isSupported || canToggleFullscreen || isFullscreen) ? (
+        <DropdownMenuSeparator />
+      ) : null}
+      {pageFind.isSupported ? (
+        <DropdownMenuItem onSelect={pageFind.openFind}>
+          <Search aria-hidden />
+          Find on page
+        </DropdownMenuItem>
+      ) : null}
+      {canToggleFullscreen || isFullscreen ? (
+        <DropdownMenuItem onSelect={toggleFullscreen}>
+          {isFullscreen ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
+          {isFullscreen ? "Exit full screen" : "Full screen"}
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  );
+
   const body = (
     <>
+      {pageFind.overlay}
       <div data-testid="service-public-reading-width" className={cn(
         embedded ? "mx-auto w-full px-0 pb-4 pt-0" : "mx-auto w-full px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6",
         readingWidthClassName,
@@ -695,19 +810,31 @@ const ServicePublicView = ({
                       aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
                       onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
                     />
-                    <Button
-                      variant="none"
-                      svg={isFullscreen ? Minimize2 : Maximize2}
-                      iconSize="sm"
-                      className={cn(
-                        "rounded-full border p-2",
-                        theme === "light"
-                          ? "border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                          : "border-neutral-700 text-neutral-300 hover:bg-neutral-800 hover:text-white",
-                      )}
-                      aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
-                      onClick={toggleFullscreen}
-                    />
+                    <DropdownMenu
+                      open={pageMenuOpen}
+                      onOpenChange={setPageMenuOpen}
+                    >
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="none"
+                          svg={MoreHorizontal}
+                          iconSize="sm"
+                          className={cn(
+                            "rounded-full border p-2",
+                            theme === "light"
+                              ? "border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                              : "border-neutral-700 text-neutral-300 hover:bg-neutral-800 hover:text-white",
+                          )}
+                          aria-label="Service options"
+                        />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent
+                        align="end"
+                        className="w-[min(20rem,calc(100vw-1rem))]"
+                      >
+                        {pageMenuContent}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   </div>
                 </div>
 
@@ -720,50 +847,20 @@ const ServicePublicView = ({
                   >
                     <Radio className="size-3.5" aria-hidden="true" /> {statusLabel}
                   </span>
-                  {showTeamNotesFilter || showRoleNotesFilter ? (
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-none">
-                      <span className={cn("shrink-0 text-xs font-medium", theme === "light" ? "text-slate-500" : "text-neutral-400")}>
-                        Show notes for
-                      </span>
-                      {showTeamNotesFilter ? (
-                        <Select
-                          label="Team notes"
-                          hideLabel
-                          className="min-w-[9.5rem] max-w-[14rem] flex-1 sm:flex-none"
-                          selectClassName="min-h-0 py-1 text-xs"
-                          labelFontSize="text-xs"
-                          value={selectedTeam || "__everyone__"}
-                          onChange={handleTeamNotesFilterChange}
-                          textColor={theme === "light" ? "text-slate-900" : undefined}
-                          backgroundColor={theme === "light" ? "bg-slate-50" : undefined}
-                          contentBackgroundColor={theme === "light" ? "bg-white" : undefined}
-                          contentTextColor={theme === "light" ? "text-slate-900" : undefined}
-                          options={[
-                            { value: "__everyone__", label: "All teams" },
-                            ...teamLabels.map((team) => ({ value: team, label: team })),
-                          ]}
-                        />
-                      ) : null}
-                      {showRoleNotesFilter ? (
-                        <ServicePlanRolePicker
-                          multi
-                          value={selectedRoles}
-                          onValueChange={handleRoleNotesFilterChange}
-                          options={roleOptions}
-                          scrollbarWidth={scrollbarWidth}
-                          teamFilterStorageKey={rolePickerTeamFilterStorageKey}
-                          lockedTeamName={selectedTeam || undefined}
-                          ariaLabel="Filter role notes"
-                          label="Role notes"
-                          className="min-w-[9.5rem] max-w-[14rem] flex-1 sm:flex-none"
-                        />
-                      ) : null}
-                    </div>
-                  ) : null}
                   {connection === "reconnecting" ? (
                     <span className={cn("text-xs", chrome.reconnecting)} aria-live="polite">
                       Updating…
                     </span>
+                  ) : null}
+                  {activeNotesFilterLabel ? (
+                    <NotesFilterIndicator
+                      label={activeNotesFilterLabel}
+                      description={activeNotesFilterDescription}
+                      hidden={hideNotes}
+                      theme={theme}
+                      onOpen={openNotesFilterMenu}
+                      onClear={handleAllNotes}
+                    />
                   ) : null}
                 </div>
 
@@ -834,8 +931,9 @@ const ServicePublicView = ({
                       const equipmentAssignments: PublicServiceFlowEquipmentAssignment[] =
                         !isGeneralView ? item.equipmentAssignments || [] : [];
                       const hasNotes = !isGeneralView && (
-                        serviceFlowItemHasVisibleAudienceContent(item, selectedTeam, selectedRoles, selectedRoleTeamNames)
-                        || equipmentAssignments.length > 0
+                        (!hideNotes && serviceFlowItemHasVisibleAudienceContent(item, selectedTeam, selectedRoles, selectedRoleTeamNames)) ||
+                        visibleMicrophoneAssignments.length > 0 ||
+                        equipmentAssignments.length > 0
                       );
                       const durationLabel = item.durationSeconds > 0
                         ? formatServicePlanDuration(item)
@@ -922,7 +1020,7 @@ const ServicePublicView = ({
 
                               {hasNotes ? (
                                 <div className={cn("mt-1.5 space-y-2 border-l pl-2.5", theme === "light" ? "border-slate-300 text-slate-900" : "border-neutral-600/70 text-white")}>
-                                  {item.notes.blocks.length ? (
+                                  {!hideNotes && item.notes.blocks.length ? (
                                     <div>
                                       {visibleAudienceNotes.length || selectedTeam || selectedRoles.length ? (
                                         <p className={cn("mb-0.5 text-[10px] font-semibold uppercase tracking-wide", theme === "light" ? "text-slate-500" : "text-neutral-500")}>
@@ -935,7 +1033,7 @@ const ServicePublicView = ({
                                       />
                                     </div>
                                   ) : null}
-                                  {visibleAudienceNotes.map((teamNote) => (
+                                  {!hideNotes ? visibleAudienceNotes.map((teamNote) => (
                                     <div key={`${teamNote.scope || "team"}:${teamNote.positionId || teamNote.label}`}>
                                       <p className={cn("mb-0.5 text-[10px] font-bold uppercase tracking-wide", theme === "light" ? "text-slate-500" : "text-neutral-500")}>
                                         {teamNote.label}{teamNote.scope === "role" ? " role" : ""} notes
@@ -945,7 +1043,7 @@ const ServicePublicView = ({
                                         className={theme === "light" ? "text-slate-900" : undefined}
                                       />
                                     </div>
-                                  ))}
+                                  )) : null}
                                   {visibleMicrophoneAssignments.length ? (
                                     <div>
                                       <p className={cn("mb-1 text-[10px] font-bold uppercase tracking-wide", theme === "light" ? "text-slate-500" : "text-neutral-500")}>

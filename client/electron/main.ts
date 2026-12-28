@@ -13,6 +13,7 @@ import {
   shell,
   type WebContents,
   type NativeImage,
+  type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
 import { join, dirname } from "node:path";
@@ -86,6 +87,7 @@ import { VideoDownloadPreferencesStore } from "./videoDownloadPreferences";
 import { resolveVideoToolPaths } from "./videoDownloaderBinaries";
 import { registerVideoDownloaderIpc } from "./videoDownloaderIpc";
 import { registerMediaRevealIpc } from "./mediaRevealIpc";
+import { registerElectronFindInPageIpc } from "./findInPage";
 import {
   DESKTOP_AUTH_CALLBACK_CHANNEL,
   WORSHIPSYNC_PROTOCOL_SCHEME,
@@ -264,18 +266,48 @@ const getChatTaskbarOverlayIcons = (): ChatTaskbarOverlayIcons => {
   return overlayIcons;
 };
 
-/** Attach cut, copy, paste, select all context menu to a window's webContents. */
+/** Attach native editing and spellcheck actions to the interactive controller window. */
 function setupContextMenu(webContents: WebContents): void {
-  webContents.on("context-menu", (_event, _params) => {
+  webContents.on("context-menu", (_event, params) => {
     const win = BrowserWindow.fromWebContents(webContents);
     if (!win || win.isDestroyed()) return;
-    const menu = Menu.buildFromTemplate([
-      { role: "cut", label: "Cut" },
-      { role: "copy", label: "Copy" },
-      { role: "paste", label: "Paste" },
-      { type: "separator" },
-      { role: "selectAll", label: "Select All" },
-    ]);
+    const template: MenuItemConstructorOptions[] = [];
+    const editFlags = params.editFlags;
+    if (params.isEditable && (editFlags.canUndo || editFlags.canRedo)) {
+      if (editFlags.canUndo) template.push({ role: "undo", label: "Undo" });
+      if (editFlags.canRedo) template.push({ role: "redo", label: "Redo" });
+      template.push({ type: "separator" });
+    }
+    if (params.misspelledWord) {
+      for (const suggestion of params.dictionarySuggestions || []) {
+        template.push({
+          label: suggestion,
+          click: () => webContents.replaceMisspelling(suggestion),
+        });
+      }
+      if (params.dictionarySuggestions?.length) {
+        template.push({ type: "separator" });
+      }
+      template.push({
+        label: "Add to Dictionary",
+        click: () => webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      template.push({ type: "separator" });
+    }
+    if (params.isEditable) {
+      if (editFlags.canCut) template.push({ role: "cut", label: "Cut" });
+      if (editFlags.canCopy) template.push({ role: "copy", label: "Copy" });
+      if (editFlags.canPaste) {
+        template.push({ role: "paste", label: "Paste" });
+        template.push({ role: "pasteAndMatchStyle", label: "Paste as plain text" });
+      }
+      if (template.length) template.push({ type: "separator" });
+    } else if (params.selectionText) {
+      template.push({ role: "copy", label: "Copy" });
+      template.push({ type: "separator" });
+    }
+    template.push({ role: "selectAll", label: "Select All" });
+    const menu = Menu.buildFromTemplate(template);
     menu.popup({ window: win });
   });
 }
@@ -339,6 +371,7 @@ app.on("open-url", (event, targetUrl) => {
 });
 
 let mainWindow: BrowserWindow | null = null;
+registerElectronFindInPageIpc(ipcMain, () => mainWindow);
 const chatTaskbarController = createChatTaskbarController({
   platform: process.platform,
   getWindow: () => mainWindow,
@@ -814,7 +847,6 @@ const createWindowForKey = (
     getAlwaysOnTopForWindow(windowKey, surface),
   );
   addDisplayWindowCleanup(windowKey, newWindow, alwaysOnTopCleanup);
-  setupContextMenu(newWindow.webContents);
   notifyWindowStateChanged();
 
   const isCurrentWindow = () => getDisplayWindow(windowKey) === newWindow;

@@ -174,6 +174,8 @@ const LyrcisBox = memo(
               isMobile ? "text-base" : "text-sm",
             )}
             data-ignore-undo="true"
+            spellCheck
+            autoCorrect="off"
             value={lyric.words}
             autoResize={isMobile}
             onChange={(val) => onWordsChange(index, val as string)}

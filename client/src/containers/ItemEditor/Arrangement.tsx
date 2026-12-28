@@ -161,6 +161,8 @@ const Arrangement = ({
             label="Arrangement name"
             className="text-sm"
             data-ignore-undo="true"
+            spellCheck
+            autoCorrect="off"
             autoFocus
             onFocus={(event) => {
               event.currentTarget.select();

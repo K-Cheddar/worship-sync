@@ -163,11 +163,28 @@ export type DesktopVideoDownloadEvent = {
   result?: { width: number; height: number; duration: number; size: number };
 };
 
+export type ElectronFindInPageResult = {
+  sessionId: string;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+};
+
 export interface ElectronAPI {
   getAppVersion: () => Promise<string>;
   getPlatform: () => Promise<string>;
   isElectron: () => Promise<boolean>;
   isDev: () => Promise<boolean>;
+  findInPage?: (request: {
+    query: string;
+    sessionId: string;
+    forward: boolean;
+    findNext: boolean;
+  }) => Promise<boolean>;
+  stopFindInPage?: (sessionId: string) => Promise<boolean>;
+  onFindInPageResults?: (
+    callback: (result: ElectronFindInPageResult) => void,
+  ) => () => void;
   openExternalUrl: (
     url: string,
     options?: { allowArbitraryHttps?: boolean },

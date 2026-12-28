@@ -9,13 +9,16 @@ import {
   ExternalLink,
   LayoutTemplate,
   LocateFixed,
+  Maximize2,
   Mail,
+  Minimize2,
   MoreHorizontal,
   Pencil,
   Plus,
   Radio,
   Redo2,
   RefreshCw,
+  Search,
   Share2,
   Undo2,
   Upload,
@@ -30,10 +33,17 @@ import DebouncedInput from "../../components/DebouncedInput/DebouncedInput";
 import Input from "../../components/Input/Input";
 import Select from "../../components/Select/Select";
 import TimePicker from "../../components/TimePicker/TimePicker";
-import ServicePlanRolePickerContent from "../../components/ServicePlanRolePickerContent";
+import ServicePlanRolePickerContent, {
+  servicePlanRoleOptionDisplayLabel,
+} from "../../components/ServicePlanRolePickerContent";
+import NotesFilterIndicator from "../../components/NotesFilterIndicator/NotesFilterIndicator";
+import {
+  ServicePlanNotesFilterMenuContent,
+  ServicePlanNotesMenuItem,
+} from "../../components/ServicePlanNotesMenu/ServicePlanNotesMenu";
+import { usePageFind } from "../../components/PageFind/PageFind";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -62,6 +72,7 @@ import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
 import { useToast } from "../../context/toastContext";
+import { usePageFullscreen } from "../../hooks/usePageFullscreen";
 import { useDispatch, useSelector } from "../../hooks";
 import { broadcastItemUpdate } from "../../store/store";
 import { getYouTubeVideoReference } from "../../utils/youtube";
@@ -805,6 +816,8 @@ const ServicePlanEditor = ({
     readServicePublicNotesTeam(),
   );
   const [roleNotesFilter, setRoleNotesFilter] = useState("");
+  const pageFind = usePageFind(planKey);
+  const { isFullscreen, canToggleFullscreen, toggleFullscreen } = usePageFullscreen();
   // Compact read layout by default; Edit switches to stacked/editable fields.
   const [isEditing, setIsEditing] = useState(initialEditing);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
@@ -825,7 +838,7 @@ const ServicePlanEditor = ({
   const [showServiceDetails, setShowServiceDetails] = useState(false);
   /** Drill-in panels replace side submenus so nested pickers stay on-screen. */
   const [planActionsView, setPlanActionsView] = useState<
-    "root" | "roleNotes" | "switchService"
+    "root" | "notes" | "roleNotes" | "switchService" | "share"
   >("root");
 
   const handlePlanActionsOpenChange = useCallback((open: boolean) => {
@@ -1773,6 +1786,7 @@ const ServicePlanEditor = ({
   const showAllTeamNotesForReview = () => {
     setTeamNotesFilter("");
     writeServicePublicNotesTeam("");
+    setRoleNotesFilter("");
     setHideNotes(false);
     writeServicePlanHideNotes(false);
   };
@@ -2983,12 +2997,37 @@ const ServicePlanEditor = ({
     () => collectServicePlanTeamNoteOptions(teams),
     [teams],
   );
+  const effectiveTeamNotesFilter = teamNoteLabels.includes(teamNotesFilter)
+    ? teamNotesFilter
+    : "";
   const roleNoteFilterOptions = useMemo(
     () => roleNoteOptions.filter((role) =>
-      roleNoteMatchesServicePlanTeam(role, teamNotesFilter),
+      roleNoteMatchesServicePlanTeam(role, effectiveTeamNotesFilter),
     ),
-    [roleNoteOptions, teamNotesFilter],
+    [effectiveTeamNotesFilter, roleNoteOptions],
   );
+  const selectedRoleNote = roleNoteFilterOptions.find(
+    (role) => role.positionId === roleNotesFilter,
+  );
+  const notesPreferenceLabel = hideNotes
+    ? "Hidden"
+    : selectedRoleNote
+      ? servicePlanRoleOptionDisplayLabel(selectedRoleNote, roleNoteFilterOptions)
+      : effectiveTeamNotesFilter || "All";
+  const activeNotesFilterLabel = hideNotes
+    ? "Notes hidden"
+    : selectedRoleNote
+      ? `Notes: ${servicePlanRoleOptionDisplayLabel(selectedRoleNote, roleNoteFilterOptions)}`
+      : effectiveTeamNotesFilter
+        ? `Notes: ${effectiveTeamNotesFilter}`
+        : null;
+  const activeNotesFilterDescription = hideNotes
+    ? "Notes hidden"
+    : selectedRoleNote
+      ? `Notes filtered by role: ${servicePlanRoleOptionDisplayLabel(selectedRoleNote, roleNoteFilterOptions)}`
+      : effectiveTeamNotesFilter
+        ? `Notes filtered by team: ${effectiveTeamNotesFilter}`
+        : "";
   /**
    * Songs an import couldn't find that the library has since gained. Resolved
    * once for the whole plan rather than per row, since matching runs over the
@@ -4002,6 +4041,9 @@ const ServicePlanEditor = ({
             disabled={publishing}
             aria-label={publishing ? "Updating plan actions" : "Plan actions"}
             aria-haspopup="menu"
+          onClick={() => {
+            if (!planActionsOpen) setPlanActionsView("root");
+          }}
           />
         </DropdownMenuTrigger>
         <DropdownMenuContent
@@ -4016,13 +4058,33 @@ const ServicePlanEditor = ({
             planActionsView === "switchService" && "max-h-80 overflow-y-auto",
           )}
         >
-          {planActionsView === "roleNotes" ? (
+          {planActionsView === "notes" ? (
+            <ServicePlanNotesFilterMenuContent
+              teamValue={effectiveTeamNotesFilter || ALL_TEAMS_FILTER_VALUE}
+              teamOptions={[
+                { value: ALL_TEAMS_FILTER_VALUE, label: "All teams" },
+                ...teamNoteLabels.map((team) => ({ value: team, label: team })),
+              ]}
+              hideNotes={hideNotes}
+              showRoleNotes={roleNoteFilterOptions.length > 0}
+              onTeamChange={handleTeamNotesFilterChange}
+              onHideNotesChange={handleHideNotesChange}
+              onAllNotes={showAllTeamNotesForReview}
+              onBack={() => setPlanActionsView("root")}
+              onOpenRoleNotes={() => setPlanActionsView("roleNotes")}
+            />
+          ) : planActionsView === "roleNotes" ? (
             <>
-              {planActionsBackItem}
+              <DropdownMenuItem
+                onSelect={(event) => {
+                  event.preventDefault();
+                  setPlanActionsView("notes");
+                }}
+              >
+                <ChevronLeft aria-hidden className="size-4 text-gray-400" />
+                Back
+              </DropdownMenuItem>
               <DropdownMenuSeparator className="my-1 bg-gray-600" />
-              <DropdownMenuLabel className="text-xs font-normal text-gray-400">
-                Role notes
-              </DropdownMenuLabel>
               <ServicePlanRolePickerContent
                 value={roleNotesFilter}
                 onValueChange={setRoleNotesFilter}
@@ -4030,8 +4092,14 @@ const ServicePlanEditor = ({
                 options={roleNoteFilterOptions}
                 scrollbarWidth={scrollbarWidth}
                 teamFilterStorageKey="worshipsyncServicePlanRoleTeamFilter"
-                lockedTeamName={teamNotesFilter || undefined}
+                lockedTeamName={effectiveTeamNotesFilter || undefined}
               />
+            </>
+          ) : planActionsView === "share" ? (
+            <>
+              {planActionsBackItem}
+              <DropdownMenuSeparator className="my-1 bg-gray-600" />
+              {renderShareMenuBody()}
             </>
           ) : planActionsView === "switchService" && occurrenceSwitcher ? (
             <>
@@ -4060,58 +4128,6 @@ const ServicePlanEditor = ({
             </>
           ) : (
             <>
-              {hasSections ? (
-                <>
-                  <DropdownMenuLabel className="text-xs text-gray-400">
-                    Notes
-                  </DropdownMenuLabel>
-                  <DropdownMenuCheckboxItem
-                    checked={hideNotes}
-                    onCheckedChange={(checked) => handleHideNotesChange(Boolean(checked))}
-                  >
-                    Hide notes
-                  </DropdownMenuCheckboxItem>
-                  {teamNoteLabels.length > 0 ? (
-                    <DropdownMenuRadioGroup
-                      value={teamNotesFilter || ALL_TEAMS_FILTER_VALUE}
-                      onValueChange={handleTeamNotesFilterChange}
-                      aria-label="Team notes"
-                    >
-                      <DropdownMenuRadioItem
-                        value={ALL_TEAMS_FILTER_VALUE}
-                        disabled={hideNotes}
-                      >
-                        All teams
-                      </DropdownMenuRadioItem>
-                      {teamNoteLabels.map((team) => (
-                        <DropdownMenuRadioItem
-                          key={team}
-                          value={team}
-                          disabled={hideNotes}
-                        >
-                          {team}
-                        </DropdownMenuRadioItem>
-                      ))}
-                    </DropdownMenuRadioGroup>
-                  ) : null}
-                  {roleNoteFilterOptions.length > 0 ? (
-                    <DropdownMenuItem
-                      disabled={hideNotes}
-                      onSelect={(event) => {
-                        event.preventDefault();
-                        setPlanActionsView("roleNotes");
-                      }}
-                    >
-                      Role notes
-                      <ChevronRight
-                        aria-hidden
-                        className="ml-auto size-4 text-gray-400"
-                      />
-                    </DropdownMenuItem>
-                  ) : null}
-                  <DropdownMenuSeparator className="my-1 bg-gray-600" />
-                </>
-              ) : null}
               <DropdownMenuItem
                 disabled={!canEdit}
                 onSelect={() => setShowServiceDetails(true)}
@@ -4127,30 +4143,6 @@ const ServicePlanEditor = ({
                 <LayoutTemplate aria-hidden />
                 Save as template
               </DropdownMenuItem>
-              {canEdit && hasSections ? (
-                <DropdownMenuItem onSelect={downloadWorshipSyncPlan}>
-                  <Upload aria-hidden className="rotate-180" />
-                  Export WorshipSync plan
-                </DropdownMenuItem>
-              ) : null}
-              {canEdit && hasSections ? (
-                <DropdownMenuItem
-                  disabled={importing}
-                  onSelect={openImportUpdates}
-                >
-                  <RefreshCw aria-hidden />
-                  Import updates
-                </DropdownMenuItem>
-              ) : null}
-              {canEdit && planningCenterConnected ? (
-                <DropdownMenuItem
-                  disabled={importing || isLiveImportUnsafe}
-                  onSelect={() => setPlanningCenterRetryVersion((version) => version + 1)}
-                >
-                  <RefreshCw aria-hidden />
-                  Check Planning Center
-                </DropdownMenuItem>
-              ) : null}
               {isServiceDay && liveElementId ? (
                 <>
                   <DropdownMenuSeparator
@@ -4189,28 +4181,75 @@ const ServicePlanEditor = ({
                   ) : null}
                 </>
               ) : null}
-              {(plan || hasSections) ? (
-                <div className="md:hidden">
-                  <DropdownMenuSeparator className="my-1 bg-gray-600" />
-                  {renderShareMenuBody()}
-                </div>
-              ) : null}
               {occurrenceSwitcher && canSwitchOccurrence ? (
+                <DropdownMenuItem
+                  onSelect={(event) => {
+                    event.preventDefault();
+                    setPlanActionsView("switchService");
+                  }}
+                >
+                  Switch service
+                  <ChevronRight aria-hidden className="ml-auto size-4 text-gray-400" />
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuSeparator className="my-1 bg-gray-600" />
+              {canEdit && hasSections ? (
+                <DropdownMenuItem onSelect={downloadWorshipSyncPlan}>
+                  <Upload aria-hidden className="rotate-180" />
+                  Export WorshipSync plan
+                </DropdownMenuItem>
+              ) : null}
+              {canEdit && hasSections ? (
+                <DropdownMenuItem disabled={importing} onSelect={openImportUpdates}>
+                  <RefreshCw aria-hidden />
+                  Import updates
+                </DropdownMenuItem>
+              ) : null}
+              {canEdit && planningCenterConnected ? (
+                <DropdownMenuItem
+                  disabled={importing || isLiveImportUnsafe}
+                  onSelect={() => setPlanningCenterRetryVersion((version) => version + 1)}
+                >
+                  <RefreshCw aria-hidden />
+                  Check Planning Center
+                </DropdownMenuItem>
+              ) : null}
+              {(plan || hasSections) ? (
+                <DropdownMenuItem
+                  className="md:hidden"
+                  onSelect={(event) => {
+                    event.preventDefault();
+                    setPlanActionsView("share");
+                  }}
+                >
+                  <Share2 aria-hidden />
+                  Share
+                  <ChevronRight aria-hidden className="ml-auto size-4 text-gray-400" />
+                </DropdownMenuItem>
+              ) : null}
+              {hasSections ? (
                 <>
                   <DropdownMenuSeparator className="my-1 bg-gray-600" />
-                  <DropdownMenuItem
-                    onSelect={(event) => {
-                      event.preventDefault();
-                      setPlanActionsView("switchService");
-                    }}
-                  >
-                    Switch service
-                    <ChevronRight
-                      aria-hidden
-                      className="ml-auto size-4 text-gray-400"
-                    />
-                  </DropdownMenuItem>
+                  <ServicePlanNotesMenuItem
+                    summary={notesPreferenceLabel}
+                    onOpen={() => setPlanActionsView("notes")}
+                  />
                 </>
+              ) : null}
+              {pageFind.isSupported || canToggleFullscreen || isFullscreen ? (
+                <DropdownMenuSeparator className="my-1 bg-gray-600" />
+              ) : null}
+              {pageFind.isSupported ? (
+                <DropdownMenuItem onSelect={pageFind.openFind}>
+                  <Search aria-hidden />
+                  Find on page
+                </DropdownMenuItem>
+              ) : null}
+              {canToggleFullscreen || isFullscreen ? (
+                <DropdownMenuItem onSelect={toggleFullscreen}>
+                  {isFullscreen ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
+                  {isFullscreen ? "Exit full screen" : "Full screen"}
+                </DropdownMenuItem>
               ) : null}
             </>
           )}
@@ -4220,6 +4259,7 @@ const ServicePlanEditor = ({
 
   const planBody = (
     <>
+      {pageFind.overlay}
       <Sheet open={showServiceDetails} onOpenChange={setShowServiceDetails}>
         <SheetContent side="right" className="w-full max-w-md gap-0">
           <SheetHeader>
@@ -4947,44 +4987,58 @@ const ServicePlanEditor = ({
           onValueChange={(next) => setPlanTab(next as ServicePlanEditorTab)}
           className="min-h-0 flex-1 gap-2"
         >
-          <TabsList
-            variant="line"
-            className={cn(lineTabsListShellClassName, "shrink-0")}
-            aria-label="Plan view"
-          >
-            <TabsTrigger
-              value="plan"
-              className={lineTabsTriggerSmClassName}
-              aria-label="Plan / Order of service"
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
+            <TabsList
+              variant="line"
+              className={cn(lineTabsListShellClassName, "min-w-0 w-auto flex-1")}
+              aria-label="Plan view"
             >
-              Plan
-            </TabsTrigger>
-            <TabsTrigger
-              value="setlist"
-              className={lineTabsTriggerSmClassName}
-              aria-label="Rehearse"
-            >
-              Rehearse
-            </TabsTrigger>
-            {showEquipmentTab ? (
               <TabsTrigger
-                value="equipment"
+                value="plan"
                 className={lineTabsTriggerSmClassName}
-                aria-label="Equipment assignments"
+                aria-label="Plan / Order of service"
               >
-                Equipment
+                Plan
               </TabsTrigger>
-            ) : null}
-            {showServingTab ? (
               <TabsTrigger
-                value="serving"
+                value="setlist"
                 className={lineTabsTriggerSmClassName}
-                aria-label="People / Who's serving"
+                aria-label="Rehearse"
               >
-                People
+                Rehearse
               </TabsTrigger>
+              {showEquipmentTab ? (
+                <TabsTrigger
+                  value="equipment"
+                  className={lineTabsTriggerSmClassName}
+                  aria-label="Equipment assignments"
+                >
+                  Equipment
+                </TabsTrigger>
+              ) : null}
+              {showServingTab ? (
+                <TabsTrigger
+                  value="serving"
+                  className={lineTabsTriggerSmClassName}
+                  aria-label="People / Who's serving"
+                >
+                  People
+                </TabsTrigger>
+              ) : null}
+            </TabsList>
+            {activeNotesFilterLabel ? (
+              <NotesFilterIndicator
+                label={activeNotesFilterLabel}
+                description={activeNotesFilterDescription}
+                hidden={hideNotes}
+                onOpen={() => {
+                  setPlanActionsView("notes");
+                  setPlanActionsOpen(true);
+                }}
+                onClear={showAllTeamNotesForReview}
+              />
             ) : null}
-          </TabsList>
+          </div>
           {/* The running order stays mounted so switching tabs never
               remounts the list or loses where the operator was. */}
           <TabsContent

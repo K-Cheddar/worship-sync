@@ -327,6 +327,11 @@ describe("createAppWindowWebPreferences", () => {
     expect([controller.partition, output.partition]).toEqual([host.partition, host.partition]);
     expect([host.backgroundThrottling, output.backgroundThrottling]).toEqual([false, false]);
   });
+  it("enables native spellcheck only in the interactive controller window", () => {
+    expect(createAppWindowWebPreferences("C:/app", "controller").spellcheck).toBe(true);
+    expect(createAppWindowWebPreferences("C:/app", "audience-output").spellcheck).toBe(false);
+    expect(createAppWindowWebPreferences("C:/app", "capture-host").spellcheck).toBe(false);
+  });
   it("keeps controller and ordinary child windows eligible for background throttling", () => {
     expect(
       createAppWindowWebPreferences("C:/app/dist-electron/main", "controller")

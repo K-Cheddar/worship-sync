@@ -121,10 +121,14 @@ try {
   await themeToggle.click();
   assert.ok(await page.locator("main.bg-slate-50").count(), "light theme renders");
   await page.screenshot({ path: resolve(screenshotDirectory, "after-desktop-1440-light.png"), fullPage: true });
-  await page.getByRole("button", { name: "Enter fullscreen" }).click();
-  await page.getByRole("button", { name: "Exit fullscreen" }).waitFor();
-  await page.getByRole("button", { name: "Exit fullscreen" }).click();
-  await page.getByRole("button", { name: "Enter fullscreen" }).waitFor();
+  await page.getByRole("button", { name: "Service options" }).click();
+  await page.getByRole("menuitem", { name: "Full screen" }).click();
+  await page.getByRole("button", { name: "Service options" }).click();
+  await page.getByRole("menuitem", { name: "Exit full screen" }).waitFor();
+  await page.getByRole("menuitem", { name: "Exit full screen" }).click();
+  await page.getByRole("button", { name: "Service options" }).click();
+  await page.getByRole("menuitem", { name: "Full screen" }).waitFor();
+  await page.keyboard.press("Escape");
 
   await setRoute("/teams");
   assert.ok(await page.getByRole("complementary", { name: "Equipment assignments" }).count(), "serving-team sidebar renders");

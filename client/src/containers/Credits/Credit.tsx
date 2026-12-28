@@ -401,6 +401,8 @@ const Credit = ({
           onBlur={blurField}
           data-ignore-undo="true"
           disabled={readOnly}
+          spellCheck
+          autoCorrect="off"
         />
         <CreditHistoryTextArea
           value={fields.text ?? focus?.text ?? text}

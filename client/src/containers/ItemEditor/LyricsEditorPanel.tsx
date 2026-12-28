@@ -1753,6 +1753,8 @@ const LyricsEditorPanel = ({
         value={newArrangementName}
         onChange={(value) => setNewArrangementName(value as string)}
         className="text-base"
+        spellCheck
+        autoCorrect="off"
       />
       <TextArea
         label="Paste lyrics"
@@ -1760,6 +1762,8 @@ const LyricsEditorPanel = ({
         value={newArrangementLyrics}
         onChange={(value) => setNewArrangementLyrics(value as string)}
         textareaClassName="min-h-40 rounded-md text-base"
+        spellCheck
+        autoCorrect="off"
       />
       <Button
         variant="primary"
