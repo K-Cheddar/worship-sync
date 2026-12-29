@@ -93,6 +93,40 @@ describe("usePageFind", () => {
     expect(api.stopFindInPage).toHaveBeenCalledWith(secondRequest.sessionId);
   });
 
+  it("invalidates the prior session as soon as the query changes, before debounce", async () => {
+    const user = userEvent.setup();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, cancelable: true });
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+    await user.type(input, "welcome");
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
+    const firstRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+    act(() => resultsListener?.({
+      sessionId: firstRequest.sessionId,
+      activeMatchOrdinal: 2,
+      matches: 5,
+      finalUpdate: true,
+    }));
+    expect(screen.getByText("2 of 5")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "song" } });
+    expect(api.stopFindInPage).toHaveBeenCalledWith(firstRequest.sessionId);
+    expect(screen.getByText("Searching…")).toBeInTheDocument();
+    act(() => resultsListener?.({
+      sessionId: firstRequest.sessionId,
+      activeMatchOrdinal: 4,
+      matches: 9,
+      finalUpdate: true,
+    }));
+    expect(screen.queryByText("4 of 9")).not.toBeInTheDocument();
+    expect(screen.queryByText("2 of 5")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter", cancelable: true });
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(2));
+    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({ query: "song" }));
+    expect(api.findInPage.mock.calls[1][0].sessionId).not.toBe(firstRequest.sessionId);
+  });
+
   it("keeps browser and PWA search shortcuts browser-owned", () => {
     jest.spyOn(platform, "getAppRuntime").mockReturnValue("web");
     render(<FindHarness resetKey="page" />);

@@ -6,10 +6,12 @@ import {
   scheduleAssignedMemberIds,
   scheduleQueryIndexFields,
 } from "../server/scheduleAssignmentIndex.js";
+import { resolveOccurrenceServiceDate } from "../shared/teamScheduleOccurrences.ts";
 
 const args = process.argv.slice(2);
 const churchId = args.find((arg) => arg.startsWith("--church-id="))?.slice(12).trim() || "";
 const limitArg = args.find((arg) => arg.startsWith("--page-size="))?.slice(12).trim() || "500";
+const assertReleaseReady = args.includes("--assert-release-ready");
 const pageSize = Number.parseInt(limitArg, 10);
 if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
   console.error("--page-size must be a whole number between 1 and 500.");
@@ -35,6 +37,7 @@ const run = async () => {
     scheduleDocuments: 0,
     churches: 0,
     missingOrInvalidPeriod: 0,
+    unresolvableOccurrenceDate: 0,
     periodDoesNotCoverOccurrences: 0,
     missingOrStaleAssignedMemberIds: 0,
     missingOrStaleOccurrenceIds: 0,
@@ -77,6 +80,11 @@ const run = async () => {
       }
       const timeZone = timeZones.get(scheduleChurchId) || "UTC";
       const expected = scheduleQueryIndexFields(schedule, timeZone);
+      for (const occurrence of Array.isArray(schedule.occurrences) ? schedule.occurrences : []) {
+        if (!resolveOccurrenceServiceDate(occurrence, timeZone)) {
+          counts.unresolvableOccurrenceDate += 1;
+        }
+      }
       if (!validDate(schedule.startDate) || !validDate(schedule.endDate) || schedule.startDate > schedule.endDate) {
         counts.missingOrInvalidPeriod += 1;
       }
@@ -105,12 +113,27 @@ const run = async () => {
     cursor = page.docs.at(-1) || null;
   } while (page.size === pageSize);
 
+  const blockingCountKeys = [
+    "missingOrInvalidPeriod",
+    "unresolvableOccurrenceDate",
+    "periodDoesNotCoverOccurrences",
+    "missingOrStaleAssignedMemberIds",
+    "missingOrStaleOccurrenceIds",
+    "assignmentOccurrenceWithoutRecord",
+    "activeAssignedOccurrenceWithoutRecord",
+    "unresolvablePeriod",
+    "coverageMissingOrStaleChurches",
+  ];
+  const releaseReady = blockingCountKeys.every((key) => counts[key] === 0);
   console.log(JSON.stringify({
     readOnly: true,
+    releaseReady,
+    releaseReadinessAsserted: assertReleaseReady,
     projectId: process.env.FIREBASE_PROJECT_ID || getFirebaseAdminRuntime()?.db?.app?.options?.projectId || "configured-project",
     churchFilterApplied: Boolean(churchId),
     counts,
   }, null, 2));
+  if (assertReleaseReady && !releaseReady) process.exitCode = 1;
 };
 
 run().catch((error) => {

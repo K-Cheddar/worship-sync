@@ -191,6 +191,40 @@ test("date-scoped bulk acceptance changes only unanswered assignments inside the
   assert.equal(scheduleQueries[0].limit, 100);
 });
 
+test("bulk acceptance uses church-local dates and rejects inconsistent occurrence dates at a month boundary", async () => {
+  const { COLLECTIONS, collections, identity, operations, addSchedule } = createMemoryFixture();
+  addSchedule("month-boundary", {
+    startDate: "2026-12-31",
+    endDate: "2027-01-01",
+    occurrences: [
+      { occurrenceId: "december@2026-12-31", startsAt: "2027-01-01T04:30:00.000Z" },
+      {
+        occurrenceId: "conflicting@2026-12-31",
+        serviceDate: "2027-01-01",
+        startsAt: "2027-01-01T04:30:00.000Z",
+      },
+      { occurrenceId: "january@2027-01-01", startsAt: "2027-01-01T05:30:00.000Z" },
+    ],
+    assignments: {
+      "december@2026-12-31": { pending: "member-a" },
+      "conflicting@2026-12-31": { pending: "member-a" },
+      "january@2027-01-01": { pending: "member-a" },
+    },
+  });
+
+  const result = await operations.acceptPendingAssignments({
+    ...identity,
+    serviceTimeZone: "America/New_York",
+    dateRange: { start: "2026-12-31", end: "2026-12-31" },
+  });
+
+  assert.equal(result.newlyAccepted, 1);
+  const schedule = collections.get(COLLECTIONS.teamSchedules).get("month-boundary");
+  assert.equal(schedule.responses["december@2026-12-31"].pending.response, "accepted");
+  assert.equal(schedule.responses["conflicting@2026-12-31"], undefined);
+  assert.equal(schedule.responses["january@2027-01-01"], undefined);
+});
+
 test("date-scoped bulk acceptance rejects invalid and oversized client ranges", async () => {
   const { identity, operations } = createMemoryFixture();
   await assert.rejects(

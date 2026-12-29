@@ -5,6 +5,7 @@ export type OccurrenceIdentityShape = {
   serviceIds?: string[];
   groupId?: string;
   serviceDate?: string;
+  originalServiceDate?: string;
   startsAt?: string;
   name?: string;
 };
@@ -140,6 +141,47 @@ const isPlainDate = (value: string): boolean => {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
 
+/** Resolve the displayed church-local date, rejecting conflicting explicit fields. */
+export const resolveOccurrenceServiceDate = (
+  occurrence: OccurrenceIdentityShape | null | undefined,
+  timeZone?: string,
+): string => {
+  if (!occurrence || typeof occurrence !== "object") return "";
+  const storedDate = String(occurrence.serviceDate || "").trim();
+  if (storedDate && !isPlainDate(storedDate)) return "";
+  const startsAtMs = Date.parse(String(occurrence.startsAt || ""));
+  let instantDate = "";
+  if (Number.isFinite(startsAtMs) && timeZone) {
+    try {
+      instantDate = calendarDateInTimeZone(new Date(startsAtMs), timeZone);
+    } catch {
+      return "";
+    }
+  }
+  const occurrenceIdDate = String(occurrence.occurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+  const declaredDate = String(occurrence.logicalOccurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+  const originalDate = String(occurrence.originalServiceDate || "").trim();
+  if (
+    (occurrenceIdDate && !isPlainDate(occurrenceIdDate)) ||
+    (declaredDate && !isPlainDate(declaredDate)) ||
+    (originalDate && !isPlainDate(originalDate)) ||
+    (instantDate && occurrenceIdDate && occurrenceIdDate !== instantDate &&
+      !declaredDate && !originalDate && !(storedDate && storedDate === instantDate))
+  ) return "";
+  if (storedDate) return instantDate && storedDate !== instantDate ? "" : storedDate;
+  if (instantDate) return instantDate;
+  const identityDate = String(occurrence.occurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+  if (isPlainDate(identityDate)) return identityDate;
+  if (Number.isFinite(startsAtMs)) {
+    try {
+      return calendarDateInTimeZone(new Date(startsAtMs), "UTC");
+    } catch {
+      return "";
+    }
+  }
+  return "";
+};
+
 const normalizeServiceIds = (occurrence: OccurrenceIdentityShape, serviceId: string): string[] => {
   const value = Array.isArray(occurrence?.serviceIds) && occurrence.serviceIds.length
     ? occurrence.serviceIds
@@ -150,32 +192,44 @@ const normalizeServiceIds = (occurrence: OccurrenceIdentityShape, serviceId: str
 /** Resolve canonical identity without using display names or scheduled instants as ownership evidence. */
 export const resolveOccurrenceIdentity = (
   occurrence: OccurrenceIdentityShape | null | undefined,
-  timeZone = "UTC",
+  timeZone?: string,
 ): OccurrenceIdentity | null => {
   if (!occurrence || typeof occurrence !== "object") return null;
   const startsAtMs = Date.parse(String(occurrence.startsAt || ""));
-  const instantDate = Number.isFinite(startsAtMs)
-    ? calendarDateInTimeZone(new Date(startsAtMs), timeZone)
-    : "";
-  const storedDate = String(occurrence.serviceDate || "").trim();
-  // A historical date that disagrees with the authoritative timezone cannot be safely reassigned.
-  if (storedDate && !isPlainDate(storedDate)) return null;
-  if (storedDate && instantDate && storedDate !== instantDate) return null;
+  let instantDate = "";
+  if (Number.isFinite(startsAtMs) && timeZone) {
+    try {
+      instantDate = calendarDateInTimeZone(new Date(startsAtMs), timeZone);
+    } catch {
+      return null;
+    }
+  }
+  const serviceDate = resolveOccurrenceServiceDate(occurrence, timeZone);
+  if (!serviceDate) return null;
 
   const legacyGroupMatch = String(occurrence.occurrenceId || "").match(/^group:(.+)@(\d{4}-\d{2}-\d{2})$/);
   const groupId = String(occurrence.groupId || legacyGroupMatch?.[1] || "").trim();
   const serviceId = String(occurrence.serviceId || "").trim();
-  const serviceDate = storedDate || legacyGroupMatch?.[2] || instantDate;
-  if (!isPlainDate(serviceDate)) return null;
+  const occurrenceIdDate = String(occurrence.occurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+  const declaredIdentity = String(occurrence.logicalOccurrenceId || "").trim();
+  const declaredDate = declaredIdentity.match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
+  const originalDate = String(occurrence.originalServiceDate || "").trim();
+  if (originalDate && !isPlainDate(originalDate)) return null;
+  if (occurrenceIdDate && !isPlainDate(occurrenceIdDate)) return null;
+  if (declaredDate && !isPlainDate(declaredDate)) return null;
+  if (
+    !originalDate && !declaredDate && occurrenceIdDate && instantDate &&
+    occurrenceIdDate !== instantDate && serviceDate !== instantDate
+  ) return null;
+  const logicalDate = originalDate || declaredDate || occurrenceIdDate || serviceDate;
 
   const serviceIds = normalizeServiceIds(occurrence, serviceId);
   if (serviceIds.length === 0 || (serviceId && !serviceIds.includes(serviceId))) return null;
   if (!groupId && serviceIds.length !== 1) return null;
 
   const logicalOccurrenceId = groupId
-    ? logicalOccurrenceIdForGroup(groupId, serviceDate)
-    : logicalOccurrenceIdForService(serviceIds[0], serviceDate);
-  const declaredIdentity = String(occurrence.logicalOccurrenceId || "").trim();
+    ? logicalOccurrenceIdForGroup(groupId, logicalDate)
+    : logicalOccurrenceIdForService(serviceIds[0], logicalDate);
   if (declaredIdentity && declaredIdentity !== logicalOccurrenceId) return null;
 
   return {

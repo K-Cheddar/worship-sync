@@ -88,6 +88,13 @@ export const resolveCouchDbCapabilities = (bootstrap) => {
   };
 };
 
+/** Board documents include hidden posts and moderation metadata. */
+export const canReadCouchDbBoardDatabase = (bootstrap) => {
+  const resolved = resolveCouchDbCapabilities(bootstrap);
+  if (resolved.sessionKind === "workstation") return resolved.access === "full";
+  return resolved.access === "full" || bootstrap?.permissions?.boards?.moderate === true;
+};
+
 export const issueCouchDbJwt = ({
   bootstrap,
   privateKey = process.env.COUCHDB_JWT_PRIVATE_KEY,
@@ -101,6 +108,11 @@ export const issueCouchDbJwt = ({
   id = randomUUID,
 } = {}) => {
   const resolved = resolveCouchDbCapabilities(bootstrap);
+  if (includeBoardDatabase === true && !canReadCouchDbBoardDatabase(bootstrap)) {
+    const error = new Error("Board synchronization is not available for this session.");
+    error.statusCode = 403;
+    throw error;
+  }
   const signingKey = cleanTokenValue(privateKey).replace(/\\n/g, "\n");
   const kid = cleanTokenValue(keyId);
   const iss = cleanTokenValue(issuer);

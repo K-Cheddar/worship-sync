@@ -565,6 +565,10 @@ describe("ServicePlanEditor", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1024,
+    });
     flushServicePlanRecoveryDraftWrites();
     sessionStorage.clear();
     for (const key of Array.from({ length: localStorage.length }, (_, index) =>
@@ -5670,6 +5674,10 @@ SMC Worship Experience
   });
 
   it("shares from plan actions on narrow layouts and lets an editor make an item live from its row", async () => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 390,
+    });
     // Make live only appears on the service's calendar day — pin this
     // occurrence to "today" in the mocked church timezone so the control is available.
     const timeZone = "America/New_York";
@@ -5761,6 +5769,20 @@ SMC Worship Experience
     const user = userEvent.setup();
     renderEditor({ occurrence: todayOccurrence });
     await screen.findByText("Welcome");
+    const cancelEmailDialog = async () => {
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("heading", { name: "Email service plan" }),
+        ).not.toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(document.body).not.toHaveAttribute("data-scroll-locked"),
+      );
+      await waitFor(() =>
+        expect(document.body).not.toHaveStyle({ pointerEvents: "none" }),
+      );
+    };
 
     // Header Share is md+ only (`hidden md:inline-flex`); below that (and in
     // jsdom, where the base `hidden` rule wins) share stays in Plan actions.
@@ -5843,7 +5865,7 @@ SMC Worship Experience
     expect(
       screen.getByText(/current detailed service plan link/i),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await cancelEmailDialog();
 
     await user.keyboard("{Escape}");
 
@@ -5857,7 +5879,7 @@ SMC Worship Experience
     expect(
       await screen.findByText(/current simple service plan link/i),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await cancelEmailDialog();
     await user.keyboard("{Escape}");
 
     await user.click(

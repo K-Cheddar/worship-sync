@@ -134,6 +134,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   const [query, setQuery] = useState("");
   const [matchState, setMatchState] = useState(EMPTY_MATCH_STATE);
   const sessionIdRef = useRef("");
+  const activeQueryRef = useRef("");
   const resetKeyRef = useRef(resetKey);
 
   useEffect(() => {
@@ -169,6 +170,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   const closeFind = useCallback(() => {
     const sessionId = sessionIdRef.current;
     sessionIdRef.current = "";
+    activeQueryRef.current = "";
     if (provider === "ios-wkwebview") {
       void NativePageFind.dismissFind().catch(() => undefined);
     } else {
@@ -192,6 +194,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
     searchQuery: string,
     { forward = true, findNext = false }: { forward?: boolean; findNext?: boolean } = {},
   ) => {
+    if (activeQueryRef.current !== searchQuery) return;
     const sessionId = nextSessionId();
     sessionIdRef.current = sessionId;
     setMatchState({ activeMatchOrdinal: 0, matches: 0, isSearching: true });
@@ -267,7 +270,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
 
   const navigateMatch = useCallback((forward: boolean) => {
     const searchQuery = query.trim();
-    if (!searchQuery || !provider) return;
+    if (!searchQuery || activeQueryRef.current !== searchQuery || !provider) return;
     if (provider === "android-webview") {
       const sessionId = sessionIdRef.current;
       if (!sessionId) return;
@@ -300,6 +303,16 @@ export const usePageFind = (resetKey: string | null | undefined) => {
     }
   }, [provider, query]);
 
+  const changeQuery = useCallback((nextQuery: string) => {
+    if (nextQuery === activeQueryRef.current) return;
+    const obsoleteSessionId = sessionIdRef.current;
+    sessionIdRef.current = "";
+    activeQueryRef.current = nextQuery;
+    stopSession(obsoleteSessionId);
+    setMatchState(EMPTY_MATCH_STATE);
+    setQuery(nextQuery);
+  }, [stopSession]);
+
   useEffect(() => {
     if (!provider) return undefined;
     const keydown = (event: KeyboardEvent) => {
@@ -327,7 +340,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   const overlay = isOpen && (provider === "electron" || provider === "android-webview") ? (
     <PageFindBar
       query={query}
-      onQueryChange={setQuery}
+      onQueryChange={changeQuery}
       onPrevious={() => navigateMatch(false)}
       onNext={() => navigateMatch(true)}
       onClose={closeFind}

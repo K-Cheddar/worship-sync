@@ -256,7 +256,8 @@ describe("CurrentServiceViewer", () => {
     jest.useRealTimers();
   });
 
-  it("renders plan content without roster assignments", () => {
+  it("renders plan content without roster assignments and exposes notes filters in service options", async () => {
+    const user = userEvent.setup();
     render(
       <ServicePublicView
         snapshot={buildServicePlanFlowSnapshot({
@@ -272,7 +273,10 @@ describe("CurrentServiceViewer", () => {
     expect(screen.getByText("Opening Song")).toBeInTheDocument();
     expect(screen.getByText("Start quietly.")).toBeInTheDocument();
     expect(screen.getByText("Team detail.")).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: /Team notes/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    expect(screen.getByRole("menuitem", { name: "All notes" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitemcheckbox", { name: "Hide notes" })).toBeInTheDocument();
     expect(screen.queryByText("Avery Volunteer")).not.toBeInTheDocument();
   });
 
@@ -380,10 +384,13 @@ describe("CurrentServiceViewer", () => {
       screen.getByLabelText("Red IEM · Wireless beltpack · Avery Stone"),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Filter role notes" }));
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    await user.click(await screen.findByRole("menuitem", { name: "Filter by role" }));
     expect(screen.getByRole("button", { name: /Lead vocal/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Drums/ })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Lead vocal/ }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByText("Lead vocal cue.")).toBeInTheDocument();
     expect(screen.queryByText("Drums cue.")).not.toBeInTheDocument();
@@ -699,16 +706,19 @@ describe("CurrentServiceViewer", () => {
     expect(screen.getByRole("heading", { name: "Worship" })).toHaveStyle({
       color: "#AABBCC",
     });
-    expect(screen.getByRole("combobox", { name: /Team notes/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Filter role notes" })).toBeInTheDocument();
     expect(screen.getByText("Lead vocal cue.")).toBeInTheDocument();
     expect(screen.getByText("Drums cue.")).toBeInTheDocument();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Filter role notes" }));
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    await user.click(await screen.findByRole("menuitem", { name: "Filter by role" }));
     await user.click(screen.getByRole("button", { name: /Lead Vocal/ }));
+    await user.keyboard("{Escape}");
     expect(screen.getByText("Lead vocal cue.")).toBeInTheDocument();
     expect(screen.queryByText("Drums cue.")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Clear Notes filter:/i }));
+    expect(screen.getByText("Drums cue.")).toBeInTheDocument();
   });
 
   it("uses the published server snapshot when one is available", async () => {

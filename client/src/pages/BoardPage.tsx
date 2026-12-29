@@ -15,6 +15,7 @@ import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import Input from "../components/Input/Input";
 import TextArea from "../components/TextArea/TextArea";
 import { createBoardPost, deleteOwnBoardPost, updateOwnBoardPost } from "../boards/api";
+import { storeBoardPostOwnerCredential } from "../boards/boardPostOwnerCredentials";
 import { useBoardData } from "../boards/useBoardData";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
 import { BoardModeratorReplyBadge } from "../boards/BoardModeratorReplyBadge";
@@ -70,7 +71,7 @@ const BoardPage = () => {
     loadPosts,
     retryNow,
     clearBoard,
-  } = useBoardData(aliasId, { viewerAuthorId: participantId });
+  } = useBoardData(aliasId);
   const [author, setAuthor] = useState("");
   const [nameLocked, setNameLocked] = useState(false);
   const [text, setText] = useState("");
@@ -265,10 +266,17 @@ const BoardPage = () => {
     setIsSubmitting(true);
     setPostSubmitError("");
     try {
-      await createBoardPost(aliasId, {
+      const result = await createBoardPost(aliasId, {
         author,
         authorId: participantId,
         text,
+      });
+      storeBoardPostOwnerCredential({
+        aliasId,
+        postDocId: result.post._id,
+        boardId: result.post.boardId,
+        credential: result.ownerCredential,
+        expiresAt: result.ownerCredentialExpiresAt,
       });
       setText("");
     } catch (nextError) {
@@ -330,7 +338,7 @@ const BoardPage = () => {
     setEditPostError("");
     try {
       await updateOwnBoardPost(aliasId, editPost._id, {
-        authorId: participantId,
+        boardId: editPost.boardId,
         text: editPostText,
       });
       closeEditPostModal();
@@ -356,7 +364,7 @@ const BoardPage = () => {
     setDeletePostError("");
     try {
       await deleteOwnBoardPost(aliasId, deletePost._id, {
-        authorId: participantId,
+        boardId: deletePost.boardId,
       });
       closeDeletePostModal();
       void loadPosts();

@@ -1,4 +1,7 @@
-import { resolveCouchDbCapabilities } from "./couchDbJwt.js";
+import {
+  canReadCouchDbBoardDatabase,
+  resolveCouchDbCapabilities,
+} from "./couchDbJwt.js";
 import { BIBLE_DATABASE_NAME } from "./couchDbConstants.js";
 import { toWorshipSyncBoardsDbName } from "./couchDatabaseName.js";
 
@@ -18,8 +21,11 @@ export const createCouchDbCredentialsHandler = ({
   try {
     const bootstrap = await resolveRequestBootstrap(req);
     const resolved = resolveCouchDbCapabilities(bootstrap);
-    await ensureDatabaseSecure(resolved.database);
     const includeBoardRequested = req.query?.includeBoardDatabase === "true";
+    if (includeBoardRequested && !canReadCouchDbBoardDatabase(bootstrap)) {
+      return res.status(403).json({ error: "Board synchronization is not available for this session." });
+    }
+    await ensureDatabaseSecure(resolved.database);
     const [includeBibleDatabase, includeBoardDatabase] = await Promise.all([
       (async () => {
         try {

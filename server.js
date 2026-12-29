@@ -14,6 +14,7 @@ import { readFileSync } from "node:fs";
 import { v2 as cloudinary } from "cloudinary";
 import Mux from "@mux/mux-node";
 import https from "https";
+import { randomBytes } from "node:crypto";
 import {
   authHandlers,
   COLLECTIONS,
@@ -34,8 +35,16 @@ import {
   startScheduleInitialSmsBatchDispatcher,
   stopScheduleInitialSmsBatchDispatcher,
   setDoc,
+  storeBoardPostOwnerCredential,
+  verifyBoardPostOwnerCredential,
+  deleteBoardPostOwnerCredential,
 } from "./authService.js";
 import { createAppSessionGuards } from "./server/appSessionGuards.js";
+import {
+  filterBoardPostsForViewer,
+  getVerifiedBoardPostOwnerIds,
+  parseBoardPostOwnerCredentials,
+} from "./server/boardPostVisibility.js";
 import { createLyricsImportService } from "./lyricsImport.js";
 import {
   BOARD_DB_NAME,
@@ -1074,16 +1083,15 @@ const serializeBoardDisplayItem = (item) => ({
   timestamp: item.timestamp,
 });
 
-const serializeBoardPostForViewer = (postDoc, viewerAuthorId) => {
-  const normalizedViewerAuthorId = normalizeBoardParticipantId(viewerAuthorId);
+const BOARD_POST_OWNER_CREDENTIAL_PATTERN = /^bpo_[A-Za-z0-9_-]{43}$/;
+const BOARD_POST_OWNER_CREDENTIAL_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+const serializeBoardPostForViewer = (postDoc, ownerCredentialValid) => {
   const normalizedPostAuthorId = normalizeBoardParticipantId(postDoc.authorId);
-  const isOwnedByViewer =
-    Boolean(normalizedViewerAuthorId) &&
-    normalizedViewerAuthorId === normalizedPostAuthorId;
 
   return {
     ...serializeBoardPost(postDoc),
-    authorId: isOwnedByViewer ? normalizedPostAuthorId : "",
+    authorId: ownerCredentialValid ? normalizedPostAuthorId : "",
   };
 };
 
@@ -3494,60 +3502,70 @@ app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
   }
 });
 
+const loadBoardPostsForViewer = async (aliasIdInput, boardIdInput, ownerCredentialsInput) => {
+  const aliasId = normalizeAliasId(aliasIdInput || "");
+  const aliasDoc = await getBoardAliasDoc(aliasId);
+  if (!aliasDoc) {
+    return { status: 404, payload: { error: "Discussion board not found." } };
+  }
+  const requestedBoardId = String(boardIdInput || aliasDoc.currentBoardId);
+  const boardIds = new Set([
+    aliasDoc.currentBoardId,
+    ...(aliasDoc.history || []),
+  ]);
+  if (!boardIds.has(requestedBoardId)) {
+    return { status: 404, payload: { error: "That session was not found for this board." } };
+  }
+  const storedPosts = await getBoardPosts(aliasDoc, requestedBoardId);
+  const ownerCredentials = parseBoardPostOwnerCredentials(ownerCredentialsInput);
+  const verifiedOwnerPostIds = await getVerifiedBoardPostOwnerIds({
+    aliasId: aliasDoc.aliasId,
+    boardId: requestedBoardId,
+    posts: storedPosts,
+    ownerCredentials,
+    verifyOwnerCredential: async ({ participantId, ...binding }) =>
+      verifyBoardPostOwnerCredential({
+        ...binding,
+        participantId: normalizeBoardParticipantId(participantId),
+      }),
+  });
+  const posts = filterBoardPostsForViewer(storedPosts, verifiedOwnerPostIds)
+    .map((post) => serializeBoardPostForViewer(
+      post,
+      verifiedOwnerPostIds.has(post._id),
+    ))
+    .sort((a, b) => {
+      if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+      return a._id.localeCompare(b._id);
+    });
+  return {
+    status: 200,
+    payload: { aliasId: aliasDoc.aliasId, boardId: requestedBoardId, posts },
+  };
+};
+
 app.get("/api/boards/:aliasId/posts", async (req, res) => {
   try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardAliasDoc(aliasId);
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const requestedBoardId = String(
-      req.query.boardId || aliasDoc.currentBoardId,
+    const result = await loadBoardPostsForViewer(
+      req.params.aliasId,
+      req.query.boardId,
+      undefined,
     );
-    const boardIds = new Set([
-      aliasDoc.currentBoardId,
-      ...(aliasDoc.history || []),
-    ]);
-    if (!boardIds.has(requestedBoardId)) {
-      return res
-        .status(404)
-        .json({ error: "That session was not found for this board." });
-    }
+    res.status(result.status).json(result.payload);
+  } catch (error) {
+    console.error("Error loading board posts:", error);
+    res.status(500).json({ error: "Could not load posts." });
+  }
+});
 
-    const storedPosts = await getBoardPosts(aliasDoc, requestedBoardId);
-    const includeHidden = String(req.query.includeHidden || "") === "true";
-    const viewerAuthorId = normalizeBoardParticipantId(
-      req.query.viewerAuthorId,
+app.post("/api/boards/:aliasId/posts/query", async (req, res) => {
+  try {
+    const result = await loadBoardPostsForViewer(
+      req.params.aliasId,
+      req.body?.boardId,
+      req.body?.ownerCredentials,
     );
-    const posts = storedPosts
-      .filter((post) => {
-        if (post.deleted) {
-          return false;
-        }
-        if (includeHidden) return true;
-        if (!post.hidden) return true;
-
-        const postAuthorId = normalizeBoardParticipantId(post.authorId);
-        return Boolean(
-          viewerAuthorId && postAuthorId && postAuthorId === viewerAuthorId,
-        );
-      })
-      .map((post) =>
-        includeHidden
-          ? serializeBoardPost(post)
-          : serializeBoardPostForViewer(post, viewerAuthorId),
-      )
-      .sort((a, b) => {
-        if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
-        return a._id.localeCompare(b._id);
-      });
-
-    res.json({
-      aliasId: aliasDoc.aliasId,
-      boardId: requestedBoardId,
-      posts,
-    });
+    res.status(result.status).json(result.payload);
   } catch (error) {
     console.error("Error loading board posts:", error);
     res.status(500).json({ error: "Could not load posts." });
@@ -3631,32 +3649,63 @@ app.post("/api/boards/:aliasId/posts", async (req, res) => {
     }
 
     const boardId = aliasDoc.currentBoardId;
+    const postInput = {
+      ...validation.value,
+      authorId: validation.value.authorId || `participant_${randomBytes(24).toString("base64url")}`,
+    };
 
     const postDoc = createBoardPostDoc({
       aliasId: aliasDoc.aliasId,
       boardId,
       database: aliasDoc.database,
-      author: validation.value.author,
-      authorId: validation.value.authorId,
-      text: validation.value.text,
+      author: postInput.author,
+      authorId: postInput.authorId,
+      text: postInput.text,
+    });
+    const ownerCredential = `bpo_${randomBytes(32).toString("base64url")}`;
+    const ownerCredentialExpiresAt = Date.now() + BOARD_POST_OWNER_CREDENTIAL_TTL_MS;
+    const ownerCredentialBinding = {
+      aliasId: aliasDoc.aliasId,
+      boardId,
+      postDocId: postDoc._id,
+      participantId: postDoc.authorId,
+    };
+    await storeBoardPostOwnerCredential({
+      ...ownerCredentialBinding,
+      credential: ownerCredential,
+      expiresAt: ownerCredentialExpiresAt,
     });
     let authorConflict = false;
-    const result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, (current) => {
-      if (isBoardAuthorInUse(getBoardPostsFromAlias(current, boardId), validation.value)) {
-        authorConflict = true;
-        return null;
-      }
-      return addBoardPostToAlias(current, postDoc);
-    }, { expectedCurrentBoardId: boardId });
+    let result;
+    try {
+      result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, (current) => {
+        if (isBoardAuthorInUse(getBoardPostsFromAlias(current, boardId), postInput)) {
+          authorConflict = true;
+          return null;
+        }
+        return addBoardPostToAlias(current, postDoc);
+      }, { expectedCurrentBoardId: boardId });
+    } catch (error) {
+      await deleteBoardPostOwnerCredential(ownerCredentialBinding).catch(() => {});
+      throw error;
+    }
     if (authorConflict) {
+      await deleteBoardPostOwnerCredential(ownerCredentialBinding);
       return res.status(409).json({
         error: "That display name is already in use for this discussion board.",
       });
     }
-    if (!result || result.unchanged) return res.status(409).json({ error: "The discussion board changed. Refresh and try again." });
+    if (!result || result.unchanged) {
+      await deleteBoardPostOwnerCredential(ownerCredentialBinding);
+      return res.status(409).json({ error: "The discussion board changed. Refresh and try again." });
+    }
     const savedPost = { ...getBoardPostFromAlias(result.aliasDoc, postDoc._id), _rev: result.aliasDoc._rev };
     emitBoardEvent(aliasId, "post-created");
-    return res.status(201).json({ post: serializeBoardPost(savedPost) });
+    return res.status(201).json({
+      post: serializeBoardPost(savedPost),
+      ownerCredential,
+      ownerCredentialExpiresAt,
+    });
   } catch (error) {
     console.error("Error creating board post:", error);
     if (!res.headersSent) {
@@ -3678,10 +3727,18 @@ app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
     }
 
     const postDoc = await getBoardPostForAlias(aliasDoc, postDocId);
+    const ownerCredential = req.body?.ownerCredential;
+    const ownerCredentialValid = Boolean(postDoc && await verifyBoardPostOwnerCredential({
+      aliasId: aliasDoc.aliasId,
+      boardId: postDoc.boardId,
+      postDocId,
+      participantId: normalizeBoardParticipantId(postDoc.authorId),
+      credential: ownerCredential,
+    }));
     const authz = assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: req.body?.authorId,
+      ownerCredentialValid,
     });
     if (!authz.ok) {
       return res.status(authz.status).json({ error: authz.error });
@@ -3692,9 +3749,20 @@ app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
       return res.status(400).json({ error: validation.error });
     }
 
-    const result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, (current) => {
+    const result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, async (current) => {
       const latestPost = getBoardPostFromAlias(current, postDocId);
-      const latestAuthz = assertAttendeeCanMutateBoardPost({ aliasDoc: current, postDoc: latestPost, requestAuthorId: req.body?.authorId });
+      const latestOwnerCredentialValid = Boolean(latestPost && await verifyBoardPostOwnerCredential({
+        aliasId: current.aliasId,
+        boardId: latestPost.boardId,
+        postDocId,
+        participantId: normalizeBoardParticipantId(latestPost.authorId),
+        credential: ownerCredential,
+      }));
+      const latestAuthz = assertAttendeeCanMutateBoardPost({
+        aliasDoc: current,
+        postDoc: latestPost,
+        ownerCredentialValid: latestOwnerCredentialValid,
+      });
       if (!latestAuthz.ok) {
         const error = new Error(latestAuthz.error);
         error.statusCode = latestAuthz.status;
@@ -3732,15 +3800,18 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
       return res.status(404).json({ error: "Post not found." });
     }
 
+    const ownerCredential = req.body?.ownerCredential;
+    const ownerCredentialValid = await verifyBoardPostOwnerCredential({
+      aliasId: aliasDoc.aliasId,
+      boardId: postDoc.boardId,
+      postDocId,
+      participantId: normalizeBoardParticipantId(postDoc.authorId),
+      credential: ownerCredential,
+    });
     if (postDoc.deleted) {
-      const postAuthorId = normalizeBoardParticipantId(postDoc.authorId);
-      const normalizedRequest = normalizeBoardParticipantId(req.body?.authorId);
-      const sameOwner =
-        Boolean(postAuthorId && normalizedRequest) &&
-        postAuthorId === normalizedRequest;
       const sameAlias = postDoc.aliasId === aliasDoc.aliasId;
       const sameSession = postDoc.boardId === aliasDoc.currentBoardId;
-      if (sameOwner && sameAlias && sameSession) {
+      if (ownerCredentialValid && sameAlias && sameSession) {
         return res.json({ ok: true, post: serializeBoardPost(postDoc) });
       }
       return res.status(404).json({ error: "Post not found." });
@@ -3749,15 +3820,26 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
     const authz = assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: req.body?.authorId,
+      ownerCredentialValid,
     });
     if (!authz.ok) {
       return res.status(authz.status).json({ error: authz.error });
     }
 
-    const result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, (current) => {
+    const result = await updateBoardAliasAggregate(aliasId, aliasDoc.database, async (current) => {
       const latestPost = getBoardPostFromAlias(current, postDocId);
-      const latestAuthz = assertAttendeeCanMutateBoardPost({ aliasDoc: current, postDoc: latestPost, requestAuthorId: req.body?.authorId });
+      const latestOwnerCredentialValid = Boolean(latestPost && await verifyBoardPostOwnerCredential({
+        aliasId: current.aliasId,
+        boardId: latestPost.boardId,
+        postDocId,
+        participantId: normalizeBoardParticipantId(latestPost.authorId),
+        credential: ownerCredential,
+      }));
+      const latestAuthz = assertAttendeeCanMutateBoardPost({
+        aliasDoc: current,
+        postDoc: latestPost,
+        ownerCredentialValid: latestOwnerCredentialValid,
+      });
       if (!latestAuthz.ok) {
         const error = new Error(latestAuthz.error);
         error.statusCode = latestAuthz.status;

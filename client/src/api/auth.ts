@@ -2125,6 +2125,8 @@ export type MySchedulePlan = {
 
 export type MyScheduleOccurrence = {
   occurrenceId: string;
+  logicalOccurrenceId?: string;
+  originalServiceDate?: string;
   /**
    * Service name, or "A & B" when services are combined. Empty when older
    * schedules never stored one.

@@ -238,6 +238,7 @@ export const COLLECTIONS = {
   churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardPostOwnerCredentials: "boardPostOwnerCredentials",
   boardAliases: "boardAliasRegistry",
 };
 
@@ -680,6 +681,7 @@ const memoryState = {
   churchCreationAttempts: new Map(),
   emailCodeChallenges: new Map(),
   humanApiCredentials: new Map(),
+  boardPostOwnerCredentials: new Map(),
 };
 
 const normalizeChurchServiceTimes = (value) => {
@@ -788,6 +790,7 @@ const collectionMap = {
   [COLLECTIONS.churchCreationAttempts]: memoryState.churchCreationAttempts,
   [COLLECTIONS.emailCodeChallenges]: memoryState.emailCodeChallenges,
   [COLLECTIONS.humanApiCredentials]: memoryState.humanApiCredentials,
+  [COLLECTIONS.boardPostOwnerCredentials]: memoryState.boardPostOwnerCredentials,
 };
 
 const rateLimits = new Map();
@@ -1488,6 +1491,84 @@ export const setDoc = async (
   const current = store.get(id) || {};
   const next = merge ? { ...current, ...data } : { ...data };
   store.set(id, indexContact ? { ...next, ...volunteerContactIndexFields(next, process.env.AUTH_VOLUNTEER_PORTAL_SECRET) } : next);
+};
+
+const BOARD_POST_OWNER_CREDENTIAL_PATTERN = /^bpo_[A-Za-z0-9_-]{43}$/;
+const boardPostOwnerCredentialDocId = ({ aliasId, boardId, postDocId }) =>
+  hashValue(`board-post-owner\u0000${aliasId}\u0000${boardId}\u0000${postDocId}`);
+
+export const storeBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+  expiresAt,
+}) => {
+  if (
+    typeof aliasId !== "string" || !aliasId.trim() ||
+    typeof boardId !== "string" || !boardId.trim() ||
+    typeof postDocId !== "string" || !postDocId.trim() ||
+    typeof participantId !== "string" || !participantId.trim() ||
+    typeof credential !== "string" || !BOARD_POST_OWNER_CREDENTIAL_PATTERN.test(credential) ||
+    !Number.isFinite(expiresAt) || expiresAt <= Date.now()
+  ) {
+    throw new Error("Invalid board post owner credential record.");
+  }
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  await setDoc(COLLECTIONS.boardPostOwnerCredentials, id, {
+    aliasId,
+    boardId,
+    postDocId,
+    participantId,
+    credentialHash: hashValue(credential),
+    expiresAt,
+  });
+  return id;
+};
+
+export const verifyBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+  now = Date.now(),
+}) => {
+  if (
+    typeof aliasId !== "string" || !aliasId ||
+    typeof boardId !== "string" || !boardId ||
+    typeof postDocId !== "string" || !postDocId ||
+    typeof participantId !== "string" || !participantId ||
+    typeof credential !== "string" || !BOARD_POST_OWNER_CREDENTIAL_PATTERN.test(credential)
+  ) return false;
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  const record = await getDoc(COLLECTIONS.boardPostOwnerCredentials, id);
+  if (!record) return false;
+  if (record.expiresAt <= now) {
+    await deleteDoc(COLLECTIONS.boardPostOwnerCredentials, id);
+    return false;
+  }
+  if (
+    record.aliasId !== aliasId ||
+    record.boardId !== boardId ||
+    record.postDocId !== postDocId ||
+    record.participantId !== participantId ||
+    typeof record.credentialHash !== "string" || !/^[a-f0-9]{64}$/.test(record.credentialHash)
+  ) return false;
+  const expected = Buffer.from(record.credentialHash, "hex");
+  const provided = Buffer.from(hashValue(credential), "hex");
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+};
+
+export const deleteBoardPostOwnerCredential = async ({ aliasId, boardId, postDocId }) => {
+  if (
+    typeof aliasId !== "string" || !aliasId ||
+    typeof boardId !== "string" || !boardId ||
+    typeof postDocId !== "string" || !postDocId
+  ) return;
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  await deleteDoc(COLLECTIONS.boardPostOwnerCredentials, id);
 };
 
 /** Apply broker state transitions with Firestore's cross-instance transaction semantics. */

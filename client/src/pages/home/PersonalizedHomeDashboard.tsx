@@ -65,6 +65,7 @@ import HomeShortcutCustomizationDialog from "./HomeShortcutCustomizationDialog";
 import { HomeNavigationIcon } from "./HomeNavigation";
 import { PendingNavigationLink } from "../../hooks/usePendingRouteNavigation";
 import { getRecommendedPrimaryNavigationIds } from "../../utils/primaryNavigation";
+import { resolveOccurrenceServiceDate } from "../../utils/teamScheduleOccurrences";
 
 type RequestState<T> = {
   ownerKey: string;
@@ -95,10 +96,16 @@ const getGreeting = (sessionKind?: string | null, loginState?: string | null, us
 
 const scheduleLabel = (occurrence: TeamScheduleOccurrence | MyScheduleOccurrence, timeZone?: string | null) => {
   const startsAt = occurrence.startsAt;
-  const serviceDate = "date" in occurrence ? occurrence.date : occurrence.serviceDate;
-  const date = serviceDate ? formatHomeServiceDate(serviceDate) : formatHomeServiceDate(startsAt, timeZone);
+  const date = resolveOccurrenceServiceDate({
+    occurrenceId: occurrence.occurrenceId,
+    logicalOccurrenceId: occurrence.logicalOccurrenceId,
+    originalServiceDate: occurrence.originalServiceDate,
+    serviceDate: "date" in occurrence ? occurrence.date : occurrence.serviceDate,
+    startsAt,
+  }, timeZone || "UTC");
+  const dateLabel = date ? formatHomeServiceDate(date) : "Date to be confirmed";
   const time = timeZone ? formatHomeServiceTime(startsAt, timeZone) : "";
-  return `${date}${time ? ` · ${time}` : ""}`;
+  return `${dateLabel}${time ? ` · ${time}` : ""}`;
 };
 
 const ShortcutTile = ({ entry }: { entry: HomeShortcutCatalogEntry }) => (

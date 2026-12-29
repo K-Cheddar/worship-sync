@@ -1,4 +1,5 @@
 import type { MyScheduleOccurrence } from "../api/auth";
+import { resolveOccurrenceServiceDate } from "../utils/teamScheduleOccurrences";
 
 export type MyScheduleMonthGroup = {
   key: string;
@@ -13,39 +14,19 @@ export type MyScheduleServiceGroup = {
   occurrences: MyScheduleOccurrence[];
 };
 
-const isPlainDate = (value: unknown): value is string => {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-};
-
-const dateInTimeZone = (startsAt: string, timeZone: string): string => {
-  const timestamp = Date.parse(startsAt);
-  if (!Number.isFinite(timestamp)) return "";
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(timestamp);
-    const getPart = (type: string) => parts.find((part) => part.type === type)?.value || "";
-    const year = getPart("year");
-    const month = getPart("month");
-    const day = getPart("day");
-    return year && month && day ? `${year}-${month}-${day}` : "";
-  } catch {
-    return "";
-  }
-};
-
 export const myScheduleOccurrenceDate = (
-  occurrence: Pick<MyScheduleOccurrence, "date" | "startsAt">,
+  occurrence: Pick<
+    MyScheduleOccurrence,
+    "date" | "startsAt" | "occurrenceId" | "logicalOccurrenceId" | "originalServiceDate"
+  >,
   timeZone: string,
-): string =>
-  isPlainDate(occurrence.date)
-    ? occurrence.date
-    : dateInTimeZone(occurrence.startsAt, timeZone);
+): string => resolveOccurrenceServiceDate({
+  serviceDate: occurrence.date,
+  startsAt: occurrence.startsAt,
+  occurrenceId: occurrence.occurrenceId,
+  logicalOccurrenceId: occurrence.logicalOccurrenceId,
+  originalServiceDate: occurrence.originalServiceDate,
+}, timeZone);
 
 export const groupMyScheduleByMonth = (
   occurrences: MyScheduleOccurrence[],

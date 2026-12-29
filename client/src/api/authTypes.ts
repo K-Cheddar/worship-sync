@@ -474,6 +474,8 @@ export type TeamScheduleOccurrence = {
   startsAt: string;
   /** Calendar date at the service location, independent of the UTC instant. */
   serviceDate?: string;
+  /** Logical occurrence date retained when this scheduled instance is moved. */
+  originalServiceDate?: string;
   // Optional per-date snapshot of position requirements. In a team schedule,
   // this contains only the selected team's positions even for a combined row.
   positionRequirements?: PositionRequirement[];

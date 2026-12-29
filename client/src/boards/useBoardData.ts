@@ -10,16 +10,9 @@ export type BoardConnectionStatus = {
 
 const getRetryDelay = (attempt: number) => Math.min(30000, 5000 * 2 ** attempt);
 
-type UseBoardDataOptions = {
-  includeHidden?: boolean;
-  viewerAuthorId?: string;
-};
-
 export const useBoardData = (
   aliasId: string,
-  options: UseBoardDataOptions = {},
 ) => {
-  const { includeHidden = false, viewerAuthorId } = options;
   const [alias, setAlias] = useState<DBBoardAlias | null>(null);
   const [churchLogoUrl, setChurchLogoUrl] = useState("");
   const [posts, setPosts] = useState<DBBoardPost[]>([]);
@@ -81,10 +74,10 @@ export const useBoardData = (
         }
 
         if (includeAlias) {
-          const [aliasResponse, postsResponse] = await Promise.all([
-            getBoardAlias(aliasId),
-            getBoardPosts(aliasId, { includeHidden, viewerAuthorId }),
-          ]);
+          const aliasResponse = await getBoardAlias(aliasId);
+          const postsResponse = await getBoardPosts(aliasId, {
+            boardId: aliasResponse.alias.currentBoardId,
+          });
 
           if (!isMountedRef.current || requestId !== requestIdRef.current) {
             return;
@@ -108,9 +101,7 @@ export const useBoardData = (
           }
 
           const postsResponse = await getBoardPosts(aliasId, {
-            includeHidden,
             boardId: resolvedBoardId,
-            viewerAuthorId,
           });
 
           if (!isMountedRef.current || requestId !== requestIdRef.current) {
@@ -163,7 +154,7 @@ export const useBoardData = (
         }, getRetryDelay(nextRetryCount));
       }
     },
-    [aliasId, clearBoard, clearRetryTimeout, includeHidden, viewerAuthorId],
+    [aliasId, clearBoard, clearRetryTimeout],
   );
 
   const loadBoard = useCallback(async () => {

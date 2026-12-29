@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, ChevronLeft, ChevronRight, Eye, LocateFixed, Maximize2, Mic2, Minimize2, Moon, MoreHorizontal, Music, Radio, RefreshCw, Search, Sun } from "lucide-react";
+import { BookOpen, ChevronLeft, Eye, LocateFixed, Maximize2, Mic2, Minimize2, Moon, MoreHorizontal, Music, Radio, RefreshCw, Search, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import Button from "../components/Button/Button";
 import { ChurchLogoImg } from "../components/ChurchLogoImg";

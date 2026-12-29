@@ -843,7 +843,7 @@ const ServicePlanEditor = ({
 
   const handlePlanActionsOpenChange = useCallback((open: boolean) => {
     setPlanActionsOpen(open);
-    if (!open) setPlanActionsView("root");
+    setPlanActionsView("root");
   }, []);
 
   const incrementDraftChangeVersion = useCallback(() => {
@@ -2658,6 +2658,7 @@ const ServicePlanEditor = ({
   const openServicePlanEmailModal = (shareVersion: ServicePlanShareVersion) => {
     setShareMenuOpen(false);
     setPlanActionsOpen(false);
+    setPlanActionsView("root");
     setEmailModalInitialVersion(shareVersion);
     setEmailModalOpen(true);
   };
@@ -3878,6 +3879,7 @@ const ServicePlanEditor = ({
   const closeShareMenus = useCallback(() => {
     setShareMenuOpen(false);
     setPlanActionsOpen(false);
+    setPlanActionsView("root");
   }, []);
 
   const shareViewActions = (

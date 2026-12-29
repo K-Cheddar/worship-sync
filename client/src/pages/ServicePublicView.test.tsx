@@ -461,6 +461,8 @@ describe("ServicePublicView equipment assignments", () => {
     expect(screen.queryByRole("button", { name: /^Open Notes filters:/ })).not.toBeInTheDocument();
     await waitFor(() => {
       expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
+    });
+    await waitFor(() => {
       expect(localStorage.getItem("worshipsyncServicePublicNotesRole")).toBeNull();
     });
     await userEvent.setup().click(screen.getByRole("button", { name: "Service options" }));

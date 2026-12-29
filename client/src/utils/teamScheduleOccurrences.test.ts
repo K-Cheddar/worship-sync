@@ -14,6 +14,7 @@ import {
   occurrenceIdsMatch,
   preserveStoredOccurrenceIds,
   resolveOccurrenceIdentity,
+  resolveOccurrenceServiceDate,
   serviceDateTimeInTimeZone,
 } from "./teamScheduleOccurrences";
 
@@ -563,6 +564,66 @@ describe("generateScheduleOccurrences", () => {
 });
 
 describe("legacy schedule occurrence compatibility", () => {
+  it("resolves actual service dates from the church timezone at UTC month boundaries", () => {
+    expect(resolveOccurrenceServiceDate({
+      occurrenceId: "watch-night@2026-12-31",
+      startsAt: "2027-01-01T04:30:00.000Z",
+    }, "America/New_York")).toBe("2026-12-31");
+    expect(resolveOccurrenceIdentity({
+      occurrenceId: "watch-night@2026-12-31",
+      serviceId: "watch-night",
+      startsAt: "2027-01-01T04:30:00.000Z",
+    }, "America/New_York")?.serviceDate).toBe("2026-12-31");
+  });
+
+  it("fails closed when a logical ID date disagrees with the church-local start date", () => {
+    const inconsistent = {
+      occurrenceId: "sabbath@2026-10-04",
+      serviceId: "sabbath",
+      startsAt: "2026-10-04T01:00:00.000Z",
+    };
+    expect(resolveOccurrenceServiceDate(inconsistent, "America/New_York")).toBe("");
+    expect(resolveOccurrenceIdentity(inconsistent, "America/New_York")).toBeNull();
+  });
+
+  it("uses the actual date for display and preserves the original logical date for moved services", () => {
+    const moved = {
+      occurrenceId: "sabbath@2026-10-03",
+      logicalOccurrenceId: "sabbath@2026-10-03",
+      originalServiceDate: "2026-10-03",
+      serviceId: "sabbath",
+      startsAt: "2026-10-10T14:00:00.000Z",
+      serviceDate: "2026-10-10",
+    };
+    expect(resolveOccurrenceServiceDate(moved, "America/New_York")).toBe("2026-10-10");
+    expect(resolveOccurrenceIdentity(moved, "America/New_York")).toMatchObject({
+      logicalOccurrenceId: "sabbath@2026-10-03",
+      serviceDate: "2026-10-10",
+    });
+  });
+
+  it("accepts a legacy moved record with an updated service date and unchanged occurrence ID", () => {
+    const moved = {
+      occurrenceId: "sabbath@2026-10-03",
+      serviceId: "sabbath",
+      startsAt: "2026-10-10T14:00:00.000Z",
+      serviceDate: "2026-10-10",
+    };
+    expect(resolveOccurrenceServiceDate(moved, "America/New_York")).toBe("2026-10-10");
+    expect(resolveOccurrenceIdentity(moved, "America/New_York")?.logicalOccurrenceId)
+      .toBe("sabbath@2026-10-03");
+  });
+
+  it("rejects malformed explicit dates and retains a valid id-date-only legacy occurrence", () => {
+    expect(resolveOccurrenceServiceDate({
+      occurrenceId: "sabbath@2026-10-03",
+      serviceDate: "2026-02-30",
+    }, "America/New_York")).toBe("");
+    expect(resolveOccurrenceServiceDate({
+      occurrenceId: "sabbath@2026-10-03",
+    }, "America/New_York")).toBe("2026-10-03");
+  });
+
   it("requires serviceDate and startsAt to share the church-local date", () => {
     expect(resolveOccurrenceIdentity({
       occurrenceId: "sabbath@2026-10-03",
@@ -782,7 +843,7 @@ describe("getSharedOccurrenceTiming", () => {
     expect(label).toContain("Sat");
     expect(label).toContain("Oct 3");
     expect(label).toContain("11:30 PM");
-    expect(getOccurrenceDate(lateSaturday, "Pacific/Auckland")).toBe("2026-10-03");
+    expect(getOccurrenceDate(lateSaturday, "America/New_York")).toBe("2026-10-03");
   });
 });
 

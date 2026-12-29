@@ -1340,7 +1340,10 @@ describe("Teams", () => {
   });
 
   it("keeps a future period virtual until the first assignment and then uses the persisted id", async () => {
-    const user = userEvent.setup();
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
+    setServerTimeOffset(0);
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
     const serviceId = "service-next-period";
     const positionId = "position-vocal";
     mockState = {
@@ -1388,7 +1391,10 @@ describe("Teams", () => {
       };
       return { success: true, created: true, schedule: ensuredSchedule };
     });
-    const firstFuturePeriod = shiftRange("upcoming", calendarMonthRange(new Date()), 1);
+    // Upcoming finds the next Saturday in January across the December boundary;
+    // Next period must therefore create February, then March.
+    const januaryOccurrenceMonth = calendarMonthRange(new Date("2027-01-02T15:00:00.000Z"));
+    const firstFuturePeriod = shiftRange("upcoming", januaryOccurrenceMonth, 1);
     const secondFuturePeriod = shiftRange("upcoming", firstFuturePeriod, 1);
     mockUpdateTeamScheduleAssignment.mockImplementation(async (_churchId, scheduleId, body) => ({
       success: true,
@@ -1470,7 +1476,10 @@ describe("Teams", () => {
   });
 
   it("keeps a pending virtual-period assignment visible and saves it after switching periods", async () => {
-    const user = userEvent.setup();
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
+    setServerTimeOffset(0);
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
     const serviceId = "service-next-period";
     const positionId = "position-vocal";
     mockState = {
@@ -1502,7 +1511,10 @@ describe("Teams", () => {
       schedules: [],
     }));
 
-    const firstFuturePeriod = shiftRange("upcoming", calendarMonthRange(new Date()), 1);
+    // Pin the upcoming service month to January so the first Next action crosses
+    // into February and the second lands in March.
+    const januaryOccurrenceMonth = calendarMonthRange(new Date("2027-01-02T15:00:00.000Z"));
+    const firstFuturePeriod = shiftRange("upcoming", januaryOccurrenceMonth, 1);
     const secondFuturePeriod = shiftRange("upcoming", firstFuturePeriod, 1);
     const makeEnsuredSchedule = (
       body: Parameters<typeof ensureTeamScheduleForPeriod>[1],

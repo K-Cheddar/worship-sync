@@ -33,6 +33,7 @@ const mockUseBoardEventStream = jest.mocked(useBoardEventStream);
 describe("BoardPage", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     jest.clearAllMocks();
     mockGetBoardAlias.mockResolvedValue({
       alias: {
@@ -78,7 +79,12 @@ describe("BoardPage", () => {
       posts: [],
     });
     mockCreateBoardPost.mockResolvedValue({
-      post: {} as any,
+      post: {
+        _id: "post:board-a:new",
+        boardId: "board-a",
+      } as any,
+      ownerCredential: `bpo_${"a".repeat(43)}`,
+      ownerCredentialExpiresAt: Date.now() + 60_000,
     });
 
     const user = userEvent.setup();
@@ -95,8 +101,7 @@ describe("BoardPage", () => {
     await user.click(screen.getByRole("button", { name: /^Send$/i }));
 
     expect(mockGetBoardPosts).toHaveBeenCalledWith("sunday", {
-      includeHidden: false,
-      viewerAuthorId: "participant-123",
+      boardId: "board-a",
     });
     expect(mockCreateBoardPost).toHaveBeenCalledWith(
       "sunday",
@@ -108,6 +113,9 @@ describe("BoardPage", () => {
     );
     expect(mockGetBoardAlias).toHaveBeenCalledTimes(1);
     expect(mockGetBoardPosts).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem("worshipsync_board_post_owner:sunday:post%3Aboard-a%3Anew")).toContain(
+      `bpo_${"a".repeat(43)}`,
+    );
   });
 
   it("blocks continue when the display name is taken by another participant", async () => {
@@ -408,7 +416,7 @@ describe("BoardPage", () => {
         "sunday",
         "post:board-a:mine",
         expect.objectContaining({
-          authorId: "p1",
+          boardId: "board-a",
           text: "Updated question",
         }),
       );
@@ -425,7 +433,7 @@ describe("BoardPage", () => {
       expect(mockDeleteOwnBoardPost).toHaveBeenCalledWith(
         "sunday",
         "post:board-a:mine",
-        { authorId: "p1" },
+        { boardId: "board-a" },
       );
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /Delete this post/i })).not.toBeInTheDocument());
