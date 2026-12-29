@@ -258,8 +258,7 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
       email: `board-api-moderator-${suffix}@example.test`,
       churchId: ownerChurchId,
       role: "member",
-      controllerAccess: "view",
-      permissions: { boards: { moderate: true } },
+      controllerAccess: "full",
     });
     const fullController = await authService.seedActiveHumanBearerForServerTests({
       req: { session: {} },
