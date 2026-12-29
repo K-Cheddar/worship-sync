@@ -401,6 +401,29 @@ describe("LyricsEditor", () => {
         expect(currentArrangementProps.localArrangements[0].slides[1].boxes[0].words).toBe("Peer B");
       });
 
+      const currentArrangementProps = lastArrangementProps[lastArrangementProps.length - 1];
+      act(() => {
+        currentArrangementProps.setLocalArrangements((current: DBItem["arrangements"]) =>
+          current.map((arrangement) => ({
+            ...arrangement,
+            slides: arrangement.slides.map((slide) => slide.id === "A"
+              ? { ...slide, boxes: [{ ...slide.boxes[0], words: "Editor A second save" }] }
+              : slide),
+          })),
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(saveLyrics).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved on this device"));
+
+      const secondSaveBaseline = saveLyrics.mock.calls[1][0].baselineSong;
+      expect(secondSaveBaseline._rev).toBe(firstSavedSong._rev);
+      expect(secondSaveBaseline.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A", "Peer B"]);
+      const secondSavedSong = await loadSong(db, songId);
+      expect(secondSavedSong.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A second save", "Peer B"]);
+
       view.unmount();
     } finally {
       setActiveContentDatabase(null);

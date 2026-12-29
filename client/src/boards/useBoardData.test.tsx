@@ -89,7 +89,8 @@ describe("useBoardData request reconciliation", () => {
     const resetPosts = deferred<ReturnType<typeof postsResponse>>();
     jest.mocked(getBoardAlias)
       .mockResolvedValueOnce(aliasResponse("board-a"))
-      .mockReturnValueOnce(resetAlias.promise);
+      .mockReturnValueOnce(resetAlias.promise)
+      .mockResolvedValueOnce(aliasResponse("board-b", { churchLogoUrl: " /new-logo.png " }));
     jest.mocked(getBoardPosts)
       .mockResolvedValueOnce(postsResponse("board-a", [post("1", "board-a")]))
       .mockReturnValueOnce(resetPosts.promise);
@@ -97,12 +98,13 @@ describe("useBoardData request reconciliation", () => {
     const { result } = renderHook(() => useBoardData("sunday"));
     await waitFor(() => expect(result.current.alias?.currentBoardId).toBe("board-a"));
 
+    const delayedCreateContext = result.current.beginPostCreation();
     let hardResetLoad!: Promise<void>;
     act(() => { hardResetLoad = result.current.loadBoard(); });
     await waitFor(() => expect(getBoardAlias).toHaveBeenCalledTimes(2));
 
-    act(() => { result.current.reconcilePost(post("2", "board-a")); });
-    expect(result.current.posts.map(({ id }) => id)).toEqual(["1", "2"]);
+    act(() => { result.current.reconcilePost(post("2", "board-a"), delayedCreateContext); });
+    expect(result.current.posts.map(({ id }) => id)).toEqual(["1"]);
 
     await act(async () => {
       resetAlias.resolve(aliasResponse("board-b", { churchLogoUrl: " /new-logo.png " }));
@@ -121,6 +123,36 @@ describe("useBoardData request reconciliation", () => {
 
     act(() => { result.current.reconcilePost(post("4", "board-a")); });
     expect(result.current.posts.map(({ _id }) => _id)).toEqual(["post:board-b:3"]);
+  });
+
+  it("does not let a delayed create acknowledgement outlive a full refresh that started before its posts read", async () => {
+    const delayedAliasRead = deferred<ReturnType<typeof aliasResponse>>();
+    jest.mocked(getBoardAlias)
+      .mockResolvedValueOnce(aliasResponse("board-a"))
+      .mockReturnValueOnce(delayedAliasRead.promise)
+      .mockResolvedValueOnce(aliasResponse("board-a"));
+    jest.mocked(getBoardPosts)
+      .mockResolvedValueOnce(postsResponse("board-a", []))
+      .mockResolvedValueOnce(postsResponse("board-a", []));
+
+    const { result } = renderHook(() => useBoardData("sunday"));
+    await waitFor(() => expect(result.current.alias?.currentBoardId).toBe("board-a"));
+    const delayedCreateContext = result.current.beginPostCreation();
+    let authoritativeRefresh!: Promise<void>;
+    act(() => { authoritativeRefresh = result.current.loadBoard(); });
+    await waitFor(() => expect(getBoardAlias).toHaveBeenCalledTimes(2));
+
+    act(() => { result.current.reconcilePost(post("deleted-before-ack", "board-a"), delayedCreateContext); });
+    expect(result.current.posts).toEqual([]);
+
+    await act(async () => {
+      delayedAliasRead.resolve(aliasResponse("board-a"));
+      await authoritativeRefresh;
+    });
+
+    expect(getBoardAlias).toHaveBeenCalledTimes(3);
+    expect(getBoardPosts).toHaveBeenCalledTimes(2);
+    expect(result.current.posts).toEqual([]);
   });
 
   it("coalesces full refresh requests and commits alias metadata with that refresh's posts", async () => {
@@ -208,9 +240,11 @@ describe("useBoardData request reconciliation", () => {
     let moderationRefresh!: Promise<void>;
     act(() => { moderationRefresh = result.current.loadPosts(); });
     await waitFor(() => expect(getBoardPosts).toHaveBeenCalledTimes(2));
+    const simultaneousPostA = result.current.beginPostCreation();
+    const simultaneousPostB = result.current.beginPostCreation();
     act(() => {
-      result.current.reconcilePost(post("2", "board-a"));
-      result.current.reconcilePost(post("3", "board-a"));
+      result.current.reconcilePost(post("2", "board-a"), simultaneousPostA);
+      result.current.reconcilePost(post("3", "board-a"), simultaneousPostB);
       void result.current.loadPosts();
     });
     expect(result.current.posts.map(({ id }) => id)).toEqual(["1", "2", "3"]);

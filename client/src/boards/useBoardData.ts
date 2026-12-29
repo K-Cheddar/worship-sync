@@ -11,6 +11,11 @@ export type BoardConnectionStatus = {
 const getRetryDelay = (attempt: number) => Math.min(30000, 5000 * 2 ** attempt);
 
 type ConfirmedPost = { post: DBBoardPost; sequence: number };
+export type BoardPostCreateContext = {
+  aliasId: string;
+  boardId: string;
+  postRefreshSequence: number;
+};
 
 const sortPosts = (posts: DBBoardPost[]) =>
   posts.sort((a, b) => a.timestamp - b.timestamp || a._id.localeCompare(b._id));
@@ -42,6 +47,7 @@ export const useBoardData = (aliasId: string) => {
   const loadPostsRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const confirmedPostSequenceRef = useRef(0);
   const confirmedPostsByBoardRef = useRef(new Map<string, Map<string, ConfirmedPost>>());
+  const postRefreshSequenceRef = useRef(0);
 
   const clearRetryTimeout = useCallback(() => {
     if (retryTimeoutRef.current) {
@@ -142,6 +148,7 @@ export const useBoardData = (aliasId: string) => {
         fullRefreshAgainRef.current = false;
         const requestId = ++requestIdRef.current;
         const requestSequence = confirmedPostSequenceRef.current;
+        postRefreshSequenceRef.current += 1;
         try {
           if (!hasLoadedOnceRef.current) {
             setConnectionStatus({
@@ -219,6 +226,7 @@ export const useBoardData = (aliasId: string) => {
         const requestSequence = confirmedPostSequenceRef.current;
         const requestBoardId = aliasRef.current?.currentBoardId;
         if (!requestBoardId) return;
+        postRefreshSequenceRef.current += 1;
         try {
           const postsResponse = await getBoardPosts(aliasId, { boardId: requestBoardId });
           if (!isMountedRef.current || requestId !== requestIdRef.current ||
@@ -262,6 +270,16 @@ export const useBoardData = (aliasId: string) => {
     void loadBoard();
   }, [clearRetryTimeout, loadBoard]);
 
+  const beginPostCreation = useCallback((): BoardPostCreateContext | null => {
+    const boardId = aliasRef.current?.currentBoardId;
+    if (!boardId) return null;
+    return {
+      aliasId,
+      boardId,
+      postRefreshSequence: postRefreshSequenceRef.current,
+    };
+  }, [aliasId]);
+
   const updateAlias = useCallback(
     (
       updater:
@@ -284,13 +302,22 @@ export const useBoardData = (aliasId: string) => {
     [],
   );
 
-  const reconcilePost = useCallback((post: DBBoardPost) => {
+  const reconcilePost = useCallback((post: DBBoardPost, createContext?: BoardPostCreateContext | null) => {
     const currentAlias = aliasRef.current;
     if (
       post.aliasId !== aliasId ||
       currentAlias?.aliasId !== aliasId ||
       currentAlias.currentBoardId !== post.boardId
     ) return;
+
+    if (createContext && createContext.aliasId === aliasId && createContext.boardId === post.boardId &&
+      createContext.postRefreshSequence < postRefreshSequenceRef.current) {
+      // A board snapshot started after this create request and owns the newer
+      // moderation/deletion state. Keep its result and ask for one fresh read
+      // after any in-flight request settles instead of restoring the create ack.
+      void loadPostsRef.current();
+      return;
+    }
 
     const sequence = ++confirmedPostSequenceRef.current;
     const confirmedForBoard = confirmedPostsByBoardRef.current.get(post.boardId) ?? new Map();
@@ -345,6 +372,7 @@ export const useBoardData = (aliasId: string) => {
     loadPosts,
     retryNow,
     updateAlias,
+    beginPostCreation,
     reconcilePost,
     clearBoard,
   };

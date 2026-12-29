@@ -12,12 +12,17 @@ jest.mock("../../../hooks", () => ({
 }));
 jest.mock("../LyricsEditorPanel", () => ({
   __esModule: true,
-  default: ({ song, onSaveLyrics }: { song: DBItem; onSaveLyrics?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void> }) => (
-    <div>
-      <span>{song.name}: {song.arrangements[0].slides.length} authored slides</span>
-      <button onClick={() => { void onSaveLyrics?.({ baselineSong: song, arrangements: song.arrangements, selectedArrangement: 0 }).catch(() => undefined); }}>Save hydrated lyrics</button>
-    </div>
-  ),
+  default: function MockLyricsEditorPanel({ song, onSaveLyrics }: { song: DBItem; onSaveLyrics?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void> }) {
+    const React = jest.requireActual<typeof import("react")>("react");
+    const [draft, setDraft] = React.useState("");
+    return (
+      <div>
+        <span>{song.name}: {song.arrangements[0].slides.length} authored slides</span>
+        <textarea aria-label="Unsaved editor draft" value={draft} onChange={(event) => setDraft(event.target.value)} />
+        <button onClick={() => { void onSaveLyrics?.({ baselineSong: song, arrangements: song.arrangements, selectedArrangement: 0 }).catch(() => undefined); }}>Save hydrated lyrics</button>
+      </div>
+    );
+  },
 }));
 const fullSong = (id = "song-1"): DBItem => ({
   _id: id, type: "song", name: id, selectedArrangement: 0, slides: [],
@@ -32,6 +37,11 @@ const projection = (id = "song-1") => {
 };
 const testOwner: ItemContentOwner = { scopeId: "lyrics-test/account-a", databaseKey: "lyrics-test", churchId: "church-test", accountId: "account-a" };
 const ownerFor = (accountId: string): ItemContentOwner => ({ ...testOwner, scopeId: `lyrics-test/${accountId}`, accountId });
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
+};
 const editor = (
   db: PouchDB.Database,
   song: DBItem,
@@ -115,6 +125,89 @@ describe("library lyrics editor exact v2 hydration", () => {
     expect(await screen.findByText("song-1: 2 authored slides")).toBeInTheDocument();
     expect(loadSong).toHaveBeenCalledTimes(2);
     expect(db.changes).toHaveBeenCalledWith({ since: "now", live: true, include_docs: false });
+  });
+
+  it("keeps the active editor and unsaved draft when a background prop hydration fails", async () => {
+    const feed: { on: jest.Mock; cancel: jest.Mock } = {
+      on: jest.fn(),
+      cancel: jest.fn(),
+    };
+    feed.on.mockReturnValue(feed);
+    const db = { changes: jest.fn(() => feed) } as unknown as PouchDB.Database;
+    jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(fullSong())
+      .mockRejectedValueOnce(new Error("Temporary background read failure"));
+    const owner = ownerFor("background-read-failure");
+    const view = render(editor(db, projection(), undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+    fireEvent.change(screen.getByRole("textbox", { name: "Unsaved editor draft" }), {
+      target: { value: "Local unsaved words" },
+    });
+
+    view.rerender(editor(db, { ...projection(), _rev: "6-root" }, undefined, owner));
+    await waitFor(() => expect(persistence.loadSong).toHaveBeenCalledTimes(2));
+
+    expect(screen.getByText("song-1: 1 authored slides")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Unsaved editor draft" })).toHaveValue("Local unsaved words");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("coalesces prop and child refreshes and ignores a stale response from the previous hydration lifecycle", async () => {
+    let onChange: ((change: { id: string }) => void) | undefined;
+    const feeds: Array<{ on: jest.Mock; cancel: jest.Mock }> = [];
+    const db = {
+      changes: jest.fn(() => {
+        const feed: { on: jest.Mock; cancel: jest.Mock } = {
+          on: jest.fn((event: string, callback: (change: { id: string }) => void) => {
+            if (event === "change") onChange = callback;
+            return feed;
+          }),
+          cancel: jest.fn(),
+        };
+        feeds.push(feed);
+        return feed;
+      }),
+    } as unknown as PouchDB.Database;
+    const staleChildRead = deferred<DBItem>();
+    const stalePropRead = deferred<DBItem>();
+    const latestRead = deferred<DBItem>();
+    const baseSong = { ...fullSong(), docType: "song-v2-root" as const };
+    const latestSong = { ...baseSong, name: "Newest saved song", _rev: "7-root" };
+    const loadSong = jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(baseSong)
+      .mockReturnValueOnce(staleChildRead.promise)
+      .mockReturnValueOnce(stalePropRead.promise)
+      .mockReturnValueOnce(latestRead.promise);
+    const owner = ownerFor("overlapping-refreshes");
+    const view = render(editor(db, projection(), undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+
+    act(() => onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "old-child") }));
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(2));
+
+    const refreshedProjection = { ...projection(), _rev: "6-root" };
+    view.rerender(editor(db, refreshedProjection, undefined, owner));
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      staleChildRead.resolve({ ...baseSong, name: "Stale child result" });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Stale child result: 1 authored slides")).not.toBeInTheDocument();
+
+    act(() => onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "new-child") }));
+    await act(async () => {
+      stalePropRead.resolve({ ...baseSong, name: "Older prop result" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      latestRead.resolve(latestSong);
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Newest saved song: 1 authored slides")).toBeInTheDocument();
+    expect(screen.queryByText("Older prop result: 1 authored slides")).not.toBeInTheDocument();
+    expect(feeds[0].cancel).toHaveBeenCalled();
   });
 
   it("ignores a stale hydration after switching songs", async () => {

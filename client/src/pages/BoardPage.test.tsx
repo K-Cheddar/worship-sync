@@ -133,7 +133,7 @@ describe("BoardPage", () => {
     );
   });
 
-  it("keeps the submitted post and ownership controls when the create event refresh settles later", async () => {
+  it("preserves moderation already applied by an authoritative refresh before the create response", async () => {
     localStorage.setItem("worshipsyncBoardName", "Taylor");
     localStorage.setItem("worshipsyncBoardParticipantId", "participant-123");
     const createResponse = deferred<Awaited<ReturnType<typeof createBoardPost>>>();
@@ -144,7 +144,22 @@ describe("BoardPage", () => {
     });
     mockGetBoardPosts
       .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] })
-      .mockReturnValueOnce(eventRefresh.promise);
+      .mockReturnValueOnce(eventRefresh.promise)
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [{
+        _id: "post:board-a:submitted",
+        type: "post",
+        id: "submitted",
+        aliasId: "sunday",
+        boardId: "board-a",
+        database: "demo",
+        author: "Taylor",
+        authorId: "participant-123",
+        text: "My hidden question",
+        timestamp: 2,
+        hidden: true,
+        highlighted: false,
+        _rev: "3-moderated",
+      } as any] });
     mockCreateBoardPost.mockReturnValueOnce(createResponse.promise);
 
     const user = userEvent.setup();
@@ -172,8 +187,14 @@ describe("BoardPage", () => {
       highlighted: false,
     } as const;
     await act(async () => {
+      eventRefresh.resolve({ aliasId: "sunday", boardId: "board-a", posts: [{ ...post, hidden: true, _rev: "2-moderated" } as any] });
+      await eventRefresh.promise;
+    });
+    expect(await screen.findByText("Hidden from others")).toBeInTheDocument();
+
+    await act(async () => {
       createResponse.resolve({
-        post: post as any,
+        post: { ...post, hidden: false } as any,
         ownerCredential: `bpo_${"e".repeat(43)}`,
         ownerCredentialExpiresAt: Date.now() + 60_000,
       });
@@ -184,14 +205,66 @@ describe("BoardPage", () => {
     expect(screen.getByText("Hidden from others")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit this post" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete this post" })).toBeInTheDocument();
-
-    await act(async () => {
-      eventRefresh.resolve({ aliasId: "sunday", boardId: "board-a", posts: [] });
-      await eventRefresh.promise;
-    });
-
+    expect(mockGetBoardPosts).toHaveBeenCalledTimes(3);
     expect(screen.getByText(/^My hidden question$/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit this post" })).toBeInTheDocument();
+  });
+
+  it("keeps a deleted post absent when its delayed creation acknowledgement arrives", async () => {
+    localStorage.setItem("worshipsyncBoardName", "Taylor");
+    localStorage.setItem("worshipsyncBoardParticipantId", "participant-123");
+    const createResponse = deferred<Awaited<ReturnType<typeof createBoardPost>>>();
+    const deletionRefresh = deferred<Awaited<ReturnType<typeof getBoardPosts>>>();
+    let refreshCallback: ((event: { type: string }) => void) | undefined;
+    mockUseBoardEventStream.mockImplementation((_aliasId, onMessage) => {
+      refreshCallback = onMessage;
+    });
+    mockGetBoardPosts
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] })
+      .mockReturnValueOnce(deletionRefresh.promise)
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] });
+    mockCreateBoardPost.mockReturnValueOnce(createResponse.promise);
+
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(await screen.findByLabelText(/Question/i), "Deleted while response waited");
+    await user.click(screen.getByRole("button", { name: /^Send$/i }));
+    await waitFor(() => expect(mockCreateBoardPost).toHaveBeenCalledTimes(1));
+
+    act(() => refreshCallback?.({ type: "post-deleted" }));
+    await waitFor(() => expect(mockGetBoardPosts).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      deletionRefresh.resolve({ aliasId: "sunday", boardId: "board-a", posts: [] });
+      await deletionRefresh.promise;
+    });
+
+    await act(async () => {
+      createResponse.resolve({
+        post: {
+          _id: "post:board-a:deleted-late",
+          type: "post",
+          id: "deleted-late",
+          aliasId: "sunday",
+          boardId: "board-a",
+          database: "demo",
+          author: "Taylor",
+          authorId: "participant-123",
+          text: "Deleted while response waited",
+          timestamp: 3,
+          hidden: false,
+          highlighted: false,
+        } as any,
+        ownerCredential: `bpo_${"d".repeat(43)}`,
+        ownerCredentialExpiresAt: Date.now() + 60_000,
+      });
+      await createResponse.promise;
+    });
+
+    await waitFor(() => expect(mockGetBoardPosts).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText(/^Deleted while response waited$/i)).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("worshipsync_board_post_owner:sunday:post%3Aboard-a%3Adeleted-late")).toContain(
+      `bpo_${"d".repeat(43)}`,
+    );
   });
 
   it("explains when an apparent own or legacy post has no verifiable owner credential", async () => {

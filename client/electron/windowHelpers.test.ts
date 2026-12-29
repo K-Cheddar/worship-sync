@@ -13,6 +13,8 @@ import {
   getDefaultAlwaysOnTopForSurface,
   resolveAlwaysOnTopForSurface,
   setupAlwaysOnTopPolicy,
+  getFailedWindowRecoveryAction,
+  createWindowPlacementRequestGuard,
   placeWindowOnDisplay,
   waitForFullScreenState,
   setupReadyToShow,
@@ -523,6 +525,41 @@ describe("setupSharedSessionWindowOpenHandler", () => {
 });
 
 describe("native display placement", () => {
+  it("reloads a failed window in place on the requested display and moves it when the request targets another display", () => {
+    expect(getFailedWindowRecoveryAction(1, 1, true)).toBe("reload");
+    expect(getFailedWindowRecoveryAction(2, 1, true)).toBe("move");
+    expect(getFailedWindowRecoveryAction(2, 1, false)).toBe("unavailable");
+  });
+
+  it("moves the existing failed native window to a different requested display without replacing its identity", async () => {
+    const failedWindow = makeNativeWindow({ initialDisplayId: 1 });
+    const savePreference = jest.fn();
+    const action = getFailedWindowRecoveryAction(2, 1, true);
+    expect(action).toBe("move");
+    await expect(placeWindowOnDisplay(
+      failedWindow as any,
+      2,
+      (id) => nativeDisplays.find((display) => display.id === id) as any,
+      () => failedWindow.getBounds().x === 1920 ? 2 : 1,
+      () => !failedWindow.isDestroyed(),
+      savePreference,
+    )).resolves.toBe("placed");
+
+    expect(failedWindow.isDestroyed()).toBe(false);
+    expect(failedWindow.getBounds().x).toBe(1920);
+    expect(savePreference).toHaveBeenCalledWith(2);
+  });
+
+  it("lets only the latest overlapping open placement request continue", () => {
+    const requests = createWindowPlacementRequestGuard();
+    const first = requests.begin("projector");
+    const second = requests.begin("projector");
+
+    expect(requests.isCurrent("projector", first)).toBe(false);
+    expect(requests.isCurrent("projector", second)).toBe(true);
+    expect(requests.isCurrent("monitor", second)).toBe(false);
+  });
+
   it("waits for macOS-style fullscreen events before changing bounds and confirms placement", async () => {
     const window = makeNativeWindow({ initialDisplayId: 1 });
     const sequence: string[] = [];

@@ -224,6 +224,23 @@ describe("displayWindowStore", () => {
     await expect(reloadReadiness).resolves.toBe("ready");
   });
 
+  it("publishes loading readiness when a failed native window begins in-place recovery", async () => {
+    const window = { id: "failed-same-display-projector" };
+    setDisplayWindow("projector", window);
+    const failedAttempt = getDisplayWindowLoadAttemptId("projector", window)!;
+    expect(markDisplayWindowFailed("projector", window, "renderer gone", failedAttempt)).toBe(true);
+    await expect(waitForDisplayWindowReadiness("projector", window)).resolves.toBe("failed");
+
+    const reloadAttempt = beginDisplayWindowLoad("projector", window)!;
+    const readiness = waitForDisplayWindowReadiness("projector", window);
+    expect(reloadAttempt).toBe(failedAttempt + 1);
+    expect(getDisplayWindowStatus("projector")).toMatchObject({ status: "loading", mainFrameLoaded: false });
+    expect(markDisplayWindowNavigationStarted("projector", window)).toBe(reloadAttempt);
+    expect(markDisplayWindowMainFrameLoaded("projector", window, reloadAttempt)).toBe(true);
+    expect(markDisplayWindowReady("projector", window, reloadAttempt)).toBe(true);
+    await expect(readiness).resolves.toBe("ready");
+  });
+
   it("keeps simultaneous reload waiters on the latest renderer attempt", async () => {
     const window = { id: "repeated-reload-projector" };
     setDisplayWindow("projector", window);

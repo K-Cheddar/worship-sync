@@ -273,6 +273,29 @@ type PlacementOperation = {
 
 const placementOperations = new WeakMap<BrowserWindow, PlacementOperation>();
 
+export const getFailedWindowRecoveryAction = (
+  requestedDisplayId: number,
+  currentDisplayId: number | undefined,
+  requestedDisplayAvailable: boolean,
+): "reload" | "move" | "unavailable" => {
+  if (!requestedDisplayAvailable) return "unavailable";
+  return currentDisplayId === requestedDisplayId ? "reload" : "move";
+};
+
+export const createWindowPlacementRequestGuard = () => {
+  const generations = new Map<string, number>();
+  return {
+    begin(windowKey: string): number {
+      const generation = (generations.get(windowKey) ?? 0) + 1;
+      generations.set(windowKey, generation);
+      return generation;
+    },
+    isCurrent(windowKey: string, generation: number): boolean {
+      return generations.get(windowKey) === generation;
+    },
+  };
+};
+
 export const waitForFullScreenState = (
   window: BrowserWindow,
   fullScreen: boolean,

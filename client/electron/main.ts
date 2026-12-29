@@ -49,6 +49,8 @@ import {
   applyAlwaysOnTopPolicy,
   resolveAlwaysOnTopForSurface,
   setupAlwaysOnTopPolicy,
+  getFailedWindowRecoveryAction,
+  createWindowPlacementRequestGuard,
   placeWindowOnDisplay,
   setupDisplayWindowFailureListeners,
   loadDisplayWindow,
@@ -802,14 +804,19 @@ const createWindowForKey = (
   initialDisplay?: Electron.Display,
 ): boolean => {
   if (isAppClosing) return false;
+  if (initialDisplay && !getDisplayById(initialDisplay.id)) return false;
   const existing = getDisplayWindow(windowKey) as BrowserWindow | null;
   if (existing && !existing.isDestroyed()) {
     const previousSurface = windowStateManager.getState(windowKey).surface;
     const lifecycle = getDisplayWindowStatus(windowKey);
-    if (!shouldRebuildWindowForSurface(previousSurface, surface)) {
-      if (lifecycle?.status === "failed") {
+    const failedWindowOnWrongDisplay = lifecycle?.status === "failed" && initialDisplay &&
+      getActualDisplayId(existing) !== initialDisplay.id;
+    if (!shouldRebuildWindowForSurface(previousSurface, surface) && !failedWindowOnWrongDisplay) {
+      if (lifecycle?.status === "failed" &&
+        (!initialDisplay || getActualDisplayId(existing) === initialDisplay.id)) {
         const loadAttemptId = beginDisplayWindowLoad(windowKey, existing);
         if (loadAttemptId === null) return false;
+        notifyWindowStateChanged();
         try {
           existing.webContents.reload();
         } catch (error) {
@@ -819,6 +826,7 @@ const createWindowForKey = (
             error instanceof Error ? error.message : "The display could not reload.",
             loadAttemptId,
           );
+          notifyWindowStateChanged();
         }
         return true;
       }
@@ -841,7 +849,10 @@ const createWindowForKey = (
   const route = getRouteForWindow(windowKey, surface);
   if (!route) return false;
 
-  const display = initialDisplay ?? windowStateManager.getDisplayForWindow(windowKey);
+  const display = initialDisplay
+    ? getDisplayById(initialDisplay.id)
+    : windowStateManager.getDisplayForWindow(windowKey);
+  if (!display) return false;
   const bounds = windowStateManager.getWindowBounds(display);
 
   const newWindow = createDisplayWindow({
@@ -2160,12 +2171,18 @@ const moveWindowToDisplay = async (
   return result;
 };
 
+const windowPlacementRequests = createWindowPlacementRequestGuard();
+
 // Generic IPC handlers
 ipcMain.handle(
   "move-window-to-display",
   async (_event, windowType: WindowType, displayId: number) => {
+    const requestGeneration = windowPlacementRequests.begin(windowType);
     const window = getWindowByType(windowType);
-    return await moveWindowToDisplay(window, windowType, displayId);
+    const result = await moveWindowToDisplay(window, windowType, displayId);
+    return windowPlacementRequests.isCurrent(windowType, requestGeneration)
+      ? result
+      : "superseded";
   },
 );
 
@@ -2178,6 +2195,9 @@ ipcMain.handle(
     surface?: string,
   ): Promise<WindowPlacementResult> => {
     if (isAppClosing) return "shutting-down";
+    const requestGeneration = windowPlacementRequests.begin(windowType);
+    const isCurrentRequest = () =>
+      windowPlacementRequests.isCurrent(windowType, requestGeneration);
     const targetDisplay = getDisplayById(displayId);
     if (!targetDisplay) return "display-unavailable";
 
@@ -2185,8 +2205,27 @@ ipcMain.handle(
     let lifecycle = getDisplayWindowStatus(windowType);
     if (window && !window.isDestroyed() && lifecycle?.status === "loading") {
       const readiness = await waitForDisplayWindowReadiness(windowType, window);
+      if (!isCurrentRequest()) return "superseded";
       if (readiness === "closed") return "window-not-open";
       lifecycle = getDisplayWindowStatus(windowType);
+    }
+
+    if (window && !window.isDestroyed() && lifecycle?.status === "failed" &&
+      !shouldRebuildWindowForSurface(
+        windowStateManager.getState(windowType).surface,
+        surface,
+      )) {
+      const recoveryAction = getFailedWindowRecoveryAction(
+        displayId,
+        getActualDisplayId(window),
+        Boolean(getDisplayById(displayId)),
+      );
+      if (recoveryAction === "unavailable") return "display-unavailable";
+      if (recoveryAction === "move") {
+        const placement = await moveWindowToDisplay(window, windowType, displayId);
+        if (!isCurrentRequest()) return "superseded";
+        if (placement !== "placed") return placement;
+      }
     }
 
     if (
@@ -2199,16 +2238,20 @@ ipcMain.handle(
       )
     ) {
       const result = await moveWindowToDisplay(window, windowType, displayId);
+      if (!isCurrentRequest()) return "superseded";
       if (result === "placed") await focusDisplayWindow(windowType, window);
       return result;
     }
 
+    if (!isCurrentRequest()) return "superseded";
+    if (!getDisplayById(displayId)) return "display-unavailable";
     if (!createWindowForKey(windowType, surface, targetDisplay)) {
       return isAppClosing ? "shutting-down" : "window-load-failed";
     }
     window = getWindowByType(windowType);
     if (!window || window.isDestroyed()) return "window-not-open";
     const readiness = await waitForDisplayWindowReadiness(windowType, window);
+    if (!isCurrentRequest()) return "superseded";
     if (readiness !== "ready") {
       const failedState = getDisplayWindowStatus(windowType);
       if (
@@ -2226,6 +2269,7 @@ ipcMain.handle(
       return readiness === "closed" ? "window-not-open" : "window-load-failed";
     }
 
+    if (!isCurrentRequest()) return "superseded";
     if (isAppClosing) return "shutting-down";
     if (!getDisplayById(displayId)) {
       clearDisplayWindowIfMatches(windowType, window);

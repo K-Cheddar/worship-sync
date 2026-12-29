@@ -136,22 +136,48 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
       setLibraryLoad(null);
       return;
     }
-    let cancelled = false;
+    let active = true;
+    let loading = false;
+    let refreshAgain = false;
     const loadingOwnerKey = sessionOwnerKey;
-    setLibraryLoad((current) => current && current.songId === v2SongId &&
-      current.db === db && current.ownerKey === loadingOwnerKey
-      ? current
-      : null);
+    const matchesCurrentSong = (current: typeof libraryLoad): current is NonNullable<typeof libraryLoad> =>
+      Boolean(current && current.songId === v2SongId && current.db === db && current.ownerKey === loadingOwnerKey);
+    setLibraryLoad((current) => matchesCurrentSong(current) ? current : null);
+
     const hydrate = async () => {
-      try {
-        const hydrated = await loadSong(db, v2SongId);
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, song: hydrated });
-      } catch {
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, error: "Could not load this song. Close and try again." });
+      if (loading) {
+        refreshAgain = true;
+        return;
       }
+      loading = true;
+      do {
+        refreshAgain = false;
+        try {
+          const hydrated = await loadSong(db, v2SongId);
+          if (active) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, song: hydrated });
+        } catch {
+          if (active) setLibraryLoad((current) => matchesCurrentSong(current) && current.song
+            ? current
+            : { songId: v2SongId, db, ownerKey: loadingOwnerKey, error: "Could not load this song. Close and try again." });
+        }
+      } while (active && refreshAgain);
+      loading = false;
     };
+
     void hydrate();
-    return () => { cancelled = true; };
+    const changes = isLibraryEditor && ownerStatus === "active" && typeof db.changes === "function"
+      ? db.changes({ since: "now", live: true, include_docs: false })
+        .on("change", (change) => {
+          if (getSongV2DocumentIdentity(change.id)?.songId === v2SongId) void hydrate();
+        })
+        .on("error", () => {
+          // A live refresh failure must not discard the last complete editor copy.
+        })
+      : null;
+    return () => {
+      active = false;
+      changes?.cancel();
+    };
   }, [
     db,
     editorIsOpen,
@@ -162,51 +188,6 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
     v2SongId,
     v2SongSourceSignature,
   ]);
-
-  useEffect(() => {
-    if (!db || !recoveryOwner || !editorIsOpen || !isLibraryEditor ||
-      !v2SongId || ownerStatus !== "active" || typeof db.changes !== "function") return;
-    let active = true;
-    let loading = false;
-    let refreshAgain = false;
-    const loadLatestChildren = async () => {
-      if (loading) {
-        refreshAgain = true;
-        return;
-      }
-      loading = true;
-      do {
-        refreshAgain = false;
-        try {
-          const hydrated = await loadSong(db, v2SongId);
-          if (active) {
-            setLibraryLoad({
-              songId: v2SongId,
-              db,
-              ownerKey: sessionOwnerKey,
-              song: hydrated,
-            });
-          }
-        } catch {
-          // A transient child read must not replace the last usable editor copy.
-        }
-      } while (active && refreshAgain);
-      loading = false;
-    };
-    const changes = db.changes({ since: "now", live: true, include_docs: false })
-      .on("change", (change) => {
-        if (getSongV2DocumentIdentity(change.id)?.songId === v2SongId) {
-          void loadLatestChildren();
-        }
-      })
-      .on("error", () => {
-        // A live refresh failure must not discard the last complete editor copy.
-      });
-    return () => {
-      active = false;
-      changes.cancel();
-    };
-  }, [db, editorIsOpen, isLibraryEditor, ownerStatus, recoveryOwner, sessionOwnerKey, v2SongId]);
 
   useEffect(() => {
     if (isLibraryEditor) return;

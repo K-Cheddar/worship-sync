@@ -75,6 +75,7 @@ const BoardPage = () => {
     retryNow,
     clearBoard,
     reconcilePost,
+    beginPostCreation,
   } = useBoardData(aliasId);
   const activeAliasIdRef = useRef(aliasId);
   activeAliasIdRef.current = aliasId;
@@ -271,6 +272,7 @@ const BoardPage = () => {
     if (!aliasId) return;
     setIsSubmitting(true);
     setPostSubmitError("");
+    const postCreateContext = beginPostCreation();
     try {
       const result = await createBoardPost(aliasId, {
         author,
@@ -286,7 +288,7 @@ const BoardPage = () => {
         expiresAt: result.ownerCredentialExpiresAt,
       });
       if (activeAliasIdRef.current === aliasId) {
-        reconcilePost(result.post);
+        reconcilePost(result.post, postCreateContext);
       }
       setText("");
     } catch (nextError) {
