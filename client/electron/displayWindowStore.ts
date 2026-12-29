@@ -5,6 +5,8 @@ type DisplayWindowEntry = {
   window: unknown;
   status: DisplayWindowStatus;
   mainFrameLoaded: boolean;
+  loadAttemptId: number;
+  navigationStarted: boolean;
   error?: string;
   readiness: Promise<DisplayWindowReadiness>;
   resolveReadiness: (status: DisplayWindowReadiness) => void;
@@ -12,6 +14,14 @@ type DisplayWindowEntry = {
 };
 
 const displayWindows = new Map<string, DisplayWindowEntry>();
+
+const createReadiness = () => {
+  let resolveReadiness!: (status: DisplayWindowReadiness) => void;
+  const readiness = new Promise<DisplayWindowReadiness>((resolve) => {
+    resolveReadiness = resolve;
+  });
+  return { readiness, resolveReadiness };
+};
 
 const retireEntry = (entry: DisplayWindowEntry): void => {
   entry.resolveReadiness("closed");
@@ -42,16 +52,62 @@ export function getDisplayWindowStatus(
     : null;
 }
 
+export function getDisplayWindowLoadAttemptId(
+  displayType: string,
+  expectedWindow: unknown,
+): number | null {
+  const entry = displayWindows.get(displayType);
+  return entry?.window === expectedWindow ? entry.loadAttemptId : null;
+}
+
 export function markDisplayWindowMainFrameLoaded(
   displayType: string,
   expectedWindow: unknown,
+  loadAttemptId: number,
 ): boolean {
   const entry = displayWindows.get(displayType);
-  if (!entry || entry.window !== expectedWindow || entry.status !== "loading") {
+  if (!entry || entry.window !== expectedWindow || entry.status !== "loading" ||
+    entry.loadAttemptId !== loadAttemptId) {
     return false;
   }
   entry.mainFrameLoaded = true;
   return true;
+}
+
+/** Invalidates readiness before an explicit renderer reload begins. */
+export function beginDisplayWindowLoad(
+  displayType: string,
+  expectedWindow: unknown,
+): number | null {
+  const entry = displayWindows.get(displayType);
+  if (!entry || entry.window !== expectedWindow) return null;
+  if (entry.status !== "loading") {
+    const deferred = createReadiness();
+    entry.readiness = deferred.readiness;
+    entry.resolveReadiness = deferred.resolveReadiness;
+  }
+  entry.loadAttemptId += 1;
+  entry.navigationStarted = false;
+  entry.status = "loading";
+  entry.mainFrameLoaded = false;
+  entry.error = undefined;
+  return entry.loadAttemptId;
+}
+
+/** Binds a main-frame navigation event to the current reload attempt. */
+export function markDisplayWindowNavigationStarted(
+  displayType: string,
+  expectedWindow: unknown,
+): number | null {
+  const entry = displayWindows.get(displayType);
+  if (!entry || entry.window !== expectedWindow) return null;
+  if (entry.status === "loading" && !entry.navigationStarted) {
+    entry.navigationStarted = true;
+    return entry.loadAttemptId;
+  }
+  const loadAttemptId = beginDisplayWindowLoad(displayType, expectedWindow);
+  if (loadAttemptId !== null) entry.navigationStarted = true;
+  return loadAttemptId;
 }
 
 export function waitForDisplayWindowReadiness(
@@ -66,9 +122,11 @@ export function waitForDisplayWindowReadiness(
 export function markDisplayWindowReady(
   displayType: string,
   expectedWindow: unknown,
+  loadAttemptId: number,
 ): boolean {
   const entry = displayWindows.get(displayType);
-  if (!entry || entry.window !== expectedWindow || entry.status !== "loading") {
+  if (!entry || entry.window !== expectedWindow || entry.status !== "loading" ||
+    entry.loadAttemptId !== loadAttemptId) {
     return false;
   }
   entry.status = "ready";
@@ -81,9 +139,10 @@ export function markDisplayWindowFailed(
   displayType: string,
   expectedWindow: unknown,
   error: string,
+  loadAttemptId: number,
 ): boolean {
   const entry = displayWindows.get(displayType);
-  if (!entry || entry.window !== expectedWindow) return false;
+  if (!entry || entry.window !== expectedWindow || entry.loadAttemptId !== loadAttemptId) return false;
   if (entry.status === "failed") return false;
   entry.status = "failed";
   entry.error = error;
@@ -115,14 +174,13 @@ export function setDisplayWindow(
     return;
   }
 
-  let resolveReadiness!: (status: DisplayWindowReadiness) => void;
-  const readiness = new Promise<DisplayWindowReadiness>((resolve) => {
-    resolveReadiness = resolve;
-  });
+  const { readiness, resolveReadiness } = createReadiness();
   displayWindows.set(displayType, {
     window,
     status: "loading",
     mainFrameLoaded: false,
+    loadAttemptId: 1,
+    navigationStarted: false,
     readiness,
     resolveReadiness,
     cleanups: new Set(),

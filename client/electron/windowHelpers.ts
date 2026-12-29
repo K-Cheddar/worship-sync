@@ -464,7 +464,11 @@ export const setupDisplayWindowFailureListeners = (
     isMainFrame: boolean,
   ) => {
     // Electron reports aborted navigations during renderer redirects as -3.
-    if (isMainFrame && errorCode !== -3) {
+    // A superseded main-frame navigation can fail after the replacement has
+    // already started. Keep that late event from failing the active attempt.
+    const currentMainFrameStillLoading = typeof webContents.isLoadingMainFrame === "function" &&
+      webContents.isLoadingMainFrame();
+    if (isMainFrame && errorCode !== -3 && !currentMainFrameStillLoading) {
       onFailure(`The display could not load: ${errorDescription}`);
     }
   };
@@ -570,51 +574,97 @@ export const setupReadyToShow = (
     saveWindowState?: boolean;
     validatePlacement?: () => boolean;
     applyAlwaysOnTopPolicy?: () => void;
-    onMainFrameLoaded?: () => void;
-    onReady?: () => void;
-    onFailure?: (message: string) => void;
+    onMainFrameLoadStarted?: () => number | null;
+    onMainFrameLoaded?: (loadAttemptId: number) => void;
+    onReady?: (loadAttemptId: number) => void;
+    onFailure?: (message: string, loadAttemptId: number) => void;
   } = {},
 ): (() => void) => {
   let disposed = false;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadAttemptId = 1;
   let hasMainFrameLoaded = false;
   let hasInitialPaint = false;
-  let readinessStarted = false;
+  let readinessStartedForAttempt = 0;
+  let observedMainFrameNavigation = false;
+  let initialNativeReadinessComplete = false;
   const readinessAbortController = new AbortController();
   const webContents = window.webContents;
   const isCurrent = () => !disposed && (options.isCurrentWindow?.() ?? true);
+  const isCurrentAttempt = (attempt: number) => isCurrent() && attempt === loadAttemptId;
   const turnAlwaysOnTopOff = () => {
     setAlwaysOnTopSafely(window, false);
   };
-  const onMainFrameLoaded = () => {
-    hasMainFrameLoaded = true;
-    options.onMainFrameLoaded?.();
-    startReadinessWhenComplete();
-  };
-  const onReadyToShow = () => {
-    hasInitialPaint = true;
-    startReadinessWhenComplete();
-  };
-  const startReadinessWhenComplete = () => {
-    if (
-      readinessStarted ||
-      !hasMainFrameLoaded ||
-      !hasInitialPaint ||
-      window.isDestroyed() ||
-      !isCurrent()
-    ) {
-      return;
-    }
-    readinessStarted = true;
+  const clearStartupTimer = () => {
     if (startupTimer !== null) {
       clearTimeout(startupTimer);
       startupTimer = null;
     }
+  };
+  const startStartupTimer = (attempt: number) => {
+    clearStartupTimer();
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (!window.isDestroyed() && isCurrentAttempt(attempt)) {
+        options.onFailure?.("The display did not finish opening.", attempt);
+      }
+    }, DISPLAY_WINDOW_STARTUP_TIMEOUT_MS);
+  };
+  const onMainFrameLoadStarted = (
+    _event: Electron.Event,
+    _navigationUrl: string,
+    isInPlace: boolean,
+    isMainFrame: boolean,
+  ) => {
+    if (!isMainFrame || isInPlace) return;
+    if (options.onMainFrameLoadStarted) {
+      const nextAttempt = options.onMainFrameLoadStarted();
+      if (nextAttempt === null) return;
+      loadAttemptId = nextAttempt;
+    } else if (observedMainFrameNavigation) {
+      loadAttemptId += 1;
+    }
+    observedMainFrameNavigation = true;
+    hasMainFrameLoaded = false;
+    readinessStartedForAttempt = 0;
+    startStartupTimer(loadAttemptId);
+  };
+  const onMainFrameLoaded = () => {
+    const currentAttempt = loadAttemptId;
+    hasMainFrameLoaded = true;
+    options.onMainFrameLoaded?.(currentAttempt);
+    if (initialNativeReadinessComplete) {
+      clearStartupTimer();
+      if (isCurrentAttempt(currentAttempt)) options.onReady?.(currentAttempt);
+      return;
+    }
+    startReadinessWhenComplete(currentAttempt);
+  };
+  const onReadyToShow = () => {
+    hasInitialPaint = true;
+    startReadinessWhenComplete(loadAttemptId);
+  };
+  const startReadinessWhenComplete = (attempt: number) => {
+    if (
+      readinessStartedForAttempt === attempt ||
+      !hasMainFrameLoaded ||
+      !hasInitialPaint ||
+      window.isDestroyed() ||
+      !isCurrentAttempt(attempt)
+    ) {
+      return;
+    }
+    readinessStartedForAttempt = attempt;
+    clearStartupTimer();
     void (async () => {
       try {
+        if (initialNativeReadinessComplete) {
+          if (isCurrentAttempt(attempt)) options.onReady?.(attempt);
+          return;
+        }
         if (options.validatePlacement && !options.validatePlacement()) {
           turnAlwaysOnTopOff();
-          options.onFailure?.("The selected display is no longer available.");
+          options.onFailure?.("The selected display is no longer available.", attempt);
           return;
         }
         window.show();
@@ -625,16 +675,16 @@ export const setupReadyToShow = (
           true,
           readinessAbortController.signal,
         );
-        if (!enteredFullScreen || window.isDestroyed() || !isCurrent()) {
-          if (!window.isDestroyed() && isCurrent()) {
+        if (!enteredFullScreen || window.isDestroyed() || !isCurrentAttempt(attempt)) {
+          if (!window.isDestroyed() && isCurrentAttempt(attempt)) {
             turnAlwaysOnTopOff();
-            options.onFailure?.("The display could not enter fullscreen.");
+            options.onFailure?.("The display could not enter fullscreen.", attempt);
           }
           return;
         }
         if (options.validatePlacement && !options.validatePlacement()) {
           turnAlwaysOnTopOff();
-          options.onFailure?.("The selected display is no longer available.");
+          options.onFailure?.("The selected display is no longer available.", attempt);
           return;
         }
         options.applyAlwaysOnTopPolicy?.();
@@ -642,24 +692,23 @@ export const setupReadyToShow = (
         if (options.saveWindowState !== false) {
           windowStateManager.saveWindowState(windowType, window);
         }
-        options.onReady?.();
+        initialNativeReadinessComplete = true;
+        options.onReady?.(attempt);
       } catch (error) {
+        if (!isCurrentAttempt(attempt)) return;
         turnAlwaysOnTopOff();
         options.onFailure?.(
           error instanceof Error ? error.message : "The display could not open.",
+          attempt,
         );
       }
     })();
   };
   if (window.isDestroyed() || webContents.isDestroyed()) return () => undefined;
+  webContents.on("did-start-navigation", onMainFrameLoadStarted);
   webContents.on("did-finish-load", onMainFrameLoaded);
   window.once("ready-to-show", onReadyToShow);
-  startupTimer = setTimeout(() => {
-    startupTimer = null;
-    if (!window.isDestroyed() && isCurrent()) {
-      options.onFailure?.("The display did not finish opening.");
-    }
-  }, DISPLAY_WINDOW_STARTUP_TIMEOUT_MS);
+  startStartupTimer(loadAttemptId);
 
   return () => {
     disposed = true;
@@ -669,15 +718,13 @@ export const setupReadyToShow = (
         window.removeListener("ready-to-show", onReadyToShow);
       }
       if (!webContents.isDestroyed()) {
+        webContents.removeListener("did-start-navigation", onMainFrameLoadStarted);
         webContents.removeListener("did-finish-load", onMainFrameLoaded);
       }
     } catch {
       // Window and webContents can be destroyed before their lifecycle cleanup.
     }
-    if (startupTimer !== null) {
-      clearTimeout(startupTimer);
-      startupTimer = null;
-    }
+    clearStartupTimer();
     turnAlwaysOnTopOff();
   };
 };

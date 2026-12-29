@@ -1,5 +1,6 @@
 import type { Arrangment, DBItem, SongMetadata } from "../types";
 import type { ItemContentOwner } from "../types";
+import isEqual from "lodash/isEqual";
 import { getAuthenticatedSessionGeneration } from "../api/authErrorBus";
 import {
   getActiveContentDatabaseOwner,
@@ -70,6 +71,89 @@ export const getSongLibraryBaselineSignature = (song: DBItem) => JSON.stringify(
   selectedArrangement: song.selectedArrangement,
   songMetadata: song.songMetadata ?? null,
 });
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === "object" && !Array.isArray(value));
+
+const getStableIdArray = (value: unknown): { id: string }[] | null => {
+  if (!Array.isArray(value) || !value.every((entry) =>
+    isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0,
+  )) return null;
+  const entries = value as { id: string }[];
+  return new Set(entries.map(({ id }) => id)).size === entries.length ? entries : null;
+};
+
+/** Applies edits made after a save snapshot on top of that save's authoritative result. */
+export const rebaseSongEditorDraft = <T,>(
+  submitted: T,
+  latestDraft: T,
+  authoritative: T,
+): T => {
+  if (isEqual(submitted, latestDraft)) return authoritative;
+
+  const submittedIds = getStableIdArray(submitted);
+  const latestIds = getStableIdArray(latestDraft);
+  const authoritativeIds = getStableIdArray(authoritative);
+  if (submittedIds && latestIds && authoritativeIds) {
+    const submittedMap = new Map(submittedIds.map((entry) => [entry.id, entry]));
+    const latestMap = new Map(latestIds.map((entry) => [entry.id, entry]));
+    const authoritativeMap = new Map(authoritativeIds.map((entry) => [entry.id, entry]));
+    const mergedMap = new Map(authoritativeMap);
+
+    for (const submittedEntry of submittedIds) {
+      const latestEntry = latestMap.get(submittedEntry.id);
+      if (!latestEntry) {
+        mergedMap.delete(submittedEntry.id);
+      } else if (authoritativeMap.has(submittedEntry.id)) {
+        mergedMap.set(submittedEntry.id, rebaseSongEditorDraft(
+          submittedEntry,
+          latestEntry,
+          authoritativeMap.get(submittedEntry.id)!,
+        ));
+      } else if (!isEqual(submittedEntry, latestEntry)) {
+        mergedMap.set(submittedEntry.id, latestEntry);
+      }
+    }
+    for (const latestEntry of latestIds) {
+      if (!submittedMap.has(latestEntry.id)) mergedMap.set(latestEntry.id, latestEntry);
+    }
+
+    const submittedOrder = submittedIds.map(({ id }) => id);
+    const latestOrder = latestIds.map(({ id }) => id);
+    const localStructureChanged = !isEqual(submittedOrder, latestOrder);
+    const order = localStructureChanged
+      ? [
+        ...latestOrder,
+        ...authoritativeIds.map(({ id }) => id).filter((id) => !latestMap.has(id)),
+      ]
+      : [
+        ...authoritativeIds.map(({ id }) => id),
+        ...latestOrder.filter((id) => !authoritativeMap.has(id)),
+      ];
+    return order.flatMap((id) => {
+      const entry = mergedMap.get(id);
+      return entry ? [entry] : [];
+    }) as T;
+  }
+
+  if (isRecord(submitted) && isRecord(latestDraft) && isRecord(authoritative)) {
+    const merged: Record<string, unknown> = { ...authoritative };
+    const keys = new Set([...Object.keys(submitted), ...Object.keys(latestDraft)]);
+    for (const key of keys) {
+      const submittedHasKey = Object.prototype.hasOwnProperty.call(submitted, key);
+      const latestHasKey = Object.prototype.hasOwnProperty.call(latestDraft, key);
+      if (submittedHasKey === latestHasKey && isEqual(submitted[key], latestDraft[key])) continue;
+      if (!latestHasKey) {
+        delete merged[key];
+      } else {
+        merged[key] = rebaseSongEditorDraft(submitted[key], latestDraft[key], authoritative[key]);
+      }
+    }
+    return merged as T;
+  }
+
+  return latestDraft;
+};
 
 export const hasSongV2PartialEditProgress = (error: unknown): error is SongV2WriteError =>
   error instanceof SongV2WriteError && error.status !== 409 &&

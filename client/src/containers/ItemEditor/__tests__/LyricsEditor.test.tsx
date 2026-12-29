@@ -10,6 +10,11 @@ import type { DBItem } from "../../../types";
 import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
 import * as songLibraryEditRecovery from "../../../utils/songLibraryEditRecovery";
 import { createMockGlobalContext } from "../../../test/mocks";
+import "core-js/stable/structured-clone";
+import "fake-indexeddb/auto";
+import PouchDB from "pouchdb-browser";
+import { createSongV2 } from "../../../utils/songV2Writer";
+import { loadSong, saveSong, songToLibraryProjection } from "../../../utils/songPersistence";
 
 type ShowToastArg = string | Omit<ToastData, "id">;
 
@@ -307,6 +312,100 @@ describe("LyricsEditor", () => {
         words: id + " unique lyrics", slideSpan: 1 }],
       songOrder: [{ id: id + "-order", name: "Verse" }],
     }],
+  });
+
+  it("adopts concurrently merged Song V2 children after a save", async () => {
+    const songId = `editor-save-merge-${Date.now()}`;
+    const db = new PouchDB(songId, { adapter: "idb" });
+    jest.spyOn(db, "changes").mockReturnValue({
+      on: jest.fn().mockReturnThis(),
+      cancel: jest.fn(),
+    } as never);
+    const owner = {
+      scopeId: `lyrics-library-test/church-test/${songId}`,
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: songId,
+    };
+    setActiveContentDatabase(owner, db);
+    const source = {
+      _id: songId,
+      type: "song",
+      name: "Concurrent editor song",
+      selectedArrangement: 0,
+      slides: [],
+      songMetadata: { artist: "Original artist" },
+      arrangements: [{
+        id: "main",
+        name: "Master",
+        formattedLyrics: [{ id: "verse", name: "Verse", type: "Verse", words: "Original words", slideSpan: 1 }],
+        songOrder: [{ id: "order-verse", name: "Verse" }],
+        slides: ["A", "B"].map((id) => ({
+          id,
+          name: `Verse ${id}`,
+          type: "Verse",
+          boxes: [{ id: `box-${id}`, words: `Original ${id}`, width: 1280, height: 720 }],
+        })),
+      }],
+    } as unknown as DBItem;
+
+    try {
+      await createSongV2(db, source);
+      const initialBaseline = await loadSong(db, songId);
+      const saveLyrics = jest.fn(async (payload: {
+        baselineSong: DBItem;
+        arrangements: DBItem["arrangements"];
+        selectedArrangement: number;
+        songMetadata?: DBItem["songMetadata"];
+      }) => saveSong(db, {
+        ...payload.baselineSong,
+        arrangements: payload.arrangements,
+        selectedArrangement: payload.selectedArrangement,
+        songMetadata: payload.songMetadata,
+      }, payload.baselineSong));
+      const view = render(
+        <ControllerInfoContext.Provider value={{ db } as never}>
+          <LyricsEditor
+            song={songToLibraryProjection(initialBaseline)}
+            isOpen
+            onClose={jest.fn()}
+            onSaveLyrics={saveLyrics}
+          />
+        </ControllerInfoContext.Provider>,
+      );
+      await waitForLyricsEditorPanelReady();
+
+      act(() => {
+        lastArrangementProps[0].setLocalArrangements((current: DBItem["arrangements"]) =>
+          current.map((arrangement) => ({
+            ...arrangement,
+            slides: arrangement.slides.map((slide) => slide.id === "A"
+              ? { ...slide, boxes: [{ ...slide.boxes[0], words: "Editor A" }] }
+              : slide),
+          })),
+        );
+      });
+
+      const peerDraft = JSON.parse(JSON.stringify(initialBaseline)) as DBItem;
+      peerDraft.arrangements[0].slides[1].boxes[0].words = "Peer B";
+      await saveSong(db, peerDraft, initialBaseline);
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(saveLyrics).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved on this device"));
+      const firstSavedSong = await loadSong(db, songId);
+      expect(firstSavedSong.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A", "Peer B"]);
+      await waitFor(() => {
+        const currentArrangementProps = lastArrangementProps[lastArrangementProps.length - 1];
+        expect(currentArrangementProps.localArrangements[0].slides[1].boxes[0].words).toBe("Peer B");
+      });
+
+      view.unmount();
+    } finally {
+      setActiveContentDatabase(null);
+      await db.destroy();
+    }
   });
 
   it("resets a library draft on song prop change and disables an unchanged save", async () => {

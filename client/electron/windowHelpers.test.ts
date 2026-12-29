@@ -18,6 +18,7 @@ import {
   setupReadyToShow,
   setupDisplayWindowFailureListeners,
   FULLSCREEN_TRANSITION_TIMEOUT_MS,
+  DISPLAY_WINDOW_STARTUP_TIMEOUT_MS,
 } from "./windowHelpers";
 
 type NativeTestWindow = EventEmitter & {
@@ -756,6 +757,22 @@ describe("native display placement", () => {
 });
 
 describe("setupDisplayWindowFailureListeners", () => {
+  it("ignores a late failure while a replacement main-frame navigation is loading", () => {
+    const window = makeNativeWindow();
+    let isLoadingMainFrame = true;
+    window.webContents.isLoadingMainFrame = () => isLoadingMainFrame;
+    const onFailure = jest.fn();
+    const cleanup = setupDisplayWindowFailureListeners(window as any, onFailure);
+
+    window.webContents.emit("did-fail-load", {}, -2, "old navigation failed", "old-url", true);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    isLoadingMainFrame = false;
+    window.webContents.emit("did-fail-load", {}, -2, "current navigation failed", "new-url", true);
+    expect(onFailure).toHaveBeenCalledWith("The display could not load: current navigation failed");
+    cleanup();
+  });
+
   it("reports main-frame load failures and renderer crashes but ignores aborted navigations", () => {
     const window = makeNativeWindow();
     const onFailure = jest.fn();
@@ -813,6 +830,7 @@ describe("setupDisplayWindowFailureListeners", () => {
       expect(onReady).not.toHaveBeenCalled();
       expect(onFailure).toHaveBeenCalledWith(
         "The display could not enter fullscreen.",
+        1,
       );
       expect(window.setAlwaysOnTop).not.toHaveBeenCalledWith(
         true,
@@ -822,6 +840,80 @@ describe("setupDisplayWindowFailureListeners", () => {
       cleanup();
       expect(window.listenerCount("ready-to-show")).toBe(0);
       expect(window.webContents.listenerCount("did-finish-load")).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("marks each main-frame reload ready without replaying native-window setup", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow();
+      const onMainFrameLoaded = jest.fn();
+      const onReady = jest.fn();
+      const onFailure = jest.fn();
+      const cleanup = setupReadyToShow(
+        window as any,
+        "projector",
+        { saveWindowState: jest.fn() },
+        { onMainFrameLoaded, onReady, onFailure },
+      );
+      const navigate = () => window.webContents.emit(
+        "did-start-navigation",
+        {},
+        "file:///renderer/index.html#/projector",
+        false,
+        true,
+      );
+
+      navigate();
+      window.emit("ready-to-show");
+      window.webContents.emit("did-finish-load");
+      await jest.advanceTimersByTimeAsync(10);
+      expect(onReady).toHaveBeenCalledTimes(1);
+      expect(window.show).toHaveBeenCalledTimes(1);
+
+      navigate();
+      window.webContents.emit("did-finish-load");
+      await jest.advanceTimersByTimeAsync(10);
+      expect(onMainFrameLoaded).toHaveBeenCalledTimes(2);
+      expect(onReady).toHaveBeenCalledTimes(2);
+      expect(window.show).toHaveBeenCalledTimes(1);
+      expect(window.focus).toHaveBeenCalledTimes(1);
+      expect(onFailure).not.toHaveBeenCalled();
+      cleanup();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("fails a stalled renderer reload within the load timeout and can be rearmed", async () => {
+    jest.useFakeTimers();
+    try {
+      const window = makeNativeWindow();
+      const onReady = jest.fn();
+      const onFailure = jest.fn();
+      const cleanup = setupReadyToShow(
+        window as any,
+        "projector",
+        { saveWindowState: jest.fn() },
+        { onReady, onFailure },
+      );
+      window.webContents.emit("did-start-navigation", {}, "file:///initial", false, true);
+      window.emit("ready-to-show");
+      window.webContents.emit("did-finish-load");
+      await jest.advanceTimersByTimeAsync(10);
+      expect(onReady).toHaveBeenCalledTimes(1);
+
+      window.webContents.emit("did-start-navigation", {}, "file:///reload", false, true);
+      await jest.advanceTimersByTimeAsync(DISPLAY_WINDOW_STARTUP_TIMEOUT_MS);
+      expect(onFailure).toHaveBeenCalledWith("The display did not finish opening.", 2);
+
+      window.webContents.emit("did-start-navigation", {}, "file:///retry", false, true);
+      window.webContents.emit("did-finish-load");
+      await jest.advanceTimersByTimeAsync(10);
+      expect(onReady).toHaveBeenCalledTimes(2);
+      cleanup();
     } finally {
       jest.useRealTimers();
     }

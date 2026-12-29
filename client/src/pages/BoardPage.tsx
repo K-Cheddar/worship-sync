@@ -276,6 +276,7 @@ const BoardPage = () => {
         author,
         authorId: participantId,
         text,
+        ...(alias?.currentBoardId ? { expectedBoardId: alias.currentBoardId } : {}),
       });
       storeBoardPostOwnerCredential({
         aliasId,

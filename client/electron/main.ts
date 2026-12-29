@@ -69,6 +69,9 @@ import {
   waitForDisplayWindowReadiness,
   markDisplayWindowReady,
   markDisplayWindowMainFrameLoaded,
+  markDisplayWindowNavigationStarted,
+  beginDisplayWindowLoad,
+  getDisplayWindowLoadAttemptId,
   markDisplayWindowFailed,
   addDisplayWindowCleanup,
 } from "./displayWindowStore";
@@ -803,10 +806,22 @@ const createWindowForKey = (
   if (existing && !existing.isDestroyed()) {
     const previousSurface = windowStateManager.getState(windowKey).surface;
     const lifecycle = getDisplayWindowStatus(windowKey);
-    if (
-      !shouldRebuildWindowForSurface(previousSurface, surface) &&
-      lifecycle?.status !== "failed"
-    ) {
+    if (!shouldRebuildWindowForSurface(previousSurface, surface)) {
+      if (lifecycle?.status === "failed") {
+        const loadAttemptId = beginDisplayWindowLoad(windowKey, existing);
+        if (loadAttemptId === null) return false;
+        try {
+          existing.webContents.reload();
+        } catch (error) {
+          markDisplayWindowFailed(
+            windowKey,
+            existing,
+            error instanceof Error ? error.message : "The display could not reload.",
+            loadAttemptId,
+          );
+        }
+        return true;
+      }
       if (lifecycle?.status === "ready") {
         void focusDisplayWindow(windowKey, existing);
       }
@@ -852,11 +867,11 @@ const createWindowForKey = (
   const isCurrentWindow = () => getDisplayWindow(windowKey) === newWindow;
   let readyCleanup = () => undefined;
   let failureCleanup = () => undefined;
-  const failWindow = (message: string) => {
-    if (markDisplayWindowFailed(windowKey, newWindow, message)) {
-      readyCleanup();
-      alwaysOnTopCleanup();
-      failureCleanup();
+  const failWindow = (
+    message: string,
+    loadAttemptId = getDisplayWindowLoadAttemptId(windowKey, newWindow) ?? 0,
+  ) => {
+    if (markDisplayWindowFailed(windowKey, newWindow, message, loadAttemptId)) {
       notifyWindowStateChanged();
     }
   };
@@ -868,6 +883,8 @@ const createWindowForKey = (
         newWindow,
         getAlwaysOnTopForWindow(windowKey, surface),
       ),
+    onMainFrameLoadStarted: () =>
+      markDisplayWindowNavigationStarted(windowKey, newWindow),
     ...(initialDisplay
       ? {
           validatePlacement: () =>
@@ -877,13 +894,13 @@ const createWindowForKey = (
             ),
         }
       : {}),
-    onMainFrameLoaded: () => {
-      if (markDisplayWindowMainFrameLoaded(windowKey, newWindow)) {
+    onMainFrameLoaded: (loadAttemptId) => {
+      if (markDisplayWindowMainFrameLoaded(windowKey, newWindow, loadAttemptId)) {
         notifyWindowStateChanged();
       }
     },
-    onReady: () => {
-      if (markDisplayWindowReady(windowKey, newWindow)) {
+    onReady: (loadAttemptId) => {
+      if (markDisplayWindowReady(windowKey, newWindow, loadAttemptId)) {
         notifyWindowStateChanged();
       }
     },
@@ -2101,13 +2118,20 @@ ipcMain.handle("refresh-display-windows", () => {
   let reloaded = 0;
   for (const windowType of getOpenDisplayWindowKeys()) {
     const win = getWindowByType(windowType);
-    if (getDisplayWindowStatus(windowType)?.status === "failed") {
-      if (createWindowForKey(windowType, windowStateManager.getState(windowType).surface)) {
-        reloaded++;
-      }
-    } else if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) continue;
+    const loadAttemptId = beginDisplayWindowLoad(windowType, win);
+    if (loadAttemptId === null) continue;
+    try {
       win.webContents.reload();
       reloaded++;
+    } catch (error) {
+      markDisplayWindowFailed(
+        windowType,
+        win,
+        error instanceof Error ? error.message : "The display could not reload.",
+        loadAttemptId,
+      );
+      notifyWindowStateChanged();
     }
   }
   return reloaded;

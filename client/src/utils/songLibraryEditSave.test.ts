@@ -4,6 +4,7 @@ import * as songV2Writer from "./songV2Writer";
 import {
   getSongLibraryBaselineSignature,
   getSongLibraryEditIntentSignature,
+  rebaseSongEditorDraft,
   saveSongLibraryEdit,
 } from "./songLibraryEditSave";
 
@@ -189,5 +190,47 @@ describe("saveSongLibraryEdit", () => {
 
     expect(resumeSpy).not.toHaveBeenCalled();
     expect(saveSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("rebaseSongEditorDraft", () => {
+  it("keeps post-submit lyric edits while adopting peer metadata, additions, removals, and ordering", () => {
+    const submitted = [
+      { id: "main", name: "Master", slides: [
+        { id: "a", words: "Submitted A" },
+        { id: "b", words: "Submitted B" },
+      ] },
+      { id: "alternate", name: "Alternate", slides: [] },
+    ];
+    const latestDraft = [
+      { id: "alternate", name: "Alternate", slides: [] },
+      { id: "main", name: "Master", slides: [
+        { id: "a", words: "Typed after submit" },
+      ] },
+      { id: "local-addition", name: "New local", slides: [] },
+    ];
+    const authoritative = [
+      { id: "main", name: "Master", slides: [
+        { id: "a", words: "Submitted A" },
+        { id: "b", words: "Peer B" },
+      ] },
+      { id: "alternate", name: "Alternate renamed by peer", slides: [] },
+      { id: "peer-addition", name: "Peer arrangement", slides: [] },
+    ];
+
+    expect(rebaseSongEditorDraft(submitted, latestDraft, authoritative)).toEqual([
+      { id: "alternate", name: "Alternate renamed by peer", slides: [] },
+      { id: "main", name: "Master", slides: [{ id: "a", words: "Typed after submit" }] },
+      { id: "local-addition", name: "New local", slides: [] },
+      { id: "peer-addition", name: "Peer arrangement", slides: [] },
+    ]);
+  });
+
+  it("preserves local post-submit metadata changes and keeps other peer metadata", () => {
+    expect(rebaseSongEditorDraft(
+      { artist: "Original", copyright: "Old" },
+      { artist: "Typed after submit", copyright: "Old" },
+      { artist: "Peer artist", copyright: "Peer copyright" },
+    )).toEqual({ artist: "Typed after submit", copyright: "Peer copyright" });
   });
 });

@@ -75,6 +75,48 @@ describe("library lyrics editor exact v2 hydration", () => {
     expect(documents.get(docs.slides[0]._id)).toEqual(docs.slides[0]);
   });
 
+  it("rehydrates changed child documents when the root revision is unchanged", async () => {
+    let onChange: ((change: { id: string }) => void) | undefined;
+    const feed: { on: jest.Mock; cancel: jest.Mock } = {
+      on: jest.fn(),
+      cancel: jest.fn(),
+    };
+    feed.on = jest.fn((event: string, callback: (change: { id: string }) => void) => {
+        if (event === "change") onChange = callback;
+        return feed;
+      });
+    const db = { changes: jest.fn(() => feed) } as unknown as PouchDB.Database;
+    const first = { ...fullSong(), _rev: "5-root", docType: "song-v2-root" as const };
+    const updated = {
+      ...first,
+      arrangements: [{
+        ...first.arrangements[0],
+        slides: [...first.arrangements[0].slides, {
+          id: "second-slide",
+          type: "Chorus",
+          name: "Chorus",
+          boxes: [{ id: "second-box", words: "New child text", width: 1920, height: 1080 }],
+        }],
+      }],
+    };
+    const loadSong = jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(updated as DBItem);
+    const owner = ownerFor("same-revision-child-update");
+    render(editor(db, { ...projection(), _rev: "5-root" }, undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+    expect(loadSong).toHaveBeenCalledTimes(1);
+    expect(onChange).toEqual(expect.any(Function));
+
+    await act(async () => {
+      onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "second-slide") });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("song-1: 2 authored slides")).toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(2);
+    expect(db.changes).toHaveBeenCalledWith({ since: "now", live: true, include_docs: false });
+  });
+
   it("ignores a stale hydration after switching songs", async () => {
     let resolveOld!: (song: DBItem) => void;
     const oldLoad = new Promise<DBItem>((resolve) => { resolveOld = resolve; });

@@ -1,5 +1,6 @@
 import { useSelector, useDispatch } from "../../hooks";
 import { Plus, Save, X, ZoomIn, ZoomOut } from "lucide-react";
+import isEqual from "lodash/isEqual";
 
 import Button from "../../components/Button/Button";
 import {
@@ -55,6 +56,7 @@ import {
   getSongLibraryBaselineSignature,
   getSongLibraryEditOwnerIdentity,
   getSongLibraryEditIntentSignature,
+  rebaseSongEditorDraft,
 } from "../../utils/songLibraryEditSave";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { RootState } from "../../store/store";
@@ -271,7 +273,12 @@ const LyricsEditorPanel = ({
   const [dismissBlockedMessage, setDismissBlockedMessage] = useState<string | null>(null);
   const libraryBaselineSongRef = useRef<DBItem | null>(librarySong);
   const recoverySessionIdRef = useRef<string | null>(null);
-  const lastLibraryPropRevisionRef = useRef(librarySong?._rev);
+  const lastLibraryPropSignatureRef = useRef(
+    librarySong ? getSongLibraryBaselineSignature(librarySong) : null,
+  );
+  const latestLibrarySongSignatureRef = useRef(
+    librarySong ? getSongLibraryBaselineSignature(librarySong) : null,
+  );
   const recoveryRevisionsByIdRef = useRef(new Map<string, number>());
   const recoverySessionGenerationRef = useRef(0);
   const draftRevisionRef = useRef(0);
@@ -292,6 +299,22 @@ const LyricsEditorPanel = ({
   const [localSongMetadata, setLocalSongMetadata] = useState<
     SongMetadata | undefined
   >(songMetadata);
+  const latestEditorDraftRef = useRef({
+    arrangements: localArrangements,
+    selectedArrangementId: localSelectedArrangementId,
+    defaultArrangementId: localDefaultArrangementId,
+    songMetadata: localSongMetadata,
+  });
+  latestEditorDraftRef.current = {
+    arrangements: localArrangements,
+    selectedArrangementId: localSelectedArrangementId,
+    defaultArrangementId: localDefaultArrangementId,
+    songMetadata: localSongMetadata,
+  };
+  const librarySongSignature = librarySong
+    ? getSongLibraryBaselineSignature(librarySong)
+    : null;
+  latestLibrarySongSignatureRef.current = librarySongSignature;
 
   const localSelectedArrangement = useMemo(() => {
     const index = localArrangements.findIndex(
@@ -544,13 +567,24 @@ const LyricsEditorPanel = ({
   }, [isLibraryEditor, librarySongId, recoveryOwner]);
 
   useEffect(() => {
-    if (!isLibraryEditor || !librarySong || lastLibraryPropRevisionRef.current === librarySong._rev) return;
-    lastLibraryPropRevisionRef.current = librarySong._rev;
-    if (!hasPendingChanges && !activeRecoveryId) {
-      libraryBaselineSongRef.current = librarySong;
-      resetLocalEditorState(librarySong.arrangements, librarySong.selectedArrangement ?? 0, librarySong.songMetadata);
-    }
-  }, [activeRecoveryId, hasPendingChanges, isLibraryEditor, librarySong, resetLocalEditorState]);
+    if (!isLibraryEditor || !librarySong ||
+      lastLibraryPropSignatureRef.current === librarySongSignature ||
+      hasPendingChanges || activeRecoveryId) return;
+    lastLibraryPropSignatureRef.current = librarySongSignature;
+    libraryBaselineSongRef.current = librarySong;
+    resetLocalEditorState(
+      librarySong.arrangements,
+      librarySong.selectedArrangement ?? 0,
+      librarySong.songMetadata,
+    );
+  }, [
+    activeRecoveryId,
+    hasPendingChanges,
+    isLibraryEditor,
+    librarySong,
+    librarySongSignature,
+    resetLocalEditorState,
+  ]);
 
   useEffect(() => {
     if (!isLibraryEditor || !hasPendingChanges || isRecoveryPickerOpen) return;
@@ -1436,7 +1470,7 @@ const LyricsEditorPanel = ({
       recoveryTerminalRef.current = "draft-protected";
       await recoveryWriteQueueRef.current;
       libraryBaselineSongRef.current = conflictCurrentSong;
-      lastLibraryPropRevisionRef.current = conflictCurrentSong._rev;
+      lastLibraryPropSignatureRef.current = latestLibrarySongSignatureRef.current;
       resetLocalEditorState(
         conflictCurrentSong.arrangements,
         conflictCurrentSong.selectedArrangement ?? 0,
@@ -1570,9 +1604,18 @@ const LyricsEditorPanel = ({
       selectedSlide: isLibraryEditor ? 1 : controllerItem.selectedSlide,
       selectedBox: isLibraryEditor ? 1 : controllerItem.selectedBox,
     });
+    const submittedDraftRevision = draftRevisionRef.current;
 
     if (isLibraryEditor) {
       if (!onSaveLyrics) return;
+      const submittedArrangements = JSON.parse(
+        JSON.stringify(formattedItem.arrangements),
+      ) as Arrangment[];
+      const submittedSongMetadata = localSongMetadata === undefined
+        ? undefined
+        : JSON.parse(JSON.stringify(localSongMetadata)) as SongMetadata;
+      const submittedDefaultArrangementId =
+        formattedItem.arrangements[persistedSelectedArrangement]?.id ?? null;
       saveInFlightRef.current = true;
       onSavePendingChange?.(true);
       setIsSaving(true);
@@ -1597,18 +1640,64 @@ const LyricsEditorPanel = ({
           throw new Error("The song was saved in another workspace state. Reopen it to confirm the current version.");
         }
         libraryBaselineSongRef.current = savedSong;
-        lastLibraryPropRevisionRef.current = savedSong._rev;
-        setLocalArrangements(ensureArrangementIds(formattedItem.arrangements));
-        baselineSelectedArrangementIdRef.current = localDefaultArrangementId;
-        setHasArrangementChanges(false);
+        lastLibraryPropSignatureRef.current = latestLibrarySongSignatureRef.current;
+
+        const draftChangedAfterStart = draftRevisionRef.current !== submittedDraftRevision;
+        const latestDraft = latestEditorDraftRef.current;
+        const savedArrangements = ensureArrangementIds(savedSong.arrangements);
+        const acknowledgedArrangements = draftChangedAfterStart
+          ? ensureArrangementIds(rebaseSongEditorDraft(
+            submittedArrangements,
+            latestDraft.arrangements,
+            savedArrangements,
+          ))
+          : savedArrangements;
+        const savedDefaultArrangementId =
+          savedArrangements[savedSong.selectedArrangement ?? 0]?.id ??
+          savedArrangements[0]?.id ?? null;
+        const defaultArrangementChangedAfterStart =
+          draftChangedAfterStart &&
+          latestDraft.defaultArrangementId !== submittedDefaultArrangementId;
+        const nextDefaultArrangementId = defaultArrangementChangedAfterStart &&
+          acknowledgedArrangements.some(({ id }) => id === latestDraft.defaultArrangementId)
+          ? latestDraft.defaultArrangementId
+          : savedDefaultArrangementId;
+        const selectedDraftId = latestDraft.selectedArrangementId;
+        const selectedDraftStillExists = Boolean(selectedDraftId &&
+          acknowledgedArrangements.some(({ id }) => id === selectedDraftId));
+        const defaultStillExists = Boolean(nextDefaultArrangementId &&
+          acknowledgedArrangements.some(({ id }) => id === nextDefaultArrangementId));
+        let nextSelectedArrangementId = acknowledgedArrangements[0]?.id ?? null;
+        if (defaultStillExists && nextDefaultArrangementId) nextSelectedArrangementId = nextDefaultArrangementId;
+        if (selectedDraftStillExists && selectedDraftId) nextSelectedArrangementId = selectedDraftId;
+        const acknowledgedSongMetadata = draftChangedAfterStart
+          ? rebaseSongEditorDraft(
+            submittedSongMetadata,
+            latestDraft.songMetadata,
+            savedSong.songMetadata,
+          )
+          : savedSong.songMetadata;
+        const newerDraftRemains = !isEqual(acknowledgedArrangements, savedArrangements) ||
+          !isEqual(acknowledgedSongMetadata ?? null, savedSong.songMetadata ?? null) ||
+          nextDefaultArrangementId !== savedDefaultArrangementId;
+
+        setLocalArrangements(acknowledgedArrangements);
+        setLocalSelectedArrangementId(nextSelectedArrangementId);
+        setLocalDefaultArrangementId(nextDefaultArrangementId);
+        setLocalSongMetadata(acknowledgedSongMetadata);
+        baselineSelectedArrangementIdRef.current = savedDefaultArrangementId;
+        setHasArrangementChanges(!isEqual(acknowledgedArrangements, savedArrangements));
+        acceptedLocalDraftRef.current = newerDraftRemains;
         setSaveFeedback("saved");
         setPartialWritePending(false);
         setPendingSongV2Write(null);
         setSaveErrorMessage(null);
         const recoveryIdToClear = activeRecoveryId ?? recoverySessionIdRef.current;
-        recoveryTerminalRef.current = "saved";
         await recoveryWriteQueueRef.current;
-        if (recoveryOwner && recoveryIdToClear) {
+        if (newerDraftRemains) {
+          recoveryTerminalRef.current = "active";
+        } else if (recoveryOwner && recoveryIdToClear) {
+          recoveryTerminalRef.current = "saved";
           try {
             const revision = recoveryRevisionsByIdRef.current.get(recoveryIdToClear);
             const removed = revision !== undefined && await deleteSongLibraryEditRecovery(recoveryIdToClear, recoveryOwner, revision);
@@ -1636,6 +1725,7 @@ const LyricsEditorPanel = ({
             }
           }
         } else {
+          recoveryTerminalRef.current = "saved";
           recoverySessionGenerationRef.current += 1;
         }
       } catch (error) {

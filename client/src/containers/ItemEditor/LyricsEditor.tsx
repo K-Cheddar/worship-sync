@@ -1,5 +1,5 @@
 import { ControllerInfoContext } from "../../context/controllerInfo";
-import { loadSong } from "../../utils/songPersistence";
+import { getSongV2DocumentIdentity, loadSong } from "../../utils/songPersistence";
 import Button from "../../components/Button/Button";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -12,6 +12,7 @@ import type { Arrangment, DBItem, SongMetadata } from "../../types";
 import type { ItemContentOwner } from "../../types";
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
 import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
+import { getSongLibraryBaselineSignature } from "../../utils/songLibraryEditSave";
 import { OverlayPortalProvider, useOverlayPortalContainer } from "../../components/FloatingWindow/FloatingWindowPortalContext";
 import { FocusedLyricsEditorContext } from "../../components/ControllerPageShell/FocusedLyricsEditorContext";
 
@@ -120,6 +121,9 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   } | null>(null);
 
   const v2SongId = song?.docType === "song-v2-root" ? song._id : undefined;
+  const v2SongSourceSignature = song?.docType === "song-v2-root"
+    ? getSongLibraryBaselineSignature(song)
+    : null;
   useEffect(() => {
     if (!editorIsOpen || !v2SongId) {
       setLibraryLoad(null);
@@ -133,8 +137,11 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
       return;
     }
     let cancelled = false;
-    setLibraryLoad(null);
     const loadingOwnerKey = sessionOwnerKey;
+    setLibraryLoad((current) => current && current.songId === v2SongId &&
+      current.db === db && current.ownerKey === loadingOwnerKey
+      ? current
+      : null);
     const hydrate = async () => {
       try {
         const hydrated = await loadSong(db, v2SongId);
@@ -145,6 +152,60 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
     };
     void hydrate();
     return () => { cancelled = true; };
+  }, [
+    db,
+    editorIsOpen,
+    isLibraryEditor,
+    ownerStatus,
+    recoveryOwner,
+    sessionOwnerKey,
+    v2SongId,
+    v2SongSourceSignature,
+  ]);
+
+  useEffect(() => {
+    if (!db || !recoveryOwner || !editorIsOpen || !isLibraryEditor ||
+      !v2SongId || ownerStatus !== "active" || typeof db.changes !== "function") return;
+    let active = true;
+    let loading = false;
+    let refreshAgain = false;
+    const loadLatestChildren = async () => {
+      if (loading) {
+        refreshAgain = true;
+        return;
+      }
+      loading = true;
+      do {
+        refreshAgain = false;
+        try {
+          const hydrated = await loadSong(db, v2SongId);
+          if (active) {
+            setLibraryLoad({
+              songId: v2SongId,
+              db,
+              ownerKey: sessionOwnerKey,
+              song: hydrated,
+            });
+          }
+        } catch {
+          // A transient child read must not replace the last usable editor copy.
+        }
+      } while (active && refreshAgain);
+      loading = false;
+    };
+    const changes = db.changes({ since: "now", live: true, include_docs: false })
+      .on("change", (change) => {
+        if (getSongV2DocumentIdentity(change.id)?.songId === v2SongId) {
+          void loadLatestChildren();
+        }
+      })
+      .on("error", () => {
+        // A live refresh failure must not discard the last complete editor copy.
+      });
+    return () => {
+      active = false;
+      changes.cancel();
+    };
   }, [db, editorIsOpen, isLibraryEditor, ownerStatus, recoveryOwner, sessionOwnerKey, v2SongId]);
 
   useEffect(() => {
