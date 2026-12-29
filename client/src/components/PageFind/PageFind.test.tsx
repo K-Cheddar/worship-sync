@@ -41,6 +41,7 @@ describe("usePageFind", () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
     if (originalElectronApi) {
       Object.defineProperty(window, "electronAPI", originalElectronApi);
@@ -125,6 +126,140 @@ describe("usePageFind", () => {
     await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(2));
     expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({ query: "song" }));
     expect(api.findInPage.mock.calls[1][0].sessionId).not.toBe(firstRequest.sessionId);
+  });
+
+  it("normalizes leading and trailing whitespace and skips empty searches", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+    act(() => jest.advanceTimersByTime(100));
+    expect(api.findInPage).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "   " } });
+    act(() => jest.advanceTimersByTime(100));
+    expect(api.findInPage).not.toHaveBeenCalled();
+    expect(screen.queryByText("Searching…")).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "  worship cue  " } });
+    act(() => jest.advanceTimersByTime(100));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
+    expect(api.findInPage.mock.calls[0][0]).toEqual(expect.objectContaining({ query: "worship cue" }));
+
+    fireEvent.change(input, { target: { value: "worship cue " } });
+    act(() => jest.advanceTimersByTime(150));
+    expect(api.findInPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses only the latest query after rapid changes and ignores results during its debounce", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+
+    fireEvent.change(input, { target: { value: "first" } });
+    act(() => jest.advanceTimersByTime(40));
+    fireEvent.change(input, { target: { value: "second" } });
+    act(() => jest.advanceTimersByTime(40));
+    fireEvent.change(input, { target: { value: "  latest  " } });
+    act(() => jest.advanceTimersByTime(99));
+    expect(api.findInPage).not.toHaveBeenCalled();
+
+    act(() => jest.advanceTimersByTime(1));
+    expect(api.findInPage).toHaveBeenCalledTimes(1);
+    expect(api.findInPage.mock.calls[0][0]).toEqual(expect.objectContaining({ query: "latest" }));
+    const latestRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+
+    fireEvent.change(input, { target: { value: "new pending query" } });
+    act(() => resultsListener?.({
+      sessionId: latestRequest.sessionId,
+      activeMatchOrdinal: 2,
+      matches: 4,
+      finalUpdate: true,
+    }));
+    expect(screen.queryByText("2 of 4")).not.toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(100));
+    expect(api.findInPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts Enter and Shift+Enter searches immediately before debounce without duplicate initial requests", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+
+    fireEvent.change(input, { target: { value: "  next match  " } });
+    fireEvent.keyDown(input, { key: "Enter", cancelable: true });
+    expect(api.findInPage).toHaveBeenCalledTimes(1);
+    expect(api.findInPage.mock.calls[0][0]).toEqual(expect.objectContaining({
+      query: "next match",
+      forward: true,
+      findNext: true,
+    }));
+
+    fireEvent.change(input, { target: { value: "  previous match  " } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true, cancelable: true });
+    expect(api.findInPage).toHaveBeenCalledTimes(2);
+    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({
+      query: "previous match",
+      forward: false,
+      findNext: true,
+    }));
+
+    act(() => jest.advanceTimersByTime(200));
+    expect(api.findInPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts one fresh search after closing and reopening Find on Page", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    let input = screen.getByRole("searchbox", { name: "Find on page" });
+    fireEvent.change(input, { target: { value: "first search" } });
+    act(() => jest.advanceTimersByTime(100));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
+    const firstRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+
+    fireEvent.keyDown(input, { key: "Escape", cancelable: true });
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    input = screen.getByRole("searchbox", { name: "Find on page" });
+    fireEvent.change(input, { target: { value: "second search" } });
+    act(() => jest.advanceTimersByTime(100));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(2));
+    const secondRequest = api.findInPage.mock.calls[1][0] as { sessionId: string };
+
+    act(() => resultsListener?.({
+      sessionId: firstRequest.sessionId,
+      activeMatchOrdinal: 3,
+      matches: 7,
+      finalUpdate: true,
+    }));
+    expect(screen.queryByText("3 of 7")).not.toBeInTheDocument();
+    expect(secondRequest.sessionId).not.toBe(firstRequest.sessionId);
+    expect(api.findInPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("navigates after the initial search without scheduling a duplicate initial request", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+    fireEvent.change(input, { target: { value: "three matches" } });
+    act(() => jest.advanceTimersByTime(100));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
+    const initialRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+    act(() => resultsListener?.({
+      sessionId: initialRequest.sessionId,
+      activeMatchOrdinal: 1,
+      matches: 3,
+      finalUpdate: true,
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(2));
+    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({ findNext: true }));
+    act(() => jest.advanceTimersByTime(200));
+    expect(api.findInPage).toHaveBeenCalledTimes(2);
   });
 
   it("keeps browser and PWA search shortcuts browser-owned", () => {

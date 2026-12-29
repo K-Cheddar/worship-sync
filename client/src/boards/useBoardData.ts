@@ -204,6 +204,22 @@ export const useBoardData = (
     [],
   );
 
+  const reconcilePost = useCallback((post: DBBoardPost) => {
+    const currentAlias = aliasRef.current;
+    if (
+      post.aliasId !== aliasId ||
+      currentAlias?.aliasId !== aliasId ||
+      currentAlias.currentBoardId !== post.boardId
+    ) return;
+
+    clearRetryTimeout();
+    requestIdRef.current += 1;
+    setPosts((current) => [
+      ...current.filter((candidate) => candidate._id !== post._id),
+      post,
+    ].sort((a, b) => a.timestamp - b.timestamp || a._id.localeCompare(b._id)));
+  }, [aliasId, clearRetryTimeout]);
+
   useEffect(() => {
     isMountedRef.current = true;
 
@@ -242,6 +258,7 @@ export const useBoardData = (
     loadPosts,
     retryNow,
     updateAlias,
+    reconcilePost,
     clearBoard,
   };
 };

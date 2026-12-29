@@ -135,7 +135,15 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   const [matchState, setMatchState] = useState(EMPTY_MATCH_STATE);
   const sessionIdRef = useRef("");
   const activeQueryRef = useRef("");
+  const pendingSearchTimerRef = useRef<number | null>(null);
   const resetKeyRef = useRef(resetKey);
+  const normalizedQuery = query.trim();
+
+  const clearPendingSearch = useCallback(() => {
+    if (pendingSearchTimerRef.current === null) return;
+    window.clearTimeout(pendingSearchTimerRef.current);
+    pendingSearchTimerRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (runtime !== "capacitor-android" && runtime !== "capacitor-ios") return;
@@ -168,6 +176,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   }, [provider]);
 
   const closeFind = useCallback(() => {
+    clearPendingSearch();
     const sessionId = sessionIdRef.current;
     sessionIdRef.current = "";
     activeQueryRef.current = "";
@@ -179,7 +188,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
     setIsOpen(false);
     setQuery("");
     setMatchState(EMPTY_MATCH_STATE);
-  }, [provider, stopSession]);
+  }, [clearPendingSearch, provider, stopSession]);
 
   const openFind = useCallback(() => {
     if (!provider) return;
@@ -194,7 +203,8 @@ export const usePageFind = (resetKey: string | null | undefined) => {
     searchQuery: string,
     { forward = true, findNext = false }: { forward?: boolean; findNext?: boolean } = {},
   ) => {
-    if (activeQueryRef.current !== searchQuery) return;
+    if (!searchQuery || activeQueryRef.current !== searchQuery) return "";
+    clearPendingSearch();
     const sessionId = nextSessionId();
     sessionIdRef.current = sessionId;
     setMatchState({ activeMatchOrdinal: 0, matches: 0, isSearching: true });
@@ -205,7 +215,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
         forward,
         findNext,
       });
-      void request?.then((accepted) => {
+      void Promise.resolve(request).then((accepted) => {
         if (!accepted && sessionIdRef.current === sessionId) {
           setMatchState({ ...EMPTY_MATCH_STATE, isSearching: false });
         }
@@ -215,27 +225,40 @@ export const usePageFind = (resetKey: string | null | undefined) => {
         }
       });
     } else if (provider === "android-webview") {
-      void NativePageFind.find({ query: searchQuery, sessionId }).catch(() => {
+      const request = NativePageFind.find({ query: searchQuery, sessionId });
+      const completedRequest = findNext
+        ? request.then(() => NativePageFind.findNext({ sessionId, forward }))
+        : request;
+      void completedRequest.catch(() => {
         if (sessionIdRef.current === sessionId) {
           setMatchState({ ...EMPTY_MATCH_STATE, isSearching: false });
         }
       });
     }
-  }, [provider]);
+    return sessionId;
+  }, [clearPendingSearch, provider]);
 
   useEffect(() => {
     if (!isOpen || (provider !== "electron" && provider !== "android-webview")) return;
-    const searchQuery = query.trim();
+    const searchQuery = normalizedQuery;
     if (!searchQuery) {
+      clearPendingSearch();
       stopSession(sessionIdRef.current);
       sessionIdRef.current = "";
       setMatchState(EMPTY_MATCH_STATE);
       return;
     }
     setMatchState({ activeMatchOrdinal: 0, matches: 0, isSearching: true });
-    const timer = window.setTimeout(() => startRequest(searchQuery), 100);
-    return () => window.clearTimeout(timer);
-  }, [isOpen, provider, query, startRequest, stopSession]);
+    const timer = window.setTimeout(() => {
+      if (pendingSearchTimerRef.current === timer) pendingSearchTimerRef.current = null;
+      startRequest(searchQuery);
+    }, 100);
+    pendingSearchTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (pendingSearchTimerRef.current === timer) pendingSearchTimerRef.current = null;
+    };
+  }, [clearPendingSearch, isOpen, normalizedQuery, provider, startRequest, stopSession]);
 
   useEffect(() => {
     if (provider === "electron") {
@@ -271,6 +294,11 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   const navigateMatch = useCallback((forward: boolean) => {
     const searchQuery = query.trim();
     if (!searchQuery || activeQueryRef.current !== searchQuery || !provider) return;
+    if (!sessionIdRef.current) {
+      clearPendingSearch();
+      startRequest(searchQuery, { forward, findNext: true });
+      return;
+    }
     if (provider === "android-webview") {
       const sessionId = sessionIdRef.current;
       if (!sessionId) return;
@@ -290,28 +318,39 @@ export const usePageFind = (resetKey: string | null | undefined) => {
     sessionIdRef.current = sessionId;
     setMatchState((current) => ({ ...current, isSearching: true }));
     if (provider === "electron") {
-      void window.electronAPI?.findInPage?.({
+      const request = window.electronAPI?.findInPage?.({
         query: searchQuery,
         sessionId,
         forward,
         findNext: true,
+      });
+      void Promise.resolve(request).then((accepted) => {
+        if (!accepted && sessionIdRef.current === sessionId) {
+          setMatchState({ ...EMPTY_MATCH_STATE, isSearching: false });
+        }
+      }).catch(() => {
+        if (sessionIdRef.current === sessionId) {
+          setMatchState({ ...EMPTY_MATCH_STATE, isSearching: false });
+        }
       });
     } else if (forward) {
       void NativePageFind.findNext();
     } else {
       void NativePageFind.findPrevious();
     }
-  }, [provider, query]);
+  }, [clearPendingSearch, provider, query, startRequest]);
 
   const changeQuery = useCallback((nextQuery: string) => {
-    if (nextQuery === activeQueryRef.current) return;
+    const nextSearchQuery = nextQuery.trim();
+    setQuery(nextQuery);
+    if (nextSearchQuery === activeQueryRef.current) return;
+    clearPendingSearch();
     const obsoleteSessionId = sessionIdRef.current;
     sessionIdRef.current = "";
-    activeQueryRef.current = nextQuery;
+    activeQueryRef.current = nextSearchQuery;
     stopSession(obsoleteSessionId);
     setMatchState(EMPTY_MATCH_STATE);
-    setQuery(nextQuery);
-  }, [stopSession]);
+  }, [clearPendingSearch, stopSession]);
 
   useEffect(() => {
     if (!provider) return undefined;
@@ -332,10 +371,11 @@ export const usePageFind = (resetKey: string | null | undefined) => {
   }, [closeFind, resetKey]);
 
   useEffect(() => () => {
+    clearPendingSearch();
     const sessionId = sessionIdRef.current;
     if (provider === "ios-wkwebview") void NativePageFind.dismissFind().catch(() => undefined);
     else stopSession(sessionId);
-  }, [provider, stopSession]);
+  }, [clearPendingSearch, provider, stopSession]);
 
   const overlay = isOpen && (provider === "electron" || provider === "android-webview") ? (
     <PageFindBar

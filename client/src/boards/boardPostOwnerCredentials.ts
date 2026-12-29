@@ -109,29 +109,34 @@ export const getBoardPostOwnerCredentialsForBoard = ({
   if (typeof window === "undefined" || !aliasId || !boardId) return {};
   const prefix = storagePrefix(aliasId);
   const credentials: Record<string, string> = {};
+  const keys = new Set<string>(volatileCredentials.keys());
   try {
-    const keys = new Set<string>(volatileCredentials.keys());
     for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
       const key = window.sessionStorage.key(index);
       if (key) keys.add(key);
     }
-    for (const key of keys) {
-      if (!key.startsWith(prefix)) continue;
-      const encodedPostDocId = key.slice(prefix.length);
-      let postDocId = "";
-      try {
-        postDocId = decodeURIComponent(encodedPostDocId);
-      } catch {
-        window.sessionStorage.removeItem(key);
-        continue;
-      }
-      const credential = readStoredCredential(key, boardId, now);
-      if (!postDocId || !credential) continue;
-      credentials[postDocId] = credential;
-      if (Object.keys(credentials).length >= Math.max(1, limit)) break;
-    }
   } catch {
-    return {};
+    // sessionStorage may throw while being enumerated. Keep scanning the
+    // volatile keys collected above so active-tab credentials remain usable.
+  }
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const encodedPostDocId = key.slice(prefix.length);
+    let postDocId = "";
+    try {
+      postDocId = decodeURIComponent(encodedPostDocId);
+    } catch {
+      try {
+        window.sessionStorage.removeItem(key);
+      } catch {
+        // A malformed storage key does not invalidate other in-memory entries.
+      }
+      continue;
+    }
+    const credential = readStoredCredential(key, boardId, now);
+    if (!postDocId || !credential) continue;
+    credentials[postDocId] = credential;
+    if (Object.keys(credentials).length >= Math.max(1, limit)) break;
   }
   return credentials;
 };

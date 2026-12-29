@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/utils/cnHelper";
 import {
   ArrowRightCircle,
@@ -15,7 +15,10 @@ import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import Input from "../components/Input/Input";
 import TextArea from "../components/TextArea/TextArea";
 import { createBoardPost, deleteOwnBoardPost, updateOwnBoardPost } from "../boards/api";
-import { storeBoardPostOwnerCredential } from "../boards/boardPostOwnerCredentials";
+import {
+  getBoardPostOwnerCredential,
+  storeBoardPostOwnerCredential,
+} from "../boards/boardPostOwnerCredentials";
 import { useBoardData } from "../boards/useBoardData";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
 import { BoardModeratorReplyBadge } from "../boards/BoardModeratorReplyBadge";
@@ -71,7 +74,10 @@ const BoardPage = () => {
     loadPosts,
     retryNow,
     clearBoard,
+    reconcilePost,
   } = useBoardData(aliasId);
+  const activeAliasIdRef = useRef(aliasId);
+  activeAliasIdRef.current = aliasId;
   const [author, setAuthor] = useState("");
   const [nameLocked, setNameLocked] = useState(false);
   const [text, setText] = useState("");
@@ -278,6 +284,9 @@ const BoardPage = () => {
         credential: result.ownerCredential,
         expiresAt: result.ownerCredentialExpiresAt,
       });
+      if (activeAliasIdRef.current === aliasId) {
+        reconcilePost(result.post);
+      }
       setText("");
     } catch (nextError) {
       setPostSubmitError(
@@ -316,8 +325,17 @@ const BoardPage = () => {
     return isCurrentUserPost(post.author);
   };
 
+  const hasOwnerCredential = (post: DBBoardPost) => Boolean(
+    getBoardPostOwnerCredential({
+      aliasId,
+      postDocId: post._id,
+      boardId: post.boardId,
+    }),
+  );
+
   const canMutatePost = (post: DBBoardPost) =>
-    isBoardPostOwnedByParticipant(post, { authorId: participantId });
+    isBoardPostOwnedByParticipant(post, { authorId: participantId }) &&
+    hasOwnerCredential(post);
 
   const openEditPostModal = (post: DBBoardPost) => {
     setEditPost(post);
@@ -623,6 +641,10 @@ const BoardPage = () => {
                   const showAsMine = isMine && !isHiddenFromOthers;
                   const showPostActions =
                     nameLocked && canMutatePost(post);
+                  const showOwnershipLimitation =
+                    !canMutatePost(post) &&
+                    (isBoardPostOwnedByParticipant(post, { authorId: participantId }) ||
+                      (!post.authorId && isCurrentUserPost(post.author)));
                   return (
                     <article
                       key={post._id}
@@ -718,6 +740,11 @@ const BoardPage = () => {
                         text={post.text}
                         isMine={showAsMine}
                       />
+                      {showOwnershipLimitation && (
+                        <p className="mt-3 text-xs text-stone-400">
+                          Ownership can’t be verified on this device, so editing and deleting aren’t available.
+                        </p>
+                      )}
                     </article>
                   );
                 })}
