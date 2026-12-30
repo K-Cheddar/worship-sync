@@ -20,6 +20,7 @@ const mockCreateTeamRosterMember = jest.fn();
 const mockUpdateTeamRosterMember = jest.fn();
 const mockGetTeamRosterMemberProfile = jest.fn();
 const mockUpdateTeamRosterMemberProfile = jest.fn();
+const mockRemoveTeamRosterMemberFromTeam = jest.fn();
 const mockGetMemberServiceAvailability = jest.fn();
 const mockUpdateMemberServiceAvailability = jest.fn();
 
@@ -49,6 +50,7 @@ jest.mock("../../../api/auth", () => ({
     mockInviteTeamRosterMember(...args),
   updateTeamRosterMember: (...args: unknown[]) =>
     mockUpdateTeamRosterMember(...args),
+  removeTeamRosterMemberFromTeam: (...args: unknown[]) => mockRemoveTeamRosterMemberFromTeam(...args),
   updateTeamRosterMemberProfile: (...args: unknown[]) => mockUpdateTeamRosterMemberProfile(...args),
   getTeamRosterMemberServiceAvailability: (...args: unknown[]) => mockGetMemberServiceAvailability(...args),
   updateTeamRosterMemberServiceAvailability: (...args: unknown[]) => mockUpdateMemberServiceAvailability(...args),
@@ -93,6 +95,8 @@ const leadRole = {
 
 const buildData = (overrides: Partial<TeamsData> = {}): TeamsData => ({
   members: [],
+  teamRosterCandidateDirectory: [],
+  rosterMembersComplete: true,
   positions: [vocalPosition],
   teams: [worshipTeam],
   teamRoles: [leadRole],
@@ -140,6 +144,7 @@ const renderManager = ({
   onSmsConsentRecorded = jest.fn(),
   onSmsEligibilityRefresh,
   onScopedProfileSaved = jest.fn(),
+  onRosterMutationReconcile,
   isLoading = false,
   churchId = "church-1",
   serviceTimeZone = "",
@@ -163,6 +168,7 @@ const renderManager = ({
   onSmsConsentRecorded?: jest.Mock;
   onSmsEligibilityRefresh?: (memberId: string, phoneNumber: string, previousPhoneNumber: string) => Promise<void>;
   onScopedProfileSaved?: jest.Mock;
+  onRosterMutationReconcile?: jest.Mock;
   isLoading?: boolean;
   churchId?: string;
   serviceTimeZone?: string;
@@ -202,6 +208,7 @@ const renderManager = ({
               onSmsConsentRecorded={onSmsConsentRecorded}
               onSmsEligibilityRefresh={onSmsEligibilityRefresh}
               onScopedProfileSaved={onScopedProfileSaved}
+              onRosterMutationReconcile={onRosterMutationReconcile}
               />
             </TeamsNavigationGuardProvider>
           </CurrentMemberIdentityProvider>
@@ -289,6 +296,7 @@ const memberReturnTo = {
 let originalMatchMedia: typeof window.matchMedia;
 
 beforeEach(() => {
+  mockRemoveTeamRosterMemberFromTeam.mockReset();
   mockCreateTeamRosterMember.mockReset();
   mockUpdateTeamRosterMember.mockReset();
   mockGetMemberServiceAvailability.mockReset();
@@ -1238,15 +1246,11 @@ describe("MemberManager member preferences", () => {
     await user.click(screen.getByRole("button", { name: "Close filters" }));
     await user.type(screen.getByLabelText(/First name/), " updated");
     await user.click(createButton);
-    expect(
-      screen.getByRole("dialog", { name: "Unsaved changes" }),
-    ).toBeVisible();
-
+    expect(screen.getByRole("dialog", { name: "Unsaved changes" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(
-      screen.getByRole("region", { name: "Create member" }),
-    ).not.toHaveAttribute("inert");
-    expect(screen.getByLabelText(/First name/)).toHaveValue("");
+    expect(screen.getByRole("dialog", { name: "Add members to Worship" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+    await user.click(screen.getByRole("button", { name: "Close modal" }));
   }, 15_000);
 
   it("guards member changes after selecting a profile image and clears the preview", async () => {
@@ -1350,6 +1354,61 @@ describe("MemberManager member preferences", () => {
 });
 
 describe("MemberManager return navigation", () => {
+  it("keeps a validated team list filter through opening and closing an individual editor", async () => {
+    const user = userEvent.setup();
+    const second = { ...worshipMember, memberId: "member-2", firstName: "Avery", lastName: "Lee" };
+    renderManager({
+      data: joinedData({
+        members: [worshipMember, second],
+        teams: [
+          { ...worshipTeam, memberIds: [worshipMember.memberId] },
+          { ...mediaTeam, memberIds: [second.memberId] },
+        ],
+      }),
+      initialEntry: { pathname: TEAMS_SECTION_PATHS.members, search: "?filterTeamId=team-worship" },
+    });
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByText("Rae Kim")).toBeInTheDocument();
+    expect(screen.queryByText("Avery Lee")).not.toBeInTheDocument();
+    await openMember(user, /Rae Kim/);
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&editMember=member-1&teamId=team-worship");
+    await user.click(form().getByRole("button", { name: "Close" }));
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+    expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+  });
+
+  it("removes only the selected team membership and preserves the member profile", async () => {
+    const user = userEvent.setup();
+    const fullMember = { ...worshipMember, email: "rae@example.test", notes: "profile stays" };
+    const onSaved = jest.fn();
+    const onTeamSaved = jest.fn();
+    const onRosterMutationReconcile = jest.fn();
+    mockRemoveTeamRosterMemberFromTeam.mockResolvedValue({
+      team: { ...worshipTeam, memberIds: [] },
+      member: { memberId: fullMember.memberId, churchId: fullMember.churchId, firstName: fullMember.firstName, lastName: fullMember.lastName },
+      preservedAssignmentCount: 1,
+    });
+    renderManager({
+      data: joinedData({ members: [fullMember], teams: [{ ...worshipTeam, memberIds: [fullMember.memberId] }] }),
+      initialEntry: { pathname: TEAMS_SECTION_PATHS.members, search: "?filterTeamId=team-worship" },
+      onSaved,
+      onTeamSaved,
+      onRosterMutationReconcile,
+    });
+    await openMember(user, /Rae Kim/);
+    await user.click(screen.getByRole("button", { name: "Member actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "Remove from Worship" }));
+    const dialog = screen.getByRole("dialog", { name: "Remove from Worship?" });
+    expect(within(dialog).getByText(/schedule assignments stay in place/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/member record is not deleted/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Remove from team" }));
+    await waitFor(() => expect(mockRemoveTeamRosterMemberFromTeam).toHaveBeenCalledWith("church-1", "team-worship", "member-1"));
+    expect(onTeamSaved).toHaveBeenCalledWith(expect.objectContaining({ memberIds: [] }));
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ email: "rae@example.test", notes: "profile stays" }), "member-1");
+    expect(onRosterMutationReconcile).toHaveBeenCalledWith("member-1");
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+  });
+
   it("closes locally, preserves the list and origin, and returns explicitly after opening another member", async () => {
     const user = userEvent.setup();
     const returnTo = { ...buildGroupsReturnTo(worshipTeam.teamId), label: "Back to Worship" };
@@ -1358,20 +1417,17 @@ describe("MemberManager return navigation", () => {
       teams: [{ ...worshipTeam, memberIds: [worshipMember.memberId, second.memberId] }],
     }), initialEntry: {
       pathname: TEAMS_SECTION_PATHS.members,
-      search: "?editMember=member-1&teamId=team-worship&view=active",
+      search: "?editMember=member-1&teamId=team-worship&filterTeamId=team-worship&view=active",
       state: { teamsReturnTo: returnTo },
     } });
     await user.type(screen.getByPlaceholderText(/Search members/), "Rae");
-    await user.click(screen.getByRole("button", { name: "Filter members" }));
-    await user.click(within(screen.getByRole("region", { name: "Filter members" })).getByRole("checkbox", { name: "Worship" }));
-    await user.click(screen.getByRole("button", { name: "Close filters" }));
     // The scrollport has no interactive role; inspect its retained DOM identity.
     // eslint-disable-next-line testing-library/no-node-access
     const list = screen.getByTestId("teams-create-panel-list").querySelector(".overflow-y-auto")!;
     list.scrollTop = 140;
     await user.click(form().getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("region", { name: "Edit member" })).not.toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?view=active");
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
     expect(screen.getByTestId("location")).toHaveTextContent(TEAMS_SECTION_PATHS.members);
     expect(screen.getByPlaceholderText(/Search members/)).toHaveValue("Rae");
     expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();

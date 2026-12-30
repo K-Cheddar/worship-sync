@@ -1746,10 +1746,6 @@ app.post(
   authHandlers.deleteTeamRosterMember,
 );
 app.get(
-  "/api/churches/:churchId/teams/:teamId/roster-candidates",
-  authHandlers.searchTeamRosterCandidates,
-);
-app.get(
   "/api/churches/:churchId/teams/:teamId/roster/:memberId/team-profile",
   authHandlers.getTeamRosterMemberProfile,
 );

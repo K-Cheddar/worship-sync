@@ -14,6 +14,7 @@ import {
   type TeamQualificationArea,
   type TeamQualificationLevel,
   type TeamRole,
+  type TeamRosterCandidate,
   type TeamRosterMember,
   type TeamSchedule,
   type TeamScheduleCellAssignment,
@@ -150,6 +151,8 @@ export const orderPositionsByTeamList = (
 
 export const normalizeTeamsData = (data?: Partial<TeamsData>): TeamsData => ({
   members: (data?.members || []).map(normalizeRosterMember),
+  teamRosterCandidateDirectory: data?.teamRosterCandidateDirectory || [],
+  rosterMembersComplete: data?.rosterMembersComplete === true,
   positions: sortPositionsByOrder(data?.positions || []),
   teams: sortTeamsByName(data?.teams || []),
   teamRoles: sortTeamRolesByName(data?.teamRoles || []),
@@ -465,6 +468,7 @@ export const applyTeamEntityDeletionLocally = (
     ...data,
     [key]: (data[key] as Record<string, unknown>[]).filter((entry) => {
       const idFieldByKey: Partial<Record<TeamsDataKey, string>> = {
+        teamRosterCandidateDirectory: "memberId",
         teamRoles: "roleId",
         qualificationAreas: "areaId",
         qualificationLevels: "levelId",
@@ -481,6 +485,8 @@ export const applyTeamEntityDeletionLocally = (
 
 export const buildTeamsDataFromBootstrap = (response: {
   members?: TeamRosterMember[];
+  teamRosterCandidateDirectory?: TeamRosterCandidate[];
+  rosterMembersComplete?: boolean;
   positions?: TeamPosition[];
   teams?: TeamRecord[];
   teamRoles?: TeamRole[];
@@ -496,6 +502,8 @@ export const buildTeamsDataFromBootstrap = (response: {
 }) =>
   normalizeTeamsData({
     members: response.members,
+    teamRosterCandidateDirectory: response.teamRosterCandidateDirectory,
+    rosterMembersComplete: response.rosterMembersComplete,
     positions: response.positions,
     teams: response.teams,
     teamRoles: response.teamRoles,
@@ -647,8 +655,8 @@ export const canEditRosterMember = ({
 };
 
 export const compareTeamRosterMembersByName = (
-  a: TeamRosterMember,
-  b: TeamRosterMember,
+  a: Pick<TeamRosterMember, "firstName" | "lastName">,
+  b: Pick<TeamRosterMember, "firstName" | "lastName">,
 ) =>
   `${a.firstName} ${a.lastName}`
     .trim()
@@ -712,8 +720,8 @@ export const compareTeamRosterMembersByScheduleDisplay = (
     { sensitivity: "base" },
   );
 
-export const sortTeamRosterMembersAlphabetically = (
-  members: TeamRosterMember[],
+export const sortTeamRosterMembersAlphabetically = <T extends Pick<TeamRosterMember, "firstName" | "lastName">>(
+  members: T[],
 ) => [...members].sort(compareTeamRosterMembersByName);
 
 export const sortTeamRosterMembersByScheduleDisplay = (

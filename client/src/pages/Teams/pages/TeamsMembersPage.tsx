@@ -17,6 +17,8 @@ const TeamsMembersPage = () => {
     serviceTimeZoneStatus,
     canEditTeams,
     canEditTeam,
+    candidateRosterDataReady,
+    candidateRosterScopeKey,
   } =
     useTeamsPage();
   const editableTeamIds = new Set(
@@ -65,6 +67,8 @@ const TeamsMembersPage = () => {
       serviceTimeZoneStatus={serviceTimeZoneStatus}
       teamProfileReadyMemberIds={teamProfileReadyMemberIds}
       canManageMemberLifecycle={canEditTeams}
+      candidateRosterDataReady={candidateRosterDataReady}
+      candidateRosterScopeKey={candidateRosterScopeKey}
       canEditMember={(member) =>
         canEditTeams || (!member.archivedAt && managedMemberIds.has(member.memberId))
       }
@@ -73,15 +77,35 @@ const TeamsMembersPage = () => {
         invalidateTeamProfileReadiness(memberId);
         return reconcileTeamsProjection();
       }}
-      onSaved={(member, replaceId) =>
-        upsertData("members", "memberId", member, replaceId)
-      }
+      onRosterMutationReconcile={(memberId) => {
+        invalidateMemberEditability(memberId);
+        invalidateTeamProfileReadiness(memberId);
+        return reconcileTeamsProjection();
+      }}
+      onSaved={(member, replaceId) => {
+        upsertData("members", "memberId", member, replaceId);
+        if (canEditTeams) return;
+        if (member.archivedAt) {
+          removeData("teamRosterCandidateDirectory", "memberId", member.memberId);
+          return;
+        }
+        upsertData("teamRosterCandidateDirectory", "memberId", {
+          memberId: member.memberId,
+          title: member.title,
+          firstName: member.firstName,
+          lastName: member.lastName,
+          profileImageUrl: member.profileImageUrl,
+        }, replaceId);
+      }}
       onIdentityChanged={() => void reconcileTeamsProjection()}
       onSmsEligibilityRefresh={refreshMemberSmsEligibility}
       onTeamSaved={(team) => upsertData("teams", "teamId", team)}
       onArchived={() => void refresh()}
       onImported={() => refresh()}
-      onRemoved={(memberId) => removeData("members", "memberId", memberId)}
+      onRemoved={(memberId) => {
+        removeData("members", "memberId", memberId);
+        removeData("teamRosterCandidateDirectory", "memberId", memberId);
+      }}
       onSmsConsentRecorded={() => refresh()}
     />
   );

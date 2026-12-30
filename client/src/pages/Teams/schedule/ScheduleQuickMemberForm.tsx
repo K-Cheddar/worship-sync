@@ -4,16 +4,15 @@ import Input from "../../../components/Input/Input";
 import {
   AuthApiError,
   getTeamsBootstrap,
-  searchTeamRosterCandidates,
-  type TeamRosterCandidate,
 } from "../../../api/auth";
-import type { TeamRosterMember } from "../../../api/authTypes";
+import type { TeamRosterCandidate, TeamRosterMember } from "../../../api/authTypes";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
 import {
   formatUsPhoneInput,
   normalizeUsPhoneNumberForComparison,
 } from "../../../utils/phoneNumber";
 import { splitTypedMemberName } from "./scheduleMemberPickerUtils";
+import { selectTeamRosterCandidates } from "../teamRosterCandidates";
 
 export type ScheduleQuickMemberDraft = {
   firstName: string;
@@ -32,11 +31,12 @@ export type ScheduleQuickMemberSubmit = (
 
 type Props = {
   churchId: string;
-  teamId: string;
   teamName: string;
   positionName: string;
   initialName: string;
   members: TeamRosterMember[];
+  candidateDirectory?: readonly TeamRosterCandidate[];
+  rosterMembersComplete?: boolean;
   onSubmit: ScheduleQuickMemberSubmit;
   onCancel: () => void;
   onSuccess: () => void;
@@ -44,11 +44,12 @@ type Props = {
 
 const ScheduleQuickMemberForm = ({
   churchId,
-  teamId,
   teamName,
   positionName,
   initialName,
   members,
+  candidateDirectory = [],
+  rosterMembersComplete = true,
   onSubmit,
   onCancel,
   onSuccess,
@@ -58,12 +59,6 @@ const ScheduleQuickMemberForm = ({
     phoneNumber: "",
     email: "",
   }));
-  const [lookup, setLookup] = useState<{
-    query: string;
-    candidates: TeamRosterCandidate[];
-    error?: string;
-  } | null>(null);
-  const [lookupAttempt, setLookupAttempt] = useState(0);
   const [creationUncertain, setCreationUncertain] = useState(false);
   const [checkedRoster, setCheckedRoster] = useState<TeamRosterCandidate[]>([]);
   const [distinctName, setDistinctName] = useState("");
@@ -83,50 +78,12 @@ const ScheduleQuickMemberForm = ({
   const nameQuery = `${draft.firstName.trim()} ${draft.lastName.trim()}`
     .trim()
     .toLocaleLowerCase();
-  useEffect(() => {
-    if (savedMember || nameQuery.length < 2) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      void searchTeamRosterCandidates(churchId, teamId, nameQuery).then(
-        ({ candidates }) => {
-          if (active) setLookup({ query: nameQuery, candidates });
-        },
-        () => {
-          if (active)
-            setLookup({
-              query: nameQuery,
-              candidates: [],
-              error:
-                "Could not check for existing members. Try again before adding a new person.",
-            });
-        },
-      );
-    }, 300);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [churchId, teamId, nameQuery, savedMember, lookupAttempt]);
-  const localMatches = [...members, ...checkedRoster].filter(
-    (member) =>
-      (!("archivedAt" in member) || !member.archivedAt) &&
-      `${member.firstName} ${member.lastName}`
-        .toLocaleLowerCase()
-        .includes(nameQuery),
-  );
-  const matches =
-    nameQuery.length >= 2
-      ? [
-          ...new Map(
-            [
-              ...localMatches,
-              ...(lookup?.query === nameQuery ? lookup.candidates : []),
-            ].map((member) => [member.memberId, member]),
-          ).values(),
-        ]
-      : [];
-  const checking = nameQuery.length >= 2 && lookup?.query !== nameQuery;
-  const lookupError = lookup?.query === nameQuery ? lookup.error : "";
+  const matches = nameQuery.length >= 2
+    ? selectTeamRosterCandidates({
+      members: [...members, ...candidateDirectory, ...checkedRoster],
+      query: nameQuery,
+    })
+    : [];
   const emailError =
     draft.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.email.trim())
       ? "Enter a valid email address."
@@ -142,8 +99,7 @@ const ScheduleQuickMemberForm = ({
     !creationUncertain &&
     !emailError &&
     !phoneError &&
-    !checking &&
-    !lookupError &&
+    rosterMembersComplete &&
     (!matches.length || distinctName === nameQuery),
   );
 
@@ -214,21 +170,21 @@ const ScheduleQuickMemberForm = ({
     try {
       const response = await getTeamsBootstrap(churchId);
       if (!mounted.current) return;
-      if (response.truncated)
+      if (response.rosterMembersComplete !== true)
         throw new Error(
           "The roster is incomplete. Review Members before adding this person again.",
         );
       setCheckedRoster(
-        response.members
+        [...response.members, ...(response.teamRosterCandidateDirectory || [])]
           .filter((member) => !member.archivedAt)
-          .map(({ memberId, firstName, lastName }) => ({
+          .map(({ memberId, firstName, lastName, title, profileImageUrl }) => ({
             memberId,
             firstName,
             lastName,
+            title,
+            profileImageUrl,
           })),
       );
-      setLookup(null);
-      setLookupAttempt((attempt) => attempt + 1);
       setCreationUncertain(false);
       setError("");
     } catch (failure) {
@@ -280,6 +236,11 @@ const ScheduleQuickMemberForm = ({
               setDistinctName("");
             }}
           />
+          {!rosterMembersComplete ? (
+            <p role="status" className="text-xs text-amber-200">
+              The roster has reached the 5,000-member load limit. Review Members before creating someone new.
+            </p>
+          ) : null}
           <Input
             required
             label="Last name"
@@ -322,26 +283,6 @@ const ScheduleQuickMemberForm = ({
               setDraft((previous) => ({ ...previous, email: String(value) }))
             }
           />
-          {checking ? (
-            <p role="status" className="text-xs text-gray-300">
-              Checking for existing members...
-            </p>
-          ) : null}
-          {lookupError ? (
-            <div role="alert" className="text-xs text-amber-200">
-              {lookupError}{" "}
-              <Button
-                type="button"
-                variant="tertiary"
-                onClick={() => {
-                  setLookup(null);
-                  setLookupAttempt((attempt) => attempt + 1);
-                }}
-              >
-                Try again
-              </Button>
-            </div>
-          ) : null}
           {matches.length ? (
             <div className="space-y-2 border-t border-gray-700 pt-2">
               <p className="text-xs text-amber-200">

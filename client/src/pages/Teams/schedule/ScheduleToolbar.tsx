@@ -83,12 +83,12 @@ export const ScheduleToolbar = ({
   <div
     role="toolbar"
     aria-label="Team schedule toolbar"
-    className="flex min-w-0 flex-wrap items-center justify-start gap-1.5 sm:justify-end"
+    className="schedule-toolbar flex min-w-0 flex-1 items-center justify-between gap-1.5 sm:justify-end md:flex-none"
   >
     <div
       role="group"
       aria-label="Schedule actions"
-      className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:flex-none sm:justify-end"
+      className="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none sm:justify-end"
     >
       {membersControl}
       {canEdit ? (
@@ -127,6 +127,8 @@ export const ScheduleToolbar = ({
           />
         </div>
       ) : null}
+    </div>
+    <div className="flex shrink-0 items-center gap-1.5">
       {sendAction}
       <Menu
         align="end"

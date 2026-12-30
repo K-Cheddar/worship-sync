@@ -123,10 +123,17 @@ export const useTeamsPageState = (
   const { showToast } = useToast();
   const dispatch = useDispatch();
   const churchId = context?.churchId || "";
+  const permissionScopeKey = JSON.stringify({
+    canEditTeams: Boolean(context?.canEditTeams),
+    teams: context?.permissions?.teams || "none",
+    teamScopes: Object.entries(context?.permissions?.teamScopes || {})
+      .sort(([left], [right]) => left.localeCompare(right)),
+  });
   const identityScopeKey = [
     churchId,
     context?.sessionKind || "",
-    context?.sessionKind === "human" ? context.userId : "",
+    context?.sessionKind === "human" ? context.userId : context?.hostId || "",
+    permissionScopeKey,
   ].join(":");
   const identityScopeRef = useRef(identityScopeKey);
   identityScopeRef.current = identityScopeKey;
@@ -148,6 +155,7 @@ export const useTeamsPageState = (
     (state: RootState) => state.undoable.present.serviceTimes.list,
   );
   const [data, setData] = useState<TeamsData>(emptyData);
+  const [dataScopeKey, setDataScopeKey] = useState("");
   const [loading, setLoading] = useState(true);
   const [membershipAccessGranted, setMembershipAccessGranted] = useState(false);
   const [selfMemberIdentity, setSelfMemberIdentity] = useState<{
@@ -500,6 +508,7 @@ export const useTeamsPageState = (
     updateSelfMemberIdentity(null);
     setEditableMemberIds(new Set());
     setTeamProfileReadyMemberIds(new Set());
+    setDataScopeKey("");
     dataRef.current = emptyData;
     setData(emptyData);
     hydratedSchedulesRef.current.clear();
@@ -602,6 +611,7 @@ export const useTeamsPageState = (
             ? selectedScheduleIdRef.current
             : "";
         setData(nextData);
+        setDataScopeKey(identityScopeKey);
         setSelectedScheduleId(nextSelectedScheduleId);
         selectedScheduleIdRef.current = nextSelectedScheduleId;
         // Keep localStorage in step when the bootstrap falls back to a different
@@ -848,13 +858,15 @@ export const useTeamsPageState = (
       (key) => !teamsDataKeyEquals(dataRef.current[key], nextData[key]),
     );
     lastSuccessfulBootstrapAtRef.current = Date.now();
-    if (changedKeys.length === 0) return;
+    const rosterCompletenessChanged = dataRef.current.rosterMembersComplete !== nextData.rosterMembersComplete;
+    setDataScopeKey(identityScopeKey);
+    if (changedKeys.length === 0 && !rosterCompletenessChanged) return;
     setData((current) => {
       let merged = current;
       changedKeys.forEach((key) => {
         merged = { ...merged, [key]: nextData[key] };
       });
-      return merged;
+      return { ...merged, rosterMembersComplete: nextData.rosterMembersComplete };
     });
     if (changedKeys.includes("schedules")) {
       const current = selectedScheduleIdRef.current;
@@ -867,7 +879,7 @@ export const useTeamsPageState = (
       selectedScheduleIdRef.current = nextSelectedScheduleId;
       writeSelectedScheduleId(churchId, nextSelectedScheduleId);
     }
-  }, [churchId, updateSelfMemberIdentity, withRetainedHydration]);
+  }, [churchId, identityScopeKey, updateSelfMemberIdentity, withRetainedHydration]);
 
   const loadTeamsProjection = useCallback(async (ignoreLocalEditCooldown: boolean) => {
     const response = await getTeamsBootstrap(churchId);
@@ -1416,6 +1428,7 @@ export const useTeamsPageState = (
     }),
     [data, sharedServices],
   );
+  const candidateRosterDataReady = dataScopeKey === identityScopeKey;
   const normalizedPageData = useMemo(
     () => normalizeTeamsForSelectors(pageData),
     [pageData],
@@ -1456,6 +1469,8 @@ export const useTeamsPageState = (
     canEditTeam,
     canManageTeamAvailability,
     pageData,
+    candidateRosterDataReady,
+    candidateRosterScopeKey: identityScopeKey,
     normalizedPageData,
     servicePlansRevision,
     selectedScheduleId,
@@ -1496,6 +1511,8 @@ export const useTeamsPageState = (
     canEditTeam,
     canManageTeamAvailability,
     pageData,
+    candidateRosterDataReady,
+    identityScopeKey,
     normalizedPageData,
     servicePlansRevision,
     selectedScheduleId,

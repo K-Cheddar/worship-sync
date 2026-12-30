@@ -210,7 +210,12 @@ describe("useTeamsPageState bootstrap recovery", () => {
     const oldChurchBootstrap = deferred<typeof emptyBootstrap & { selfMemberId: string }>();
     mockGetTeamsBootstrap
       .mockImplementationOnce(() => oldChurchBootstrap.promise as never)
-      .mockResolvedValueOnce({ ...emptyBootstrap, selfMemberId: "church-2-member" } as never)
+      .mockResolvedValueOnce({
+        ...emptyBootstrap,
+        selfMemberId: "church-2-member",
+        teamRosterCandidateDirectory: [{ memberId: "church-2-candidate", firstName: "Casey", lastName: "Member" }],
+        rosterMembersComplete: true,
+      } as never)
       .mockResolvedValue({ ...emptyBootstrap, selfMemberId: null } as never);
     const contextOverrides: Record<string, unknown> = {
       sessionKind: "human",
@@ -227,6 +232,10 @@ describe("useTeamsPageState bootstrap recovery", () => {
       selfMemberId: "stale-church-1-member",
     }));
     await waitFor(() => expect(result.current.selfMemberId).toBe("church-2-member"));
+    expect(result.current.candidateRosterDataReady).toBe(true);
+    expect(result.current.pageData.teamRosterCandidateDirectory.map(({ memberId }) => memberId)).toEqual([
+      "church-2-candidate",
+    ]);
     expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(2);
 
     const oldAccountBootstrap = deferred<typeof emptyBootstrap & { selfMemberId: string }>();
@@ -234,6 +243,7 @@ describe("useTeamsPageState bootstrap recovery", () => {
     contextOverrides.userId = "user-2";
     rerender();
     expect(result.current.selfMemberId).toBeNull();
+    expect(result.current.candidateRosterDataReady).toBe(false);
     contextOverrides.sessionKind = null;
     contextOverrides.userId = "";
     rerender();
@@ -243,6 +253,35 @@ describe("useTeamsPageState bootstrap recovery", () => {
       selfMemberId: "stale-user-2-member",
     }));
     expect(result.current.selfMemberId).toBeNull();
+    unmount();
+  });
+
+  it("hides a prior candidate directory until changed permissions reconcile", async () => {
+    const contextOverrides: Record<string, unknown> = {
+      sessionKind: "human",
+      userId: "user-1",
+      permissions: { teams: "none", teamScopes: { worship: "edit" } },
+    };
+    mockGetTeamsBootstrap
+      .mockResolvedValueOnce({
+        ...emptyBootstrap,
+        teamRosterCandidateDirectory: [{ memberId: "worship-candidate", firstName: "Worship", lastName: "Member" }],
+        rosterMembersComplete: true,
+      } as never)
+      .mockResolvedValueOnce({
+        ...emptyBootstrap,
+        teamRosterCandidateDirectory: [{ memberId: "av-candidate", firstName: "AV", lastName: "Member" }],
+        rosterMembersComplete: true,
+      } as never);
+    const { result, rerender, unmount } = renderPageState(undefined, undefined, contextOverrides);
+    await waitFor(() => expect(result.current.candidateRosterDataReady).toBe(true));
+    expect(result.current.pageData.teamRosterCandidateDirectory[0].memberId).toBe("worship-candidate");
+
+    contextOverrides.permissions = { teams: "none", teamScopes: { av: "edit" } };
+    rerender();
+    expect(result.current.candidateRosterDataReady).toBe(false);
+    await waitFor(() => expect(result.current.candidateRosterDataReady).toBe(true));
+    expect(result.current.pageData.teamRosterCandidateDirectory[0].memberId).toBe("av-candidate");
     unmount();
   });
 

@@ -23,7 +23,7 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/Popover";
-import type { TeamRosterMember, TeamScheduleGuest } from "../../../api/authTypes";
+import type { TeamRosterCandidate, TeamRosterMember, TeamScheduleGuest } from "../../../api/authTypes";
 import type { TeamScheduleShadowKind } from "../../../api/authTypes";
 import { emptyDuplicateFirstNames } from "../teamsConstants";
 import { scheduleMemberName, shadowKindLabel } from "../teamsUtils";
@@ -200,6 +200,8 @@ type ScheduleAssignmentPickerProps = {
     recommendation: ScheduleAssignmentSwapRecommendation,
   ) => void;
   onCreateMember?: ScheduleQuickMemberSubmit;
+  candidateDirectory?: readonly TeamRosterCandidate[];
+  rosterMembersComplete?: boolean;
   churchId?: string;
   teamId?: string;
   teamName?: string;
@@ -251,6 +253,8 @@ const ScheduleAssignmentPicker = memo(({
   swapRecommendations = [],
   onApplySwapRecommendation,
   onCreateMember,
+  candidateDirectory = [],
+  rosterMembersComplete = true,
   churchId = "",
   teamId = "",
   teamName = "",
@@ -1009,11 +1013,12 @@ const ScheduleAssignmentPicker = memo(({
           ) : menuView === "createMember" ? (
             onCreateMember ? <ScheduleQuickMemberForm
               churchId={churchId}
-              teamId={teamId}
               teamName={teamName}
               positionName={positionName}
               initialName={assignmentQuery}
               members={members}
+              candidateDirectory={candidateDirectory}
+              rosterMembersComplete={rosterMembersComplete}
               onSubmit={onCreateMember}
               onCancel={resetMenuView}
               onSuccess={resetMenuView}

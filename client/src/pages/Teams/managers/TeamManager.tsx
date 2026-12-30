@@ -1,9 +1,9 @@
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { UsersRound } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Input from "../../../components/Input/Input";
 import TextArea from "../../../components/TextArea/TextArea";
 import DeleteModal from "../../../components/Modal/DeleteModal";
-import Modal from "../../../components/Modal/Modal";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import Checkbox from "../../../components/Checkbox/Checkbox";
 import { useToast } from "../../../context/toastContext";
@@ -12,14 +12,10 @@ import {
   createTeam,
   deleteTeam,
   updateTeam,
-  addTeamRosterMemberToTeam,
-  removeTeamRosterMemberFromTeam,
-  searchTeamRosterCandidates,
-  type TeamRosterCandidate,
   type TeamPayload,
   type TeamUpdatePayload,
 } from "../../../api/auth";
-import type { TeamRecord, TeamPosition, TeamQualificationArea, TeamRole, TeamRosterMember } from "../../../api/authTypes";
+import type { TeamRecord, TeamPosition, TeamQualificationArea, TeamRole } from "../../../api/authTypes";
 import generateRandomId from "../../../utils/generateRandomId";
 import CreatePanel from "../CreatePanel";
 import PortableDataActions from "../../../components/PortableDataTransfer/PortableDataActions";
@@ -33,22 +29,18 @@ import {
   type EntityListFilterState,
 } from "../components/EntityListFilters";
 import TeamEditorRelatedSection from "../components/TeamEditorRelatedSection";
-import TeamMembersEditor from "../components/TeamMembersEditor";
+import TeamsCrossSectionLink from "../components/TeamsCrossSectionLink";
 import TeamsReturnToolbar from "../components/TeamsReturnToolbar";
 import EntityIconPicker from "@/components/icons/EntityIconPicker";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import EntityIconBadge from "../../../components/icons/EntityIconBadge";
-import { describeDeletionImpacts, memberName, normalizeSafeRosterMember, sortPositionsByOrder } from "../teamsUtils";
-import { TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
+import { describeDeletionImpacts, sortPositionsByOrder } from "../teamsUtils";
 import {
   buildGroupsReturnTo,
-  buildTeamsMemberEditPath,
+  buildTeamsMembersTeamPath,
   buildTeamsPositionsPath,
   buildTeamsQualificationsPath,
   buildTeamsRolesPath,
-  buildTeamsReturnNavigationState,
-  persistTeamsReturnTo,
-  teamsRoutePathname,
 } from "../teamsReturnNavigation";
 import { useTeamsRestoreOnMount, useTeamsReturnNavigation } from "../hooks/useTeamsReturnNavigation";
 import { useTeamsUnsavedChanges } from "../hooks/useTeamsUnsavedChanges";
@@ -58,29 +50,19 @@ import type { TeamsData } from "../types";
 // Key used to track an in-flight save for the create form, which has no team id
 // yet. Existing teams are tracked by their own teamId.
 const CREATE_SAVING_KEY = "__create__";
-
-const sameIdSet = (left: string[], right: string[]) => {
-  const leftIds = new Set(left);
-  const rightIds = new Set(right);
-  return leftIds.size === rightIds.size && [...leftIds].every((id) => rightIds.has(id));
-};
+type TeamSettingsDraft = Omit<TeamPayload, "memberIds">;
 
 type TeamManagerProps = {
   teams: TeamRecord[];
   positions: TeamPosition[];
   roles: TeamRole[];
   qualificationAreas: TeamQualificationArea[];
-  members: TeamRosterMember[];
   data: TeamsData;
   canEditTeams: boolean;
   canEditTeam: (teamId: string) => boolean;
   onSaved: (team: TeamRecord, replaceId?: string) => void;
   onArchived: () => void;
   onRemoved: (teamId: string) => void;
-  onTeamRosterSaved?: (team: TeamRecord) => void;
-  onRosterMemberSaved?: (member: TeamRosterMember) => void;
-  onRosterMemberRemoved?: (memberId: string) => void;
-  onRosterMutationReconcile?: (memberId: string) => void;
   onImported?: () => void | Promise<void>;
 };
 
@@ -89,17 +71,12 @@ const TeamManager = ({
   positions,
   roles,
   qualificationAreas,
-  members,
   data,
   canEditTeams,
   canEditTeam,
   onSaved,
   onArchived,
   onRemoved,
-  onTeamRosterSaved = () => {},
-  onRosterMemberSaved = () => {},
-  onRosterMemberRemoved = () => {},
-  onRosterMutationReconcile = () => {},
   onImported,
 }: TeamManagerProps) => {
   const context = useContext(GlobalInfoContext);
@@ -112,36 +89,24 @@ const TeamManager = ({
   const [showFilters, setShowFilters] = useState(false);
   const [deleting, setDeleting] = useState<TeamRecord | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
-  const [candidateQuery, setCandidateQuery] = useState("");
-  const [candidates, setCandidates] = useState<TeamRosterCandidate[]>([]);
-  const [candidateHasMore, setCandidateHasMore] = useState(false);
-  const [candidateBusy, setCandidateBusy] = useState(false);
-  const [candidateError, setCandidateError] = useState("");
-  const [candidateSearchRevision, setCandidateSearchRevision] = useState(0);
-  const candidateRequestSequenceRef = useRef(0);
-  const [candidateAdding, setCandidateAdding] = useState<{ teamId: string; memberId: string } | null>(null);
-  const candidateAddInFlightRef = useRef(false);
-  const [rosterMutationMemberId, setRosterMutationMemberId] = useState<string | null>(null);
-  const [rosterMutationBusy, setRosterMutationBusy] = useState(false);
-  const [draft, setDraft] = useState<TeamPayload>({
+  const [draft, setDraft] = useState<TeamSettingsDraft>({
     name: "",
     description: "",
     icon: "",
-    memberIds: [],
     usesMicrophoneAssignments: false,
     usesIemAssignments: false,
   });
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const editorSessionRef = useRef(0);
-  const saveDraftSnapshotsRef = useRef(new Map<string, TeamPayload>());
+  const saveDraftSnapshotsRef = useRef(new Map<string, TeamSettingsDraft>());
   // Teams with a save currently in flight, keyed by teamId (or CREATE_SAVING_KEY
   // for a new team). Tracking per-editor keeps the Save spinner on the team
   // actually saving and lets editing continue back-to-back in the background.
   const [savingIds, setSavingIds] = useState<Set<string>>(() => new Set());
   const pendingEditTeamIdRef = useRef<string | null>(null);
   const { returnTo, finishEditing } = useTeamsReturnNavigation();
-  const { requestDiscardAction, requestNavigation } = useTeamsNavigationGuard();
+  const { requestDiscardAction } = useTeamsNavigationGuard();
   const hasEditAuthorityForTeam = useCallback(
     (teamId: string) => canEditTeams || canEditTeam(teamId),
     [canEditTeam, canEditTeams],
@@ -180,19 +145,12 @@ const TeamManager = ({
 
   const reset = () => {
     editorSessionRef.current += 1;
-    candidateRequestSequenceRef.current += 1;
-    setCandidateQuery("");
-    setCandidates([]);
-    setCandidateBusy(false);
-    setCandidateError("");
-    setRosterMutationMemberId(null);
     setEditing(null);
     setShowCreate(false);
     setDraft({
       name: "",
       description: "",
       icon: "",
-      memberIds: [],
       usesMicrophoneAssignments: false,
       usesIemAssignments: false,
     });
@@ -208,19 +166,12 @@ const TeamManager = ({
 
   const startEditingTeam = useCallback((team: TeamRecord) => {
     editorSessionRef.current += 1;
-    candidateRequestSequenceRef.current += 1;
-    setCandidateQuery("");
-    setCandidates([]);
-    setCandidateBusy(false);
-    setCandidateError("");
-    setRosterMutationMemberId(null);
     setEditing(team);
     setShowCreate(true);
     setDraft({
       name: team.name,
       description: team.description || "",
       icon: team.icon || "",
-      memberIds: team.memberIds || [],
       usesMicrophoneAssignments: Boolean(team.usesMicrophoneAssignments),
       usesIemAssignments: Boolean(team.usesIemAssignments),
     });
@@ -283,27 +234,17 @@ const TeamManager = ({
     setSavingIds((prev) => new Set(prev).add(savingKey));
     const localTeamId = wasEditing?.teamId || `local-team-${generateRandomId()}`;
     const authoritativeTeam = wasEditing ? currentEditingTeam : null;
-    const savedMemberIds = authoritativeTeam?.memberIds || [];
-    const membershipChanged = Boolean(
-      wasEditing && canEditTeams &&
-      !sameIdSet(draft.memberIds, wasEditing.memberIds || []),
-    );
-    const payload: TeamPayload = { ...draft, name: draft.name.trim() };
-    const { memberIds: submittedMemberIds, ...settingsPayload } = payload;
-    const updatePayload: TeamUpdatePayload = membershipChanged
-      ? {
-          ...settingsPayload,
-          memberIds: submittedMemberIds,
-          baseMemberIds: wasEditing?.memberIds || [],
-        }
-      : settingsPayload;
+    const payload: TeamSettingsDraft = { ...draft, name: draft.name.trim() };
+    const settingsPayload: TeamUpdatePayload = {
+      ...payload,
+    };
     const optimisticTeam: TeamRecord = {
       churchId,
       teamId: localTeamId,
       name: payload.name,
       description: payload.description || "",
       icon: payload.icon || "",
-      memberIds: wasEditing && !membershipChanged ? savedMemberIds : payload.memberIds,
+      memberIds: authoritativeTeam?.memberIds || [],
       usesMicrophoneAssignments: Boolean(payload.usesMicrophoneAssignments),
       usesIemAssignments: Boolean(payload.usesIemAssignments),
       archivedAt: wasEditing?.archivedAt || null,
@@ -315,9 +256,9 @@ const TeamManager = ({
     try {
       const response = wasEditing
         ? await updateTeam(churchId, wasEditing.teamId, {
-          ...updatePayload,
+          ...settingsPayload,
         })
-        : await createTeam(churchId, payload);
+        : await createTeam(churchId, { ...settingsPayload, memberIds: [] });
       onSaved(response.team, wasEditing ? undefined : localTeamId);
       if (editorSessionRef.current === editorSession) {
         if (wasEditing) {
@@ -328,11 +269,10 @@ const TeamManager = ({
           setEditing((current) => (current === null ? response.team : current));
         }
         if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) {
-          const savedDraft: TeamPayload = {
+          const savedDraft: TeamSettingsDraft = {
             name: response.team.name,
             description: response.team.description || "",
             icon: response.team.icon || "",
-            memberIds: response.team.memberIds || [],
             usesMicrophoneAssignments: Boolean(response.team.usesMicrophoneAssignments),
             usesIemAssignments: Boolean(response.team.usesIemAssignments),
           };
@@ -358,21 +298,19 @@ const TeamManager = ({
   const currentEditorKey = editing ? editing.teamId : CREATE_SAVING_KEY;
   const isSavingCurrent = savingIds.has(currentEditorKey);
   const draftDiffersFromSaved = editing
-    ? JSON.stringify({ ...draft, memberIds: [...draft.memberIds].sort() }) !==
+    ? JSON.stringify(draft) !==
       JSON.stringify({
         name: editing.name,
         description: editing.description || "",
         icon: editing.icon || "",
-        memberIds: [...(editing.memberIds || [])].sort(),
         usesMicrophoneAssignments: Boolean(editing.usesMicrophoneAssignments),
         usesIemAssignments: Boolean(editing.usesIemAssignments),
       })
-    : JSON.stringify({ ...draft, memberIds: [...draft.memberIds].sort() }) !==
+    : JSON.stringify(draft) !==
       JSON.stringify({
         name: "",
         description: "",
         icon: "",
-        memberIds: [],
         usesMicrophoneAssignments: false,
         usesIemAssignments: false,
       });
@@ -402,161 +340,6 @@ const TeamManager = ({
       ),
     };
   };
-
-  const updateCandidateQuery = (query: string) => {
-    candidateRequestSequenceRef.current += 1;
-    setCandidates([]);
-    setCandidateHasMore(false);
-    setCandidateBusy(false);
-    setCandidateError("");
-    setCandidateQuery(query);
-  };
-
-  const addDraftMember = (memberId: string) => {
-    if (!canEditCurrentTeam || draft.memberIds.includes(memberId)) return;
-    setDraft((current) => current.memberIds.includes(memberId)
-      ? current
-      : { ...current, memberIds: [...current.memberIds, memberId] });
-    updateCandidateQuery("");
-  };
-
-  useEffect(() => {
-    const requestedTeam = editing;
-    const query = candidateQuery.trim();
-    if (
-      canEditTeams ||
-      !requestedTeam ||
-      !canEditCurrentTeam ||
-      requestedTeam.archivedAt ||
-      query.length < 2
-    ) {
-      setCandidates([]);
-      setCandidateHasMore(false);
-      setCandidateBusy(false);
-      setCandidateError("");
-      return undefined;
-    }
-
-    const requestSequence = ++candidateRequestSequenceRef.current;
-    const requestedTeamId = requestedTeam.teamId;
-    setCandidateBusy(true);
-    setCandidateHasMore(false);
-    setCandidateError("");
-    const timeout = window.setTimeout(() => {
-      void searchTeamRosterCandidates(churchId, requestedTeamId, query)
-        .then((result) => {
-          if (requestSequence === candidateRequestSequenceRef.current) {
-            setCandidates(result.candidates || []);
-            setCandidateHasMore(Boolean(result.hasMore));
-          }
-        })
-        .catch((error) => {
-          if (requestSequence === candidateRequestSequenceRef.current) {
-            setCandidates([]);
-            setCandidateHasMore(false);
-            setCandidateError("Could not search people. Try again.");
-            showApiErrorToast(showToast, error, "Could not search people.");
-          }
-        })
-        .finally(() => {
-          if (requestSequence === candidateRequestSequenceRef.current) {
-            setCandidateBusy(false);
-          }
-        });
-    }, 250);
-
-    return () => {
-      window.clearTimeout(timeout);
-      if (candidateRequestSequenceRef.current === requestSequence) {
-        candidateRequestSequenceRef.current += 1;
-      }
-    };
-  }, [
-    candidateQuery,
-    candidateSearchRevision,
-    canEditCurrentTeam,
-    canEditTeams,
-    churchId,
-    editing,
-    showToast,
-  ]);
-
-  const addCandidate = async (memberId: string) => {
-    const requestedTeam = editing;
-    const editorSession = editorSessionRef.current;
-    const queryAtStart = candidateQuery;
-    if (
-      !requestedTeam ||
-      canEditTeams ||
-      !canEditCurrentTeam ||
-      requestedTeam.archivedAt ||
-      candidateAddInFlightRef.current ||
-      (currentEditingTeam?.memberIds || []).includes(memberId)
-    ) return;
-
-    candidateAddInFlightRef.current = true;
-    setCandidateAdding({ teamId: requestedTeam.teamId, memberId });
-    try {
-      const result = await addTeamRosterMemberToTeam(churchId, requestedTeam.teamId, memberId);
-      onTeamRosterSaved(result.team);
-      onRosterMemberSaved(normalizeSafeRosterMember(result.member));
-      onRosterMutationReconcile(memberId);
-      if (editorSessionRef.current === editorSession && candidateQuery === queryAtStart) {
-        updateCandidateQuery("");
-      }
-    } catch (error) {
-      showApiErrorToast(showToast, error, "Could not add this person to the team.");
-    } finally {
-      candidateAddInFlightRef.current = false;
-      setCandidateAdding(null);
-    }
-  };
-
-  const confirmRosterRemoval = async () => {
-    if (!rosterMutationMemberId || rosterMutationBusy) return;
-    const memberId = rosterMutationMemberId;
-    if (canEditTeams) {
-      setDraft((current) => ({
-        ...current,
-        memberIds: current.memberIds.filter((id) => id !== memberId),
-      }));
-      setRosterMutationMemberId(null);
-      return;
-    }
-
-    const requestedTeam = editing;
-    if (!requestedTeam || !canEditCurrentTeam || requestedTeam.archivedAt) return;
-    if (!(currentEditingTeam?.memberIds || []).includes(memberId)) {
-      setRosterMutationMemberId(null);
-      return;
-    }
-    setRosterMutationBusy(true);
-    try {
-      const result = await removeTeamRosterMemberFromTeam(churchId, requestedTeam.teamId, memberId);
-      onTeamRosterSaved(result.team);
-      const remainsInVisibleTeam = teams.some((team) =>
-        !team.archivedAt &&
-        team.teamId !== requestedTeam.teamId &&
-        team.memberIds?.includes(memberId),
-      );
-      if (remainsInVisibleTeam) {
-        onRosterMemberSaved(normalizeSafeRosterMember(result.member));
-      } else {
-        onRosterMemberRemoved(memberId);
-      }
-      onRosterMutationReconcile(memberId);
-      setRosterMutationMemberId((current) => current === memberId ? null : current);
-    } catch (error) {
-      showApiErrorToast(showToast, error, "Could not remove this person from the team.");
-    } finally {
-      setRosterMutationBusy(false);
-    }
-  };
-
-  const rosterMutationMember = rosterMutationMemberId
-    ? members.find((member) => member.memberId === rosterMutationMemberId) || null
-    : null;
-  const rosterMutationTeamName = editing?.name || draft.name.trim() || "this team";
 
   return (
     <>
@@ -672,47 +455,23 @@ const TeamManager = ({
         )}
         <TextArea disabled={!canEditCurrentTeam} label="Description" value={draft.description || ""} textareaClassName="min-h-20" onChange={(description) => setDraft((d) => ({ ...d, description }))} />
         {(canEditTeams || editing) ? (
-          <TeamMembersEditor
-            key={editing?.teamId || "__create__"}
-            memberIds={canEditTeams ? draft.memberIds : currentEditingTeam?.memberIds || []}
-            members={members}
-            suggestions={canEditTeams ? [] : candidates}
-            searchMode={canEditTeams ? "local" : "scoped"}
-            searchQuery={candidateQuery}
-            onSearchQueryChange={updateCandidateQuery}
-            canEditMembership={canEditCurrentTeam && (canEditTeams || !editing?.archivedAt)}
-            isSearching={!canEditTeams && candidateBusy}
-            isAdding={Boolean(editing && candidateAdding?.teamId === editing.teamId)}
-            hasMoreSuggestions={!canEditTeams && candidateHasMore}
-            addingMemberId={editing && candidateAdding?.teamId === editing.teamId ? candidateAdding.memberId : null}
-            searchError={canEditTeams ? "" : candidateError}
-            onRetrySearch={() => setCandidateSearchRevision((revision) => revision + 1)}
-            onAddMember={(memberId) => {
-              if (canEditTeams) addDraftMember(memberId);
-              else void addCandidate(memberId);
-            }}
-            onRemoveMember={setRosterMutationMemberId}
-            canManageMembers={Boolean(editing && canEditCurrentTeam)}
-            onManageMember={editing && canEditCurrentTeam
-              ? (member) => {
-                const returnTo = {
-                  ...buildGroupsReturnTo(editing.teamId),
-                  label: `Back to ${editing.name || "team"}`,
-                };
-                const to = buildTeamsMemberEditPath(member.memberId, editing.teamId);
-                requestNavigation(to, {
-                  state: buildTeamsReturnNavigationState(returnTo),
-                  onNavigated: () =>
-                    persistTeamsReturnTo(returnTo, teamsRoutePathname(to)),
-                });
-              }
-              : undefined}
-            onCreateMember={!canEditTeams && editing
-              ? () => requestNavigation(TEAMS_SECTION_PATHS.members, {
-                state: { teamsCreateMember: { teamId: editing.teamId } },
-              })
-              : undefined}
-          />
+          <section className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-md border border-gray-700/70 bg-gray-950/30 px-3 py-2.5" aria-label="Members">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-gray-100">Members</h3>
+              <p className="text-xs text-gray-400">
+                {editing ? `${(currentEditingTeam?.memberIds || []).length} ${(currentEditingTeam?.memberIds || []).length === 1 ? "member" : "members"}` : "Save this team to manage its roster."}
+              </p>
+            </div>
+            {editing && canEditCurrentTeam ? (
+              <TeamsCrossSectionLink
+                to={buildTeamsMembersTeamPath(editing.teamId)}
+                returnTo={{ ...buildGroupsReturnTo(editing.teamId), label: `Back to ${editing.name || "team"}` }}
+                className="inline-flex min-h-10 shrink-0 items-center rounded-md border border-cyan-400/40 bg-cyan-400/10 px-3 text-sm text-cyan-100 hover:bg-cyan-400/15"
+              >
+                <span className="inline-flex items-center gap-2"><UsersRound size={16} aria-hidden />Manage members</span>
+              </TeamsCrossSectionLink>
+            ) : null}
+          </section>
         ) : null}
         <Checkbox
           label={(
@@ -779,26 +538,6 @@ const TeamManager = ({
         impacts={deleting ? describeDeletionImpacts("team", deleting.teamId, data) : undefined}
         warningMessage="This cannot be undone. Archive instead if you only want to hide it."
       />
-      <Modal
-        isOpen={Boolean(rosterMutationMemberId)}
-        onClose={() => { if (!rosterMutationBusy) setRosterMutationMemberId(null); }}
-        title={`Remove ${rosterMutationMember ? memberName(rosterMutationMember) : "this member"} from ${rosterMutationTeamName}?`}
-        size="sm"
-        busy={rosterMutationBusy}
-      >
-        {rosterMutationMemberId ? <div className="space-y-4 text-sm text-gray-200">
-          {canEditTeams ? (
-            <p>This removes them from the team when you save your changes. It does not delete their member record.</p>
-          ) : (
-            <p>This removes their team-specific positions, role, and qualifications. It does not delete their member record.</p>
-          )}
-          <p>Existing schedule assignments will remain and can be reassigned separately.</p>
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" disabled={rosterMutationBusy} onClick={() => setRosterMutationMemberId(null)}>Cancel</Button>
-            <Button type="button" isLoading={rosterMutationBusy} disabled={rosterMutationBusy} onClick={() => void confirmRosterRemoval()}>Remove from team</Button>
-          </div>
-        </div> : null}
-      </Modal>
     </>
   );
 };

@@ -39,7 +39,8 @@ const position: TeamPosition = {
   description: "Lead singing",
 };
 const data: TeamsData = {
-  members: [], positions: [position], teams: [team], teamRoles: [],
+  members: [], teamRosterCandidateDirectory: [], rosterMembersComplete: true,
+  positions: [position], teams: [team], teamRoles: [],
   qualificationAreas: [], qualificationLevels: [], services: [], schedules: [],
   intakeForms: [], intakeSubmissions: [], intakeRecipients: [],
 };

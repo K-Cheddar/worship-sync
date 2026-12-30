@@ -78,6 +78,7 @@ import type {
   SmsMemberEligibilityStatus,
   TeamIntakeSubmission,
   TeamRosterMember,
+  TeamRosterCandidate,
   TeamMemberQualification,
   TeamSchedule,
   TeamScheduleAssignments,
@@ -94,6 +95,8 @@ import type {
   TrustedHumanDeviceListItem,
   WorkstationDeviceClient,
 } from "./authTypes";
+
+export type { TeamRosterCandidate };
 import type { SongAudio } from "../types";
 import type { ChurchResource } from "../types/churchResource";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
@@ -2024,19 +2027,7 @@ export const deleteTeamRosterMember = async (
     },
   );
 
-export type TeamRosterCandidate = Pick<
-  TeamRosterMember,
-  "memberId" | "title" | "firstName" | "lastName" | "profileImageUrl"
->;
 type SafeTeamRosterMemberProjection = TeamRosterCandidate & Pick<TeamRosterMember, "churchId">;
-
-export const searchTeamRosterCandidates = async (
-  churchId: string,
-  teamId: string,
-  query: string,
-) => apiFetch<{ candidates: TeamRosterCandidate[]; hasMore?: boolean }>(
-  `api/churches/${churchId}/teams/${teamId}/roster-candidates?q=${encodeURIComponent(query)}`,
-);
 
 export const addTeamRosterMemberToTeam = async (
   churchId: string,

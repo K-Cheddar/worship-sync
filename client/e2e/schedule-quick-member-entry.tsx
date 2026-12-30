@@ -1,7 +1,8 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
 import ScheduleAssignmentPicker from "../src/pages/Teams/schedule/ScheduleAssignmentPicker";
-import type { TeamRosterMember } from "../src/api/authTypes";
+import AddTeamMembersDialog from "../src/pages/Teams/components/AddTeamMembersDialog";
+import type { TeamRosterCandidate, TeamRosterMember, TeamRecord } from "../src/api/authTypes";
 import "../src/index.css";
 
 type PickerTestWindow = Window & {
@@ -14,6 +15,22 @@ const Fixture = () => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
+  const [rosterOpen, setRosterOpen] = useState(false);
+  const rosterTeam: TeamRecord = {
+    churchId: "church-1",
+    teamId: "team-1",
+    name: "Worship",
+    memberIds: [],
+  };
+  const rosterCandidates: TeamRosterCandidate[] = [
+    { memberId: "candidate-avery", firstName: "Avery", lastName: "Singer" },
+    { memberId: "candidate-jordan", firstName: "Jordan", lastName: "Lee" },
+    ...Array.from({ length: 23 }, (_, index) => ({
+      memberId: "candidate-" + (index + 1),
+      firstName: "Volunteer " + (index + 1),
+      lastName: "Person",
+    })),
+  ];
   const [members, setMembers] = useState<TeamRosterMember[]>(
     Array.from({ length: 36 }, (_, index) => ({
       memberId: `member-${index + 1}`,
@@ -76,6 +93,9 @@ const Fixture = () => {
         Choose assignee
       </button>
       <p role="status">{status}</p>
+      <button type="button" onClick={() => setRosterOpen(true)}>
+        Open Add Members dialog
+      </button>
       <ScheduleAssignmentPicker
         open={open}
         anchorEl={anchor}
@@ -114,6 +134,17 @@ const Fixture = () => {
             },
           };
         }}
+      />
+      <AddTeamMembersDialog
+        open={rosterOpen}
+        churchId="church-1"
+        team={rosterTeam}
+        members={rosterCandidates}
+        rosterMembersComplete
+        rosterScopeKey="e2e-scope"
+        onClose={() => setRosterOpen(false)}
+        onAdded={() => undefined}
+        onCreateNew={() => setRosterOpen(false)}
       />
     </main>
   );

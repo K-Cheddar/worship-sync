@@ -21,7 +21,7 @@ const server = await createServer({
       load(id) {
         if (id.replaceAll("\\", "/").endsWith("/context/controllerInfo.tsx")) return "import {createContext} from 'react'; export const ControllerInfoContext=createContext({});";
         if (id.replaceAll("\\", "/").endsWith("/api/auth.ts"))
-          return "export const getTeamsBootstrap=async()=>({members:[]}); export class AuthApiError extends Error {}; export const searchTeamRosterCandidates=async()=>({candidates:[]});";
+          return "export const getTeamsBootstrap=async()=>({members:[],rosterMembersComplete:true}); export const addTeamRosterMemberToTeam=async()=>({team:{},member:{}}); export class AuthApiError extends Error {};";
       },
       configureServer(instance) {
         instance.middlewares.use(async (req, res, next) => {
@@ -57,7 +57,11 @@ try {
     const page = await browser.newPage({ viewport });
     page.setDefaultTimeout(10000);
     const errors = [];
+    const apiRequests = [];
     page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/api/")) apiRequests.push(request.url());
+    });
     await page.goto("http://127.0.0.1:3116/schedule-quick-member");
     await page.getByRole("button", { name: "Choose assignee" }).click();
     const memberSearch = page.getByRole("combobox", { name: "Sunday Vocal" });
@@ -220,6 +224,14 @@ try {
       true,
     );
     assert.deepEqual(errors, []);
+    await page.getByRole("button", { name: "Open Add Members dialog" }).click();
+    const rosterSearch = page.getByRole("textbox", { name: "Search active members" });
+    await page.getByRole("checkbox", { name: /Avery Singer/ }).waitFor();
+    await rosterSearch.fill("jordan");
+    await page.getByRole("checkbox", { name: /Jordan Lee/ }).waitFor();
+    await rosterSearch.fill("");
+    await expect(page.getByRole("checkbox", { name: /Avery Singer/ })).toBeVisible();
+    assert.deepEqual(apiRequests, [], "opening and searching the Add Members dialog makes no API requests");
     await page.close();
     console.log(
       `PASS quick-member keyboard, contact entry and viewport ${viewport.width}x${viewport.height}`,

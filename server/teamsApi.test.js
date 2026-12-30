@@ -20458,6 +20458,7 @@ test("effective Teams reads do not infer a unique account link from a capped ros
   assert.equal(full.statusCode, 200);
   assert.equal(full.payload.truncated, true);
   assert.equal(full.payload.members.length, 5000);
+  assert.equal(full.payload.rosterMembersComplete, false);
 });
 
 // Iteration 4: full church-wide channels require broad stored/session access.
@@ -21055,12 +21056,6 @@ test("scoped managers can mutate one Team roster without editing shared member r
   }, { merge: false });
   await setDoc(COLLECTIONS.teams, fixture.ids.av, { memberIds: [fixture.sharedId, linkedSarahId] }, { merge: true });
 
-  const candidates = await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "sarah" });
-  assert.equal(candidates.statusCode, 200);
-  assert.deepEqual(candidates.payload.candidates.map(({ memberId }) => memberId), [linkedSarahId]);
-  assert.equal(candidates.payload.hasMore, false);
-  assert.deepEqual(Object.keys(candidates.payload.candidates[0]).sort(), ["firstName", "lastName", "memberId"]);
-
   for (let index = 24; index >= 1; index -= 1) {
     const suffix = String(index).padStart(2, "0");
     await setDoc(COLLECTIONS.teamRosterMembers, `${fixture.churchId}_candidate_${suffix}`, {
@@ -21072,16 +21067,51 @@ test("scoped managers can mutate one Team roster without editing shared member r
       positionIds: [], desiredPositionIds: [], blockoutDates: [], qualifications: [], teamMemberships: {},
     }, { merge: false });
   }
-  const broadSearch = await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "candidate" });
-  assert.equal(broadSearch.statusCode, 200);
-  assert.equal(broadSearch.payload.hasMore, true);
-  assert.equal(broadSearch.payload.candidates.length, 20);
+  const scopedBootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
+    context: manager,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  });
+  assert.equal(scopedBootstrap.statusCode, 200);
+  assert.equal(scopedBootstrap.payload.rosterMembersComplete, true);
+  assert.ok(scopedBootstrap.payload.teamRosterCandidateDirectory.some(
+    ({ memberId }) => memberId === linkedSarahId,
+  ));
   assert.deepEqual(
-    broadSearch.payload.candidates.map(({ firstName }) => firstName),
-    Array.from({ length: 20 }, (_, index) => `Candidate ${String(index + 1).padStart(2, "0")}`),
+    scopedBootstrap.payload.teamRosterCandidateDirectory
+      .filter(({ firstName }) => firstName.startsWith("Candidate"))
+      .map(({ firstName }) => firstName)
+      .sort(),
+    Array.from({ length: 24 }, (_, index) =>
+      `Candidate ${String(index + 1).padStart(2, "0")}`,
+    ),
   );
-  assert.equal((await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "s" })).statusCode, 400);
-  assert.equal((await run(authHandlers.searchTeamRosterCandidates, noTeamsAccess, {}, {}, { q: "sarah" })).statusCode, 403);
+  assert.deepEqual(
+    Object.keys(scopedBootstrap.payload.teamRosterCandidateDirectory.find(
+      ({ memberId }) => memberId === linkedSarahId,
+    )).sort(),
+    ["firstName", "lastName", "memberId"],
+  );
+  assert.equal(scopedBootstrap.payload.teamRosterCandidateDirectory.find(
+    ({ memberId }) => memberId === linkedSarahId,
+  ).email, undefined);
+  assert.equal((await callHandler(authHandlers.getTeamsBootstrap, {
+    context: noTeamsAccess,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  })).statusCode, 403);
+
+  const viewOnly = await createHumanContext("roster_2b1_view_only", {
+    churchId: fixture.churchId, role: "member",
+    permissions: { teams: "view", teamScopes: {} },
+  });
+  const readOnlyBootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
+    context: viewOnly,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  });
+  assert.equal(readOnlyBootstrap.statusCode, 200);
+  assert.equal(readOnlyBootstrap.payload.teamRosterCandidateDirectory, undefined);
   assert.equal((await run(authHandlers.addTeamRosterMember, avManager, { memberId: linkedSarahId })).statusCode, 403);
   assert.equal((await run(authHandlers.addTeamRosterMember, noTeamsAccess, { memberId: linkedSarahId })).statusCode, 403);
 
@@ -21247,9 +21277,9 @@ test("scoped managers can mutate one Team roster without editing shared member r
   await setDoc(COLLECTIONS.teams, fixture.ids.worship, {
     memberIds: [...new Set([...(await getDoc(COLLECTIONS.teams, fixture.ids.worship)).memberIds, scopedOnlyId])],
   }, { merge: true });
-  const scopedBootstrap = await callHandler(authHandlers.getTeamsBootstrap, { context: manager });
-  assert.equal(scopedBootstrap.payload.selfMemberId, null);
-  const scopedMember = scopedBootstrap.payload.members.find(({ memberId }) => memberId === scopedOnlyId);
+  const scopedPrivateBootstrap = await callHandler(authHandlers.getTeamsBootstrap, { context: manager });
+  assert.equal(scopedPrivateBootstrap.payload.selfMemberId, null);
+  const scopedMember = scopedPrivateBootstrap.payload.members.find(({ memberId }) => memberId === scopedOnlyId);
   assert.equal(scopedMember.email, undefined);
   assert.equal(scopedMember.phoneNumber, undefined);
   assert.equal(scopedMember.notes, undefined);
