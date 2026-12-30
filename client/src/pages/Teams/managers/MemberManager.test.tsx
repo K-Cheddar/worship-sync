@@ -1036,14 +1036,20 @@ describe("MemberManager member preferences", () => {
       member: { ...worshipMember, memberId: "member-created", firstName: "Sky", lastName: "Lane" },
     });
     renderManager({
-      data: buildData(),
+      data: joinedData(),
       canEditAllTeams: false,
       initialEntry: {
         pathname: TEAMS_SECTION_PATHS.members,
-        state: { teamsCreateMember: { teamId: worshipTeam.teamId, searchName: "Tommy Garcia" } },
+        search: "?filterTeamId=team-worship&view=active",
+        state: { teamsCreateMember: {
+          teamId: worshipTeam.teamId,
+          searchName: "Tommy Garcia",
+          returnToListAfterSave: true,
+        } },
       },
     });
     expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
     expect(screen.getByLabelText(/^First name/i)).toHaveValue("Tommy");
     expect(screen.getByLabelText(/^Last name/i)).toHaveValue("Garcia");
     expect(worshipTeamCheckbox()).toBeChecked();
@@ -1054,6 +1060,11 @@ describe("MemberManager member preferences", () => {
     expect(saveButton()).toBeEnabled();
     await user.click(saveButton());
     await waitFor(() => expect(mockCreateTeamRosterMember).toHaveBeenCalledWith("church-1", expect.objectContaining({ teamIds: [worshipTeam.teamId] })));
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByTestId("teams-create-panel-row")).toHaveStyle({
+      gridTemplateColumns: "minmax(0, 1fr) minmax(0, 0fr) minmax(0, 0fr)",
+    });
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
   });
 
   it("shows create, pending, and saved states after a successful member save", async () => {
@@ -1355,6 +1366,34 @@ describe("MemberManager member preferences", () => {
 });
 
 describe("MemberManager return navigation", () => {
+  it("returns from filtered Add Members creation to the same list on cancel", async () => {
+    const user = userEvent.setup();
+    renderManager({
+      data: joinedData(),
+      initialEntry: {
+        pathname: TEAMS_SECTION_PATHS.members,
+        search: "?filterTeamId=team-worship&view=active",
+      },
+    });
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "Add members" })[0]);
+    expect(await screen.findByRole("dialog", { name: "Add members to Worship" })).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Search active members" }), "Tommy Garcia");
+    await user.click(screen.getByRole("button", { name: "Create new member" }));
+
+    expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    expect(worshipTeamCheckbox()).toBeChecked();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+    await user.click(form().getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+
+    expect(screen.getByTestId("teams-create-panel-row")).toHaveStyle({
+      gridTemplateColumns: "minmax(0, 1fr) minmax(0, 0fr) minmax(0, 0fr)",
+    });
+    expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+  });
+
   it("keeps a validated team list filter through opening and closing an individual editor", async () => {
     const user = userEvent.setup();
     const second = { ...worshipMember, memberId: "member-2", firstName: "Avery", lastName: "Lee" };
@@ -1406,7 +1445,7 @@ describe("MemberManager return navigation", () => {
     await waitFor(() => expect(mockRemoveTeamRosterMemberFromTeam).toHaveBeenCalledWith("church-1", "team-worship", "member-1"));
     expect(onTeamSaved).toHaveBeenCalledWith(expect.objectContaining({ memberIds: [] }));
     expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ email: "rae@example.test", notes: "profile stays" }), "member-1");
-    expect(onRosterMutationReconcile).toHaveBeenCalledWith("member-1");
+    expect(onRosterMutationReconcile).toHaveBeenCalledWith(["member-1"]);
     expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
   });
 
@@ -2448,7 +2487,7 @@ describe("MemberManager roster contact information", () => {
     try {
       renderManager({ data: rosterWithAndWithoutContactInfo(), userId: "user-1" });
       await user.click(screen.getByRole("button", { name: /Has Email/ }));
-      await user.click(screen.getByRole("button", { name: /Member actions/i }));
+      await user.click(screen.getByRole("button", { name: "Member actions" }));
 
       await user.click(
         screen.getByRole("menuitem", { name: /Open text message consent page/i }),
@@ -2459,7 +2498,7 @@ describe("MemberManager roster contact information", () => {
         "noopener,noreferrer",
       );
 
-      await user.click(screen.getByRole("button", { name: /Member actions/i }));
+      await user.click(screen.getByRole("button", { name: "Member actions" }));
       await user.click(
         screen.getByRole("menuitem", { name: /Copy text message consent link/i }),
       );

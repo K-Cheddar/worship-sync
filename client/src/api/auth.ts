@@ -95,12 +95,12 @@ import type {
   TrustedHumanDeviceListItem,
   WorkstationDeviceClient,
 } from "./authTypes";
-
-export type { TeamRosterCandidate };
 import type { SongAudio } from "../types";
 import type { ChurchResource } from "../types/churchResource";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
 import type { ExternalResourceResolution } from "./externalResource";
+
+export type { TeamRosterCandidate };
 
 export type RichLinkPreview = {
   provider: "youtube" | "spotify";

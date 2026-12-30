@@ -202,7 +202,7 @@ type MemberManagerProps = {
   onSmsConsentRecorded?: () => Promise<void> | void;
   onSmsEligibilityRefresh?: (memberId: string, phoneNumber: string, previousPhoneNumber: string) => Promise<void>;
   onScopedProfileSaved?: (memberId: string) => void | Promise<void>;
-  onRosterMutationReconcile?: (memberId: string) => void | Promise<void>;
+  onRosterMutationReconcile?: (memberIds: string[]) => void | Promise<void>;
 };
 
 const MemberManager = ({
@@ -333,6 +333,7 @@ const MemberManager = ({
   }, []);
   const activeEditorSessionRef = useRef(0);
   const profileImageSelectionRevisionRef = useRef(0);
+  const returnToListAfterContextualCreateRef = useRef(false);
   const saveDraftSnapshotsRef = useRef(new Map<string, {
     draft: TeamRosterMemberPayload;
     pendingImage: File | null;
@@ -455,6 +456,7 @@ const MemberManager = ({
       setPendingProfileImage(null);
       setPendingProfileImagePreviewUrl("");
       setEditing(member);
+      returnToListAfterContextualCreateRef.current = false;
       setShowCreate(true);
       const teamIds = readMemberTeamIds(member, data.teams);
       setSavedMembershipBaseline({ memberId: member.memberId, teamIds });
@@ -477,7 +479,11 @@ const MemberManager = ({
 
   useEffect(() => {
     const state = location.state as {
-      teamsCreateMember?: { teamId?: string; searchName?: string };
+      teamsCreateMember?: {
+        teamId?: string;
+        searchName?: string;
+        returnToListAfterSave?: boolean;
+      };
     } | null;
     const createRequest = state?.teamsCreateMember;
     const teamId = createRequest?.teamId;
@@ -489,6 +495,7 @@ const MemberManager = ({
     activeEditorSessionRef.current += 1;
     profileImageSelectionRevisionRef.current += 1;
     setEditing(null);
+    returnToListAfterContextualCreateRef.current = createRequest?.returnToListAfterSave === true;
     setSavedMembershipBaseline(null);
     const nameParts = (createRequest?.searchName || "").trim().split(/\s+/).filter(Boolean);
     const firstName = nameParts.shift() || "";
@@ -498,8 +505,8 @@ const MemberManager = ({
       lastName: nameParts.join(" "),
     });
     setShowCreate(true);
-    navigate(location.pathname, { replace: true, state: { ...(state || {}), teamsCreateMember: undefined } });
-  }, [canEdit, data.teams, location.key, location.pathname, location.state, navigate, setDraft]);
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: { ...(state || {}), teamsCreateMember: undefined } });
+  }, [canEdit, data.teams, location.key, location.pathname, location.search, location.state, navigate, setDraft]);
 
   useEffect(() => {
     if (!showCreate) return;
@@ -642,7 +649,7 @@ const MemberManager = ({
     requestDiscardAction(() => {
       setShowAddMembers(false);
       navigate(location.pathname + location.search, {
-        state: { teamsCreateMember: { teamId, searchName } },
+        state: { teamsCreateMember: { teamId, searchName, returnToListAfterSave: true } },
       });
     });
   };
@@ -658,7 +665,6 @@ const MemberManager = ({
     onSaved(currentMember
       ? { ...currentMember, ...safeMember }
       : normalizeSafeRosterMember(safeMember));
-    void onRosterMutationReconcile?.(safeMember.memberId);
   };
   const isScopedTeamManager = canEdit && !canEditAllTeams;
   const managedVisibleMemberIds = useMemo(
@@ -792,6 +798,7 @@ const MemberManager = ({
     }
     activeEditorSessionRef.current += 1;
     profileImageSelectionRevisionRef.current += 1;
+    returnToListAfterContextualCreateRef.current = false;
     setEditing(null);
     setShowCreate(false);
     setScopedTeamId("");
@@ -879,7 +886,7 @@ const MemberManager = ({
       const mergedMember = { ...currentMember, ...result.member };
       onSaved(mergedMember, mergedMember.memberId);
       setRemoveFromTeamTarget(null);
-      void onRosterMutationReconcile?.(target.member.memberId);
+      void onRosterMutationReconcile?.([target.member.memberId]);
       showToast(`Removed ${memberName(currentMember)} from ${currentTeam.name}.`, "success");
     } catch (error) {
       showApiErrorToast(showToast, error, `Could not remove this member from ${currentTeam.name}.`);
@@ -1312,6 +1319,7 @@ const MemberManager = ({
         const created = finalMember;
         if (activeEditorSessionRef.current === editorSession) {
           setEditing((current) => (current === null ? created : current));
+          if (returnToListAfterContextualCreateRef.current && !profileImageUploadFailed) reset();
         }
       }
     } catch (error) {
@@ -2430,6 +2438,7 @@ const MemberManager = ({
           rosterScopeKey={candidateRosterScopeKey}
           onClose={() => setShowAddMembers(false)}
           onAdded={handleTeamRosterAdded}
+          onBatchAdded={(memberIds) => onRosterMutationReconcile?.(memberIds)}
           onCreateNew={createMemberForContextualTeam}
         />
       ) : null}

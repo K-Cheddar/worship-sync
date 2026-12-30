@@ -21095,6 +21095,18 @@ test("scoped managers can mutate one Team roster without editing shared member r
   assert.equal(scopedBootstrap.payload.teamRosterCandidateDirectory.find(
     ({ memberId }) => memberId === linkedSarahId,
   ).email, undefined);
+  const legacySearch = await run(
+    authHandlers.searchTeamRosterCandidates,
+    manager,
+    {},
+    {},
+    { q: "candidate 24" },
+  );
+  assert.equal(legacySearch.statusCode, 200);
+  assert.deepEqual(legacySearch.payload.candidates.map(({ firstName }) => firstName), ["Candidate 24"]);
+  assert.equal(legacySearch.payload.candidates[0].email, undefined);
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, noTeamsAccess, {}, {}, { q: "candidate" })).statusCode, 403);
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "c" })).statusCode, 400);
   assert.equal((await callHandler(authHandlers.getTeamsBootstrap, {
     context: noTeamsAccess,
     params: { churchId: fixture.churchId },
@@ -21105,6 +21117,7 @@ test("scoped managers can mutate one Team roster without editing shared member r
     churchId: fixture.churchId, role: "member",
     permissions: { teams: "view", teamScopes: {} },
   });
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, viewOnly, {}, {}, { q: "candidate" })).statusCode, 403);
   const readOnlyBootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
     context: viewOnly,
     params: { churchId: fixture.churchId },

@@ -77,9 +77,11 @@ const TeamsMembersPage = () => {
         invalidateTeamProfileReadiness(memberId);
         return reconcileTeamsProjection();
       }}
-      onRosterMutationReconcile={(memberId) => {
-        invalidateMemberEditability(memberId);
-        invalidateTeamProfileReadiness(memberId);
+      onRosterMutationReconcile={(memberIds) => {
+        memberIds.forEach((memberId) => {
+          invalidateMemberEditability(memberId);
+          invalidateTeamProfileReadiness(memberId);
+        });
         return reconcileTeamsProjection();
       }}
       onSaved={(member, replaceId) => {

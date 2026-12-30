@@ -367,6 +367,7 @@ export const useTeamsPageState = (
 
   const updateDataLocal = useCallback(
     (updater: (current: TeamsData) => TeamsData) => {
+      if (!isMountedRef.current || identityScopeRef.current !== identityScopeKey) return;
       // Start the inbound-sync cooldown for genuine local edits (not remote
       // applies). The autosave chip is driven by the real save via
       // `trackTeamsSave`, not by this optimistic apply — so "Syncing…" reflects
@@ -376,7 +377,7 @@ export const useTeamsPageState = (
       }
       setData(updater);
     },
-    [],
+    [identityScopeKey],
   );
 
   // Wrap an in-flight teams save (schedule assignments from the grid,
@@ -925,15 +926,29 @@ export const useTeamsPageState = (
   // projection even during the ordinary local-edit cooldown. Wait out older
   // bootstrap work first so a pre-mutation response cannot land after this one.
   const reconcileTeamsProjection = useCallback(async () => {
-    if (!churchId || accessDeniedRef.current) return;
+    if (
+      !churchId ||
+      accessDeniedRef.current ||
+      !isMountedRef.current ||
+      identityScopeRef.current !== identityScopeKey
+    ) return;
     await Promise.allSettled([
       refreshInFlightRef.current ? bootstrapLoadRef.current : null,
       backgroundRefreshPromiseRef.current,
     ].filter((pending): pending is Promise<void> => Boolean(pending)));
-    if (!isMountedRef.current || churchIdRef.current !== churchId || accessDeniedRef.current) return;
+    if (
+      !isMountedRef.current ||
+      churchIdRef.current !== churchId ||
+      identityScopeRef.current !== identityScopeKey ||
+      accessDeniedRef.current
+    ) return;
     if (backgroundRefreshInFlightRef.current) {
       await backgroundRefreshPromiseRef.current;
-      if (!isMountedRef.current || churchIdRef.current !== churchId) return;
+      if (
+        !isMountedRef.current ||
+        churchIdRef.current !== churchId ||
+        identityScopeRef.current !== identityScopeKey
+      ) return;
     }
     backgroundRefreshInFlightRef.current = true;
     const load = loadTeamsProjection(true);

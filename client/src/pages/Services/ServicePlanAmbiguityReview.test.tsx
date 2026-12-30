@@ -606,6 +606,85 @@ describe("ServicePlanAmbiguityReview", () => {
     expect(repeated.parts).toEqual(moved.parts);
   });
 
+  it("deduplicates equivalent version casing while keeping other translations distinct", () => {
+    const element: ServicePlanElement = {
+      id: "element-version-case",
+      type: "bible",
+      title: plainTextToRichText("Reading"),
+      scriptureRefs: [
+        { id: "saved-esv", label: "John 3:16 ESV", book: "John", chapter: "3", verseRange: "16", version: "ESV" },
+      ],
+      importAmbiguity: {
+        ...sections[0].elements[0].importAmbiguity!,
+        parts: [],
+      },
+    };
+    const sameTranslation = {
+      kind: "scripture" as const,
+      value: "John 3:16 esv",
+      destination: "scripture" as const,
+      sourceField: "title" as const,
+    };
+    const differentTranslation = { ...sameTranslation, value: "John 3:16 NLT" };
+
+    const first = applyReviewedServicePlanParts(element, [sameTranslation, differentTranslation]);
+    const second = applyReviewedServicePlanParts(
+      { ...first.element, importAmbiguity: { ...element.importAmbiguity!, parts: first.parts } },
+      first.parts,
+    );
+
+    expect(first.element.scriptureRefs).toHaveLength(2);
+    expect(first.element.scriptureRefs?.[0]).toEqual(element.scriptureRefs?.[0]);
+    expect(first.element.scriptureRefs?.map(({ version }) => version)).toEqual(["ESV", "NLT"]);
+    expect(second.element.scriptureRefs?.map(({ id }) => id)).toEqual(
+      first.element.scriptureRefs?.map(({ id }) => id),
+    );
+  });
+
+  it("keeps managed scripture ownership valid when saved version casing differs", () => {
+    const reference = {
+      id: "source-esv",
+      label: "John 3:16 ESV",
+      book: "John",
+      chapter: "3",
+      verseRange: "16",
+      version: "ESV",
+    };
+    const scripturePart = {
+      kind: "scripture" as const,
+      value: "John 3:16 ESV",
+      destination: "scripture" as const,
+      sourceField: "title" as const,
+      managed: {
+        kind: "scripture" as const,
+        id: reference.id,
+        fingerprint: JSON.stringify({
+          label: reference.label,
+          book: reference.book,
+          chapter: reference.chapter,
+          verseRange: reference.verseRange,
+          version: "esv",
+        }),
+      },
+    };
+    const element: ServicePlanElement = {
+      id: "element-owned-scripture",
+      type: "bible",
+      title: plainTextToRichText("Reading"),
+      scriptureRefs: [reference],
+      importAmbiguity: {
+        ...sections[0].elements[0].importAmbiguity!,
+        parts: [scripturePart],
+      },
+    };
+
+    const moved = applyReviewedServicePlanParts(element, [{ ...scripturePart, destination: "notes" }]);
+
+    expect(moved.element.scriptureRefs).toBeUndefined();
+    expect(richTextToPlainText(moved.element.notes)).toBe("John 3:16 ESV");
+    expect(moved.parts[0].managed?.kind).toBe("note");
+  });
+
   it("requires a real choice for a source-note conflict and keeps the source update pending when declined", async () => {
     const user = userEvent.setup();
     const onResolve = jest.fn();

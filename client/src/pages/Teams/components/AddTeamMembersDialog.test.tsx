@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import AddTeamMembersDialog from "./AddTeamMembersDialog";
 import { addTeamRosterMemberToTeam } from "../../../api/auth";
@@ -57,6 +57,7 @@ it("shows all candidates immediately and filters locally without a result limit"
 it("preserves selection while searching and keeps failed additions selected for retry", async () => {
   const user = userEvent.setup();
   const onAdded = jest.fn();
+  const onBatchAdded = jest.fn();
   const candidates = [candidateA, candidateB];
   jest.mocked(addTeamRosterMemberToTeam)
     .mockResolvedValueOnce({ team: { ...team, memberIds: [candidateA.memberId] }, member: { ...candidateA, churchId: team.churchId } } as never)
@@ -72,6 +73,7 @@ it("preserves selection while searching and keeps failed additions selected for 
     rosterScopeKey="scope-1"
     onClose={jest.fn()}
     onAdded={onAdded}
+    onBatchAdded={onBatchAdded}
     onCreateNew={jest.fn()}
   />);
   const search = screen.getByRole("textbox", { name: "Search active members" });
@@ -83,11 +85,84 @@ it("preserves selection while searching and keeps failed additions selected for 
   await user.click(screen.getByRole("button", { name: "Add 2" }));
   expect(await screen.findByRole("status")).toHaveTextContent("1 added. 1 could not be added");
   expect(onAdded).toHaveBeenCalledTimes(1);
+  expect(onBatchAdded).toHaveBeenNthCalledWith(1, ["member-a"]);
   expect(screen.getByRole("checkbox", { name: /Jordan Lee/ })).toBeChecked();
   await user.click(screen.getByRole("button", { name: "Add 1" }));
   expect(await screen.findByText("1 member added to Worship.")).toBeInTheDocument();
   expect(addTeamRosterMemberToTeam).toHaveBeenCalledTimes(3);
   expect(onAdded).toHaveBeenCalledTimes(2);
+  expect(onBatchAdded).toHaveBeenNthCalledWith(2, ["member-b"]);
+});
+
+it("ignores a pending add result after the roster authorization scope changes", async () => {
+  const user = userEvent.setup();
+  const onAdded = jest.fn();
+  const onBatchAdded = jest.fn();
+  let resolveAdd!: (value: unknown) => void;
+  jest.mocked(addTeamRosterMemberToTeam).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveAdd = resolve; }) as never,
+  );
+  const props = {
+    open: true,
+    churchId: team.churchId,
+    team,
+    members: [candidateA],
+    rosterMembersComplete: complete,
+    onClose: jest.fn(),
+    onAdded,
+    onBatchAdded,
+    onCreateNew: jest.fn(),
+  };
+  const view = render(<AddTeamMembersDialog {...props} rosterScopeKey="scope-1" />);
+  await user.click(screen.getByRole("checkbox", { name: /Avery Singer/ }));
+  await user.click(screen.getByRole("button", { name: "Add 1" }));
+  expect(addTeamRosterMemberToTeam).toHaveBeenCalledTimes(1);
+
+  view.rerender(<AddTeamMembersDialog {...props} rosterScopeKey="scope-2" />);
+  await act(async () => {
+    resolveAdd({
+      team: { ...team, memberIds: [candidateA.memberId] },
+      member: { ...candidateA, churchId: team.churchId },
+    });
+  });
+
+  expect(onAdded).not.toHaveBeenCalled();
+  expect(onBatchAdded).not.toHaveBeenCalled();
+});
+
+it("ignores a pending add result after the dialog unmounts", async () => {
+  const user = userEvent.setup();
+  const onAdded = jest.fn();
+  const onBatchAdded = jest.fn();
+  let resolveAdd!: (value: unknown) => void;
+  jest.mocked(addTeamRosterMemberToTeam).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveAdd = resolve; }) as never,
+  );
+  const view = render(<AddTeamMembersDialog
+    open
+    churchId={team.churchId}
+    team={team}
+    members={[candidateA]}
+    rosterMembersComplete={complete}
+    rosterScopeKey="scope-1"
+    onClose={jest.fn()}
+    onAdded={onAdded}
+    onBatchAdded={onBatchAdded}
+    onCreateNew={jest.fn()}
+  />);
+  await user.click(screen.getByRole("checkbox", { name: /Avery Singer/ }));
+  await user.click(screen.getByRole("button", { name: "Add 1" }));
+
+  view.unmount();
+  await act(async () => {
+    resolveAdd({
+      team: { ...team, memberIds: [candidateA.memberId] },
+      member: { ...candidateA, churchId: team.churchId },
+    });
+  });
+
+  expect(onAdded).not.toHaveBeenCalled();
+  expect(onBatchAdded).not.toHaveBeenCalled();
 });
 
 it("excludes new members added through an updated canonical team record", async () => {

@@ -23,6 +23,7 @@ type Props = {
   rosterScopeKey: string;
   onClose: () => void;
   onAdded: (team: TeamRecord, member: TeamRosterCandidate & Pick<TeamRosterMember, "churchId">) => void;
+  onBatchAdded?: (memberIds: string[]) => void | Promise<void>;
   onCreateNew: (searchName: string) => void;
 };
 
@@ -36,6 +37,7 @@ const AddTeamMembersDialog = ({
   rosterScopeKey,
   onClose,
   onAdded,
+  onBatchAdded,
   onCreateNew,
 }: Props) => {
   const [query, setQuery] = useState("");
@@ -43,6 +45,7 @@ const AddTeamMembersDialog = ({
   const [adding, setAdding] = useState(false);
   const [feedback, setFeedback] = useState("");
   const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
   const currentScopeKey = `${rosterScopeKey}:${churchId}:${team.teamId}`;
   const scopeKeyRef = useRef(currentScopeKey);
   scopeKeyRef.current = currentScopeKey;
@@ -75,6 +78,13 @@ const AddTeamMembersDialog = ({
     setFeedback("");
   }, [currentScopeKey]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const resetAndClose = () => {
     if (adding) return;
     setQuery("");
@@ -97,23 +107,30 @@ const AddTeamMembersDialog = ({
     setAdding(true);
     setFeedback("");
     const failed: string[] = [];
+    const successfulMemberIds: string[] = [];
     let added = 0;
     for (const memberId of selectedIds) {
+      if (!mountedRef.current) break;
+      if (scopeKeyRef.current !== operationScopeKey) break;
       const candidate = candidatesById.get(memberId);
       if (!candidate) continue;
       try {
         const result = await addTeamRosterMemberToTeam(churchId, team.teamId, memberId);
+        if (!mountedRef.current) break;
         if (scopeKeyRef.current !== operationScopeKey) continue;
         onAdded(result.team, { ...candidate, ...result.member });
         setSelected((current) => current.filter((id) => id !== memberId));
+        successfulMemberIds.push(memberId);
         added += 1;
       } catch {
-        if (scopeKeyRef.current === operationScopeKey) failed.push(memberId);
+        if (mountedRef.current && scopeKeyRef.current === operationScopeKey) failed.push(memberId);
       }
     }
     submittingRef.current = false;
+    if (!mountedRef.current) return;
     setAdding(false);
     if (scopeKeyRef.current === operationScopeKey) {
+      if (successfulMemberIds.length) void onBatchAdded?.(successfulMemberIds);
       setSelected(failed);
       setFeedback(failed.length
         ? `${added} added. ${failed.length} could not be added; try the remaining members again.`

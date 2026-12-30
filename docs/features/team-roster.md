@@ -19,7 +19,7 @@ The existing member actions menu provides **Remove from [team]** when the open m
 - `filterTeamId` is the Members list filter. `teamId` remains the individual member editor's selected-team context.
 - A deep link is validated against the current church and the team projection authorized for the current user. A missing, archived, cross-church, or unauthorized team does not grant access; the filter is removed when it cannot be resolved.
 - Team-filter navigation clears stale search text. The filter is presentation state, not an authorization boundary.
-- Refresh and browser history restore the list filter. Opening, saving, closing, or canceling a member editor preserves it while independently updating `editMember` and `teamId`.
+- Refresh and browser history restore the list filter. Opening, saving, closing, or canceling a member editor preserves it while independently updating `editMember` and `teamId`. **Create new member** from the filtered Add Members dialog preselects that team and returns to the filtered list after a successful save or cancel, preserving unrelated URL parameters.
 - The removable team chip updates the URL. Explicit Back returns to the originating team editor; closing an editor stays on Members and preserves list scroll position.
 - Existing unsaved-change protections guard navigation from dirty team and member editors, including Create new member.
 

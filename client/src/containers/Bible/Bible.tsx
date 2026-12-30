@@ -16,16 +16,17 @@ import { useDispatch, useSelector } from "../../hooks";
 import {
   applyChurchDefaultVersion,
   beginVersionScope,
+  chapterLoaded,
+  getBibleChapterSelectionKey,
+  selectBibleChapterReady,
   setBook,
   setChapter,
   setEndVerse,
   setStartVerse,
-  setVerses,
   setVersion,
   setSearchValue,
   setChapters,
   setSearch,
-  setLoadingChapter,
   openBibleAtLocation,
 } from "../../store/bibleSlice";
 import { bibleVersions } from "../../utils/bibleVersions";
@@ -108,9 +109,13 @@ const Bible = () => {
     startVerse,
     endVerse,
     isLoadingChapter,
+    chapterRequestId,
     searchValues,
     search,
   } = useSelector((state: RootState) => state.bible);
+  const chapterReady = useSelector((state: RootState) =>
+    selectBibleChapterReady(state.bible),
+  );
 
   const isMonitorTransmitting = useSelector(
     (state: RootState) =>
@@ -290,132 +295,136 @@ const Bible = () => {
   }, [books, book, chapters, chapter, verses, endVerse, startVerse, version]);
 
   const hasRenderableVerses = useMemo(
-    () => hasRenderableVersesInRange(verses, startVerse, endVerse),
-    [verses, startVerse, endVerse],
+    () => chapterReady && hasRenderableVersesInRange(verses, startVerse, endVerse),
+    [chapterReady, verses, startVerse, endVerse],
   );
 
   useDebouncedEffect(
     () => {
+      const selection = store.getState().bible;
+      const requestId = selection.chapterRequestId;
+      const requestKey = getBibleChapterSelectionKey(selection);
+      const selectedVersion = selection.version;
+      const selectedBookIndex = selection.book;
+      const selectedChapterIndex = selection.chapter;
+      const selectedBooks = selection.books;
+      const bookName = selectedBooks[selectedBookIndex]?.name || "";
+      const chapterName =
+        selectedBooks[selectedBookIndex]?.chapters?.[selectedChapterIndex]?.name || "";
+
       if (isOfflineGuest) {
-        dispatch(setVerses([]));
-        dispatch(setLoadingChapter(false));
+        dispatch(chapterLoaded({ requestId, key: requestKey, verses: [] }));
         return;
       }
 
+      if (!bookName || !chapterName || !bibleDb) return;
+
       const getChapter = async () => {
+        let newVerses: verseType[] = [];
         try {
-          const bookName = books[book]?.name || "";
-          const chapterName = books[book]?.chapters?.[chapter]?.name || "";
-          if (bibleDb && bookName && chapterName) {
-            const key = `${version}-${bookName}-${chapterName}`;
-            let chapterDoc: DBBibleChapter | null = null;
+          const key = `${selectedVersion}-${bookName}-${chapterName}`;
+          let chapterDoc: DBBibleChapter | null = null;
 
-            let newVerses: verseType[] = [];
+          try {
+            chapterDoc = (await bibleDb.get(key)) as DBBibleChapter;
+          } catch (error) {
+            await bibleDb.put({
+              _id: key,
+              verses: [],
+              book: bookName,
+              chapter: chapterName,
+              version: selectedVersion,
+              lastUpdated: new Date().toISOString(),
+              isFromBibleGateway: false,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            });
+            console.error(error);
+          }
 
+          if (chapterDoc) {
+            const lastUpdated = new Date(chapterDoc.lastUpdated);
+            const oneYearAgo = new Date();
+            oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+            if (lastUpdated > oneYearAgo && chapterDoc.isFromBibleGateway) {
+              newVerses = chapterDoc.verses;
+            }
+          }
+
+          if (!newVerses.length) {
             try {
-              chapterDoc = (await bibleDb.get(key)) as DBBibleChapter;
-            } catch (error) {
-              await bibleDb.put({
-                _id: key,
-                verses: [],
-                book: bookName,
-                chapter: chapterName,
-                version,
-                lastUpdated: new Date().toISOString(),
-                isFromBibleGateway: false,
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              });
-              console.error(error);
-            }
+              const chapterKey = `${bookName}-${chapterName}-${selectedVersion}`;
+              if (!fetchedChapters.has(chapterKey)) {
+                setFetchedChapters((prev) => new Set(prev).add(chapterKey));
+                // Fetch from Bible Gateway if we don't have an updated version.
+                const data = await getVersesApi({
+                  book: bookName,
+                  chapter: selectedChapterIndex,
+                  version: selectedVersion,
+                });
+                if (data?.verses?.length) {
+                  newVerses = data.verses;
 
-            if (chapterDoc) {
-              const lastUpdated = new Date(chapterDoc.lastUpdated);
-              const oneYearAgo = new Date();
-              oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
-              if (lastUpdated > oneYearAgo && chapterDoc.isFromBibleGateway) {
-                newVerses = chapterDoc.verses;
-              }
-            }
-
-            if (!newVerses.length) {
-              dispatch(setLoadingChapter(true));
-
-              let data: chapterType | null = null;
-
-              try {
-                const chapterKey = `${bookName}-${chapterName}-${version}`;
-                if (!fetchedChapters.has(chapterKey)) {
-                  setFetchedChapters((prev) => new Set(prev).add(chapterKey));
-                  // Fetch from Bible Gateway if we don't have an updated version
-                  data = await getVersesApi({
-                    book: bookName,
-                    chapter,
-                    version,
-                  });
-                  if (data?.verses?.length) {
-                    newVerses = data.verses;
-
-                    try {
-                      chapterDoc = (await bibleDb.get(key)) as DBBibleChapter;
-                      chapterDoc.verses = data.verses;
-                      chapterDoc.lastUpdated = new Date().toISOString();
-                      chapterDoc.isFromBibleGateway = true;
-                      chapterDoc.updatedAt = new Date().toISOString();
-                      await bibleDb.put(chapterDoc);
-                    } catch (error) {
-                      console.error(error);
-                    }
-                  } else {
-                    if (chapterDoc?.verses.length) {
-                      newVerses = chapterDoc.verses;
-                    } else {
-                      newVerses = [];
-                    }
+                  try {
+                    chapterDoc = (await bibleDb.get(key)) as DBBibleChapter;
+                    chapterDoc.verses = data.verses;
+                    chapterDoc.lastUpdated = new Date().toISOString();
+                    chapterDoc.isFromBibleGateway = true;
+                    chapterDoc.updatedAt = new Date().toISOString();
+                    await bibleDb.put(chapterDoc);
+                  } catch (error) {
+                    console.error(error);
                   }
                 } else {
                   newVerses = chapterDoc?.verses || [];
                 }
-              } catch (error) {
-                newVerses = [];
-                console.error(error);
+              } else {
+                newVerses = chapterDoc?.verses || [];
               }
-            }
-            dispatch(setVerses(newVerses));
-            const latestSearchValues = store.getState().bible.searchValues;
-            if (!latestSearchValues.endVerse) {
-              dispatch(setEndVerse(newVerses.length - 1) || 0);
-            }
-
-            if (!latestSearchValues.startVerse) {
-              dispatch(setStartVerse(0));
+            } catch (error) {
+              newVerses = [];
+              console.error(error);
             }
           }
-        } finally {
-          dispatch(setLoadingChapter(false));
+        } catch (error) {
+          newVerses = [];
+          console.error(error);
         }
+        dispatch(chapterLoaded({ requestId, key: requestKey, verses: newVerses }));
       };
-      getChapter();
+      void getChapter();
     },
-    [chapter, dispatch, bibleDb, version, books, book, isOfflineGuest, store],
+    [chapter, chapterRequestId, dispatch, bibleDb, version, books, book, isOfflineGuest, store],
     500,
     true,
   );
 
   const submitVerses = async () => {
-    const versesToUse = verses.filter(
-      ({ index }) => index >= startVerse && index <= endVerse,
+    const selectedBible = store.getState().bible;
+    if (!selectBibleChapterReady(selectedBible)) return;
+    const selectedBook = selectedBible.books[selectedBible.book];
+    const selectedChapter = selectedBook?.chapters?.[selectedBible.chapter];
+    if (!selectedBook || !selectedChapter) return;
+    const versesToUse = selectedBible.verses.filter(
+      ({ index }) => index >= selectedBible.startVerse && index <= selectedBible.endVerse,
     );
+    if (!hasRenderableVersesInRange(selectedBible.verses, selectedBible.startVerse, selectedBible.endVerse)) return;
+    const firstVerseName = selectedBible.verses[selectedBible.startVerse]?.name || "";
+    const lastVerseName = selectedBible.verses[selectedBible.endVerse]?.name || "";
+    const verseName = selectedBible.startVerse === selectedBible.endVerse
+      ? firstVerseName
+      : `${firstVerseName} - ${lastVerseName}`;
+    const selectedBibleItemName = `${selectedBook.name} ${selectedChapter.name}:${verseName} ${selectedBible.version.toUpperCase()}`;
     const endBibleDocumentActivity = db?.name
       ? trackBibleDocumentActivity(db.name)
       : null;
     try {
       const item = await createNewBible({
         fontMode: defaultBibleFontMode,
-        name: createItemName || bibleItemName,
-        book: books[book].name,
-        chapter: chapters[chapter].name,
-        version,
+        name: createItemName || selectedBibleItemName,
+        book: selectedBook.name,
+        chapter: selectedChapter.name,
+        version: selectedBible.version,
         verses: versesToUse,
         db,
         list,
@@ -626,12 +635,19 @@ const Bible = () => {
   };
 
   const sendVerse = async (verse: verseType) => {
-    const verseToUse = verse;
+    const selectedBible = store.getState().bible;
+    if (!selectBibleChapterReady(selectedBible)) return;
+    const selectedBook = selectedBible.books[selectedBible.book];
+    const selectedChapter = selectedBook?.chapters?.[selectedBible.chapter];
+    const verseToUse = selectedBible.verses.find(
+      (currentVerse) => currentVerse.index === verse.index && currentVerse.text === verse.text,
+    );
+    if (!selectedBook || !selectedChapter || !verseToUse) return;
 
-    const bookName = books[book]?.name || "";
-    const chapterName = chapters[chapter]?.name || "";
+    const bookName = selectedBook.name;
+    const chapterName = selectedChapter.name;
     const sendItemName = `${bookName} ${chapterName}:${verseToUse.name
-      } ${version.toUpperCase()}`;
+      } ${selectedBible.version.toUpperCase()}`;
     const _item = createItemFromProps({
       name: sendItemName,
       type: "bible",
@@ -640,9 +656,9 @@ const Bible = () => {
       item: _item,
       mode: "fit",
       isNew: true,
-      book: books[book].name,
-      chapter: chapters[chapter].name,
-      version,
+      book: selectedBook.name,
+      chapter: selectedChapter.name,
+      version: selectedBible.version,
       verses: [verseToUse],
       background: defaultBibleBackground.background,
       mediaInfo: defaultBibleBackground.mediaInfo,
@@ -663,7 +679,7 @@ const Bible = () => {
       updatePresentation({
         slide: slides[1],
         type: "bible",
-        name: createItemName || bibleItemName,
+        name: createItemName || sendItemName,
       }),
     );
   };
@@ -781,7 +797,7 @@ const Bible = () => {
       </h3>
       <BibleVersesList
         key={`${version}:${book}:${chapter}`}
-        isLoading={isLoadingChapter}
+        isLoading={isLoadingChapter || !chapterReady}
         verses={verses}
         startVerse={startVerse}
         endVerse={endVerse}
@@ -798,8 +814,8 @@ const Bible = () => {
           padding="px-4 py-1"
           className="ml-auto mt-auto mb-2"
           onClick={submitVerses}
-          isLoading={isLoadingChapter}
-          disabled={isLoadingChapter || justAdded || !hasRenderableVerses}
+          isLoading={isLoadingChapter || !chapterReady}
+          disabled={isLoadingChapter || !chapterReady || justAdded || !hasRenderableVerses}
           color={justAdded ? "#67e8f9" : undefined}
           svg={justAdded ? Check : Plus}
         >

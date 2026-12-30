@@ -12,7 +12,10 @@ import {
 } from "@/components/ui/Popover";
 import { bibleVersions } from "../../utils/bibleVersions";
 import { bibleStructure } from "../../utils/bibleStructure";
-import { parseBibleReference } from "../../integrations/servicePlanning/parseBibleReference";
+import {
+  parseBibleReference,
+  parseBibleReferenceExplicitVersion,
+} from "../../integrations/servicePlanning/parseBibleReference";
 import { parseBibleSearchReference } from "../../utils/bibleReferenceParser";
 import { getBibleImportDisplayName } from "../../utils/servicePlanningBibleImport";
 import type { ServicePlanScriptureReference } from "../../types/servicePlan";
@@ -167,23 +170,14 @@ const ServicePlanScripturePopover = ({
     setChapterIndex(nextChapterIndex);
     setStartVerseIndex(Math.max(0, Number(start) - 1));
     setEndVerseIndex(Math.max(0, Number(end) - 1));
-    if (nextParsedReference.version) {
+    const explicitReference = nextReference.trim()
+      ? parseBibleReferenceExplicitVersion(nextReference.trim())
+      : null;
+    if (explicitReference?.version) {
       versionTouchedRef.current = true;
-      setVersion(nextParsedReference.version.toLowerCase());
+      setVersion(resolveBibleVersion(explicitReference.version));
     }
   };
-
-  // Pasting the whole reference is the fast path — "Psalms 90 (NLT)" should
-  // set the version too rather than silently attaching it as the default. The
-  // picker stays authoritative afterwards, since this only fires when the
-  // typed version itself changes.
-  const typedVersion = parsedReference?.version.toLowerCase() || "";
-  useEffect(() => {
-    if (typedVersion) {
-      versionTouchedRef.current = true;
-      setVersion(typedVersion);
-    }
-  }, [typedVersion]);
 
   const selectedBook = bibleStructure.books[bookIndex];
   const selectedChapter = selectedBook?.chapters[chapterIndex];
@@ -222,11 +216,17 @@ const ServicePlanScripturePopover = ({
 
   const handleAttach = async () => {
     if (!parsedReference || isAttaching) return;
-    const upperVersion = (
-      parsedReference.version || resolveBibleVersion(version)
-    ).toUpperCase();
+    const shouldResolvePendingDefault =
+      !isEditing &&
+      !versionTouchedRef.current &&
+      churchBibleVersion.status === "loading";
     setIsAttaching(true);
     try {
+      const selectedVersion = shouldResolvePendingDefault
+        ? resolveBibleVersion(await refreshChurchBibleVersion())
+        : resolveBibleVersion(version);
+      if (shouldResolvePendingDefault) setVersion(selectedVersion);
+      const upperVersion = selectedVersion.toUpperCase();
       await onSelect({
         label: getBibleImportDisplayName(parsedReference, upperVersion),
         book: parsedReference.book,
@@ -309,7 +309,7 @@ const ServicePlanScripturePopover = ({
             <Select
               label="Version"
               labelClassName={FIELD_LABEL_CLASS}
-              value={normalizeBibleVersion(parsedReference?.version) || version}
+              value={version}
               onChange={(nextVersion) => {
                 versionTouchedRef.current = true;
                 setVersion(resolveBibleVersion(nextVersion));
@@ -418,7 +418,7 @@ const ServicePlanScripturePopover = ({
               />
               {getBibleImportDisplayName(
                 parsedReference,
-                (parsedReference.version || version).toUpperCase(),
+                resolveBibleVersion(version).toUpperCase(),
               )}
             </p>
           ) : null}

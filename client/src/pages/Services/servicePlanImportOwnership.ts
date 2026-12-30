@@ -2,7 +2,11 @@ import {
   parseBibleReference,
   parseBibleReferenceExplicitVersion,
 } from "../../integrations/servicePlanning/parseBibleReference";
-import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "../../utils/bibleVersions";
+import {
+  DEFAULT_BIBLE_VERSION,
+  normalizeBibleVersion,
+  resolveBibleVersion,
+} from "../../utils/bibleVersions";
 import {
   multilineTextToRichText,
   richTextToPlainText,
@@ -30,6 +34,9 @@ import {
 } from "./servicePlanAssigneeUtils";
 
 type Part = ServicePlanImportAmbiguity["parts"][number];
+
+const normalizeScriptureVersion = (version: unknown): string =>
+  normalizeBibleVersion(version) || String(version || "").trim().toLocaleLowerCase();
 
 const urlKey = (value: string) => {
   try {
@@ -101,10 +108,18 @@ export const servicePlanNoteFingerprint = (block: { id?: string; [key: string]: 
   stableStringify(block);
 
 const scriptureFingerprint = (reference: { label: string; book: string; chapter: string; verseRange: string; version: string }) =>
+  JSON.stringify({ label: reference.label, book: reference.book, chapter: reference.chapter, verseRange: reference.verseRange, version: normalizeScriptureVersion(reference.version) });
+
+const legacyScriptureFingerprint = (reference: { label: string; book: string; chapter: string; verseRange: string; version: string }) =>
   JSON.stringify({ label: reference.label, book: reference.book, chapter: reference.chapter, verseRange: reference.verseRange, version: reference.version });
 
+const scriptureFingerprintMatches = (
+  reference: { label: string; book: string; chapter: string; verseRange: string; version: string },
+  fingerprint: string,
+) => scriptureFingerprint(reference) === fingerprint || legacyScriptureFingerprint(reference) === fingerprint;
+
 const scriptureKey = (reference: { book: string; chapter: string; verseRange: string; version: string }) =>
-  JSON.stringify({ book: reference.book, chapter: reference.chapter, verseRange: reference.verseRange, version: reference.version });
+  JSON.stringify({ book: reference.book, chapter: reference.chapter, verseRange: reference.verseRange, version: normalizeScriptureVersion(reference.version) });
 
 const parseScripturePart = (
   value: string,
@@ -152,7 +167,7 @@ export const applyReviewedServicePlanParts = (
       });
     } else if (managed.kind === "scripture") {
       scriptures = scriptures.filter((reference) =>
-        reference.id !== managed.id || scriptureFingerprint(reference) !== managed.fingerprint,
+        reference.id !== managed.id || !scriptureFingerprintMatches(reference, managed.fingerprint),
       );
     } else if (managed.kind === "resource") {
       resources = resources.filter((resource) =>
@@ -311,7 +326,7 @@ export const reconcileReviewedServicePlanParts = (
     if (managed.kind === "scripture") {
       const refs = getServicePlanElementScriptureRefs(next);
       const match = refs.find((ref) => ref.id === managed.id);
-      if (!match || scriptureFingerprint(match) !== managed.fingerprint) return false;
+      if (!match || !scriptureFingerprintMatches(match, managed.fingerprint)) return false;
       const remaining = refs.filter((ref) => ref !== match);
       next.scriptureRefs = remaining;
       delete next.scriptureRef;
@@ -465,7 +480,7 @@ export const reconcileReviewedServicePlanParts = (
       return;
     }
     const valid = managed.kind === "scripture"
-      ? getServicePlanElementScriptureRefs(next).some((ref) => ref.id === managed.id && scriptureFingerprint(ref) === managed.fingerprint)
+      ? getServicePlanElementScriptureRefs(next).some((ref) => ref.id === managed.id && scriptureFingerprintMatches(ref, managed.fingerprint))
       : managed.kind === "resource"
         ? (next.resources || []).some((resource) => resource.id === managed.id && servicePlanResourceFingerprint(resource) === managed.fingerprint)
         : managed.kind === "note"

@@ -20,6 +20,8 @@ type BibleState = {
   chapters: chapterType[];
   chapter: number;
   verses: verseType[];
+  chapterRequestId: number;
+  loadedChapterKey: string;
   startVerse: number;
   endVerse: number;
   isLoadingChapter: boolean;
@@ -41,6 +43,8 @@ const initialState: BibleState = {
   chapters: bibleStructure.books[0].chapters,
   chapter: 0,
   verses: bibleStructure.books[0].chapters[0].verses,
+  chapterRequestId: 0,
+  loadedChapterKey: "",
   startVerse: 0,
   endVerse: 0,
   isLoadingChapter: false,
@@ -52,6 +56,19 @@ const normalizeBibleVersion = (value: string): string =>
   String(value || "")
     .trim()
     .toLowerCase();
+
+export const getBibleChapterSelectionKey = (selection: {
+  version: string;
+  book: number;
+  chapter: number;
+}): string => `${selection.version}:${selection.book}:${selection.chapter}`;
+
+const invalidateLoadedChapter = (state: BibleState) => {
+  state.chapterRequestId += 1;
+  state.loadedChapterKey = "";
+  state.verses = [];
+  state.isLoadingChapter = true;
+};
 
 const normalizeBibleBookName = (value: string): string =>
   String(value || "")
@@ -105,11 +122,14 @@ export const bibleSlice = createSlice({
   initialState,
   reducers: {
     setVersion: (state, action: PayloadAction<string>) => {
-      state.version = resolveBibleVersion(action.payload);
+      const nextVersion = resolveBibleVersion(action.payload);
+      if (state.version !== nextVersion) invalidateLoadedChapter(state);
+      state.version = nextVersion;
       state.hasExplicitVersionSelection = true;
     },
     beginVersionScope: (state, action: PayloadAction<string>) => {
       if (state.versionScopeKey === action.payload) return;
+      invalidateLoadedChapter(state);
       state.versionScopeKey = action.payload;
       state.version = DEFAULT_BIBLE_VERSION;
       state.hasExplicitVersionSelection = false;
@@ -120,8 +140,10 @@ export const bibleSlice = createSlice({
     ) => {
       if (
         state.versionScopeKey === action.payload.scopeKey &&
-        !state.hasExplicitVersionSelection
+        !state.hasExplicitVersionSelection &&
+        state.version !== resolveBibleVersion(action.payload.version)
       ) {
+        invalidateLoadedChapter(state);
         state.version = resolveBibleVersion(action.payload.version);
       }
     },
@@ -129,16 +151,35 @@ export const bibleSlice = createSlice({
       state.books = action.payload;
     },
     setBook: (state, action: PayloadAction<number>) => {
+      if (state.book !== action.payload) invalidateLoadedChapter(state);
       state.book = action.payload;
     },
     setChapters: (state, action: PayloadAction<chapterType[]>) => {
       state.chapters = action.payload;
     },
     setChapter: (state, action: PayloadAction<number>) => {
+      if (state.chapter !== action.payload) invalidateLoadedChapter(state);
       state.chapter = action.payload;
     },
-    setVerses: (state, action: PayloadAction<verseType[]>) => {
-      state.verses = action.payload;
+    chapterLoaded: (
+      state,
+      action: PayloadAction<{
+        requestId: number;
+        key: string;
+        verses: verseType[];
+      }>,
+    ) => {
+      if (
+        action.payload.requestId !== state.chapterRequestId ||
+        action.payload.key !== getBibleChapterSelectionKey(state)
+      ) return;
+      state.verses = action.payload.verses;
+      state.loadedChapterKey = action.payload.key;
+      state.isLoadingChapter = false;
+      if (!state.searchValues.endVerse) {
+        state.endVerse = Math.max(0, action.payload.verses.length - 1);
+      }
+      if (!state.searchValues.startVerse) state.startVerse = 0;
     },
     setStartVerse: (state, action: PayloadAction<number>) => {
       state.startVerse = action.payload;
@@ -192,13 +233,20 @@ export const {
   setBook,
   setChapters,
   setChapter,
-  setVerses,
+  chapterLoaded,
   setStartVerse,
   setEndVerse,
   setLoadingChapter,
   setSearchValue,
   setSearch,
 } = bibleSlice.actions;
+
+export const selectBibleChapterReady = (state: {
+  version: string;
+  book: number;
+  chapter: number;
+  loadedChapterKey: string;
+}): boolean => state.loadedChapterKey === getBibleChapterSelectionKey(state);
 
 export const openBibleAtLocation = createAsyncThunk<
   void,

@@ -18895,6 +18895,49 @@ export const createTeamsAuthHandlers = ({
       }
     },
 
+    // Retained for clients released before the shared bootstrap directory.
+    // New clients search their already-loaded, permission-aware projection.
+    async searchTeamRosterCandidates(req, res) {
+      try {
+        const { churchId, teamId } = req.params;
+        const team = await assertTeamEntityInChurch("team", teamId, churchId, {
+          label: "Team", active: false,
+        });
+        if (team.archivedAt) throw httpError(403, "Team roster access is unavailable.");
+        await requireTeamsEditForTeam(req, churchId, team.teamId);
+        const query = String(req.query?.q || "").trim().toLocaleLowerCase();
+        if (query.length < 2) throw httpError(400, "Enter at least 2 characters to search.");
+        if (team.memberIds !== undefined && !Array.isArray(team.memberIds)) {
+          throw httpError(409, "Team roster ownership is invalid.");
+        }
+        const members = await listTeamCollectionForChurch(
+          COLLECTIONS.teamRosterMembers,
+          "memberId",
+          churchId,
+        );
+        const alreadyOnTeam = new Set(Array.isArray(team.memberIds) ? team.memberIds : []);
+        const candidates = members
+          .filter((member) => !member.archivedAt && !alreadyOnTeam.has(member.memberId))
+          .filter((member) => `${member.firstName || ""} ${member.lastName || ""}`.toLocaleLowerCase().includes(query))
+          .map((member) => ({
+            memberId: member.memberId,
+            ...(member.title !== undefined ? { title: member.title } : {}),
+            ...(member.firstName !== undefined ? { firstName: member.firstName } : {}),
+            ...(member.lastName !== undefined ? { lastName: member.lastName } : {}),
+            ...(member.profileImageUrl !== undefined ? { profileImageUrl: member.profileImageUrl } : {}),
+          }))
+          .sort((left, right) => {
+            const leftName = `${left.title || ""} ${left.firstName || ""} ${left.lastName || ""}`.trim();
+            const rightName = `${right.title || ""} ${right.firstName || ""} ${right.lastName || ""}`.trim();
+            return leftName.localeCompare(rightName, undefined, { sensitivity: "base" }) ||
+              left.memberId.localeCompare(right.memberId);
+          });
+        return res.json({ candidates: candidates.slice(0, 20), hasMore: candidates.length > 20 });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not search roster candidates.");
+      }
+    },
+
     async addTeamRosterMember(req, res) {
       try {
         await assertCsrf(req);

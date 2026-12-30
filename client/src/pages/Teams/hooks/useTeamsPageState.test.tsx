@@ -285,6 +285,44 @@ describe("useTeamsPageState bootstrap recovery", () => {
     unmount();
   });
 
+  it("does not let a pending old-scope roster response update the current projection", async () => {
+    const currentMember = {
+      memberId: "church-2-member",
+      churchId: "church-2",
+      firstName: "Current",
+      lastName: "Member",
+      positionIds: [],
+      blockoutDates: [],
+    };
+    mockGetTeamsBootstrap
+      .mockResolvedValueOnce(emptyBootstrap as never)
+      .mockResolvedValueOnce({ ...emptyBootstrap, members: [currentMember] } as never);
+    const { result, rerender, unmount } = renderPageState(undefined, undefined, {
+      sessionKind: "human",
+      userId: "user-1",
+    });
+    await flushMicrotasks();
+    const oldScopeUpsert = result.current.upsertData;
+
+    churchId = "church-2";
+    rerender();
+    await waitFor(() => expect(result.current.pageData.members[0]?.memberId).toBe("church-2-member"));
+
+    act(() => {
+      oldScopeUpsert("members", "memberId", {
+        memberId: "stale-church-1-member",
+        churchId: "church-1",
+        firstName: "Stale",
+        lastName: "Member",
+        positionIds: [],
+        blockoutDates: [],
+      } as never);
+    });
+
+    expect(result.current.pageData.members.map(({ memberId }) => memberId)).toEqual(["church-2-member"]);
+    unmount();
+  });
+
   it("reconciles a removed sole-Team member and clears editability through the authoritative bootstrap", async () => {
     const kevin = {
       memberId: "kevin", churchId: "church-1", firstName: "Kevin", lastName: "Singer",

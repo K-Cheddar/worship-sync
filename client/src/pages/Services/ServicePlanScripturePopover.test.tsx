@@ -174,6 +174,47 @@ describe("ServicePlanScripturePopover", () => {
     }));
   });
 
+  it("applies a church default that finishes loading after an unversioned reference is typed", async () => {
+    const user = userEvent.setup();
+    let resolveDefault!: (value: { success: true; defaultBibleVersion: string }) => void;
+    mockGetChurchDefaultBibleVersion.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveDefault = resolve; }),
+    );
+    const onSelect = jest.fn();
+    renderAsChurchAdmin(<ServicePlanScripturePopover onSelect={onSelect} />);
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    await user.type(screen.getByLabelText(/Scripture reference/i), "John 3:16");
+    await user.click(screen.getByRole("button", { name: /Attach scripture/i }));
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Attaching scripture/i })).toBeDisabled();
+
+    resolveDefault({ success: true, defaultBibleVersion: "nlt" });
+    await waitFor(() => expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ version: "NLT" })));
+  });
+
+  it("lets the version dropdown override a translation pasted in the reference", async () => {
+    const user = userEvent.setup();
+    const onSelect = jest.fn();
+    renderAsChurchAdmin(<ServicePlanScripturePopover onSelect={onSelect} />);
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    await user.type(screen.getByLabelText(/Scripture reference/i), "John 3:16 NLT");
+    const versionSelect = await screen.findByLabelText("Version:");
+    await waitFor(() => expect(versionSelect).toHaveTextContent("New Living Translation"));
+    await user.click(versionSelect);
+    await user.click(await screen.findByRole("option", { name: "English Standard Version" }));
+    await user.click(screen.getByRole("button", { name: /Attach scripture/i }));
+
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({
+      book: "John",
+      chapter: "3",
+      verseRange: "16",
+      version: "ESV",
+      label: "John 3:16 ESV",
+    }));
+  });
+
   it("keeps an edited scripture attachment on its saved version", async () => {
     const user = userEvent.setup();
     const onSelect = jest.fn();
