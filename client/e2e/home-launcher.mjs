@@ -258,8 +258,35 @@ try {
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Customize" }).click();
-  const shortcutDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  const shortcutDialog = page.getByRole("dialog", { name: "Customize Home" });
   const selectedShortcutRows = shortcutDialog.locator("section[aria-labelledby='home-shortcuts-selected-heading'] li");
+  for (const width of [320, 375, 390, 768, 1024, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 844 });
+    await shortcutDialog.getByRole("tab", { name: "Mobile navigation" }).click();
+    const preview = shortcutDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] > div");
+    assert.equal(await preview.locator("[data-primary-navigation-label]").count(), await preview.locator(":scope > div").count(), `preview should render a label for every destination at ${width}px`);
+    const dialogMetrics = await shortcutDialog.evaluate((dialog) => ({
+      left: dialog.getBoundingClientRect().left,
+      right: dialog.getBoundingClientRect().right,
+      viewportWidth: window.innerWidth,
+      previewWidth: dialog.querySelector("[aria-labelledby='home-mobile-navigation-preview-heading'] > div")?.getBoundingClientRect().width ?? 0,
+    }));
+    assert.ok(dialogMetrics.left >= 0 && dialogMetrics.right <= dialogMetrics.viewportWidth, `dialog should stay inside the viewport at ${width}px`);
+    assert.ok(dialogMetrics.previewWidth > 0, `preview should remain visible at ${width}px`);
+    if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-navigation.png`), animations: "disabled" });
+    if (screenshotDirectory && [390, 1440].includes(width)) {
+      const suffix = width === 390 ? "mobile" : "desktop";
+      await page.screenshot({ path: join(screenshotDirectory, `home-customize-${suffix}-navigation.png`), animations: "disabled" });
+    }
+    await shortcutDialog.getByRole("tab", { name: "Quick access" }).click();
+    if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-quick.png`), animations: "disabled" });
+    if (screenshotDirectory && [390, 1440].includes(width)) {
+      const suffix = width === 390 ? "mobile" : "desktop";
+      await page.screenshot({ path: join(screenshotDirectory, `home-customize-${suffix}-quick.png`), animations: "disabled" });
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shortcutDialog.getByRole("tab", { name: "Quick access" }).click();
   await shortcutDialog.getByRole("button", { name: "Reorder Current Service Workspace" }).focus();
   await page.keyboard.press("ArrowDown");
   const reorderedShortcutText = (await selectedShortcutRows.allTextContents()).join(" ");
@@ -287,12 +314,29 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
 
   await page.getByRole("button", { name: "Customize" }).click();
-  const navigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
-  await navigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const navigationDialog = page.getByRole("dialog", { name: "Customize Home" });
+  await navigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
+  const navigationPreviewLabels = () => navigationDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] [data-primary-navigation-label]").allTextContents();
   const selectedDestinations = navigationDialog.getByRole("region", { name: "Selected destinations" });
+  assert.ok(await navigationDialog.getByText('Shown as “Services”').count() >= 1, "full destination names should show their actual mobile label");
+  assert.ok(await navigationDialog.getByText('Shown as “Songs”').count() >= 1, "shortened labels should be shown below destination names");
+  assert.equal(await navigationDialog.getByText('Shown as “My Schedule”').count(), 0, "identical full and mobile labels should omit the secondary line");
   await selectedDestinations.getByRole("button", { name: "Remove Service Plans" }).click();
+  assert.deepEqual(await navigationPreviewLabels(), ["Home", "Songs", "My Schedule", "More"], "removing a destination should immediately update the preview");
   await selectedDestinations.getByRole("button", { name: "Remove My Schedule" }).click();
   await navigationDialog.getByRole("button", { name: "Add Text Master" }).click();
+  assert.deepEqual(await navigationPreviewLabels(), ["Home", "Songs", "Text Master", "More"], "adding a destination should immediately update the preview in draft order");
+  await selectedDestinations.getByRole("button", { name: "Reorder Song Library" }).focus();
+  await page.keyboard.press("ArrowDown");
+  assert.deepEqual(await navigationPreviewLabels(), ["Home", "Text Master", "Songs", "More"], "reordering destinations should immediately update the preview");
+  await page.keyboard.press("ArrowUp");
+  assert.deepEqual(await navigationPreviewLabels(), ["Home", "Songs", "Text Master", "More"], "keyboard reordering should restore the draft order");
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-customize-mobile-navigation-draft.png"), animations: "disabled" });
+  if (screenshotDirectory) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: join(screenshotDirectory, "home-customize-desktop-navigation-draft.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 844 });
+  }
   await navigationDialog.getByRole("button", { name: "Save" }).click();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "custom navigation should allow fewer than three custom destinations");
   assert.equal(await quickAccess.getByRole("link", { name: /^More/ }).count(), 1, "bottom navigation edits should not change Quick access");
@@ -302,16 +346,16 @@ try {
   await page.getByTestId("home-content").waitFor();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "custom navigation should persist for the same local owner");
   await page.getByRole("button", { name: "Customize" }).click();
-  const cancelNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
-  await cancelNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const cancelNavigationDialog = page.getByRole("dialog", { name: "Customize Home" });
+  await cancelNavigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
   const cancelSelectedDestinations = cancelNavigationDialog.getByRole("region", { name: "Selected destinations" });
   await cancelSelectedDestinations.getByRole("button", { name: "Remove Song Library" }).click();
   await cancelNavigationDialog.getByRole("button", { name: "Cancel" }).click();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Songs", "Text Master", "More"], "cancelling navigation edits should leave the saved bar unchanged");
 
   await page.getByRole("button", { name: "Customize" }).click();
-  const emptyNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
-  await emptyNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const emptyNavigationDialog = page.getByRole("dialog", { name: "Customize Home" });
+  await emptyNavigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
   const emptySelectedDestinations = emptyNavigationDialog.getByRole("region", { name: "Selected destinations" });
   await emptySelectedDestinations.getByRole("button", { name: "Remove Song Library" }).click();
   await emptySelectedDestinations.getByRole("button", { name: "Remove Text Master" }).click();
@@ -322,9 +366,10 @@ try {
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "More"], "an empty navigation selection should persist");
 
   await page.getByRole("button", { name: "Customize" }).click();
-  const restoreNavigationDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
-  await restoreNavigationDialog.getByRole("tab", { name: "Bottom navigation" }).click();
+  const restoreNavigationDialog = page.getByRole("dialog", { name: "Customize Home" });
+  await restoreNavigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
   await restoreNavigationDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
+  assert.deepEqual(await restoreNavigationDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] [data-primary-navigation-label]").allTextContents(), ["Home", "Services", "Songs", "My Schedule", "More"], "restoring recommended defaults should immediately update the preview");
   await restoreNavigationDialog.getByRole("button", { name: "Save" }).click();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Services", "Songs", "My Schedule", "More"]);
   await page.setViewportSize({ width: 390, height: 500 });
@@ -353,7 +398,7 @@ try {
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 1, "saved shortcuts should persist for the same local owner");
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a").count(), 8);
   await page.getByRole("button", { name: "Customize" }).click();
-  const restoreDialog = page.getByRole("dialog", { name: "Customize Home and navigation" });
+  const restoreDialog = page.getByRole("dialog", { name: "Customize Home" });
   await restoreDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
   await restoreDialog.getByRole("button", { name: "Save" }).click();
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 0, "restoring defaults should remove the explicit primary destination");

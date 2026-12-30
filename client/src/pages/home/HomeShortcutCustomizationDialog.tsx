@@ -20,6 +20,11 @@ import {
 import { useSensors } from "../../utils/dndUtils";
 import { cn } from "../../utils/cnHelper";
 import {
+  getPrimaryNavigationDestinations,
+  type PrimaryNavigationAccess,
+} from "../../utils/primaryNavigation";
+import type { PlatformCapabilities } from "../../utils/platformCapabilities";
+import {
   HOME_SHORTCUT_MAX_LIMIT,
   PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT,
   type HomeShortcutCatalogEntry,
@@ -28,6 +33,11 @@ import {
 } from "./homeShortcutCatalog";
 import { moveHomeShortcut } from "./homeShortcutPreferences";
 import { HomeNavigationIcon } from "./HomeNavigation";
+import {
+  getPrimaryNavigationItemToneClassName,
+  PRIMARY_NAVIGATION_ITEM_CLASS,
+  PrimaryNavigationItemContent,
+} from "../../components/PrimaryNavigation/PrimaryNavigationItem";
 
 const GROUPS: Array<{ id: HomeShortcutGroup; label: string }> = [
   { id: "service-preparation", label: "Service preparation" },
@@ -38,12 +48,31 @@ const GROUPS: Array<{ id: HomeShortcutGroup; label: string }> = [
   { id: "primary", label: "Primary navigation" },
 ];
 
+const DestinationTitle = ({
+  title,
+  mobileLabel,
+}: {
+  title: string;
+  mobileLabel?: string;
+}) => (
+  <span className="min-w-0 flex-1 leading-tight">
+    <span className="block break-words text-sm font-medium text-white">{title}</span>
+    {mobileLabel && mobileLabel !== title ? (
+      <span className="mt-0.5 block break-words text-xs font-normal text-gray-400">
+        Shown as “{mobileLabel}”
+      </span>
+    ) : null}
+  </span>
+);
+
 const SortableShortcutRow = ({
   entry,
+  mobileLabel,
   onRemove,
   onKeyboardMove,
 }: {
   entry: HomeShortcutCatalogEntry;
+  mobileLabel?: string;
   onRemove: () => void;
   onKeyboardMove: (direction: -1 | 1) => void;
 }) => {
@@ -85,9 +114,7 @@ const SortableShortcutRow = ({
         onKeyDown={handleKeyboardMove}
       />
       <HomeNavigationIcon icon={entry.icon} iconColorClass={entry.iconColorClass} iconRef={entry.iconRef} size="sm" />
-      <span className="min-w-0 flex-1 break-words text-sm font-medium text-white">
-        {entry.title}
-      </span>
+      <DestinationTitle title={getHomeShortcutTitle(entry)} mobileLabel={mobileLabel} />
       <Button
         type="button"
         variant="tertiary"
@@ -107,6 +134,8 @@ const HomeShortcutCustomizationDialog = ({
   navigationCatalog,
   selectedIds,
   navigationSelectedIds,
+  navigationAccess,
+  navigationCapabilities,
   recommendedIds,
   recommendedNavigationIds,
   hiddenCount = 0,
@@ -119,6 +148,8 @@ const HomeShortcutCustomizationDialog = ({
   navigationCatalog: HomeShortcutCatalogEntry[];
   selectedIds: string[];
   navigationSelectedIds: string[];
+  navigationAccess: PrimaryNavigationAccess;
+  navigationCapabilities: PlatformCapabilities;
   recommendedIds: string[];
   recommendedNavigationIds: string[];
   hiddenCount?: number;
@@ -137,6 +168,21 @@ const HomeShortcutCustomizationDialog = ({
   const currentIds = isQuick ? draftIds : draftNavigationIds;
   const currentCatalog = isQuick ? catalog : navigationCatalog;
   const currentCatalogById = useMemo(() => new Map(currentCatalog.map((entry) => [entry.id, entry])), [currentCatalog]);
+  const allNavigationDestinations = getPrimaryNavigationDestinations(
+    navigationAccess,
+    navigationCapabilities,
+    navigationCatalog,
+    navigationCatalog.map((entry) => entry.id),
+  );
+  const navigationDestinationById = new Map(allNavigationDestinations.map((destination) => [destination.id, destination]));
+  const previewDestinations = isQuick
+    ? []
+    : getPrimaryNavigationDestinations(
+      navigationAccess,
+      navigationCapabilities,
+      navigationCatalog,
+      draftNavigationIds,
+    );
   const currentRecommendedIds = isQuick ? recommendedIds : recommendedNavigationIds;
   const currentHiddenCount = isQuick ? hiddenCount : navigationHiddenCount;
   const currentMax = isQuick ? HOME_SHORTCUT_MAX_LIMIT : PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT;
@@ -172,8 +218,8 @@ const HomeShortcutCustomizationDialog = ({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="Customize Home and navigation"
-      description="Choose Home shortcuts and destinations for compact bottom navigation."
+      title="Customize Home"
+      description="Choose Home shortcuts and mobile navigation destinations."
       size="md"
       contentPadding="p-0"
       contentClassName="flex flex-col"
@@ -183,10 +229,38 @@ const HomeShortcutCustomizationDialog = ({
         <Tabs value={activeSection} onValueChange={(value) => setActiveSection(value as "quick" | "navigation")}>
           <TabsList variant="line" size="sm" aria-label="Home preferences" className={lineTabsListShellClassName}>
             <TabsTrigger value="quick" className={lineTabsTriggerSmClassName}>Quick access</TabsTrigger>
-            <TabsTrigger value="navigation" className={lineTabsTriggerSmClassName}>Bottom navigation</TabsTrigger>
+            <TabsTrigger value="navigation" className={lineTabsTriggerSmClassName}>Mobile navigation</TabsTrigger>
           </TabsList>
         </Tabs>
-        {!isQuick ? <p className="-mt-3 text-xs text-gray-400">Home and More stay fixed. Bottom navigation appears in compact layouts.</p> : null}
+        {!isQuick ? (
+          <>
+            <p className="-mt-3 text-xs text-gray-400">
+              Choose which destinations appear in mobile navigation. Home and More stay fixed.
+            </p>
+            <section aria-labelledby="home-mobile-navigation-preview-heading" className="space-y-1.5">
+              <h3 id="home-mobile-navigation-preview-heading" className="text-xs font-semibold text-gray-200">
+                Mobile navigation preview
+              </h3>
+              <div
+                aria-hidden="true"
+                className="mx-auto grid h-16 w-full max-w-sm items-stretch border-t border-gray-700/80 bg-gray-950 px-1 pt-1"
+                style={{ gridTemplateColumns: `repeat(${previewDestinations.length}, minmax(0, 1fr))` }}
+              >
+                {previewDestinations.map((destination) => {
+                  const active = destination.id === "home";
+                  return (
+                    <div
+                      key={destination.id}
+                      className={cn(PRIMARY_NAVIGATION_ITEM_CLASS, getPrimaryNavigationItemToneClassName(active))}
+                    >
+                      <PrimaryNavigationItemContent destination={destination} active={active} />
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        ) : null}
         <section aria-labelledby="home-shortcuts-selected-heading">
           <div className="mb-2 flex items-center justify-between gap-3">
             <h3 id="home-shortcuts-selected-heading" className="text-sm font-semibold text-white">{isQuick ? "Selected shortcuts" : "Selected destinations"}</h3>
@@ -205,6 +279,7 @@ const HomeShortcutCustomizationDialog = ({
                     <SortableShortcutRow
                       key={entry.id}
                       entry={entry}
+                      mobileLabel={isQuick ? undefined : navigationDestinationById.get(entry.id)?.label}
                       onRemove={() => toggleEntry(entry)}
                       onKeyboardMove={(direction) => (isQuick ? setDraftIds : setDraftNavigationIds)((current) => {
                         const index = current.indexOf(entry.id);
@@ -226,7 +301,6 @@ const HomeShortcutCustomizationDialog = ({
         <section aria-labelledby="home-shortcuts-available-heading">
           <div className="mb-2 flex items-center justify-between gap-3">
             <h3 id="home-shortcuts-available-heading" className="text-sm font-semibold text-white">Available tools</h3>
-            <span className="text-xs text-gray-400">{remainingSlots} {remainingSlots === 1 ? "spot" : "spots"} left</span>
           </div>
           <div className="space-y-4">
             {GROUPS.map((group) => {
@@ -242,7 +316,11 @@ const HomeShortcutCustomizationDialog = ({
                       return (
                         <li key={entry.id} className="flex min-h-12 items-center gap-2 px-2">
                           <HomeNavigationIcon icon={entry.icon} iconColorClass={entry.iconColorClass} iconRef={entry.iconRef} size="sm" />
-                          <span className="min-w-0 flex-1 break-words py-2 text-sm text-gray-200">{getHomeShortcutTitle(entry)}</span>
+                          {isQuick ? (
+                            <span className="min-w-0 flex-1 break-words py-2 text-sm text-gray-200">{getHomeShortcutTitle(entry)}</span>
+                          ) : (
+                            <DestinationTitle title={getHomeShortcutTitle(entry)} mobileLabel={navigationDestinationById.get(entry.id)?.label} />
+                          )}
                           <Button
                             type="button"
                             variant="tertiary"
