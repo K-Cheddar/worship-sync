@@ -53,7 +53,7 @@ import {
   setPendingEmailCodeSignInMethod,
   type PendingDesktopAuthState,
 } from "../utils/authStorage";
-import { getTrustedDeviceLabel } from "../utils/deviceInfo";
+import { getAuthClientPlatform, getTrustedDeviceLabel } from "../utils/deviceInfo";
 import {
   AUTH_DESKTOP_SIGN_IN_TIMED_OUT_MESSAGE,
   AUTH_EMAIL_CODE_EXPIRED_MESSAGE,
@@ -971,6 +971,7 @@ const Login = () => {
           provider: method,
           clientType: isNativeRuntime ? "capacitor" : "electron",
           deviceId: getOrCreateDeviceId(),
+          clientPlatform: getAuthClientPlatform(),
           userAgent: navigator.userAgent,
           platform: navigator.platform,
           deviceLabel: getTrustedDeviceLabel(),

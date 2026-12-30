@@ -1020,6 +1020,8 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
         expect.objectContaining({
           pendingAuthId: "pending-link-bootstrap",
           code: "123456",
+          clientType: "web",
+          clientPlatform: null,
         }),
       ),
     );
@@ -1027,6 +1029,8 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       expect.objectContaining({
         idToken: "restore-id-token",
         requestNewCode: false,
+        clientType: "web",
+        clientPlatform: null,
       }),
     );
     await waitFor(() =>
@@ -2839,6 +2843,8 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       expect.objectContaining({
         idToken: "firebase-retry-token",
         requestNewCode: false,
+        clientType: "web",
+        clientPlatform: null,
       }),
       { notifyAuthError: false },
     );

@@ -52,7 +52,11 @@ import {
   assignOperatorAppLocation,
   isPublicPathShell,
 } from "../utils/operatorAppNavigation";
-import { getTrustedDeviceLabel } from "../utils/deviceInfo";
+import {
+  getAuthClientPlatform,
+  getAuthClientType,
+  getTrustedDeviceLabel,
+} from "../utils/deviceInfo";
 import {
   INVALID_EMAIL_FORMAT_MESSAGE,
   isValidEmailFormat,
@@ -492,6 +496,8 @@ const InviteAccept = () => {
     const session = await createHumanSession({
       idToken,
       deviceId: getOrCreateDeviceId(),
+      clientType: getAuthClientType(),
+      clientPlatform: getAuthClientPlatform(),
       userAgent: navigator.userAgent,
       platform: navigator.platform,
       deviceLabel: getTrustedDeviceLabel(),
