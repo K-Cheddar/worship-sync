@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import { assertNavigationTabIndicator } from './assertNavigationTabIndicator.mjs';
 import { openEditableTeam, checkSchedulingPeriodRoundTrip } from '../../e2e/smokeNavigation.ts';
 
 const smokeOnly = process.argv.includes('--smoke');
@@ -127,12 +128,42 @@ try {
     await checkSchedulingPeriodRoundTrip(page);
     console.log('PASS smoke scheduling: populated period -> populated next period -> restored controls');
   } else {
-  for (const [width,height] of [[320,568],[375,812],[390,844],[844,390],[768,1024],[1024,768],[1440,900]]) {
+  const navigationIndicatorCases=[
+    ['groups','Teams pages','Teams'],
+    ['services','Services pages','Services'],
+    ['schedules','Scheduling pages','Schedules'],
+    ['messages','Scheduling pages','Messages'],
+  ];
+  for(const [route,navigationName,selectedLabel] of navigationIndicatorCases){
+    for(const width of [320,360,375,430,768,1024,1440]){
+      await page.setViewportSize({width,height:width<768?740:844});
+      await page.goto(`http://127.0.0.1:3107/navigation#/teams-and-services/${route}`);
+      if(width<1024) {
+        await assertNavigationTabIndicator(page,navigationName,selectedLabel);
+        if(route==='services'&&width===320){
+          const navigation=page.getByRole('navigation',{name:navigationName});
+          const strip=navigation.getByRole('tablist');
+          const heightBefore=(await strip.boundingBox()).height;
+          await navigation.getByRole('tab',{name:'Templates',exact:true}).click();
+          await assertNavigationTabIndicator(page,navigationName,'Templates');
+          const heightAfter=(await strip.boundingBox()).height;
+          assert(Math.abs(heightAfter-heightBefore)<0.1,`tab selection changed the navigation strip height: ${heightBefore}px -> ${heightAfter}px`);
+        }
+      } else {
+        assert.equal(await page.getByRole('navigation',{name:navigationName}).isVisible(),false,`${navigationName} should use desktop navigation at ${width}px`);
+      }
+    }
+  }
+  console.log('PASS navigation indicators on Teams, Services, and Scheduling at 320–1440px');
+  for (const [width,height] of [[320,568],[360,740],[375,812],[390,844],[430,932],[768,1024],[844,600],[1024,768],[1440,900]]) {
     await page.setViewportSize({width,height});
     await page.goto(`http://127.0.0.1:3107/navigation?viewport=${width}x${height}#/teams-and-services/members`);
     await page.getByRole('region',{name:'Fixture page'}).waitFor();
     const mobile=width<1024;
     const primary=page.getByRole('navigation',{name:'Primary navigation'});
+    if(mobile){
+      await assertNavigationTabIndicator(page,'Teams pages','Members');
+    }
     assert.equal(await primary.isVisible(),mobile);
     assert.equal(await page.getByRole('navigation',{name:'Teams pages'}).isVisible(),mobile);
     const main=await page.locator('main').first().boundingBox();
@@ -172,6 +203,7 @@ try {
       const selected=await strip.getByRole('tab',{name:'Service setup',exact:true}).boundingBox();
       assert.equal(await strip.getByRole('tab',{name:'Service setup',exact:true}).getAttribute('aria-selected'),'true');
       assert(selected.x>=0 && selected.x+selected.width<=width+1);
+      await assertNavigationTabIndicator(page,'Services pages','Service setup');
       const toolbar=page.locator('[data-app-toolbar]');
       const toolbarBefore=await toolbar.boundingBox();
       const routeTabsBefore=await strip.boundingBox();
@@ -286,9 +318,14 @@ try {
     ['messages',()=>page.getByRole('heading',{name:'Messages',exact:true}).waitFor()],
     ['groups',()=>page.getByTestId('teams-create-panel-list').waitFor()],
   ]){
-    for(const width of [320,375,390,768,1024,1440]){
+    for(const width of [320,360,375,390,430,768,1024,1440]){
       await page.setViewportSize({width,height:width===320?568:844});
       await page.goto(`http://127.0.0.1:3107/navigation#/teams-and-services/${route}`);
+      if(width<1024){
+        const navigationName=route==='groups'?'Teams pages':'Scheduling pages';
+        const selectedLabel=route==='groups'?'Teams':route==='schedules'?'Schedules':'Messages';
+        await assertNavigationTabIndicator(page,navigationName,selectedLabel);
+      }
       await ready();
       const toolbar=await page.locator('[data-app-toolbar]').boundingBox();
       assert(toolbar&&Math.abs(toolbar.y)<1,`${route} toolbar is not pinned in normal flow at ${width}px: ${JSON.stringify(toolbar)}`);
@@ -447,11 +484,12 @@ try {
   assert.equal(servicePlanSaveCount,1,'editing the running order did not use the existing service-plan save path');
   console.log(`PASS real Service Plans page: compact/restore details, stable list identity and scroll, Follow live, autosave; list ${beforePlanScroll.clientHeight}px -> ${compactPlanScroll.clientHeight}px`);
 
-  for(const width of [320,375,390,768,1024,1440]){
+  for(const width of [320,360,375,390,430,768,1024,1440]){
     await page.setViewportSize({width,height:width===320?568:844});
     await page.goto(`http://127.0.0.1:3107/navigation?service-layout=${width}#/teams-and-services/services`);
     const openPlan=page.getByRole('button',{name:/Open plan for/}).first();
     await openPlan.waitFor();
+    if(width<1024) await assertNavigationTabIndicator(page,'Services pages','Services');
     const toolbarBefore=await page.locator('[data-app-toolbar]').boundingBox();
     assert(toolbarBefore&&Math.abs(toolbarBefore.y)<1,`Services toolbar position at ${width}px: ${JSON.stringify(toolbarBefore)}`);
     if(width<1024){
@@ -496,6 +534,7 @@ try {
   await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/microphones');
   const equipmentCategories=page.getByRole('tablist',{name:'Equipment categories'});
   await equipmentCategories.waitFor();
+  await assertNavigationTabIndicator(page,'Services pages','Equipment');
   const iemTab=equipmentCategories.getByRole('tab',{name:'In-Ear Monitors (IEMs)'});
   const checkMobileEquipmentGeometry=async(category,mode)=>{
     const routeTabs=await page.getByRole('navigation',{name:'Services pages'}).boundingBox();
