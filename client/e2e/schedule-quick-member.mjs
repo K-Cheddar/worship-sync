@@ -227,9 +227,19 @@ try {
     await page.getByRole("button", { name: "Open Add Members dialog" }).click();
     const rosterSearch = page.getByRole("textbox", { name: "Search active members" });
     await page.getByRole("checkbox", { name: /Avery Singer/ }).waitFor();
+    const descenderName = page.getByText("Scheduling E2E Volunteer", { exact: true });
+    const descenderMetrics = await descenderName.evaluate((element) => ({
+      fontSize: Number.parseFloat(getComputedStyle(element).fontSize),
+      lineHeight: Number.parseFloat(getComputedStyle(element).lineHeight),
+    }));
+    assert(
+      descenderMetrics.lineHeight > descenderMetrics.fontSize,
+      `candidate names have enough line height to show descenders: ${JSON.stringify(descenderMetrics)}`,
+    );
     await rosterSearch.fill("jordan");
     await page.getByRole("checkbox", { name: /Jordan Lee/ }).waitFor();
-    await rosterSearch.fill("");
+    await page.getByRole("button", { name: "Clear search" }).click();
+    await expect(rosterSearch).toHaveValue("");
     await expect(page.getByRole("checkbox", { name: /Avery Singer/ })).toBeVisible();
     assert.deepEqual(apiRequests, [], "opening and searching the Add Members dialog makes no API requests");
     await page.close();

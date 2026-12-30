@@ -25,7 +25,8 @@ const Fixture = () => {
   const rosterCandidates: TeamRosterCandidate[] = [
     { memberId: "candidate-avery", firstName: "Avery", lastName: "Singer" },
     { memberId: "candidate-jordan", firstName: "Jordan", lastName: "Lee" },
-    ...Array.from({ length: 23 }, (_, index) => ({
+    { memberId: "candidate-scheduling", firstName: "Scheduling E2E", lastName: "Volunteer" },
+    ...Array.from({ length: 22 }, (_, index) => ({
       memberId: "candidate-" + (index + 1),
       firstName: "Volunteer " + (index + 1),
       lastName: "Person",

@@ -41,12 +41,16 @@ it("shows all candidates immediately and filters locally without a result limit"
   const list = screen.getByRole("list", { name: "Members available to add" });
   expect(within(list).getAllByRole("checkbox")).toHaveLength(25);
   expect(within(list).getByRole("checkbox", { name: /Member 24 Volunteer/ })).toBeInTheDocument();
+  expect(within(list).getByText("Member 24 Volunteer")).toHaveStyle({ lineHeight: "1.25rem" });
 
   const search = screen.getByRole("textbox", { name: "Search active members" });
+  expect(screen.queryByRole("button", { name: "Clear search" })).not.toBeInTheDocument();
   await user.type(search, "mEmBeR 2");
   expect(within(list).getAllByRole("checkbox")).toHaveLength(5);
-  await user.clear(search);
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(search).toHaveValue("");
   expect(within(list).getAllByRole("checkbox")).toHaveLength(25);
+  expect(screen.queryByRole("button", { name: "Clear search" })).not.toBeInTheDocument();
   expect(addTeamRosterMemberToTeam).not.toHaveBeenCalled();
 });
 
@@ -118,8 +122,10 @@ it("offers the existing preselected member creation flow", async () => {
     onAdded={jest.fn()}
     onCreateNew={onCreateNew}
   />);
+  await user.type(screen.getByRole("textbox", { name: "Search active members" }), "Tommy Garcia");
   await user.click(screen.getByRole("button", { name: "Create new member" }));
-  expect(onCreateNew).toHaveBeenCalledTimes(1);
+  expect(onCreateNew).toHaveBeenCalledWith("Tommy Garcia");
+  expect(screen.queryByRole("button", { name: /^Close$/ })).not.toBeInTheDocument();
 });
 
 it("discloses a truncated roster and keeps the partial list visible", () => {

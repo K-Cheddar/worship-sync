@@ -1040,13 +1040,14 @@ describe("MemberManager member preferences", () => {
       canEditAllTeams: false,
       initialEntry: {
         pathname: TEAMS_SECTION_PATHS.members,
-        state: { teamsCreateMember: { teamId: worshipTeam.teamId } },
+        state: { teamsCreateMember: { teamId: worshipTeam.teamId, searchName: "Tommy Garcia" } },
       },
     });
     expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    expect(screen.getByLabelText(/^First name/i)).toHaveValue("Tommy");
+    expect(screen.getByLabelText(/^Last name/i)).toHaveValue("Garcia");
     expect(worshipTeamCheckbox()).toBeChecked();
     expect(within(teamsField()).queryByRole("checkbox", { name: /Media/ })).not.toBeInTheDocument();
-    await fillName(user);
     await user.click(within(teamsField()).getByRole("button", { name: "Clear all" }));
     expect(saveButton()).toBeDisabled();
     await user.click(worshipTeamCheckbox());

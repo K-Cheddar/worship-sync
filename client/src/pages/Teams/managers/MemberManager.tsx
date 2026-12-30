@@ -476,8 +476,11 @@ const MemberManager = ({
   }, [canEdit, churchId, isLoading, routeEditMemberId, routeTeamId]);
 
   useEffect(() => {
-    const state = location.state as { teamsCreateMember?: { teamId?: string } } | null;
-    const teamId = state?.teamsCreateMember?.teamId;
+    const state = location.state as {
+      teamsCreateMember?: { teamId?: string; searchName?: string };
+    } | null;
+    const createRequest = state?.teamsCreateMember;
+    const teamId = createRequest?.teamId;
     if (!teamId || !canEdit || consumedCreateLocationKeyRef.current === location.key) return;
     if (!data.teams.some((team) => team.teamId === teamId && !team.archivedAt)) return;
     consumedCreateLocationKeyRef.current = location.key;
@@ -487,7 +490,13 @@ const MemberManager = ({
     profileImageSelectionRevisionRef.current += 1;
     setEditing(null);
     setSavedMembershipBaseline(null);
-    setDraft(buildMemberDraft(null, [teamId]));
+    const nameParts = (createRequest?.searchName || "").trim().split(/\s+/).filter(Boolean);
+    const firstName = nameParts.shift() || "";
+    setDraft({
+      ...buildMemberDraft(null, [teamId]),
+      firstName,
+      lastName: nameParts.join(" "),
+    });
     setShowCreate(true);
     navigate(location.pathname, { replace: true, state: { ...(state || {}), teamsCreateMember: undefined } });
   }, [canEdit, data.teams, location.key, location.pathname, location.state, navigate, setDraft]);
@@ -627,13 +636,13 @@ const MemberManager = ({
     data.teams.some((team) => team.teamId === contextualTeam.teamId),
   );
 
-  const createMemberForContextualTeam = () => {
+  const createMemberForContextualTeam = (searchName: string) => {
     if (!contextualTeam || !canManageContextualTeam) return;
     const teamId = contextualTeam.teamId;
     requestDiscardAction(() => {
       setShowAddMembers(false);
       navigate(location.pathname + location.search, {
-        state: { teamsCreateMember: { teamId } },
+        state: { teamsCreateMember: { teamId, searchName } },
       });
     });
   };
@@ -1595,7 +1604,7 @@ const MemberManager = ({
             onImported={onImported}
             menuLabel="More member actions"
             additionalActions={canManageContextualTeam ? (
-              <DropdownMenuItem onSelect={createMemberForContextualTeam}>
+              <DropdownMenuItem onSelect={() => createMemberForContextualTeam("")}>
                 Create new member
               </DropdownMenuItem>
             ) : null}

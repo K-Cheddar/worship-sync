@@ -257,7 +257,10 @@ const TeamsAndServicesLayout = () => {
         </Sidebar>
 
         <div
-          className={teamsSectionScrollClassName}
+          className={cn(
+            teamsSectionScrollClassName,
+            activeSection.routePath === "schedules" && "pt-0 sm:pt-0 lg:pt-5",
+          )}
           data-mobile-header-scroll-owner="workspace"
         >
           <div className="flex min-h-0 flex-1 flex-col">

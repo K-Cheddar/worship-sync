@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Search, UserPlus } from "lucide-react";
+import { UserPlus } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Checkbox from "../../../components/Checkbox/Checkbox";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import Modal from "../../../components/Modal/Modal";
 import MemberAvatar from "../../../components/MemberAvatar/MemberAvatar";
 import {
@@ -23,7 +23,7 @@ type Props = {
   rosterScopeKey: string;
   onClose: () => void;
   onAdded: (team: TeamRecord, member: TeamRosterCandidate & Pick<TeamRosterMember, "churchId">) => void;
-  onCreateNew: () => void;
+  onCreateNew: (searchName: string) => void;
 };
 
 const AddTeamMembersDialog = ({
@@ -135,7 +135,7 @@ const AddTeamMembersDialog = ({
       busy={adding}
     >
       <div className="space-y-4">
-        <Input
+        <SearchInput
           label="Search active members"
           labelStyle="compactLight"
           value={query}
@@ -144,7 +144,7 @@ const AddTeamMembersDialog = ({
             setFeedback("");
           }}
           placeholder="Search by name"
-          svg={Search}
+          showSearchIconWhenEmpty
           disabled={adding}
         />
         {rosterLoading ? (
@@ -171,7 +171,7 @@ const AddTeamMembersDialog = ({
                     label={(
                       <span className="flex min-w-0 items-center gap-2">
                         <MemberAvatar profileImageUrl={candidate.profileImageUrl} memberName={name} className="h-8 w-8" />
-                        <span className="truncate">{name}</span>
+                        <span className="truncate" style={{ lineHeight: "1.25rem" }}>{name}</span>
                       </span>
                     )}
                     checked={selectedIds.includes(candidate.memberId)}
@@ -187,8 +187,7 @@ const AddTeamMembersDialog = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-700/60 pt-3">
           <p className="text-sm text-gray-300">{selectedIds.length} selected</p>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="tertiary" disabled={adding} onClick={onCreateNew}>Create new member</Button>
-            <Button type="button" variant="tertiary" disabled={adding} onClick={resetAndClose}>Close</Button>
+            <Button type="button" variant="tertiary" disabled={adding} onClick={() => onCreateNew(query)}>Create new member</Button>
             <Button type="button" variant="cta" svg={UserPlus} disabled={!selectedIds.length || adding || rosterLoading} onClick={() => void addSelected()}>
               {adding ? "Adding…" : `Add ${selectedIds.length || "members"}`}
             </Button>

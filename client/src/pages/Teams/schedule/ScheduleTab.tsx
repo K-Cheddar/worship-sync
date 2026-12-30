@@ -6956,7 +6956,7 @@ const ScheduleTab = ({
       ) : (
         <>
           <h2 className="sr-only">Schedules</h2>
-          <header className="sticky top-0 z-20 flex min-w-0 flex-row items-center justify-between gap-1 bg-gray-950 md:gap-4 lg:static lg:z-auto lg:bg-transparent">
+          <header className="sticky top-0 z-20 flex min-w-0 flex-row items-center justify-between gap-1 bg-gray-900 md:gap-4 lg:static lg:z-auto lg:bg-transparent">
             <div role="group" aria-label="Team schedule identity" className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 max-md:contents">
               {scheduleReturnTo ? (
                 <TeamsReturnBackButton
@@ -7017,7 +7017,7 @@ const ScheduleTab = ({
           <section
             role="group"
             aria-label="Schedule selection"
-            className={cn(panelShellClassName, "w-full min-w-0 shrink-0 p-2 sm:p-2.5")}
+            className={cn(panelShellClassName, "w-full min-w-0 shrink-0 bg-gray-900 p-2 sm:p-2.5")}
           >
             <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
               <Select
