@@ -248,6 +248,7 @@ const HomeShortcutCustomizationDialog = ({
                             variant="tertiary"
                             padding="px-2 py-1"
                             svg={isSelected ? X : Plus}
+                            color={isSelected ? "#f87171" : "#4ade80"}
                             disabled={!canAdd}
                             aria-label={`${isSelected ? "Remove" : "Add"} ${entry.title}`}
                             onClick={() => toggleEntry(entry)}
