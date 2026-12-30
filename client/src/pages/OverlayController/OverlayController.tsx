@@ -3,7 +3,6 @@ import TransmitHandler from "../../containers/TransmitHandler/TransmitHandler";
 import Media from "../../containers/Media/Media";
 import Overlays from "../../containers/Overlays/Overlays";
 import BoardStreamPanel from "./BoardStreamPanel";
-import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { useDispatch, useSelector } from "../../hooks";
@@ -11,11 +10,9 @@ import { setIsLyricsEditorOpen } from "../../store/itemSlice";
 import { setOverlayControllerPanel } from "../../store/preferencesSlice";
 import { useControllerPageLifecycle } from "../Controller/useControllerPageLifecycle";
 import cn from "classnames";
-import { ArrowRightFromLine, ArrowLeftFromLine } from "lucide-react";
 import ControllerPageShell from "../../components/ControllerPageShell/ControllerPageShell";
 import CreditsEditor from "../CreditsEditor/CreditsEditor";
 import ServiceTimes from "../../containers/ServiceTimes/ServiceTimes";
-import { sidePanelInteractionShouldRemainOpen } from "../../utils/sidePanelDismiss";
 import ServicePlanningSyncFloatingWindow from "../Controller/ServicePlanningSyncFloatingWindow";
 import OverlaysAndPostsWorkspace from "./OverlaysAndPostsWorkspace";
 import OverlayDisplaysPanel from "./OverlayDisplaysPanel";
@@ -26,12 +23,19 @@ import { OVERLAY_CONTROLLER_ID } from "../../utils/controllerProfiles";
 import { useLocation } from "react-router-dom";
 import BoardSyncProvider from "../../boards/BoardSyncContext";
 import { PresentationControllerModeProvider } from "../../context/presentationControllerMode";
+import ControllerPanelNavigation from "../../components/ControllerPanelNavigation/ControllerPanelNavigation";
+import { useControllerPanelNavigation } from "../../components/ControllerPanelNavigation/useControllerPanelNavigation";
 
 const OverlayControllerContent = () => {
   const dispatch = useDispatch();
   const location = useLocation();
   const { layoutRef } = useControllerPageLifecycle();
-  const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
+  const {
+    activePanel: activeSidePanel,
+    setActivePanel: setActiveSidePanel,
+    togglePanel,
+    handleRootClick: handlePanelRootClick,
+  } = useControllerPanelNavigation();
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
 
   const { dbProgress, connectionStatus, startupInfo, subscribeToStartupActivity } =
@@ -83,14 +87,19 @@ const OverlayControllerContent = () => {
     };
   }, [dispatch]);
 
-  const handleElementClick = (element: React.MouseEvent) => {
-    if (
-      !sidePanelInteractionShouldRemainOpen(rightPanelRef, element) &&
-      isRightPanelOpen
-    ) {
-      setIsRightPanelOpen(false);
+  const handleElementClick = (element: React.MouseEvent) =>
+    handlePanelRootClick(element, { right: rightPanelRef });
+
+  useEffect(() => {
+    if (!showPresentationPanel || (access !== "full" && access !== "music")) {
+      setActiveSidePanel(null);
     }
-  };
+  }, [access, setActiveSidePanel, showPresentationPanel]);
+
+  const panelNavigationItems =
+    showPresentationPanel && (access === "full" || access === "music")
+      ? [{ side: "right" as const, label: "Media", panelId: "overlay-right-panel" }]
+      : [];
 
   return (
     <ActiveControllerProvider profileId={OVERLAY_CONTROLLER_ID}>
@@ -105,6 +114,13 @@ const OverlayControllerContent = () => {
         toolbarVariant="overlay"
         onRootClick={handleElementClick}
         layoutRef={layoutRef}
+        mobilePanelNavigation={
+          <ControllerPanelNavigation
+            activePanel={activeSidePanel}
+            items={panelNavigationItems}
+            onToggle={togglePanel}
+          />
+        }
       >
         {/*
         Stacked absolute layers share one box.
@@ -181,34 +197,21 @@ const OverlayControllerContent = () => {
         </div>
         {access === "full" && (
           <>
-            <Button
-              className={cn(
-                "z-10 ml-2 h-1/4 justify-center text-sm lg:hidden",
-                !showPresentationPanel && "hidden",
-              )}
-              svg={isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
-              onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-            />
             <div
+              id="overlay-right-panel"
+              ref={rightPanelRef}
               className={cn(
-                "flex flex-col flex-2 h-full bg-homepage-canvas border-gray-500 transition-all border-l-2",
+                "flex h-full min-h-0 min-w-0 flex-2 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:flex-none",
                 isCombinedWorkspace
                   ? "xl:flex-[0_0_25%] xl:w-1/4 xl:min-w-0"
                   : "lg:w-[min(46rem,46%)] lg:min-w-120",
                 "shrink-0",
-                "max-lg:right-0 max-lg:absolute",
-                isRightPanelOpen ? "w-[65%] max-lg:z-10" : "w-0 max-lg:z-[-1]",
+                activeSidePanel === "right"
+                  ? "w-[65%] max-lg:z-20"
+                  : "w-0 max-lg:z-[-1]",
                 !showPresentationPanel && "hidden",
               )}
-              ref={rightPanelRef}
             >
-              <Button
-                className="lg:hidden text-sm mb-2 justify-center"
-                svg={isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
-                onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-              >
-                Close Panel
-              </Button>
               <div className="flex flex-col flex-1 min-h-0 h-full max-h-full overflow-hidden overflow-x-auto">
                 <TransmitHandler
                   visibleScreens={["stream"]}
@@ -226,9 +229,14 @@ const OverlayControllerContent = () => {
         {access === "music" && (
           <div
             className={cn(
-              "flex h-full shrink-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas lg:w-[min(46rem,46%)] lg:min-w-120",
+              "flex h-full min-h-0 min-w-0 shrink-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:flex-none lg:w-[min(46rem,46%)] lg:min-w-120",
+              activeSidePanel === "right"
+                ? "w-[65%] max-lg:z-20"
+                : "w-0 max-lg:z-[-1]",
               !showPresentationPanel && "hidden",
             )}
+            id="overlay-right-panel"
+            ref={rightPanelRef}
           >
             <TransmitHandler
               visibleScreens={["stream"]}

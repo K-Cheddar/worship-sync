@@ -90,3 +90,23 @@ describe("Input type=number", () => {
     expect(input).toHaveValue(12);
   });
 });
+
+describe("Input compact density", () => {
+  it("keeps the explicitly compact input at 32px on narrow screens", () => {
+    render(
+      <Input
+        label="Reference search"
+        value="John 3:16"
+        density="compact"
+        onChange={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("Reference search:")).toHaveClass(
+      "h-[32px]",
+      "min-h-[32px]",
+      "max-md:min-h-[32px]",
+      "text-sm",
+    );
+  });
+});

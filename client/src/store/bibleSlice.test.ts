@@ -4,6 +4,8 @@ import bibleReducer, {
   setChapters,
   setChapter,
   setVersion,
+  beginVersionScope,
+  applyChurchDefaultVersion,
   setStartVerse,
   setEndVerse,
   setLoadingChapter,
@@ -57,6 +59,31 @@ describe("bibleSlice", () => {
       expect(store.getState().bible.version).toBe("nkjv");
       store.dispatch(setVersion("esv"));
       expect(store.getState().bible.version).toBe("esv");
+    });
+
+    it("applies the church default for a fresh scope without overriding an operator choice", () => {
+      const store = createStore();
+      store.dispatch(beginVersionScope("church-a-session-1"));
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-a-session-1",
+        version: "NLT",
+      }));
+      expect(store.getState().bible.version).toBe("nlt");
+
+      store.dispatch(setVersion("esv"));
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-a-session-1",
+        version: "niv",
+      }));
+      expect(store.getState().bible.version).toBe("esv");
+
+      store.dispatch(beginVersionScope("church-b-session-1"));
+      expect(store.getState().bible.version).toBe("nkjv");
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-b-session-1",
+        version: "niv",
+      }));
+      expect(store.getState().bible.version).toBe("niv");
     });
 
     it("setStartVerse and setEndVerse update verse indices", () => {

@@ -27,5 +27,5 @@
     },
     "types": ["vite/client", "dom-screen-wake-lock", "node"]
   },
-  "include": ["src", "custom.d.ts", "../shared/teamScheduleOccurrences.ts"]
+  "include": ["src", "custom.d.ts", "../shared/teamScheduleOccurrences.ts", "../shared/bibleVersions.ts"]
 }

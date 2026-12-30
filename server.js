@@ -1612,6 +1612,14 @@ app.post(
   authHandlers.updateChurchServiceTimeZone,
 );
 app.get(
+  "/api/churches/:churchId/default-bible-version",
+  authHandlers.getChurchDefaultBibleVersion,
+);
+app.post(
+  "/api/churches/:churchId/default-bible-version",
+  authHandlers.updateChurchDefaultBibleVersion,
+);
+app.get(
   "/api/churches/:churchId/notification-intents",
   authHandlers.listIntents,
 );

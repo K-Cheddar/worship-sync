@@ -71,6 +71,7 @@ import { cn } from "@/utils/cnHelper";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import { useToast } from "../../context/toastContext";
 import { usePageFullscreen } from "../../hooks/usePageFullscreen";
 import { useDispatch, useSelector } from "../../hooks";
@@ -605,6 +606,8 @@ const ServicePlanEditor = ({
   const { churchId, userId, access, churchBranding, churchIntegrations, canUseTeamsLiveSync } =
     useContext(GlobalInfoContext) || {};
   const churchTimeZoneValue = useChurchServiceTimeZone().timeZone;
+  const churchBibleVersion = useChurchBibleVersion();
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const churchTimeZone = isValidServiceTimeZone(churchTimeZoneValue)
     ? churchTimeZoneValue
     : "";
@@ -1860,6 +1863,7 @@ const ServicePlanEditor = ({
       scopeKey: string;
       suggestionKey?: string;
     },
+    defaultBibleVersion = churchBibleVersion.defaultBibleVersion,
   ) => {
     const currentSections = operationScope
       ? operationScope.currentSections
@@ -1870,6 +1874,7 @@ const ServicePlanEditor = ({
     const parsedSections = buildServicePlanSectionsFromImport(data, allSongDocs, {
       classifyExternalTitle: source === "servicePlanning",
       preserveSourceTitle: source === "planningCenterPdf",
+      defaultBibleVersion,
       knownPeople: [
         ...members.map((member) => memberName(member)),
         ...(churchIntegrations?.servicePlanning?.people || []).flatMap((person) => [
@@ -2003,12 +2008,15 @@ const ServicePlanEditor = ({
       planningCenterServiceTypeId?: string;
       planningCenterPlanId?: string;
     } = {},
+    defaultBibleVersion = churchBibleVersion.defaultBibleVersion,
   ) => {
     const prepared = prepareImportedPlanData(
       data,
       source,
       nextSourceUrl,
       sourceExtras,
+      undefined,
+      defaultBibleVersion,
     );
     if (prepared.currentHasPlanContent) {
       setImportPreview(prepared.preview);
@@ -2140,6 +2148,7 @@ const ServicePlanEditor = ({
       JSON.stringify(sections) === JSON.stringify(startingSections) &&
       liveImportSafeRef.current;
     try {
+      const defaultBibleVersion = await refreshChurchBibleVersion();
       const result = await fetchPlanningCenterImport(
         candidate.serviceTypeId,
         candidate.id,
@@ -2151,6 +2160,7 @@ const ServicePlanEditor = ({
         result.sourceUrl,
         result.sourceExtras,
         operationScope,
+        defaultBibleVersion,
       );
       if (
         prepared.preview.summary.changes.length === 0 &&
@@ -2215,14 +2225,15 @@ const ServicePlanEditor = ({
     if (!file) return;
     const { draftVersionAtStart, isCurrentImport, ownsImportOperation } = beginPlanImport();
     try {
+      const defaultBibleVersion = await refreshChurchBibleVersion();
       const text = await extractTextFromPdfFile(file);
       if (!isCurrentImport()) return;
       if (draftChangeVersionRef.current !== draftVersionAtStart) {
         showToast("The plan changed. Import it again to review the latest draft.");
         return;
       }
-      const data = parsePlanningCenterPdfText(text);
-      applyImportedPlanData(data, "planningCenterPdf", "");
+      const data = parsePlanningCenterPdfText(text, defaultBibleVersion);
+      applyImportedPlanData(data, "planningCenterPdf", "", {}, defaultBibleVersion);
     } catch (error) {
       if (!isCurrentImport()) return;
       showApiErrorToast(
@@ -2249,13 +2260,20 @@ const ServicePlanEditor = ({
       beginPlanImport({ planningCenter: usingPcoAccount });
     const sourceLabel = servicePlanImportSourceLabel(importSource);
     try {
+      const defaultBibleVersion = importSource === "worshipSync"
+        ? churchBibleVersion.defaultBibleVersion
+        : await refreshChurchBibleVersion();
       if (importSource === "worshipSync") {
         const shareId = shareIdFromPublicServiceUrl(trimmedUrl);
         if (!shareId) throw new Error("Enter a public WorshipSync service-plan link.");
         const snapshot = await getPublicServiceFlow(shareId);
         if (!isCurrentImport()) return;
         const proposal: NativeImportProposal = {
-          sections: publicServiceFlowToSections(snapshot.service, allSongDocs),
+          sections: publicServiceFlowToSections(
+            snapshot.service,
+            allSongDocs,
+            defaultBibleVersion,
+          ),
           editorIdentity: importEditorIdentityKey, draftVersion: draftVersionAtStart, operation,
         };
         if (!validateNativeImport(proposal)) return;
@@ -2289,7 +2307,13 @@ const ServicePlanEditor = ({
         showToast("The plan changed. Import it again to review the latest draft.");
         return;
       }
-      applyImportedPlanData(data, importSource, nextSourceUrl, sourceExtras);
+      applyImportedPlanData(
+        data,
+        importSource,
+        nextSourceUrl,
+        sourceExtras,
+        defaultBibleVersion,
+      );
     } catch (error) {
       if (!isCurrentImport()) return;
       showApiErrorToast(showToast, error, `Could not import from ${sourceLabel}.`);
@@ -2326,11 +2350,16 @@ const ServicePlanEditor = ({
     if (!file) return;
     const { importEditorIdentityKey, draftVersionAtStart, operation, isCurrentImport, ownsImportOperation } = beginPlanImport();
     try {
+      const defaultBibleVersion = await refreshChurchBibleVersion();
       const text = await file.text();
       if (!isCurrentImport()) return;
       const parsed: unknown = JSON.parse(text);
       const proposal: NativeImportProposal = {
-        sections: importWorshipSyncPlan(parsed, { targetChurchId: churchId, songs: allSongDocs }),
+        sections: importWorshipSyncPlan(parsed, {
+          targetChurchId: churchId,
+          songs: allSongDocs,
+          defaultBibleVersion,
+        }),
         editorIdentity: importEditorIdentityKey, draftVersion: draftVersionAtStart, operation,
       };
       if (!validateNativeImport(proposal)) return;
@@ -3461,6 +3490,8 @@ const ServicePlanEditor = ({
 
     const runDiscovery = async () => {
       try {
+        const defaultBibleVersion = await refreshChurchBibleVersion();
+        if (!isCurrent()) return;
         if (linkedToPlanningCenter) {
           if (
             !isValidPlanningCenterId(linkedServiceTypeId) ||
@@ -3493,6 +3524,7 @@ const ServicePlanEditor = ({
               baseRevision: baseRevisionAtStart,
               scopeKey: scopeKeyAtStart,
             },
+            defaultBibleVersion,
           );
           const candidate: PlanningCenterPlanSummary = {
             id: fetched.imported.planId,
@@ -3673,6 +3705,7 @@ const ServicePlanEditor = ({
             baseRevision: baseRevisionAtStart,
             scopeKey: scopeKeyAtStart,
           },
+          defaultBibleVersion,
         );
         const dataFingerprint = JSON.stringify(fetched.data);
         const kind = prepared.preview.summary.changes.length > 0 ? "updates" : "available";
@@ -3731,6 +3764,7 @@ const ServicePlanEditor = ({
     };
   }, [
     canEdit,
+    refreshChurchBibleVersion,
     acknowledgedDraftVersion,
     autosaveState,
     churchId,

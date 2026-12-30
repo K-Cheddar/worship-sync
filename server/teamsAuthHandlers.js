@@ -1,4 +1,5 @@
 import { normalizeServicePlanSourceImport, normalizePlanningCenterPdfMatchKey, normalizeServicePlanImportSourceState } from "../shared/servicePlanImportMetadata.ts";
+import { DEFAULT_BIBLE_VERSION, normalizeBibleVersion } from "../shared/bibleVersions.ts";
 import crypto from "node:crypto";
 import { createVolunteerMutations } from "./volunteerMutations.js";
 import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "./volunteerPersonalAccess.js";
@@ -22535,6 +22536,54 @@ export const createTeamsAuthHandlers = ({
           res,
           error,
           "Could not update the church service timezone.",
+        );
+      }
+    },
+
+    async getChurchDefaultBibleVersion(req, res) {
+      try {
+        const churchId = req.params.churchId;
+        await authorizeChurchServiceTimeZoneRead(req, churchId);
+        const church = await getDoc(COLLECTIONS.churches, churchId);
+        if (!church) throw httpError(404, "Church settings were not found.");
+        return res.json({
+          success: true,
+          defaultBibleVersion:
+            normalizeBibleVersion(church.defaultBibleVersion) || DEFAULT_BIBLE_VERSION,
+        });
+      } catch (error) {
+        return sendTeamsJsonError(
+          res,
+          error,
+          "Could not load the church default Bible version.",
+        );
+      }
+    },
+
+    async updateChurchDefaultBibleVersion(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        await requireAdminSession(req, churchId);
+        const defaultBibleVersion = normalizeBibleVersion(
+          req.body?.defaultBibleVersion,
+        );
+        if (!defaultBibleVersion) {
+          throw httpError(400, "Choose a supported Bible version.");
+        }
+        // Recheck membership and administrator status at the mutation boundary.
+        await requireAdminSession(req, churchId);
+        const church = await getDoc(COLLECTIONS.churches, churchId);
+        if (!church) throw httpError(404, "Church settings were not found.");
+        await updateDocFields(COLLECTIONS.churches, churchId, {
+          defaultBibleVersion,
+        });
+        return res.json({ success: true, defaultBibleVersion });
+      } catch (error) {
+        return sendTeamsJsonError(
+          res,
+          error,
+          "Could not update the church default Bible version.",
         );
       }
     },

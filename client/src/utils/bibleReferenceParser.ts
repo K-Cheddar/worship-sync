@@ -1,4 +1,4 @@
-import { bibleVersions } from "./bibleVersions";
+import { bibleVersions, resolveBibleVersion } from "./bibleVersions";
 import { bibleStructure } from "./bibleStructure";
 
 export type ParsedBibleSearchReference = {
@@ -282,8 +282,9 @@ export const extractBibleReferencesFromText = (
 ): ExtractedBibleReference[] => {
   const normalizedInput = normalizeBibleReferenceInput(input);
   const globalVersion = findGlobalVersion(normalizedInput);
-  const fallbackVersion =
-    globalVersion || normalizeBibleVersion(currentVersion) || "nkjv";
+  const fallbackVersion = resolveBibleVersion(
+    globalVersion || normalizeBibleVersion(currentVersion),
+  );
   const rowPattern = new RegExp(
     [
       `\\b(${bookAliasPattern})\\.?`,

@@ -14,6 +14,8 @@ import { bookType, chapterType, DBBibleChapter, verseType } from "../../types";
 import { Button, ButtonGroup, ButtonGroupItem } from "../../components/Button";
 import { useDispatch, useSelector } from "../../hooks";
 import {
+  applyChurchDefaultVersion,
+  beginVersionScope,
   setBook,
   setChapter,
   setEndVerse,
@@ -45,7 +47,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { formatBible } from "../../utils/overflow";
 import { setActiveItem } from "../../store/itemSlice";
 import { addItemToItemList } from "../../store/itemListSlice";
-import { ArrowLeft, Check, FileInput, Plus } from "lucide-react";
+import { ArrowLeft, Check, FileInput, Plus, Settings2 } from "lucide-react";
 import {
   selectOutputSlot,
   updateBibleDisplayInfo,
@@ -73,6 +75,8 @@ import {
 import cn from "classnames";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
 import { useControllerBasePath } from "../../context/activeController";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
+import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
 
 const BULK_BIBLE_IMPORT_STORAGE_PREFIX = "worshipSync_bibleBulkImport_";
 const BULK_BIBLE_IMPORT_ACTIVE_ID_KEY = "worshipSync_bibleBulkImport_activeId";
@@ -90,6 +94,9 @@ const Bible = () => {
   const navigate = useNavigate();
   const controllerBasePath = useControllerBasePath();
   const [searchParams] = useSearchParams();
+  const churchBibleVersion = useChurchBibleVersion();
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
+  const [defaultVersionDialogOpen, setDefaultVersionDialogOpen] = useState(false);
 
   const {
     version,
@@ -177,9 +184,33 @@ const Bible = () => {
     isMobile = false,
   } = useContext(ControllerInfoContext) || {};
   const bibleProgressValue = bibleDbProgress ?? null;
-  const { access, loginState } = useContext(GlobalInfoContext) || {};
+  const { access, loginState, role } = useContext(GlobalInfoContext) || {};
+  const canEditChurchDefaultBibleVersion = role === "admin";
   const canAddBibleToOutline = !isViewOnlyAccess(access);
   const isOfflineGuest = loginState === "guest";
+
+  useEffect(() => {
+    dispatch(beginVersionScope(churchBibleVersion.scopeKey));
+  }, [churchBibleVersion.scopeKey, dispatch]);
+
+  useEffect(() => {
+    if (churchBibleVersion.status === "loading") return;
+    dispatch(
+      applyChurchDefaultVersion({
+        scopeKey: churchBibleVersion.scopeKey,
+        version: churchBibleVersion.defaultBibleVersion,
+      }),
+    );
+  }, [
+    churchBibleVersion.defaultBibleVersion,
+    churchBibleVersion.scopeKey,
+    churchBibleVersion.status,
+    dispatch,
+  ]);
+
+  useEffect(() => {
+    void refreshChurchBibleVersion();
+  }, [refreshChurchBibleVersion]);
 
   const loadBulkReviewFromStorage = useCallback((id: string) => {
     try {
@@ -714,30 +745,40 @@ const Bible = () => {
     }
 
     if (bookParam && chapterParam) {
+      if (!versionParam && churchBibleVersion.status === "loading") return;
       hasNavigatedFromUrl.current = true;
       dispatch(
         openBibleAtLocation({
           book: bookParam,
           chapter: chapterParam,
-          version: versionParam ?? version,
+          version: versionParam ?? churchBibleVersion.defaultBibleVersion,
           verseRange: versesParam?.trim() ? versesParam : undefined,
         }),
       );
     }
-  }, [books, dispatch, handleSearch, searchParams, version]);
+  }, [
+    books,
+    churchBibleVersion.defaultBibleVersion,
+    churchBibleVersion.status,
+    dispatch,
+    handleSearch,
+    searchParams,
+  ]);
 
   const versesDisplaySection = books && chapters && verses && (
     <div
-      className="flex-1 flex flex-col gap-4 items-center mt-2 pb-2 relative min-h-0"
+      className="relative mt-1 flex min-h-0 min-w-0 flex-1 flex-col items-center gap-2 pb-2"
       data-has-title={!!createItemName}
     >
       {createItemName && (
-        <div className="flex gap-2 items-center text-lg">
+        <div className="flex max-w-full flex-wrap items-center justify-center gap-2 text-center text-lg">
           <p className="font-semibold">Name:</p>
           <h4>{createItemName}</h4>
         </div>
       )}
-      <h3 className="text-xl font-semibold">{bibleItemName}</h3>
+      <h3 className="max-w-full break-words text-center text-xl font-semibold">
+        {bibleItemName}
+      </h3>
       <BibleVersesList
         key={`${version}:${book}:${chapter}`}
         isLoading={isLoadingChapter}
@@ -959,7 +1000,7 @@ const Bible = () => {
           )}
         </div>
       )}
-      <div className="text-base px-2 pt-2 h-full flex flex-col gap-2">
+      <div className="flex h-full min-w-0 flex-col gap-2 overflow-hidden px-2 pt-2 text-base">
         {isOfflineGuest && (
           <div className="rounded-lg border border-yellow-400/40 bg-yellow-500/10 p-3 text-sm text-yellow-50">
             <p className="font-semibold">
@@ -970,16 +1011,32 @@ const Bible = () => {
             </p>
           </div>
         )}
-        <div className="flex min-w-0 gap-4 items-center flex-wrap">
-          <Select
-            value={version}
-            onChange={(val) => dispatch(setVersion(val))}
-            label="Version"
-            className="shrink-0 max-lg:w-full flex justify-center"
-            selectClassName="w-72 max-lg:w-full"
-            hideLabel
-            options={bibleVersions}
-          />
+        <div className="flex w-full min-w-0 flex-col items-stretch gap-2">
+          <div className="flex w-full min-w-0 shrink-0 items-center gap-1 lg:w-auto">
+            <Select
+              value={version}
+              onChange={(val) => dispatch(setVersion(val))}
+              label="Version"
+              density="compact"
+              className="min-w-0 flex-1 justify-center lg:flex-none"
+              selectClassName="w-full min-w-0 lg:w-72"
+              hideLabel
+              options={bibleVersions}
+            />
+            {canEditChurchDefaultBibleVersion ? (
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={Settings2}
+                iconSize="sm"
+                controlSize="compact"
+                padding="p-1.5"
+                aria-label="Set default Bible version"
+                title="Set default Bible version"
+                onClick={() => setDefaultVersionDialogOpen(true)}
+              />
+            ) : null}
+          </div>
           <div className="flex min-w-0 flex-1 gap-2 items-center">
             <SearchInput
               value={search}
@@ -990,9 +1047,12 @@ const Bible = () => {
                   (e.target as HTMLElement).blur();
                 }
               }}
-              label="Search"
-              className="min-w-0 flex-1 max-lg:w-full flex justify-center gap-2 items-center"
-              placeholder="Gen 3:15"
+              label="Search Bible references"
+              hideLabel
+              density="compact"
+              showSearchIconWhenEmpty
+              className="min-w-0 flex-1"
+              placeholder="Book, chapter, or verse"
             />
             <Popover open={bulkImportOpen} onOpenChange={setBulkImportOpen}>
               <PopoverTrigger asChild>
@@ -1000,6 +1060,7 @@ const Bible = () => {
                   type="button"
                   variant="secondary"
                   svg={FileInput}
+                  controlSize="compact"
                   disabled={isOfflineGuest}
                 >
                   Import
@@ -1042,14 +1103,16 @@ const Bible = () => {
               </PopoverContent>
             </Popover>
           </div>
-          <ButtonGroup className="w-full lg:hidden my-4">
+          <ButtonGroup className="mt-0 mb-1 w-full lg:hidden">
             <ButtonGroupItem
+              controlSize="compact"
               onClick={() => setShowVersesDisplaySection(false)}
               isActive={!showVersesDisplaySection}
             >
               Verse Selector
             </ButtonGroupItem>
             <ButtonGroupItem
+              controlSize="compact"
               onClick={() => setShowVersesDisplaySection(true)}
               isActive={showVersesDisplaySection}
             >
@@ -1070,8 +1133,9 @@ const Bible = () => {
             {isMobile && showVersesDisplaySection && versesDisplaySection}
             {!!books.length && (
               <div
+                data-testid="bible-selector-columns"
                 className={cn(
-                  "flex flex-1 w-full gap-2 max-lg:justify-center min-h-0",
+                  "grid min-h-0 w-full flex-1 grid-rows-1 grid-cols-[minmax(0,1.75fr)_repeat(3,minmax(0,1fr))] gap-x-1 lg:flex lg:gap-2",
                   isMobile && showVersesDisplaySection && "hidden",
                 )}
               >
@@ -1112,6 +1176,12 @@ const Bible = () => {
           </>
         )}
       </div>
+      {canEditChurchDefaultBibleVersion ? (
+        <DefaultBibleVersionDialog
+          open={defaultVersionDialogOpen}
+          onOpenChange={setDefaultVersionDialogOpen}
+        />
+      ) : null}
     </ErrorBoundary>
   );
 };

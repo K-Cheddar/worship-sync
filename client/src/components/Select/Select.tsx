@@ -64,6 +64,7 @@ export type SelectProps = Pick<AriaAttributes, "aria-label" | "aria-labelledby" 
   selectedValueLabel?: ReactNode;
   placeholder?: string;
   size?: "sm" | "default";
+  density?: "default" | "compact";
   label?: string;
   /** `stacked`: label above the field (default). `inline`: label to the left of the field. */
   labelLayout?: SelectLabelLayout;
@@ -97,6 +98,7 @@ const Select = ({
   selectedValueLabel,
   placeholder = "Select...",
   size = "default",
+  density = "default",
   label,
   labelLayout = "stacked",
   hideLabel = false,
@@ -178,7 +180,13 @@ const Select = ({
           aria-describedby={describedBy}
           aria-required={required}
           aria-invalid={ariaInvalid || Boolean(errorText)}
-          className={cn(backgroundColor, selectClassName, textColor)}
+          className={cn(
+            density === "compact" &&
+              "h-[32px] min-h-[32px] max-md:min-h-[32px] py-0",
+            backgroundColor,
+            selectClassName,
+            textColor,
+          )}
           chevronColor={chevronColor}
         >
           <SelectValue placeholder={placeholder}>{selectedValueLabel}</SelectValue>

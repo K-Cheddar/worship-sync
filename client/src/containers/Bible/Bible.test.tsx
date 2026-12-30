@@ -86,7 +86,7 @@ const submitBulkImport = async (
   expectedPassageLoads = 1,
 ) => {
   fireEvent.click(screen.getByRole("button", { name: "Import" }));
-  const referencesInput = await screen.findByLabelText(/Bible references/i);
+  const referencesInput = await screen.findByLabelText(/^Bible references:/i);
   fireEvent.change(referencesInput, { target: { value: text } });
   fireEvent.click(screen.getByRole("button", { name: "Import multiple" }));
 
@@ -161,6 +161,46 @@ describe("Bible", () => {
     mockedLoadBibleChapterVerses.mockReset();
     mockedSelectBibleVersesFromRange.mockClear();
     mockedSelectBibleVersesFromRange.mockImplementation((verses) => verses);
+  });
+
+  it("uses compact mobile selector controls and a fixed four-column selection grid", async () => {
+    const store = createBibleStore();
+
+    render(
+      <Provider store={store}>
+        <ControllerInfoContext.Provider
+          value={createMockControllerContext({ isMobile: true }) as any}
+        >
+          <MemoryRouter initialEntries={["/controller/bible"]}>
+            <Bible />
+          </MemoryRouter>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    const version = screen.getByRole("combobox", { name: "Version:" });
+    const search = screen.getByRole("textbox", {
+      name: "Search Bible references:",
+    });
+    const importButton = screen.getByRole("button", { name: "Import" });
+    const columns = screen.getByTestId("bible-selector-columns");
+
+    expect(version).toHaveClass("h-[32px]", "max-md:min-h-[32px]");
+    expect(search).toHaveClass("h-[32px]", "max-md:min-h-[32px]");
+    expect(importButton).toHaveClass("max-md:min-h-[32px]");
+    expect(columns).toHaveClass(
+      "grid-cols-[minmax(0,1.75fr)_repeat(3,minmax(0,1fr))]",
+      "grid-rows-1",
+      "lg:flex",
+    );
+    expect(
+      screen.getByRole("button", { name: "Verse Selector" }),
+    ).toHaveClass("max-md:min-h-[32px]");
+
+    fireEvent.change(search, { target: { value: "John" } });
+    const clearButton = screen.getByRole("button", { name: "Clear search" });
+    expect(clearButton).toHaveClass("size-[32px]", "min-h-[32px]");
+    expect(clearButton).not.toHaveClass("max-md:size-[44px]");
   });
 
   it("shows a recoverable message when initial Bible sync fails", async () => {

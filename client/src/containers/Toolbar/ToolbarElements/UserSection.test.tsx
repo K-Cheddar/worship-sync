@@ -136,6 +136,45 @@ describe("UserSection", () => {
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
   });
 
+  it.each(["compact", "responsiveCompact"] as const)(
+    "stacks sync above long display names for the %s controller mode",
+    (variant) => {
+      const longDisplayName =
+        "AlexandriaWithANameThatIsMuchLongerThanTheAvailableToolbarSpace";
+      mockedUseChat.mockReturnValue({ unreadCount: 4 } as never);
+      const globalInfo = createMockGlobalInfo({
+        user: longDisplayName,
+        churchName: "Fixture Church",
+        sessionKind: "human",
+      });
+      const controllerInfo = createMockControllerContext({
+        isMobile: true,
+        connectionStatus: { status: "retrying", retryCount: 1 },
+      });
+
+      render(
+        <GlobalInfoContext.Provider value={globalInfo as never}>
+          <ControllerInfoContext.Provider value={controllerInfo as never}>
+            <UserSection variant={variant} />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>,
+      );
+
+      const summary = screen.getByTestId("toolbar-account-summary");
+      const syncSummary = screen.getByTestId("toolbar-sync-summary");
+      const displayName = screen.getByTestId("toolbar-display-name");
+      expect(summary).toHaveClass("max-md:flex-col", "max-md:items-center");
+      expect(syncSummary).toHaveClass("max-md:min-w-[4.5rem]");
+      expect(displayName).toHaveClass("max-md:max-w-full", "max-md:text-center");
+      expect(screen.getByRole("button", { name: /Account:/i })).toHaveTextContent(
+        "Syncing...",
+      );
+      expect(screen.getByRole("button", { name: /Account:/i })).toHaveTextContent(
+        "4",
+      );
+    },
+  );
+
   it("keeps the application toolbar account summary horizontal and touch accessible", () => {
     const globalInfo = createMockGlobalInfo({
       user: "Alex Operator",

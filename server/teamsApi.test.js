@@ -2164,12 +2164,81 @@ test("church service timezone is stored separately from Chat browser hints", asy
   assert.equal(savedChurch.serviceTimeZone, "America/New_York");
   assert.equal(savedChurch.otherSetting, "preserved");
 
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "unsupported-version",
+  }, { merge: true });
+  const invalidStoredValue = await callHandler(authHandlers.getChurchDefaultBibleVersion, {
+    context,
+  });
+  assert.equal(invalidStoredValue.statusCode, 200);
+  assert.equal(invalidStoredValue.payload.defaultBibleVersion, "nkjv");
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "nlt",
+  }, { merge: true });
+
   const invalid = await callHandler(authHandlers.updateChurchServiceTimeZone, {
     context,
     params: { churchId: context.churchId },
     body: { serviceTimeZone: "Not/A_Timezone" },
   });
   assert.equal(invalid.statusCode, 400);
+});
+
+test("church default Bible version falls back, normalizes and is admin-only", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("church_default_bible_version");
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    churchId: context.churchId,
+    name: "Bible Version Church",
+    serviceTimeZone: "America/New_York",
+    otherSetting: "preserved",
+  });
+
+  const initial = await callHandler(authHandlers.getChurchDefaultBibleVersion, {
+    context,
+  });
+  assert.equal(initial.statusCode, 200);
+  assert.equal(initial.payload.defaultBibleVersion, "nkjv");
+
+  const updated = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context,
+    body: { defaultBibleVersion: " NLT " },
+  });
+  assert.equal(updated.statusCode, 200);
+  assert.equal(updated.payload.defaultBibleVersion, "nlt");
+  assert.deepEqual(await callHandler(authHandlers.getChurchDefaultBibleVersion, { context }).then((res) => res.payload), {
+    success: true,
+    defaultBibleVersion: "nlt",
+  });
+  const savedChurch = await getDoc(COLLECTIONS.churches, context.churchId);
+  assert.equal(savedChurch.defaultBibleVersion, "nlt");
+  assert.equal(savedChurch.serviceTimeZone, "America/New_York");
+  assert.equal(savedChurch.otherSetting, "preserved");
+
+  const invalid = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context,
+    body: { defaultBibleVersion: "not-a-translation" },
+  });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
+
+  const member = await createHumanContext("church_default_bible_version_member", {
+    role: "member",
+  });
+  const unauthorized = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: member,
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(unauthorized.statusCode, 403);
+
+  const otherChurchAdmin = await createAdminContext("church_default_bible_version_other_church");
+  const crossChurch = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: otherChurchAdmin,
+    params: { churchId: context.churchId },
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(crossChurch.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
 });
 
 test("church service timezone returns a stable revision and emits only on a changed setting", async (t) => {

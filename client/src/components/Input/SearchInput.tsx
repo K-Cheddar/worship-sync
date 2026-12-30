@@ -34,6 +34,7 @@ const SearchInput = ({
   type = "text",
   disabled = false,
   readOnly = false,
+  density = "default",
   inputRef: externalInputRef,
   ...inputProps
 }: SearchInputProps) => {
@@ -49,8 +50,12 @@ const SearchInput = ({
   const showClearButton = clearable && value.length > 0;
   let trailingAdornmentPaddingClassName: string | undefined;
   if (showClearButton) {
-    trailingAdornmentPaddingClassName = "pr-[50px] !pr-[50px]";
-    if (endAdornment) trailingAdornmentPaddingClassName = "pr-[80px] !pr-[80px]";
+    trailingAdornmentPaddingClassName =
+      density === "compact" ? "pr-[42px] !pr-[42px]" : "pr-[50px] !pr-[50px]";
+    if (endAdornment) {
+      trailingAdornmentPaddingClassName =
+        density === "compact" ? "pr-[74px] !pr-[74px]" : "pr-[80px] !pr-[80px]";
+    }
   }
   const trailingAdornment = (showClearButton || showSearchIconWhenEmpty || endAdornment) ? (
     <div className="flex items-center gap-0.5">
@@ -62,7 +67,10 @@ const SearchInput = ({
           svg={X}
           iconSize="sm"
           padding="p-1"
-          className="inline-flex size-[32px] min-h-[32px] min-w-[32px] shrink-0 items-center justify-center max-md:size-[44px] max-md:min-h-[44px] max-md:min-w-[44px]"
+          controlSize={density === "compact" ? "compact" : "default"}
+          className={density === "compact"
+            ? "inline-flex size-[32px] min-h-[32px] min-w-[32px] shrink-0 items-center justify-center"
+            : "inline-flex size-[32px] min-h-[32px] min-w-[32px] shrink-0 items-center justify-center max-md:size-[44px] max-md:min-h-[44px] max-md:min-w-[44px]"}
           aria-label="Clear search"
           disabled={disabled || readOnly}
           onMouseDown={(event) => event.preventDefault()}
@@ -89,6 +97,7 @@ const SearchInput = ({
       onChange={(next) => onChange(String(next ?? ""))}
       endAdornment={trailingAdornment}
       trailingAdornmentPaddingClassName={trailingAdornmentPaddingClassName}
+      density={density}
     />
   );
 };

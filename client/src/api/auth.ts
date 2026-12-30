@@ -1221,6 +1221,27 @@ export const updateChurchServiceTimeZone = async (
     { method: "POST", body: JSON.stringify({ serviceTimeZone }) },
   );
 
+export type ChurchDefaultBibleVersionResponse = {
+  success: boolean;
+  defaultBibleVersion: string;
+};
+
+export const getChurchDefaultBibleVersion = async (churchId: string) =>
+  apiFetch<ChurchDefaultBibleVersionResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/default-bible-version`,
+    { method: "GET", cache: "no-store" },
+    getDisplayToken() ? { "x-display-token": getDisplayToken() } : undefined,
+  );
+
+export const updateChurchDefaultBibleVersion = async (
+  churchId: string,
+  defaultBibleVersion: string,
+) =>
+  apiFetch<ChurchDefaultBibleVersionResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/default-bible-version`,
+    { method: "POST", body: JSON.stringify({ defaultBibleVersion }) },
+  );
+
 export const listChurchInvites = async (churchId: string) =>
   apiFetch<{ success: boolean; invites: ChurchInviteRow[] }>(
     `api/churches/${churchId}/invites`,

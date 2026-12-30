@@ -1,6 +1,7 @@
 import { createSlice, createAsyncThunk, PayloadAction } from "@reduxjs/toolkit";
 import { bookType, chapterType, verseType } from "../types";
 import { bibleStructure } from "../utils/bibleStructure";
+import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "../utils/bibleVersions";
 import type { RootState } from "./store";
 
 export type OpenBibleAtLocationPayload = {
@@ -12,6 +13,8 @@ export type OpenBibleAtLocationPayload = {
 
 type BibleState = {
   version: string;
+  versionScopeKey: string;
+  hasExplicitVersionSelection: boolean;
   books: bookType[];
   book: number;
   chapters: chapterType[];
@@ -30,7 +33,9 @@ type BibleState = {
 };
 
 const initialState: BibleState = {
-  version: "nkjv",
+  version: DEFAULT_BIBLE_VERSION,
+  versionScopeKey: "",
+  hasExplicitVersionSelection: false,
   books: bibleStructure.books,
   book: 0,
   chapters: bibleStructure.books[0].chapters,
@@ -100,7 +105,25 @@ export const bibleSlice = createSlice({
   initialState,
   reducers: {
     setVersion: (state, action: PayloadAction<string>) => {
-      state.version = action.payload;
+      state.version = resolveBibleVersion(action.payload);
+      state.hasExplicitVersionSelection = true;
+    },
+    beginVersionScope: (state, action: PayloadAction<string>) => {
+      if (state.versionScopeKey === action.payload) return;
+      state.versionScopeKey = action.payload;
+      state.version = DEFAULT_BIBLE_VERSION;
+      state.hasExplicitVersionSelection = false;
+    },
+    applyChurchDefaultVersion: (
+      state,
+      action: PayloadAction<{ scopeKey: string; version: string }>,
+    ) => {
+      if (
+        state.versionScopeKey === action.payload.scopeKey &&
+        !state.hasExplicitVersionSelection
+      ) {
+        state.version = resolveBibleVersion(action.payload.version);
+      }
     },
     setBooks: (state, action: PayloadAction<bookType[]>) => {
       state.books = action.payload;
@@ -163,6 +186,8 @@ export const bibleSlice = createSlice({
 
 export const {
   setVersion,
+  beginVersionScope,
+  applyChurchDefaultVersion,
   setBooks,
   setBook,
   setChapters,

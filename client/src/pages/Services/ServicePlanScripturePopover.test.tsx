@@ -1,8 +1,49 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
 import ServicePlanScripturePopover from "./ServicePlanScripturePopover";
+import { GlobalInfoContext } from "../../context/globalInfo";
+import { ChurchBibleVersionProvider } from "../../context/churchBibleVersion";
+import { ToastProvider } from "../../context/toastContext";
+import {
+  getChurchDefaultBibleVersion,
+  updateChurchDefaultBibleVersion,
+} from "../../api/auth";
+
+jest.mock("../../api/auth", () => ({
+  ...jest.requireActual("../../api/auth"),
+  getChurchDefaultBibleVersion: jest.fn(),
+  updateChurchDefaultBibleVersion: jest.fn(),
+}));
+
+const mockGetChurchDefaultBibleVersion = jest.mocked(getChurchDefaultBibleVersion);
+const mockUpdateChurchDefaultBibleVersion = jest.mocked(updateChurchDefaultBibleVersion);
+
+const renderAsChurchAdmin = (element: ReactElement) =>
+  render(
+    <GlobalInfoContext.Provider value={{
+      churchId: "church-1",
+      loginState: "success",
+      sessionKind: "human",
+      userId: "admin-1",
+      role: "admin",
+      device: null,
+    } as never}>
+      <ChurchBibleVersionProvider>
+        <ToastProvider>{element}</ToastProvider>
+      </ChurchBibleVersionProvider>
+    </GlobalInfoContext.Provider>,
+  );
 
 describe("ServicePlanScripturePopover", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockGetChurchDefaultBibleVersion.mockResolvedValue({
+      success: true,
+      defaultBibleVersion: "nlt",
+    });
+  });
+
   it("attaches a parsed scripture reference", async () => {
     const user = userEvent.setup();
     const onSelect = jest.fn();
@@ -103,5 +144,101 @@ describe("ServicePlanScripturePopover", () => {
 
     expect(screen.getByRole("button", { name: /Add scripture/i })).toBeInTheDocument();
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("uses the church default and keeps the draft while its default dialog opens and closes", async () => {
+    const user = userEvent.setup();
+    const onSelect = jest.fn();
+    renderAsChurchAdmin(<ServicePlanScripturePopover onSelect={onSelect} />);
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    const versionSelect = await screen.findByLabelText("Version:");
+    await waitFor(() => expect(versionSelect).toHaveTextContent("New Living Translation"));
+    await user.type(screen.getByLabelText(/Scripture reference/i), "John 3:16");
+    await user.click(screen.getByRole("button", { name: "Set default Bible version" }));
+
+    expect(await screen.findByRole("heading", { name: "Default Bible version" })).toBeInTheDocument();
+    expect(screen.getByText("Choose the default Bible version for your church.")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Scripture reference/i)).toHaveValue("John 3:16");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Default Bible version" })).not.toBeInTheDocument());
+
+    expect(screen.getByLabelText(/Scripture reference/i)).toHaveValue("John 3:16");
+    await user.click(screen.getByRole("button", { name: /Attach scripture/i }));
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({
+      book: "John",
+      chapter: "3",
+      verseRange: "16",
+      version: "NLT",
+      label: "John 3:16 NLT",
+    }));
+  });
+
+  it("keeps an edited scripture attachment on its saved version", async () => {
+    const user = userEvent.setup();
+    const onSelect = jest.fn();
+    renderAsChurchAdmin(
+      <ServicePlanScripturePopover
+        initialScriptureRef={{
+          label: "John 3:16 ESV",
+          book: "John",
+          chapter: "3",
+          verseRange: "16",
+          version: "ESV",
+        }}
+        onSelect={onSelect}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    const versionSelect = await screen.findByLabelText("Version:");
+    await waitFor(() => expect(versionSelect).toHaveTextContent("English Standard Version"));
+    await user.click(screen.getByRole("button", { name: /Update scripture/i }));
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ version: "ESV" }));
+    expect(mockUpdateChurchDefaultBibleVersion).not.toHaveBeenCalled();
+  });
+
+  it("shows the same settings action in the inline picker", async () => {
+    const user = userEvent.setup();
+    renderAsChurchAdmin(
+      <ServicePlanScripturePopover inline open onOpenChange={jest.fn()} onSelect={jest.fn()} />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Set default Bible version" }));
+    expect(await screen.findByRole("heading", { name: "Default Bible version" })).toBeInTheDocument();
+  });
+
+  it("keeps the current church default when saving the dialog fails", async () => {
+    const user = userEvent.setup();
+    mockUpdateChurchDefaultBibleVersion.mockRejectedValue(new Error("offline"));
+    renderAsChurchAdmin(<ServicePlanScripturePopover onSelect={jest.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    await user.click(await screen.findByRole("button", { name: "Set default Bible version" }));
+    await user.click(screen.getByLabelText("Bible version:"));
+    await user.click(await screen.findByRole("option", { name: "English Standard Version" }));
+    await user.click(screen.getByRole("button", { name: "Save default" }));
+
+    expect(await screen.findByText("offline")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Default Bible version" })).toBeInTheDocument();
+    expect(mockUpdateChurchDefaultBibleVersion).toHaveBeenCalledWith("church-1", "esv");
+  });
+
+  it("adopts a successful save immediately for the open Scripture picker", async () => {
+    const user = userEvent.setup();
+    mockUpdateChurchDefaultBibleVersion.mockResolvedValue({
+      success: true,
+      defaultBibleVersion: "esv",
+    });
+    renderAsChurchAdmin(<ServicePlanScripturePopover onSelect={jest.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+    await user.click(await screen.findByRole("button", { name: "Set default Bible version" }));
+    await user.click(screen.getByLabelText("Bible version:"));
+    await user.click(await screen.findByRole("option", { name: "English Standard Version" }));
+    await user.click(screen.getByRole("button", { name: "Save default" }));
+
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Default Bible version" })).not.toBeInTheDocument());
+    expect(screen.getByLabelText("Version:")).toHaveTextContent("English Standard Version");
+    expect(mockUpdateChurchDefaultBibleVersion).toHaveBeenCalledWith("church-1", "esv");
   });
 });

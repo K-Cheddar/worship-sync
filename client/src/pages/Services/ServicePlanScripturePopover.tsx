@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Check, Plus } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BookOpen, Check, Plus, Settings2 } from "lucide-react";
 import BibleSection from "../../containers/Bible/BibleSection";
 import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
@@ -16,8 +16,12 @@ import { parseBibleReference } from "../../integrations/servicePlanning/parseBib
 import { parseBibleSearchReference } from "../../utils/bibleReferenceParser";
 import { getBibleImportDisplayName } from "../../utils/servicePlanningBibleImport";
 import type { ServicePlanScriptureReference } from "../../types/servicePlan";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
+import { GlobalInfoContext } from "../../context/globalInfo";
+import { useContext } from "react";
+import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
+import { normalizeBibleVersion, resolveBibleVersion } from "../../utils/bibleVersions";
 
-const DEFAULT_VERSION = "niv";
 const FIELD_LABEL_CLASS = "text-neutral-100";
 
 const getReferenceText = (book: string, chapter: string, startVerse: string, endVerse: string) => {
@@ -70,23 +74,33 @@ const ServicePlanScripturePopover = ({
   trigger = false,
 }: ServicePlanScripturePopoverProps) => {
   const isControlled = openProp !== undefined;
+  const globalInfo = useContext(GlobalInfoContext);
+  const churchBibleVersion = useChurchBibleVersion();
+  const defaultBibleVersion = churchBibleVersion.defaultBibleVersion;
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
+  const defaultBibleVersionRef = useRef(defaultBibleVersion);
+  defaultBibleVersionRef.current = defaultBibleVersion;
+  const canEditChurchDefaultBibleVersion = globalInfo?.role === "admin";
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = isControlled ? openProp : uncontrolledOpen;
   const setOpen = onOpenChange ?? setUncontrolledOpen;
   const [reference, setReference] = useState("");
-  const [version, setVersion] = useState(DEFAULT_VERSION);
+  const [version, setVersion] = useState(defaultBibleVersion);
+  const [defaultVersionDialogOpen, setDefaultVersionDialogOpen] = useState(false);
   const [bookIndex, setBookIndex] = useState(0);
   const [chapterIndex, setChapterIndex] = useState(0);
   const [startVerseIndex, setStartVerseIndex] = useState(0);
   const [endVerseIndex, setEndVerseIndex] = useState(0);
   const [isAttaching, setIsAttaching] = useState(false);
+  const versionTouchedRef = useRef(false);
   const isEditing = Boolean(initialScriptureRef);
 
   useEffect(() => {
     if (!open) return;
+    versionTouchedRef.current = false;
     if (!initialScriptureRef) {
       setReference("");
-      setVersion(DEFAULT_VERSION);
+      setVersion(defaultBibleVersionRef.current);
       setBookIndex(0);
       setChapterIndex(0);
       setStartVerseIndex(0);
@@ -97,7 +111,10 @@ const ServicePlanScripturePopover = ({
       ? `:${initialScriptureRef.verseRange}`
       : "";
     setReference(`${initialScriptureRef.book} ${initialScriptureRef.chapter}${verseSuffix}`);
-    setVersion(initialScriptureRef.version.toLowerCase());
+    setVersion(
+      normalizeBibleVersion(initialScriptureRef.version) ||
+        defaultBibleVersionRef.current,
+    );
     const [start = "", end = start] = initialScriptureRef.verseRange.split("-");
     const nextBookIndex = bibleStructure.books.findIndex((item) => item.name === initialScriptureRef.book);
     const nextChapterIndex = bibleStructure.books[nextBookIndex]?.chapters.findIndex((item) => item.name === initialScriptureRef.chapter) ?? 0;
@@ -105,16 +122,40 @@ const ServicePlanScripturePopover = ({
     setChapterIndex(Math.max(0, nextChapterIndex));
     setStartVerseIndex(Math.max(0, Number(start) - 1));
     setEndVerseIndex(Math.max(0, Number(end) - 1));
-  }, [initialScriptureRef, open]);
+  }, [churchBibleVersion.scopeKey, initialScriptureRef, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshChurchBibleVersion();
+  }, [open, refreshChurchBibleVersion]);
+
+  useEffect(() => {
+    if (
+      open &&
+      !normalizeBibleVersion(initialScriptureRef?.version) &&
+      !versionTouchedRef.current
+    ) {
+      setVersion(defaultBibleVersion);
+    }
+  }, [
+    defaultBibleVersion,
+    initialScriptureRef?.version,
+    open,
+  ]);
 
   const parsedReference = useMemo(
-    () => (reference.trim() ? parseBibleReference(reference.trim()) : null),
-    [reference],
+    () => (reference.trim()
+      ? parseBibleReference(reference.trim(), version)
+      : null),
+    [reference, version],
   );
 
   const syncPickerFromReference = (nextReference: string) => {
     const nextParsedReference = nextReference.trim()
-      ? parseBibleReference(nextReference.trim())
+      ? parseBibleReference(
+          nextReference.trim(),
+          version,
+        )
       : null;
     if (!nextParsedReference) return;
 
@@ -127,6 +168,7 @@ const ServicePlanScripturePopover = ({
     setStartVerseIndex(Math.max(0, Number(start) - 1));
     setEndVerseIndex(Math.max(0, Number(end) - 1));
     if (nextParsedReference.version) {
+      versionTouchedRef.current = true;
       setVersion(nextParsedReference.version.toLowerCase());
     }
   };
@@ -137,7 +179,10 @@ const ServicePlanScripturePopover = ({
   // typed version itself changes.
   const typedVersion = parsedReference?.version.toLowerCase() || "";
   useEffect(() => {
-    if (typedVersion) setVersion(typedVersion);
+    if (typedVersion) {
+      versionTouchedRef.current = true;
+      setVersion(typedVersion);
+    }
   }, [typedVersion]);
 
   const selectedBook = bibleStructure.books[bookIndex];
@@ -150,7 +195,8 @@ const ServicePlanScripturePopover = ({
 
   const reset = () => {
     setReference("");
-    setVersion(DEFAULT_VERSION);
+    versionTouchedRef.current = false;
+    setVersion(defaultBibleVersion);
     setBookIndex(0);
     setChapterIndex(0);
     setStartVerseIndex(0);
@@ -176,7 +222,9 @@ const ServicePlanScripturePopover = ({
 
   const handleAttach = async () => {
     if (!parsedReference || isAttaching) return;
-    const upperVersion = version.toUpperCase();
+    const upperVersion = (
+      parsedReference.version || resolveBibleVersion(version)
+    ).toUpperCase();
     setIsAttaching(true);
     try {
       await onSelect({
@@ -200,6 +248,7 @@ const ServicePlanScripturePopover = ({
   const showBuiltInTrigger = !isControlled && !anchor;
 
   return (
+    <>
     <Popover
       // Modal on purpose. This usually opens from the row's Add menu, and a
       // non-modal popover treats that menu's focus handling as it closes as an
@@ -240,16 +289,48 @@ const ServicePlanScripturePopover = ({
         staticContent={inline}
         className={inline
           ? "flex h-full min-h-0 w-full flex-1 border-0 bg-transparent p-0 text-white shadow-none"
-          : "w-[min(22rem,calc(100vw-2rem))] border border-gray-700 bg-gray-900 p-3 text-white shadow-xl"}
+          : "max-h-[var(--radix-popover-content-available-height)] w-[min(22rem,calc(100vw-2rem))] overflow-y-auto border border-gray-700 bg-gray-900 p-3 text-white shadow-xl"}
+        {...(!inline
+          ? {
+              onFocusOutside: (event: Event) => {
+                if (defaultVersionDialogOpen) event.preventDefault();
+              },
+              onInteractOutside: (event: Event) => {
+                if (defaultVersionDialogOpen) event.preventDefault();
+              },
+            }
+          : {})}
       >
-        <div className="flex h-full min-h-0 flex-1 flex-col gap-3 text-left">
-          <Select
-            label="Version"
-            labelClassName={FIELD_LABEL_CLASS}
-            value={version}
-            onChange={setVersion}
-            options={bibleVersions.map((item) => ({ value: item.value, label: item.label }))}
-          />
+        <div className={inline
+          ? "flex h-full min-h-0 flex-1 flex-col gap-3 text-left"
+          : "flex min-h-0 flex-col gap-3 text-left"}
+        >
+          <div className="flex min-w-0 items-end gap-1">
+            <Select
+              label="Version"
+              labelClassName={FIELD_LABEL_CLASS}
+              value={normalizeBibleVersion(parsedReference?.version) || version}
+              onChange={(nextVersion) => {
+                versionTouchedRef.current = true;
+                setVersion(resolveBibleVersion(nextVersion));
+              }}
+              options={bibleVersions}
+              className="min-w-0 flex-1"
+            />
+            {canEditChurchDefaultBibleVersion ? (
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={Settings2}
+                iconSize="sm"
+                controlSize="compact"
+                padding="p-1.5"
+                aria-label="Set default Bible version"
+                title="Set default Bible version"
+                onClick={() => setDefaultVersionDialogOpen(true)}
+              />
+            ) : null}
+          </div>
           <Input
             label="Scripture reference"
             labelClassName={FIELD_LABEL_CLASS}
@@ -269,7 +350,7 @@ const ServicePlanScripturePopover = ({
             }}
           />
           <div
-            className="grid h-72 min-h-0 flex-1 grid-cols-[minmax(0,1.8fr)_repeat(3,minmax(0,1fr))] gap-2 overflow-hidden"
+            className={`grid h-72 min-h-0 ${inline ? "flex-1" : "shrink-0"} grid-cols-[minmax(0,1.8fr)_repeat(3,minmax(0,1fr))] gap-2 overflow-hidden`}
             aria-label="Browse scripture passage"
           >
             <BibleSection
@@ -335,7 +416,10 @@ const ServicePlanScripturePopover = ({
                 className={`size-4 shrink-0 ${SERVICE_PLAN_SCRIPTURE_ICON_CLASS}`}
                 aria-hidden
               />
-              {getBibleImportDisplayName(parsedReference, version.toUpperCase())}
+              {getBibleImportDisplayName(
+                parsedReference,
+                (parsedReference.version || version).toUpperCase(),
+              )}
             </p>
           ) : null}
           <Button
@@ -353,6 +437,13 @@ const ServicePlanScripturePopover = ({
         </div>
       </PopoverContent>
     </Popover>
+    {canEditChurchDefaultBibleVersion ? (
+      <DefaultBibleVersionDialog
+        open={defaultVersionDialogOpen}
+        onOpenChange={setDefaultVersionDialogOpen}
+      />
+    ) : null}
+    </>
   );
 };
 

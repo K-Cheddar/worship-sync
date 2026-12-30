@@ -127,7 +127,8 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       `max-w-full ${children ? "justify-start" : "justify-center"}`,
       gap,
       variant !== "textLink" && "min-w-[32px] max-md:min-h-[44px] max-md:min-w-[44px]",
-      variant !== "textLink" && controlSize === "compact" && "min-h-7",
+      variant !== "textLink" && controlSize === "compact" &&
+        "min-h-[32px] max-md:min-h-[32px] max-md:min-w-[32px]",
       variant !== "textLink" && controlSize === "default" && "min-h-[32px]",
       variant !== "textLink" && controlSize === "prominent" && "min-h-[44px]",
       variant !== "textLink" && "disabled:opacity-65",

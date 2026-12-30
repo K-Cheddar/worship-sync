@@ -449,7 +449,7 @@ const Toolbar = ({
             )}
           </div>
           <div
-            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2"
+            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2 max-md:w-[6.5rem] max-md:min-w-[6.5rem] max-md:justify-center max-md:px-1"
             data-testid="toolbar-user-section"
           >
             <UserSection
@@ -499,7 +499,7 @@ const Toolbar = ({
             )}
           </div>
           <div
-            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2"
+            className="ml-auto flex shrink-0 items-stretch border-l-2 border-gray-500 px-2 max-md:w-[6.5rem] max-md:min-w-[6.5rem] max-md:justify-center max-md:px-1"
             data-testid="toolbar-user-section"
           >
             <UserSection

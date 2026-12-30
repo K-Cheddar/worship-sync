@@ -102,4 +102,27 @@ describe("SearchInput", () => {
 
     expect(screen.getByLabelText("Search members:")).toHaveClass("pr-[80px]", "!pr-[80px]");
   });
+
+  it("sizes the compact field and clear action together", () => {
+    render(
+      <SearchInput
+        label="Bible reference"
+        value="John 3:16"
+        density="compact"
+        onChange={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("Bible reference:")).toHaveClass(
+      "h-[32px]",
+      "max-md:min-h-[32px]",
+      "pr-[42px]",
+      "!pr-[42px]",
+    );
+    expect(screen.getByRole("button", { name: "Clear search" })).toHaveClass(
+      "size-[32px]",
+      "min-h-[32px]",
+      "min-w-[32px]",
+    );
+  });
 });
