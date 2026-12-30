@@ -831,6 +831,7 @@ const ServicePlanEditor = ({
   const servicePlanScrollTopRef = useRef(0);
   const servicePlanScrollIntentUntilRef = useRef(0);
   const isDesktopLayout = useMediaQuery("(min-width: 1024px)");
+  const showPlanNavigation = Boolean(planNavigation) && (!isEditing || isDesktopLayout);
   const isMobileHeaderCompact = compactServiceHeader && !isDesktopLayout;
   const planTabPlanKeyRef = useRef(planKey);
   const [planActionsOpen, setPlanActionsOpen] = useState(false);
@@ -4815,7 +4816,7 @@ const ServicePlanEditor = ({
               >
                 {backLabel}
               </Button>
-              {planNavigation ? (
+              {showPlanNavigation && planNavigation ? (
                 <div
                   className="flex shrink-0 items-center gap-1"
                   role="group"
@@ -4860,7 +4861,7 @@ const ServicePlanEditor = ({
                 >
                   <span className="sr-only">{backLabel}</span>
                 </Button>
-                {planNavigation ? (
+                {showPlanNavigation && planNavigation ? (
                   <div className="flex items-center gap-0.5" role="group" aria-label="Plan navigation">
                     <Button
                       type="button"
