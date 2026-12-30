@@ -14,6 +14,7 @@ import {
   resolveAlwaysOnTopForSurface,
   setupAlwaysOnTopPolicy,
   getFailedWindowRecoveryAction,
+  createDisplayWindowPlacementTracker,
   createWindowPlacementRequestGuard,
   placeWindowOnDisplay,
   waitForFullScreenState,
@@ -22,6 +23,18 @@ import {
   FULLSCREEN_TRANSITION_TIMEOUT_MS,
   DISPLAY_WINDOW_STARTUP_TIMEOUT_MS,
 } from "./windowHelpers";
+import {
+  beginDisplayWindowLoad,
+  clearDisplayWindows,
+  getDisplayWindowLoadAttemptId,
+  getDisplayWindowStatus,
+  markDisplayWindowFailed,
+  markDisplayWindowMainFrameLoaded,
+  markDisplayWindowNavigationStarted,
+  markDisplayWindowReady,
+  setDisplayWindow,
+  waitForDisplayWindowReadiness,
+} from "./displayWindowStore";
 
 type NativeTestWindow = EventEmitter & {
   webContents: EventEmitter & { isDestroyed: () => boolean };
@@ -548,6 +561,118 @@ describe("native display placement", () => {
     expect(failedWindow.isDestroyed()).toBe(false);
     expect(failedWindow.getBounds().x).toBe(1920);
     expect(savePreference).toHaveBeenCalledWith(2);
+  });
+
+  it("recovers a failed startup on display A after moving and reloading the same window on display B", async () => {
+    clearDisplayWindows();
+    const window = makeNativeWindow({ initialDisplayId: 1 });
+    let isLoadingMainFrame = true;
+    (window.webContents as any).isLoadingMainFrame = () => isLoadingMainFrame;
+    const getDisplayById = (displayId: number) =>
+      nativeDisplays.find((display) => display.id === displayId) as any;
+    const getActualDisplayId = (candidate: NativeTestWindow) =>
+      candidate.getBounds().x === 1920 ? 2 : 1;
+    const placementTracker = createDisplayWindowPlacementTracker(
+      getDisplayById,
+      getActualDisplayId as any,
+    );
+    const validatePlacement = placementTracker.register(window as any, 1);
+    const onFailure = jest.fn((message: string) => {
+      const attemptId = getDisplayWindowLoadAttemptId("projector", window) ?? 0;
+      markDisplayWindowFailed("projector", window, message, attemptId);
+    });
+    setDisplayWindow("projector", window);
+    const cleanupReady = setupReadyToShow(
+      window as any,
+      "projector",
+      { saveWindowState: jest.fn() },
+      {
+        isCurrentWindow: () => true,
+        validatePlacement,
+        applyAlwaysOnTopPolicy: () =>
+          applyAlwaysOnTopPolicy(window as any, true),
+        onMainFrameLoadStarted: () =>
+          markDisplayWindowNavigationStarted("projector", window),
+        onMainFrameLoaded: (attemptId) =>
+          markDisplayWindowMainFrameLoaded("projector", window, attemptId),
+        onReady: (attemptId) =>
+          markDisplayWindowReady("projector", window, attemptId),
+        onFailure,
+      },
+    );
+    const cleanupFailure = setupDisplayWindowFailureListeners(
+      window as any,
+      (message) => onFailure(message),
+    );
+
+    try {
+      const initialReadiness = waitForDisplayWindowReadiness("projector", window);
+      window.webContents.emit(
+        "did-start-navigation",
+        {},
+        "file:///renderer/index.html#/projector-full",
+        false,
+        true,
+      );
+      window.emit("ready-to-show");
+      isLoadingMainFrame = false;
+      window.webContents.emit(
+        "did-fail-load",
+        {},
+        -2,
+        "initial renderer failure",
+        "file:///renderer/index.html#/projector-full",
+        true,
+      );
+
+      await expect(initialReadiness).resolves.toBe("failed");
+      expect(getDisplayWindowStatus("projector")).toMatchObject({ status: "failed" });
+      expect(getActualDisplayId(window)).toBe(1);
+
+      expect(getFailedWindowRecoveryAction(2, getActualDisplayId(window), true)).toBe("move");
+      await expect(placeWindowOnDisplay(
+        window as any,
+        2,
+        getDisplayById,
+        getActualDisplayId as any,
+        () => true,
+        jest.fn(),
+      )).resolves.toBe("placed");
+      placementTracker.recordPlacedDisplay(window as any, 2);
+
+      const recoveryAttempt = beginDisplayWindowLoad("projector", window);
+      expect(recoveryAttempt).toBe(2);
+      const recoveredReadiness = waitForDisplayWindowReadiness("projector", window);
+      isLoadingMainFrame = true;
+      window.webContents.emit(
+        "did-start-navigation",
+        {},
+        "file:///renderer/index.html#/projector-full",
+        false,
+        true,
+      );
+      isLoadingMainFrame = false;
+      window.webContents.emit("did-finish-load");
+
+      await expect(recoveredReadiness).resolves.toBe("ready");
+      expect(getDisplayWindowStatus("projector")).toMatchObject({
+        status: "ready",
+        mainFrameLoaded: true,
+      });
+      expect(window.isDestroyed()).toBe(false);
+      expect(window.isFullScreen()).toBe(true);
+      expect(getActualDisplayId(window)).toBe(2);
+      expect(window.getBounds().x).toBe(1920);
+      expect(window.show).toHaveBeenCalledTimes(1);
+      expect(window.setAlwaysOnTop).toHaveBeenLastCalledWith(
+        true,
+        getAlwaysOnTopLevel(),
+      );
+    } finally {
+      cleanupFailure();
+      cleanupReady();
+      clearDisplayWindows();
+    }
   });
 
   it("lets only the latest overlapping open placement request continue", () => {

@@ -50,6 +50,7 @@ import {
   resolveAlwaysOnTopForSurface,
   setupAlwaysOnTopPolicy,
   getFailedWindowRecoveryAction,
+  createDisplayWindowPlacementTracker,
   createWindowPlacementRequestGuard,
   placeWindowOnDisplay,
   setupDisplayWindowFailureListeners,
@@ -762,6 +763,11 @@ const getActualDisplayId = (window: BrowserWindow): number | undefined => {
   return screen.getDisplayMatching(window.getBounds()).id;
 };
 
+const displayWindowPlacementTracker = createDisplayWindowPlacementTracker(
+  getDisplayById,
+  getActualDisplayId,
+);
+
 const getSurfaceForWindow = (
   windowKey: string,
   requestedSurface?: string,
@@ -868,6 +874,9 @@ const createWindowForKey = (
 
   windowStateManager.rememberSurface(windowKey, surface);
   setDisplayWindow(windowKey, newWindow);
+  const validatePlacement = initialDisplay
+    ? displayWindowPlacementTracker.register(newWindow, initialDisplay.id)
+    : undefined;
   let alwaysOnTopCleanup = () => undefined;
   alwaysOnTopCleanup = setupAlwaysOnTopPolicy(newWindow, () =>
     getAlwaysOnTopForWindow(windowKey, surface),
@@ -894,15 +903,14 @@ const createWindowForKey = (
         newWindow,
         getAlwaysOnTopForWindow(windowKey, surface),
       ),
-    onMainFrameLoadStarted: () =>
-      markDisplayWindowNavigationStarted(windowKey, newWindow),
-    ...(initialDisplay
+    onMainFrameLoadStarted: () => {
+      const loadAttemptId = markDisplayWindowNavigationStarted(windowKey, newWindow);
+      if (loadAttemptId !== null) notifyWindowStateChanged();
+      return loadAttemptId;
+    },
+    ...(validatePlacement
       ? {
-          validatePlacement: () =>
-            Boolean(
-              getDisplayById(initialDisplay.id) &&
-                getActualDisplayId(newWindow) === initialDisplay.id,
-            ),
+          validatePlacement,
         }
       : {}),
     onMainFrameLoaded: (loadAttemptId) => {
@@ -2132,6 +2140,7 @@ ipcMain.handle("refresh-display-windows", () => {
     if (!win || win.isDestroyed() || win.webContents.isDestroyed()) continue;
     const loadAttemptId = beginDisplayWindowLoad(windowType, win);
     if (loadAttemptId === null) continue;
+    notifyWindowStateChanged();
     try {
       win.webContents.reload();
       reloaded++;
@@ -2164,6 +2173,9 @@ const moveWindowToDisplay = async (
       windowStateManager.setDisplayPreference(windowType, selectedDisplayId);
     },
   );
+  if (result === "placed" && window) {
+    displayWindowPlacementTracker.recordPlacedDisplay(window, displayId);
+  }
   if (result === "placed" && window && !window.isDestroyed()) {
     windowStateManager.saveWindowState(windowType, window);
     notifyWindowStateChanged();

@@ -282,6 +282,35 @@ export const getFailedWindowRecoveryAction = (
   return currentDisplayId === requestedDisplayId ? "reload" : "move";
 };
 
+export const createDisplayWindowPlacementTracker = (
+  getDisplayById: (displayId: number) => Electron.Display | undefined,
+  getActualDisplayId: (window: BrowserWindow) => number | undefined,
+) => {
+  const validators = new WeakMap<
+    BrowserWindow,
+    { validate: (window: BrowserWindow) => boolean; setExpectedDisplayId: (displayId: number) => void }
+  >();
+  return {
+    register(window: BrowserWindow, initialDisplayId: number): () => boolean {
+      let expectedDisplayId = initialDisplayId;
+      const validator = {
+        validate: (candidate: BrowserWindow) => Boolean(
+          getDisplayById(expectedDisplayId) &&
+            getActualDisplayId(candidate) === expectedDisplayId,
+        ),
+        setExpectedDisplayId: (displayId: number) => {
+          expectedDisplayId = displayId;
+        },
+      };
+      validators.set(window, validator);
+      return () => validator.validate(window);
+    },
+    recordPlacedDisplay(window: BrowserWindow, displayId: number): void {
+      validators.get(window)?.setExpectedDisplayId(displayId);
+    },
+  };
+};
+
 export const createWindowPlacementRequestGuard = () => {
   const generations = new Map<string, number>();
   return {
