@@ -5,6 +5,7 @@ import {
   getCouchDbTenantRoles,
   getCouchDbBoardRole,
   issueCouchDbJwt,
+  canReadCouchDbBoardDatabase,
   resolveCouchDbCapabilities,
 } from "./couchDbJwt.js";
 import { BIBLE_DATABASE_NAME, BIBLE_READER_ROLE } from "./couchDbConstants.js";
@@ -175,7 +176,7 @@ test("board access is explicit, tenant-bound, and independently optional", () =>
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
   });
   const result = issueCouchDbJwt({
-    bootstrap: humanBootstrap({ controllerAccess: "view" }),
+    bootstrap: humanBootstrap({ controllerAccess: "full" }),
     privateKey,
     keyId: "boards-reader",
     issuer: "worshipsync-test",
@@ -188,9 +189,89 @@ test("board access is explicit, tenant-bound, and independently optional", () =>
   const payload = JSON.parse(Buffer.from(result.token.split(".")[1], "base64url").toString("utf8"));
   const board = getCouchDbBoardRole("church-a");
   assert.deepEqual(result.authorizedDatabases, ["worship-sync-church-a", board.databaseName]);
-  assert.deepEqual(payload["_couchdb.roles"], [getCouchDbTenantRoles("church-a").member, board.reader]);
+  assert.deepEqual(payload["_couchdb.roles"], [
+    getCouchDbTenantRoles("church-a").member,
+    board.reader,
+    getCouchDbTenantRoles("church-a").full,
+  ]);
   assert.notEqual(board.reader, getCouchDbBoardRole("church-b").reader);
   assert.equal(payload["_couchdb.roles"].includes("_admin"), false);
+});
+
+test("board access is denied to view, music, and service-only sessions even when requested directly", () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  for (const access of ["view", "music"]) {
+    const bootstrap = humanBootstrap({ controllerAccess: access });
+    assert.equal(canReadCouchDbBoardDatabase(bootstrap), false);
+    assert.throws(() => issueCouchDbJwt({
+      bootstrap,
+      privateKey,
+      keyId: "board-denied",
+      issuer: "worshipsync-test",
+      audience: "worshipsync-content-test",
+      includeBoardDatabase: true,
+    }), { statusCode: 403 });
+  }
+  const servicePlanner = humanBootstrap({
+    controllerAccess: "none",
+    appAccess: "member",
+    permissions: { services: "edit" },
+  });
+  assert.equal(canReadCouchDbBoardDatabase(servicePlanner), false);
+  assert.throws(() => issueCouchDbJwt({
+    bootstrap: servicePlanner,
+    privateKey,
+    keyId: "board-denied",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+    includeBoardDatabase: true,
+  }), { statusCode: 403 });
+});
+
+test("board moderators and full workstations can receive only their tenant board role", () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const moderator = humanBootstrap({
+    controllerAccess: "view",
+    appAccess: "view",
+    permissions: { boards: { moderate: true } },
+  });
+  assert.equal(canReadCouchDbBoardDatabase(moderator), true);
+  const workstation = {
+    authenticated: true,
+    sessionKind: "workstation",
+    churchId: "church-a",
+    churchStatus: "active",
+    database: "church-a",
+    appAccess: "full",
+    device: { deviceId: "booth-device" },
+  };
+  assert.equal(canReadCouchDbBoardDatabase(workstation), true);
+  const credential = issueCouchDbJwt({
+    bootstrap: moderator,
+    privateKey,
+    keyId: "board-moderator",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+    includeBibleDatabase: false,
+    includeBoardDatabase: true,
+  });
+  const payload = JSON.parse(Buffer.from(credential.token.split(".")[1], "base64url").toString("utf8"));
+  assert.deepEqual(credential.authorizedDatabases, [
+    "worship-sync-church-a",
+    getCouchDbBoardRole("church-a").databaseName,
+  ]);
+  assert.deepEqual(payload["_couchdb.roles"], [
+    getCouchDbTenantRoles("church-a").member,
+    getCouchDbBoardRole("church-a").reader,
+  ]);
 });
 
 test("service planner JWT contains only the tenant membership role", () => {

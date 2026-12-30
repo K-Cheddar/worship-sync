@@ -3,7 +3,9 @@ import { HOME_SHORTCUT_MAX_LIMIT, PRIMARY_NAVIGATION_MAX_CUSTOM_LIMIT } from "./
 const STORAGE_VERSION = 2;
 const LEGACY_STORAGE_VERSION = 1;
 const STORAGE_PREFIX = "worshipsync.home-shortcuts.v1:";
+const FEATURE_HINT_STORAGE_PREFIX = "worshipsync.feature-hints.v1:";
 const SAFE_SHORTCUT_ID = /^[A-Za-z0-9:_-]{1,150}$/;
+const SAFE_FEATURE_HINT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/;
 export const HOME_PREFERENCES_CHANGED_EVENT = "worshipsync-home-preferences-changed";
 
 export type HomeShortcutPreferenceIdentity = {
@@ -63,6 +65,54 @@ export const getHomeShortcutPreferenceKey = (
     return `${STORAGE_PREFIX}${encodeURIComponent(JSON.stringify([owner.churchId, owner.owner]))}`;
   } catch {
     return null;
+  }
+};
+
+const getHomeFeatureHintPreferenceKey = (
+  identity: HomeShortcutPreferenceIdentity,
+  featureId: string,
+): string | null => {
+  if (!SAFE_FEATURE_HINT_ID.test(featureId)) return null;
+  const owner = getPreferenceOwner(identity);
+  if (!owner) return null;
+  const scope = owner.owner.startsWith("account:")
+    ? owner.owner
+    : JSON.stringify([owner.churchId, owner.owner]);
+  try {
+    return `${FEATURE_HINT_STORAGE_PREFIX}${encodeURIComponent(JSON.stringify([scope, featureId]))}`;
+  } catch {
+    return null;
+  }
+};
+
+export const hasAcknowledgedHomeFeatureHint = (
+  identity: HomeShortcutPreferenceIdentity,
+  featureId: string,
+  storage?: StorageLike,
+): boolean => {
+  const availableStorage = getStorage(storage);
+  const key = getHomeFeatureHintPreferenceKey(identity, featureId);
+  if (!availableStorage || !key) return false;
+  try {
+    return availableStorage.getItem(key) === "acknowledged";
+  } catch {
+    return false;
+  }
+};
+
+export const acknowledgeHomeFeatureHint = (
+  identity: HomeShortcutPreferenceIdentity,
+  featureId: string,
+  storage?: StorageLike,
+): boolean => {
+  const availableStorage = getStorage(storage);
+  const key = getHomeFeatureHintPreferenceKey(identity, featureId);
+  if (!availableStorage || !key) return false;
+  try {
+    availableStorage.setItem(key, "acknowledged");
+    return true;
+  } catch {
+    return false;
   }
 };
 

@@ -8,6 +8,7 @@ import "../src/index.css";
 import FilteredItems from "../src/components/FilteredItems/FilteredItems";
 import ItemLibrary from "../src/containers/ItemLibrary/ItemLibrary";
 import AddSongToServicePlanDialog from "../src/pages/Services/AddSongToServicePlanDialog";
+import ServicePlanLibraryPicker from "../src/pages/Services/ServicePlanLibraryPicker";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext } from "../src/context/globalInfo";
 import { ToastProvider } from "../src/context/toastContext";
@@ -108,7 +109,18 @@ const serviceItems = docs.map(({ _id, name, type }) => ({ _id, name, type, listI
 const editorFixtureMode = new URLSearchParams(window.location.search).get("editor") === "1";
 const controllerEditorFixtureMode = new URLSearchParams(window.location.search).get("controller-editor") === "1";
 const controllerLibraryFixtureMode = new URLSearchParams(window.location.search).get("controller-library") === "1";
+const servicePlanPickerFixtureMode = new URLSearchParams(window.location.search).get("service-plan-picker") === "1";
 const controllerLibrarySize = Number(new URLSearchParams(window.location.search).get("large") || 0);
+const servicePlanPickerLongSongWithoutArtist = {
+  _id: "responsive-song-long-without-artist",
+  docType: "item",
+  name: "A Second Long Song Title With No Artist Metadata For Responsive Testing",
+  type: "song",
+  selectedArrangement: 0,
+  arrangements: [{ id: "default", name: "Default", formattedLyrics: [], songOrder: [], slides: [] }],
+  slides: [],
+  songMetadata: { artistName: "" },
+} as DBItem;
 const controllerEditorSong = {
   _id: "controller-editor-song",
   docType: "item",
@@ -175,6 +187,8 @@ const createSyntheticSongs = (count: number): DBItem[] => Array.from({ length: c
 })) as DBItem[];
 const controllerLibrarySongs = controllerLibraryFixtureMode && controllerLibrarySize > 0
   ? [...songDocs, ...createSyntheticSongs(controllerLibrarySize)]
+  : servicePlanPickerFixtureMode
+    ? [...songDocs, servicePlanPickerLongSongWithoutArtist]
   : songDocs;
 
 const store = configureStore({
@@ -654,7 +668,42 @@ const SongLibraryFixture = () => {
   );
 };
 
-const Fixture = () => controllerLibraryFixtureMode ? (
+const ServicePlanPickerFixture = () => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [attachedSong, setAttachedSong] = useState("");
+
+  return (
+    <Provider store={store}>
+      <GlobalInfoContext.Provider value={globalInfo}>
+        <ToastProvider>
+          <ResponsiveControllerInfoProvider>
+            <PresentationControllerModeProvider>
+              <MemoryRouter initialEntries={["/services/plan-responsive"]}>
+                <main className="min-h-dvh bg-homepage-canvas p-4 text-white">
+                  <Button variant="primary" onClick={() => setIsOpen(true)}>
+                    Add song
+                  </Button>
+                  {attachedSong ? <p role="status">Attached {attachedSong}</p> : null}
+                  <ServicePlanLibraryPicker
+                    isOpen={isOpen}
+                    onClose={() => setIsOpen(false)}
+                    onSelectSong={(song) => setAttachedSong(
+                      "songName" in song ? song.songName : song.title,
+                    )}
+                  />
+                </main>
+              </MemoryRouter>
+            </PresentationControllerModeProvider>
+          </ResponsiveControllerInfoProvider>
+        </ToastProvider>
+      </GlobalInfoContext.Provider>
+    </Provider>
+  );
+};
+
+const Fixture = () => servicePlanPickerFixtureMode ? (
+  <ServicePlanPickerFixture />
+) : controllerLibraryFixtureMode ? (
   <Provider store={store}>
     <GlobalInfoContext.Provider value={globalInfo}>
       <ChurchServiceTimeZoneProvider>

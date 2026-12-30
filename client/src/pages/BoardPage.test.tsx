@@ -10,6 +10,7 @@ import {
   updateOwnBoardPost,
 } from "../boards/api";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
+import { storeBoardPostOwnerCredential } from "../boards/boardPostOwnerCredentials";
 
 jest.mock("../boards/api", () => ({
   createBoardPost: jest.fn(),
@@ -30,9 +31,24 @@ const mockUpdateOwnBoardPost = jest.mocked(updateOwnBoardPost);
 const mockDeleteOwnBoardPost = jest.mocked(deleteOwnBoardPost);
 const mockUseBoardEventStream = jest.mocked(useBoardEventStream);
 
+const storeOwnerCredential = (postDocId: string) => storeBoardPostOwnerCredential({
+  aliasId: "sunday",
+  postDocId,
+  boardId: "board-a",
+  credential: `bpo_${"f".repeat(43)}`,
+  expiresAt: Date.now() + 60_000,
+});
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+
 describe("BoardPage", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     jest.clearAllMocks();
     mockGetBoardAlias.mockResolvedValue({
       alias: {
@@ -78,7 +94,12 @@ describe("BoardPage", () => {
       posts: [],
     });
     mockCreateBoardPost.mockResolvedValue({
-      post: {} as any,
+      post: {
+        _id: "post:board-a:new",
+        boardId: "board-a",
+      } as any,
+      ownerCredential: `bpo_${"a".repeat(43)}`,
+      ownerCredentialExpiresAt: Date.now() + 60_000,
     });
 
     const user = userEvent.setup();
@@ -95,8 +116,7 @@ describe("BoardPage", () => {
     await user.click(screen.getByRole("button", { name: /^Send$/i }));
 
     expect(mockGetBoardPosts).toHaveBeenCalledWith("sunday", {
-      includeHidden: false,
-      viewerAuthorId: "participant-123",
+      boardId: "board-a",
     });
     expect(mockCreateBoardPost).toHaveBeenCalledWith(
       "sunday",
@@ -108,6 +128,191 @@ describe("BoardPage", () => {
     );
     expect(mockGetBoardAlias).toHaveBeenCalledTimes(1);
     expect(mockGetBoardPosts).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem("worshipsync_board_post_owner:sunday:post%3Aboard-a%3Anew")).toContain(
+      `bpo_${"a".repeat(43)}`,
+    );
+  });
+
+  it("preserves moderation already applied by an authoritative refresh before the create response", async () => {
+    localStorage.setItem("worshipsyncBoardName", "Taylor");
+    localStorage.setItem("worshipsyncBoardParticipantId", "participant-123");
+    const createResponse = deferred<Awaited<ReturnType<typeof createBoardPost>>>();
+    const eventRefresh = deferred<Awaited<ReturnType<typeof getBoardPosts>>>();
+    let refreshCallback: ((event: { type: string }) => void) | undefined;
+    mockUseBoardEventStream.mockImplementation((_aliasId, onMessage) => {
+      refreshCallback = onMessage;
+    });
+    mockGetBoardPosts
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] })
+      .mockReturnValueOnce(eventRefresh.promise)
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [{
+        _id: "post:board-a:submitted",
+        type: "post",
+        id: "submitted",
+        aliasId: "sunday",
+        boardId: "board-a",
+        database: "demo",
+        author: "Taylor",
+        authorId: "participant-123",
+        text: "My hidden question",
+        timestamp: 2,
+        hidden: true,
+        highlighted: false,
+        _rev: "3-moderated",
+      } as any] });
+    mockCreateBoardPost.mockReturnValueOnce(createResponse.promise);
+
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(await screen.findByLabelText(/Question/i), "My hidden question");
+    await user.click(screen.getByRole("button", { name: /^Send$/i }));
+    await waitFor(() => expect(mockCreateBoardPost).toHaveBeenCalledTimes(1));
+
+    act(() => refreshCallback?.({ type: "post-created" }));
+    await waitFor(() => expect(mockGetBoardPosts).toHaveBeenCalledTimes(2));
+
+    const post = {
+      _id: "post:board-a:submitted",
+      type: "post",
+      docType: "board-post",
+      id: "submitted",
+      aliasId: "sunday",
+      boardId: "board-a",
+      database: "demo",
+      author: "Taylor",
+      authorId: "participant-123",
+      text: "My hidden question",
+      timestamp: 2,
+      hidden: true,
+      highlighted: false,
+    } as const;
+    await act(async () => {
+      eventRefresh.resolve({ aliasId: "sunday", boardId: "board-a", posts: [{ ...post, hidden: true, _rev: "2-moderated" } as any] });
+      await eventRefresh.promise;
+    });
+    expect(await screen.findByText("Hidden from others")).toBeInTheDocument();
+
+    await act(async () => {
+      createResponse.resolve({
+        post: { ...post, hidden: false } as any,
+        ownerCredential: `bpo_${"e".repeat(43)}`,
+        ownerCredentialExpiresAt: Date.now() + 60_000,
+      });
+      await createResponse.promise;
+    });
+
+    expect(await screen.findByText(/^My hidden question$/i)).toBeInTheDocument();
+    expect(screen.getByText("Hidden from others")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit this post" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete this post" })).toBeInTheDocument();
+    expect(mockGetBoardPosts).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(/^My hidden question$/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit this post" })).toBeInTheDocument();
+  });
+
+  it("keeps a deleted post absent when its delayed creation acknowledgement arrives", async () => {
+    localStorage.setItem("worshipsyncBoardName", "Taylor");
+    localStorage.setItem("worshipsyncBoardParticipantId", "participant-123");
+    const createResponse = deferred<Awaited<ReturnType<typeof createBoardPost>>>();
+    const deletionRefresh = deferred<Awaited<ReturnType<typeof getBoardPosts>>>();
+    let refreshCallback: ((event: { type: string }) => void) | undefined;
+    mockUseBoardEventStream.mockImplementation((_aliasId, onMessage) => {
+      refreshCallback = onMessage;
+    });
+    mockGetBoardPosts
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] })
+      .mockReturnValueOnce(deletionRefresh.promise)
+      .mockResolvedValueOnce({ aliasId: "sunday", boardId: "board-a", posts: [] });
+    mockCreateBoardPost.mockReturnValueOnce(createResponse.promise);
+
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(await screen.findByLabelText(/Question/i), "Deleted while response waited");
+    await user.click(screen.getByRole("button", { name: /^Send$/i }));
+    await waitFor(() => expect(mockCreateBoardPost).toHaveBeenCalledTimes(1));
+
+    act(() => refreshCallback?.({ type: "post-deleted" }));
+    await waitFor(() => expect(mockGetBoardPosts).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      deletionRefresh.resolve({ aliasId: "sunday", boardId: "board-a", posts: [] });
+      await deletionRefresh.promise;
+    });
+
+    await act(async () => {
+      createResponse.resolve({
+        post: {
+          _id: "post:board-a:deleted-late",
+          type: "post",
+          id: "deleted-late",
+          aliasId: "sunday",
+          boardId: "board-a",
+          database: "demo",
+          author: "Taylor",
+          authorId: "participant-123",
+          text: "Deleted while response waited",
+          timestamp: 3,
+          hidden: false,
+          highlighted: false,
+        } as any,
+        ownerCredential: `bpo_${"d".repeat(43)}`,
+        ownerCredentialExpiresAt: Date.now() + 60_000,
+      });
+      await createResponse.promise;
+    });
+
+    await waitFor(() => expect(mockGetBoardPosts).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText(/^Deleted while response waited$/i)).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("worshipsync_board_post_owner:sunday:post%3Aboard-a%3Adeleted-late")).toContain(
+      `bpo_${"d".repeat(43)}`,
+    );
+  });
+
+  it("explains when an apparent own or legacy post has no verifiable owner credential", async () => {
+    localStorage.setItem("worshipsyncBoardName", "Alex");
+    localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    mockGetBoardPosts.mockResolvedValue({
+      aliasId: "sunday",
+      boardId: "board-a",
+      posts: [
+        {
+          _id: "post:board-a:credential-unavailable",
+          type: "post",
+          docType: "board-post",
+          id: "credential-unavailable",
+          aliasId: "sunday",
+          boardId: "board-a",
+          database: "demo",
+          author: "Alex",
+          authorId: "p1",
+          text: "No saved credential",
+          timestamp: 1,
+          hidden: false,
+          highlighted: false,
+        },
+        {
+          _id: "post:board-a:legacy",
+          type: "post",
+          docType: "board-post",
+          id: "legacy",
+          aliasId: "sunday",
+          boardId: "board-a",
+          database: "demo",
+          author: "Alex",
+          text: "Legacy post",
+          timestamp: 2,
+          hidden: false,
+          highlighted: false,
+        },
+      ] as any,
+    });
+
+    renderPage();
+
+    expect(await screen.findByText("No saved credential")).toBeInTheDocument();
+    expect(screen.getByText("Legacy post")).toBeInTheDocument();
+    expect(screen.getAllByText(/Ownership can’t be verified on this device/i)).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Edit this post" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete this post" })).not.toBeInTheDocument();
   });
 
   it("blocks continue when the display name is taken by another participant", async () => {
@@ -342,6 +547,7 @@ describe("BoardPage", () => {
   it("lets an attendee edit and delete only posts that match their participant id", async () => {
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    storeOwnerCredential("post:board-a:mine");
     mockGetBoardPosts.mockResolvedValue({
       aliasId: "sunday",
       boardId: "board-a",
@@ -408,7 +614,7 @@ describe("BoardPage", () => {
         "sunday",
         "post:board-a:mine",
         expect.objectContaining({
-          authorId: "p1",
+          boardId: "board-a",
           text: "Updated question",
         }),
       );
@@ -425,7 +631,7 @@ describe("BoardPage", () => {
       expect(mockDeleteOwnBoardPost).toHaveBeenCalledWith(
         "sunday",
         "post:board-a:mine",
-        { authorId: "p1" },
+        { boardId: "board-a" },
       );
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /Delete this post/i })).not.toBeInTheDocument());
@@ -434,6 +640,7 @@ describe("BoardPage", () => {
   it("keeps post deletion locked while pending and shows a retryable error", async () => {
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    storeOwnerCredential("post:board-a:mine");
     mockGetBoardPosts.mockResolvedValue({
       aliasId: "sunday",
       boardId: "board-a",
@@ -532,6 +739,7 @@ describe("BoardPage", () => {
 
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    storeOwnerCredential("post:board-a:1");
     mockGetBoardPosts
       .mockResolvedValueOnce({
         aliasId: "sunday",
@@ -591,6 +799,7 @@ describe("BoardPage", () => {
 
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    storeOwnerCredential("post:board-a:1");
     mockGetBoardPosts
       .mockResolvedValueOnce({
         aliasId: "sunday",

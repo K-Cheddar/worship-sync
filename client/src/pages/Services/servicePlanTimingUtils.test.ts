@@ -45,6 +45,23 @@ describe("recomputeStartTimesFromAnchor", () => {
     const original = items([{ id: "a", durationMinutes: 10 }]);
     expect(recomputeStartTimesFromAnchor(original, "not-a-time")).toBe(original);
   });
+
+  it("preserves unchanged item references and the original array when nothing changes", () => {
+    const original = items([
+      { id: "a", startTime: "09:00", durationMinutes: 10 },
+      { id: "b", startTime: "09:10", durationMinutes: 5 },
+    ]);
+    expect(recomputeStartTimesFromAnchor(original, "09:00")).toBe(original);
+
+    const partlyChanged = items([
+      { id: "a", startTime: "09:00", durationMinutes: 10 },
+      { id: "b", startTime: "09:12", durationMinutes: 5 },
+    ]);
+    const result = recomputeStartTimesFromAnchor(partlyChanged, "09:00");
+    expect(result).not.toBe(partlyChanged);
+    expect(result[0]).toBe(partlyChanged[0]);
+    expect(result[1]).not.toBe(partlyChanged[1]);
+  });
 });
 
 describe("applyDurationChange (duration drives time)", () => {
@@ -149,6 +166,29 @@ describe("applyStartTimeChange (time drives duration)", () => {
     const result = applyStartTimeChange(start, 1, "08:00");
     expect(result[0].durationMinutes).toBe(0);
   });
+
+  it("keeps the canonical seconds duration when a minute-granular time is unchanged", () => {
+    const original = items([
+      { id: "a", startTime: "09:00", durationMinutes: 3.08, durationSeconds: 185 },
+      { id: "b", startTime: "09:03", durationMinutes: 5, durationSeconds: 300 },
+    ]);
+    expect(applyStartTimeChange(original, 1, "09:03")).toBe(original);
+    expect(original[0].durationSeconds).toBe(185);
+  });
+
+  it("uses the next-day boundary when moving an already-after-midnight item", () => {
+    const result = applyStartTimeChange(
+      items([
+        { id: "a", startTime: "23:50", durationMinutes: 20, durationSeconds: 1_200 },
+        { id: "b", startTime: "00:10", durationMinutes: 5, durationSeconds: 300 },
+        { id: "c", startTime: "00:15", durationMinutes: 5, durationSeconds: 300 },
+      ]),
+      1,
+      "00:15",
+    );
+    expect(result[0]).toMatchObject({ durationMinutes: 25, durationSeconds: 1_500 });
+    expect(result.map((item) => item.startTime)).toEqual(["23:50", "00:15", "00:20"]);
+  });
 });
 
 describe("section-aware wrappers", () => {
@@ -241,5 +281,53 @@ describe("section-aware wrappers", () => {
     const sections = [section("s1", [{ id: "a", durationMinutes: 10 }])];
     expect(applyElementDurationChange(sections, "missing", 5)).toBe(sections);
     expect(applyElementStartTimeChange(sections, "missing", "09:00")).toBe(sections);
+  });
+
+  it("preserves section and element-array references when timing stays unchanged", () => {
+    const sections = applyPlanAnchorStartTime(
+      [
+        section("s1", [{ id: "a", durationMinutes: 10 }]),
+        section("s2", [{ id: "b", durationMinutes: 20 }]),
+      ],
+      "09:00",
+    );
+    const firstElements = sections[0].elements;
+    const secondElements = sections[1].elements;
+
+    expect(applyPlanAnchorStartTime(sections, "09:00")).toBe(sections);
+    expect(applyElementDurationSecondsChange(sections, "a", 600)).toBe(sections);
+    expect(applyElementStartTimeChange(sections, "b", "09:10")).toBe(sections);
+    expect(sections[0].elements).toBe(firstElements);
+    expect(sections[1].elements).toBe(secondElements);
+  });
+
+  it("retains unaffected sections while cascading real changes across section boundaries", () => {
+    const sections = applyPlanAnchorStartTime(
+      [
+        section("s1", [{ id: "a", durationMinutes: 10 }]),
+        section("s2", [{ id: "b", durationMinutes: 20 }]),
+        section("s3", [{ id: "c", durationMinutes: 5 }]),
+      ],
+      "09:00",
+    );
+    const result = applyElementDurationSecondsChange(sections, "b", 1_500);
+
+    expect(result).not.toBe(sections);
+    expect(result[0]).toBe(sections[0]);
+    expect(result[0].elements).toBe(sections[0].elements);
+    expect(result[1]).not.toBe(sections[1]);
+    expect(result[2]).not.toBe(sections[2]);
+    expect(result[2].elements[0].startTime).toBe("09:35");
+  });
+
+  it("preserves unaffected sections when an element is removed", () => {
+    const first = section("s1", [{ id: "a", durationMinutes: 10 }]);
+    const second = section("s2", [{ id: "b", durationMinutes: 20 }]);
+    const sections = applyPlanAnchorStartTime([first, second], "09:00");
+    const result = applyElementRemoval(sections, "b");
+    expect(result[0]).toBe(sections[0]);
+    expect(result[0].elements).toBe(sections[0].elements);
+    expect(result[1]).not.toBe(sections[1]);
+    expect(result[1].elements).toEqual([]);
   });
 });

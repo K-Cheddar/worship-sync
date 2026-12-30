@@ -238,6 +238,7 @@ export const COLLECTIONS = {
   churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardPostOwnerCredentials: "boardPostOwnerCredentials",
   boardAliases: "boardAliasRegistry",
 };
 
@@ -680,6 +681,7 @@ const memoryState = {
   churchCreationAttempts: new Map(),
   emailCodeChallenges: new Map(),
   humanApiCredentials: new Map(),
+  boardPostOwnerCredentials: new Map(),
 };
 
 const normalizeChurchServiceTimes = (value) => {
@@ -788,6 +790,7 @@ const collectionMap = {
   [COLLECTIONS.churchCreationAttempts]: memoryState.churchCreationAttempts,
   [COLLECTIONS.emailCodeChallenges]: memoryState.emailCodeChallenges,
   [COLLECTIONS.humanApiCredentials]: memoryState.humanApiCredentials,
+  [COLLECTIONS.boardPostOwnerCredentials]: memoryState.boardPostOwnerCredentials,
 };
 
 const rateLimits = new Map();
@@ -1488,6 +1491,84 @@ export const setDoc = async (
   const current = store.get(id) || {};
   const next = merge ? { ...current, ...data } : { ...data };
   store.set(id, indexContact ? { ...next, ...volunteerContactIndexFields(next, process.env.AUTH_VOLUNTEER_PORTAL_SECRET) } : next);
+};
+
+const BOARD_POST_OWNER_CREDENTIAL_PATTERN = /^bpo_[A-Za-z0-9_-]{43}$/;
+const boardPostOwnerCredentialDocId = ({ aliasId, boardId, postDocId }) =>
+  hashValue(`board-post-owner\u0000${aliasId}\u0000${boardId}\u0000${postDocId}`);
+
+export const storeBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+  expiresAt,
+}) => {
+  if (
+    typeof aliasId !== "string" || !aliasId.trim() ||
+    typeof boardId !== "string" || !boardId.trim() ||
+    typeof postDocId !== "string" || !postDocId.trim() ||
+    typeof participantId !== "string" || !participantId.trim() ||
+    typeof credential !== "string" || !BOARD_POST_OWNER_CREDENTIAL_PATTERN.test(credential) ||
+    !Number.isFinite(expiresAt) || expiresAt <= Date.now()
+  ) {
+    throw new Error("Invalid board post owner credential record.");
+  }
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  await setDoc(COLLECTIONS.boardPostOwnerCredentials, id, {
+    aliasId,
+    boardId,
+    postDocId,
+    participantId,
+    credentialHash: hashValue(credential),
+    expiresAt,
+  });
+  return id;
+};
+
+export const verifyBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+  now = Date.now(),
+}) => {
+  if (
+    typeof aliasId !== "string" || !aliasId ||
+    typeof boardId !== "string" || !boardId ||
+    typeof postDocId !== "string" || !postDocId ||
+    typeof participantId !== "string" || !participantId ||
+    typeof credential !== "string" || !BOARD_POST_OWNER_CREDENTIAL_PATTERN.test(credential)
+  ) return false;
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  const record = await getDoc(COLLECTIONS.boardPostOwnerCredentials, id);
+  if (!record) return false;
+  if (record.expiresAt <= now) {
+    await deleteDoc(COLLECTIONS.boardPostOwnerCredentials, id);
+    return false;
+  }
+  if (
+    record.aliasId !== aliasId ||
+    record.boardId !== boardId ||
+    record.postDocId !== postDocId ||
+    record.participantId !== participantId ||
+    typeof record.credentialHash !== "string" || !/^[a-f0-9]{64}$/.test(record.credentialHash)
+  ) return false;
+  const expected = Buffer.from(record.credentialHash, "hex");
+  const provided = Buffer.from(hashValue(credential), "hex");
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+};
+
+export const deleteBoardPostOwnerCredential = async ({ aliasId, boardId, postDocId }) => {
+  if (
+    typeof aliasId !== "string" || !aliasId ||
+    typeof boardId !== "string" || !boardId ||
+    typeof postDocId !== "string" || !postDocId
+  ) return;
+  const id = boardPostOwnerCredentialDocId({ aliasId, boardId, postDocId });
+  await deleteDoc(COLLECTIONS.boardPostOwnerCredentials, id);
 };
 
 /** Apply broker state transitions with Firestore's cross-instance transaction semantics. */
@@ -3211,6 +3292,17 @@ const normalizeLinkedMethods = (methods) => {
   return Array.from(unique.values()).sort();
 };
 
+const normalizeAcknowledgedFeatureHints = (featureHints) => {
+  if (!Array.isArray(featureHints)) return [];
+  const unique = new Set();
+  for (const candidate of featureHints) {
+    const featureId = String(candidate || "").trim();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/.test(featureId)) continue;
+    unique.add(featureId);
+  }
+  return Array.from(unique).slice(-100);
+};
+
 const extractLinkedMethodsFromAuthRecord = (record) => {
   const methods = new Set();
   for (const provider of record?.providerData || []) {
@@ -4295,6 +4387,9 @@ const buildHumanBootstrap = async ({
       primaryEmail: user.primaryEmail || user.email,
       linkedMethods: normalizeLinkedMethods(user.linkedMethods || []),
       displayName: String(profileDisplayName || "").trim(),
+      acknowledgedFeatureHints: normalizeAcknowledgedFeatureHints(
+        user.acknowledgedFeatureHints,
+      ),
     },
     device: {
       deviceId: device?.deviceId || null,
@@ -9616,6 +9711,51 @@ export const authHandlers = {
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {
         errorMessage: error.message || "Could not update your profile.",
+      }));
+    }
+  },
+
+  async acknowledgeOwnFeatureHint(req, res) {
+    try {
+      await assertCsrf(req);
+      const session = await requireHumanSession(req);
+      const featureId = String(req.body?.featureId || "").trim();
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/.test(featureId)) {
+        throw httpError(400, "A valid versioned feature identifier is required.");
+      }
+      const db = requireFirestore();
+      let acknowledgedFeatureHints;
+      if (db) {
+        const userRef = db.collection(COLLECTIONS.users).doc(session.user.uid);
+        acknowledgedFeatureHints = await db.runTransaction(async (transaction) => {
+          const snapshot = await transaction.get(userRef);
+          if (!snapshot.exists) throw httpError(404, "User profile not found.");
+          const current = normalizeAcknowledgedFeatureHints(
+            snapshot.data()?.acknowledgedFeatureHints,
+          );
+          if (current.includes(featureId)) return current;
+          const next = normalizeAcknowledgedFeatureHints([...current, featureId]);
+          transaction.set(userRef, { acknowledgedFeatureHints: next }, { merge: true });
+          return next;
+        });
+      } else {
+        const user = await getUserByUid(session.user.uid);
+        if (!user) throw httpError(404, "User profile not found.");
+        acknowledgedFeatureHints = normalizeAcknowledgedFeatureHints([
+          ...(user.acknowledgedFeatureHints || []),
+          featureId,
+        ]);
+        await setDoc(
+          COLLECTIONS.users,
+          session.user.uid,
+          { acknowledgedFeatureHints },
+          { merge: true },
+        );
+      }
+      return res.json({ success: true, acknowledgedFeatureHints });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json(serializeAuthError(error, {
+        errorMessage: error.message || "Could not save this feature acknowledgement.",
       }));
     }
   },

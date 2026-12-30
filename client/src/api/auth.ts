@@ -1134,6 +1134,15 @@ export const updateHumanProfile = async (body: { displayName: string }) =>
     body: JSON.stringify(body),
   });
 
+export const acknowledgeHumanFeatureHint = async (featureId: string) =>
+  apiFetch<{
+    success: boolean;
+    acknowledgedFeatureHints: string[];
+  }>("api/auth/feature-hints/acknowledge", {
+    method: "POST",
+    body: JSON.stringify({ featureId }),
+  });
+
 /**
  * Saves a subset of notification categories. The server preserves the ones not
  * sent, so a client that does not know about a newer category cannot reset it.
@@ -2116,6 +2125,8 @@ export type MySchedulePlan = {
 
 export type MyScheduleOccurrence = {
   occurrenceId: string;
+  logicalOccurrenceId?: string;
+  originalServiceDate?: string;
   /**
    * Service name, or "A & B" when services are combined. Empty when older
    * schedules never stored one.

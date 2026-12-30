@@ -13,6 +13,11 @@ import {
 } from "../types";
 import { getHumanApiToken, getWorkstationToken } from "../utils/authStorage";
 import { debugBoardSync } from "./boardSyncDebug";
+import {
+  getBoardPostOwnerCredential,
+  getBoardPostOwnerCredentialsForBoard,
+  removeBoardPostOwnerCredential,
+} from "./boardPostOwnerCredentials";
 
 type JsonRequestInit = Omit<RequestInit, "body"> & {
   body?: Record<string, unknown> | string;
@@ -267,15 +272,25 @@ export const getBoardPosts = (
   aliasId: string,
   options: {
     boardId?: string;
-    includeHidden?: boolean;
-    viewerAuthorId?: string;
+    ownerCredentials?: Record<string, string>;
   } = {},
 ) => {
   const params = new URLSearchParams();
   if (options.boardId) params.set("boardId", options.boardId);
-  if (options.includeHidden) params.set("includeHidden", "true");
-  if (options.viewerAuthorId) {
-    params.set("viewerAuthorId", options.viewerAuthorId);
+  const ownerCredentials = options.ownerCredentials || (options.boardId
+    ? getBoardPostOwnerCredentialsForBoard({ aliasId, boardId: options.boardId })
+    : {});
+  if (Object.keys(ownerCredentials).length) {
+    return fetchJson<BoardPostsResponse>(
+      `api/boards/${encodeURIComponent(aliasId)}/posts/query`,
+      {
+        method: "POST",
+        body: {
+          ...(options.boardId ? { boardId: options.boardId } : {}),
+          ownerCredentials,
+        },
+      },
+    );
   }
   const suffix = params.toString();
   return fetchJson<BoardPostsResponse>(
@@ -292,7 +307,11 @@ export const createBoardPost = (
   aliasId: string,
   payload: { author: string; authorId: string; text: string; expectedBoardId?: string },
 ) =>
-  fetchJson<{ post: DBBoardPost }>(
+  fetchJson<{
+    post: DBBoardPost;
+    ownerCredential: string;
+    ownerCredentialExpiresAt: number;
+  }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts`,
     {
       method: "POST",
@@ -303,28 +322,49 @@ export const createBoardPost = (
 export const updateOwnBoardPost = (
   aliasId: string,
   postDocId: string,
-  payload: { authorId: string; text: string },
-) =>
-  fetchJson<{ post: DBBoardPost }>(
+  payload: { boardId: string; text: string },
+) => {
+  const ownerCredential = getBoardPostOwnerCredential({
+    aliasId,
+    postDocId,
+    boardId: payload.boardId,
+  });
+  if (!ownerCredential) {
+    throw new BoardRequestError("This post can only be changed from the device that submitted it.", 403);
+  }
+  return fetchJson<{ post: DBBoardPost }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts/${encodeURIComponent(postDocId)}`,
     {
       method: "PUT",
-      body: payload,
+      body: { ownerCredential, text: payload.text },
     },
   );
+};
 
 export const deleteOwnBoardPost = (
   aliasId: string,
   postDocId: string,
-  payload: { authorId: string },
-) =>
-  fetchJson<{ ok: boolean; post?: DBBoardPost }>(
+  payload: { boardId: string },
+) => {
+  const ownerCredential = getBoardPostOwnerCredential({
+    aliasId,
+    postDocId,
+    boardId: payload.boardId,
+  });
+  if (!ownerCredential) {
+    throw new BoardRequestError("This post can only be changed from the device that submitted it.", 403);
+  }
+  return fetchJson<{ ok: boolean; post?: DBBoardPost }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts/${encodeURIComponent(postDocId)}`,
     {
       method: "DELETE",
-      body: payload,
+      body: { ownerCredential },
     },
-  );
+  ).then((result) => {
+    removeBoardPostOwnerCredential(aliasId, postDocId);
+    return result;
+  });
+};
 
 export const createBoardAlias = (payload: {
   aliasId: string;

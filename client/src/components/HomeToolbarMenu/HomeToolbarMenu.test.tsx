@@ -107,6 +107,7 @@ describe("Home toolbar navigation", () => {
 
     await user.click(screen.getByRole("button", { name: "Open menu" }));
     expect(await screen.findByRole("slider", { name: "Interface zoom" })).toBeInTheDocument();
+    expect(screen.getAllByRole("slider", { name: "Interface zoom" })).toHaveLength(1);
     expect(screen.queryByRole("menuitem", { name: /Preferences/ })).not.toBeInTheDocument();
   });
 });

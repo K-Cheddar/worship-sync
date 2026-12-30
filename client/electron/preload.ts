@@ -1,7 +1,14 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import type { WindowType } from "./windowState";
 import type { LocalAssetMetadata } from "./localAssetStore";
-import type { PreparedVideoMetrics } from "../src/types/electron";
+import type {
+  ViewMediaInFolderReference,
+  ViewMediaInFolderResult,
+} from "../src/types/mediaReveal";
+import type {
+  ElectronFindInPageResult,
+  PreparedVideoMetrics,
+} from "../src/types/electron";
 import type { ResourcePolicy } from "./resourceGovernor";
 import type { ChatTaskbarScope, ChatTaskbarUnreadState } from "./chatTaskbar";
 import { createSharedEventSubscription } from "./rendererSubscription";
@@ -32,6 +39,13 @@ const displayTopologySubscription = createSharedEventSubscription<void>((publish
   return () => ipcRenderer.removeListener("displays-changed", listener);
 });
 
+const findInPageResultsSubscription = createSharedEventSubscription<ElectronFindInPageResult>((publish) => {
+  const listener = (_: Electron.IpcRendererEvent, value: unknown) =>
+    publish(value as ElectronFindInPageResult);
+  ipcRenderer.on("find-in-page-result", listener);
+  return () => ipcRenderer.removeListener("find-in-page-result", listener);
+});
+
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
 contextBridge.exposeInMainWorld("electronAPI", {
@@ -39,6 +53,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPlatform: () => ipcRenderer.invoke("get-platform"),
   isElectron: () => ipcRenderer.invoke("is-electron"),
   isDev: () => ipcRenderer.invoke("is-dev"),
+  findInPage: (request: {
+    query: string;
+    sessionId: string;
+    forward: boolean;
+    findNext: boolean;
+  }) => ipcRenderer.invoke("find-in-page", request),
+  stopFindInPage: (sessionId: string) =>
+    ipcRenderer.invoke("stop-find-in-page", sessionId),
+  onFindInPageResults: (callback: (result: ElectronFindInPageResult) => void) =>
+    findInPageResultsSubscription.subscribe(callback),
   openExternalUrl: (url: string, options?: { allowArbitraryHttps?: boolean }) =>
     ipcRenderer.invoke("open-external-url", url, options),
   fetchGeniusLyrics: (url: string) =>
@@ -68,6 +92,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("open-window-on-display", windowType, displayId, surface),
   setDisplayPreference: (windowType: WindowType, displayId: number) =>
     ipcRenderer.invoke("set-display-preference", windowType, displayId),
+  setWindowAlwaysOnTop: (windowType: WindowType, enabled: boolean) =>
+    ipcRenderer.invoke("set-window-always-on-top", windowType, enabled),
   getDisplays: () => ipcRenderer.invoke("get-displays"),
   onDisplaysChanged: (callback: () => void) =>
     displayTopologySubscription.subscribe(callback),
@@ -181,6 +207,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPreparedVideoSources: () => ipcRenderer.invoke("get-prepared-video-sources"),
   getLocalMediaPath: (url: string) =>
     ipcRenderer.invoke("get-local-media-path", url),
+  showMediaInFolder: (reference: ViewMediaInFolderReference) =>
+    ipcRenderer.invoke("show-media-in-folder", reference) as Promise<ViewMediaInFolderResult>,
   cleanupUnusedMedia: (usedUrls: string[]) =>
     ipcRenderer.invoke("cleanup-unused-media", usedUrls),
   syncMediaCache: (mediaUrls: string[]) =>

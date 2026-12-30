@@ -18,6 +18,7 @@ describe("electron preload API contract", () => {
       "focusWindow",
       "moveWindowToDisplay",
       "setDisplayPreference",
+      "setWindowAlwaysOnTop",
       "getDisplays",
       "onDisplaysChanged",
       "getWindowStates",

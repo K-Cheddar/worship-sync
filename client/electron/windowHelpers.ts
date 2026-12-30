@@ -35,6 +35,7 @@ export const createAppWindowWebPreferences = (
   nodeIntegration: false,
   contextIsolation: true,
   sandbox: false,
+  spellcheck: role === "controller",
   backgroundThrottling: getBackgroundThrottlingForRole(role),
 });
 
@@ -190,13 +191,79 @@ interface WindowConfig {
 export const FULLSCREEN_TRANSITION_TIMEOUT_MS = 5_000;
 export const DISPLAY_WINDOW_STARTUP_TIMEOUT_MS = 30_000;
 
+export type AlwaysOnTopLevel = "floating" | "pop-up-menu";
+
+/**
+ * Electron's `floating` level is below the Windows taskbar. `pop-up-menu` is
+ * the first supported Windows level above it; other platforms keep the normal
+ * floating level used for always-on-top windows.
+ */
+export const getAlwaysOnTopLevel = (
+  platform: NodeJS.Platform = process.platform,
+): AlwaysOnTopLevel => (platform === "win32" ? "pop-up-menu" : "floating");
+
+/** Display roles come from the route/profile, never from the operator's label. */
+export const getDefaultAlwaysOnTopForSurface = (
+  surface?: string,
+): boolean =>
+  surface === "projector" ||
+  surface === "monitor" ||
+  surface === "board";
+
+export const resolveAlwaysOnTopForSurface = (
+  surface: string | undefined,
+  preference?: boolean,
+): boolean =>
+  typeof preference === "boolean"
+    ? preference
+    : getDefaultAlwaysOnTopForSurface(surface);
+
 const setAlwaysOnTopSafely = (window: BrowserWindow, value: boolean): void => {
   if (window.isDestroyed()) return;
   try {
-    window.setAlwaysOnTop(value);
+    if (value) {
+      window.setAlwaysOnTop(true, getAlwaysOnTopLevel());
+    } else {
+      window.setAlwaysOnTop(false);
+    }
   } catch {
     // Native window teardown can race a pending fullscreen completion.
   }
+};
+
+/** Apply the configured preference only while this native window is fullscreen. */
+export const applyAlwaysOnTopPolicy = (
+  window: BrowserWindow,
+  enabled: boolean,
+): boolean => {
+  const shouldBeOnTop =
+    !window.isDestroyed() && enabled && window.isFullScreen();
+  setAlwaysOnTopSafely(window, shouldBeOnTop);
+  return shouldBeOnTop;
+};
+
+/** Keep fullscreen transitions aligned with the current local preference. */
+export const setupAlwaysOnTopPolicy = (
+  window: BrowserWindow,
+  getEnabled: () => boolean,
+): (() => void) => {
+  if (window.isDestroyed()) return () => undefined;
+  const onFullScreenChanged = () => {
+    applyAlwaysOnTopPolicy(window, getEnabled());
+  };
+  window.on("enter-full-screen", onFullScreenChanged);
+  window.on("leave-full-screen", onFullScreenChanged);
+  onFullScreenChanged();
+  return () => {
+    try {
+      if (!window.isDestroyed()) {
+        window.removeListener("enter-full-screen", onFullScreenChanged);
+        window.removeListener("leave-full-screen", onFullScreenChanged);
+      }
+    } catch {
+      // Window teardown can race lifecycle cleanup.
+    }
+  };
 };
 
 type PlacementOperation = {
@@ -205,6 +272,58 @@ type PlacementOperation = {
 };
 
 const placementOperations = new WeakMap<BrowserWindow, PlacementOperation>();
+
+export const getFailedWindowRecoveryAction = (
+  requestedDisplayId: number,
+  currentDisplayId: number | undefined,
+  requestedDisplayAvailable: boolean,
+): "reload" | "move" | "unavailable" => {
+  if (!requestedDisplayAvailable) return "unavailable";
+  return currentDisplayId === requestedDisplayId ? "reload" : "move";
+};
+
+export const createDisplayWindowPlacementTracker = (
+  getDisplayById: (displayId: number) => Electron.Display | undefined,
+  getActualDisplayId: (window: BrowserWindow) => number | undefined,
+) => {
+  const validators = new WeakMap<
+    BrowserWindow,
+    { validate: (window: BrowserWindow) => boolean; setExpectedDisplayId: (displayId: number) => void }
+  >();
+  return {
+    register(window: BrowserWindow, initialDisplayId: number): () => boolean {
+      let expectedDisplayId = initialDisplayId;
+      const validator = {
+        validate: (candidate: BrowserWindow) => Boolean(
+          getDisplayById(expectedDisplayId) &&
+            getActualDisplayId(candidate) === expectedDisplayId,
+        ),
+        setExpectedDisplayId: (displayId: number) => {
+          expectedDisplayId = displayId;
+        },
+      };
+      validators.set(window, validator);
+      return () => validator.validate(window);
+    },
+    recordPlacedDisplay(window: BrowserWindow, displayId: number): void {
+      validators.get(window)?.setExpectedDisplayId(displayId);
+    },
+  };
+};
+
+export const createWindowPlacementRequestGuard = () => {
+  const generations = new Map<string, number>();
+  return {
+    begin(windowKey: string): number {
+      const generation = (generations.get(windowKey) ?? 0) + 1;
+      generations.set(windowKey, generation);
+      return generation;
+    },
+    isCurrent(windowKey: string, generation: number): boolean {
+      return generations.get(windowKey) === generation;
+    },
+  };
+};
 
 export const waitForFullScreenState = (
   window: BrowserWindow,
@@ -397,7 +516,11 @@ export const setupDisplayWindowFailureListeners = (
     isMainFrame: boolean,
   ) => {
     // Electron reports aborted navigations during renderer redirects as -3.
-    if (isMainFrame && errorCode !== -3) {
+    // A superseded main-frame navigation can fail after the replacement has
+    // already started. Keep that late event from failing the active attempt.
+    const currentMainFrameStillLoading = typeof webContents.isLoadingMainFrame === "function" &&
+      webContents.isLoadingMainFrame();
+    if (isMainFrame && errorCode !== -3 && !currentMainFrameStillLoading) {
       onFailure(`The display could not load: ${errorDescription}`);
     }
   };
@@ -502,59 +625,100 @@ export const setupReadyToShow = (
     isCurrentWindow?: () => boolean;
     saveWindowState?: boolean;
     validatePlacement?: () => boolean;
-    onMainFrameLoaded?: () => void;
-    onReady?: () => void;
-    onFailure?: (message: string) => void;
+    applyAlwaysOnTopPolicy?: () => void;
+    onMainFrameLoadStarted?: () => number | null;
+    onMainFrameLoaded?: (loadAttemptId: number) => void;
+    onReady?: (loadAttemptId: number) => void;
+    onFailure?: (message: string, loadAttemptId: number) => void;
   } = {},
 ): (() => void) => {
   let disposed = false;
-  let topTimer: ReturnType<typeof setTimeout> | null = null;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadAttemptId = 1;
   let hasMainFrameLoaded = false;
   let hasInitialPaint = false;
-  let readinessStarted = false;
+  let readinessStartedForAttempt = 0;
+  let observedMainFrameNavigation = false;
+  let initialNativeReadinessComplete = false;
   const readinessAbortController = new AbortController();
   const webContents = window.webContents;
   const isCurrent = () => !disposed && (options.isCurrentWindow?.() ?? true);
+  const isCurrentAttempt = (attempt: number) => isCurrent() && attempt === loadAttemptId;
   const turnAlwaysOnTopOff = () => {
-    if (topTimer !== null) {
-      clearTimeout(topTimer);
-      topTimer = null;
-    }
     setAlwaysOnTopSafely(window, false);
   };
-  const onMainFrameLoaded = () => {
-    hasMainFrameLoaded = true;
-    options.onMainFrameLoaded?.();
-    startReadinessWhenComplete();
-  };
-  const onReadyToShow = () => {
-    hasInitialPaint = true;
-    startReadinessWhenComplete();
-  };
-  const startReadinessWhenComplete = () => {
-    if (
-      readinessStarted ||
-      !hasMainFrameLoaded ||
-      !hasInitialPaint ||
-      window.isDestroyed() ||
-      !isCurrent()
-    ) {
-      return;
-    }
-    readinessStarted = true;
+  const clearStartupTimer = () => {
     if (startupTimer !== null) {
       clearTimeout(startupTimer);
       startupTimer = null;
     }
+  };
+  const startStartupTimer = (attempt: number) => {
+    clearStartupTimer();
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (!window.isDestroyed() && isCurrentAttempt(attempt)) {
+        options.onFailure?.("The display did not finish opening.", attempt);
+      }
+    }, DISPLAY_WINDOW_STARTUP_TIMEOUT_MS);
+  };
+  const onMainFrameLoadStarted = (
+    _event: Electron.Event,
+    _navigationUrl: string,
+    isInPlace: boolean,
+    isMainFrame: boolean,
+  ) => {
+    if (!isMainFrame || isInPlace) return;
+    if (options.onMainFrameLoadStarted) {
+      const nextAttempt = options.onMainFrameLoadStarted();
+      if (nextAttempt === null) return;
+      loadAttemptId = nextAttempt;
+    } else if (observedMainFrameNavigation) {
+      loadAttemptId += 1;
+    }
+    observedMainFrameNavigation = true;
+    hasMainFrameLoaded = false;
+    readinessStartedForAttempt = 0;
+    startStartupTimer(loadAttemptId);
+  };
+  const onMainFrameLoaded = () => {
+    const currentAttempt = loadAttemptId;
+    hasMainFrameLoaded = true;
+    options.onMainFrameLoaded?.(currentAttempt);
+    if (initialNativeReadinessComplete) {
+      clearStartupTimer();
+      if (isCurrentAttempt(currentAttempt)) options.onReady?.(currentAttempt);
+      return;
+    }
+    startReadinessWhenComplete(currentAttempt);
+  };
+  const onReadyToShow = () => {
+    hasInitialPaint = true;
+    startReadinessWhenComplete(loadAttemptId);
+  };
+  const startReadinessWhenComplete = (attempt: number) => {
+    if (
+      readinessStartedForAttempt === attempt ||
+      !hasMainFrameLoaded ||
+      !hasInitialPaint ||
+      window.isDestroyed() ||
+      !isCurrentAttempt(attempt)
+    ) {
+      return;
+    }
+    readinessStartedForAttempt = attempt;
+    clearStartupTimer();
     void (async () => {
       try {
-        if (options.validatePlacement && !options.validatePlacement()) {
-          turnAlwaysOnTopOff();
-          options.onFailure?.("The selected display is no longer available.");
+        if (initialNativeReadinessComplete) {
+          if (isCurrentAttempt(attempt)) options.onReady?.(attempt);
           return;
         }
-        setAlwaysOnTopSafely(window, true);
+        if (options.validatePlacement && !options.validatePlacement()) {
+          turnAlwaysOnTopOff();
+          options.onFailure?.("The selected display is no longer available.", attempt);
+          return;
+        }
         window.show();
         window.focus();
         window.moveTop();
@@ -563,45 +727,40 @@ export const setupReadyToShow = (
           true,
           readinessAbortController.signal,
         );
-        if (!enteredFullScreen || window.isDestroyed() || !isCurrent()) {
-          if (!window.isDestroyed() && isCurrent()) {
+        if (!enteredFullScreen || window.isDestroyed() || !isCurrentAttempt(attempt)) {
+          if (!window.isDestroyed() && isCurrentAttempt(attempt)) {
             turnAlwaysOnTopOff();
-            options.onFailure?.("The display could not enter fullscreen.");
+            options.onFailure?.("The display could not enter fullscreen.", attempt);
           }
           return;
         }
         if (options.validatePlacement && !options.validatePlacement()) {
           turnAlwaysOnTopOff();
-          options.onFailure?.("The selected display is no longer available.");
+          options.onFailure?.("The selected display is no longer available.", attempt);
           return;
         }
+        options.applyAlwaysOnTopPolicy?.();
+        window.moveTop();
         if (options.saveWindowState !== false) {
           windowStateManager.saveWindowState(windowType, window);
         }
-        options.onReady?.();
-        topTimer = setTimeout(() => {
-          topTimer = null;
-          if (!window.isDestroyed() && isCurrent()) {
-            setAlwaysOnTopSafely(window, false);
-          }
-        }, 100);
+        initialNativeReadinessComplete = true;
+        options.onReady?.(attempt);
       } catch (error) {
+        if (!isCurrentAttempt(attempt)) return;
         turnAlwaysOnTopOff();
         options.onFailure?.(
           error instanceof Error ? error.message : "The display could not open.",
+          attempt,
         );
       }
     })();
   };
   if (window.isDestroyed() || webContents.isDestroyed()) return () => undefined;
+  webContents.on("did-start-navigation", onMainFrameLoadStarted);
   webContents.on("did-finish-load", onMainFrameLoaded);
   window.once("ready-to-show", onReadyToShow);
-  startupTimer = setTimeout(() => {
-    startupTimer = null;
-    if (!window.isDestroyed() && isCurrent()) {
-      options.onFailure?.("The display did not finish opening.");
-    }
-  }, DISPLAY_WINDOW_STARTUP_TIMEOUT_MS);
+  startStartupTimer(loadAttemptId);
 
   return () => {
     disposed = true;
@@ -611,40 +770,32 @@ export const setupReadyToShow = (
         window.removeListener("ready-to-show", onReadyToShow);
       }
       if (!webContents.isDestroyed()) {
+        webContents.removeListener("did-start-navigation", onMainFrameLoadStarted);
         webContents.removeListener("did-finish-load", onMainFrameLoaded);
       }
     } catch {
       // Window and webContents can be destroyed before their lifecycle cleanup.
     }
-    if (startupTimer !== null) {
-      clearTimeout(startupTimer);
-      startupTimer = null;
-    }
-    if (topTimer !== null) {
-      clearTimeout(topTimer);
-      topTimer = null;
-    }
+    clearStartupTimer();
     turnAlwaysOnTopOff();
   };
 };
 
 export const focusWindow = async (
   window: BrowserWindow | null,
+  getAlwaysOnTopEnabled: () => boolean = () => true,
+  isCurrentWindow: () => boolean = () => true,
 ): Promise<boolean> => {
-  if (!window || window.isDestroyed()) return false;
+  if (!window || window.isDestroyed() || !isCurrentWindow()) return false;
 
   if (!window.isFullScreen() && !(await waitForFullScreenState(window, true))) {
     return false;
   }
-  if (window.isDestroyed()) return false;
-  window.setAlwaysOnTop(true);
+  if (window.isDestroyed() || !isCurrentWindow()) return false;
+  applyAlwaysOnTopPolicy(window, getAlwaysOnTopEnabled());
   window.show();
   window.focus();
   window.moveTop();
-
-  setTimeout(() => {
-    setAlwaysOnTopSafely(window, false);
-  }, 100);
 
   return true;
 };

@@ -1,3 +1,5 @@
+import { resolveOccurrenceServiceDate } from "../shared/teamScheduleOccurrences.ts";
+
 export const TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION = 3;
 
 const isPlainDate = (value) => {
@@ -7,23 +9,7 @@ const isPlainDate = (value) => {
 };
 
 const occurrenceServiceDate = (occurrence, timeZone) => {
-  if (isPlainDate(occurrence?.serviceDate)) return occurrence.serviceDate;
-  const identityDate = String(occurrence?.occurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1];
-  if (isPlainDate(identityDate)) return identityDate;
-  const startsAt = new Date(occurrence?.startsAt || "");
-  if (!Number.isFinite(startsAt.getTime())) return "";
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: timeZone || "UTC",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(startsAt);
-    const date = `${parts.find((part) => part.type === "year")?.value}-${parts.find((part) => part.type === "month")?.value}-${parts.find((part) => part.type === "day")?.value}`;
-    return isPlainDate(date) ? date : "";
-  } catch {
-    return "";
-  }
+  return resolveOccurrenceServiceDate(occurrence, timeZone || "UTC");
 };
 
 /** Project every primary and shadow assignment into a queryable member list. */

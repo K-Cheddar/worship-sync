@@ -211,6 +211,35 @@ test("requested board access is tenant-scoped and does not depend on Bible readi
   assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a", "worship-sync-$boards-church-a"]);
 });
 
+test("an unauthorized direct board credential request is rejected before board provisioning", async () => {
+  let ensuredBoard = false;
+  let issued = false;
+  const handler = createCouchDbCredentialsHandler({
+    resolveRequestBootstrap: async () => ({
+      authenticated: true,
+      sessionKind: "human",
+      churchId: "church-a",
+      churchStatus: "active",
+      database: "church-a",
+      role: "member",
+      controllerAccess: "view",
+      user: { uid: "user-a" },
+    }),
+    ensureDatabaseSecure: async () => undefined,
+    ensureBibleDatabaseSecure: async () => undefined,
+    ensureBoardDatabaseSecure: async () => { ensuredBoard = true; },
+    issueCredential: () => { issued = true; throw new Error("must not issue"); },
+  });
+  const response = createResponse();
+  await handler({ query: { includeBoardDatabase: "true" } }, response);
+  assert.equal(response.statusCode, 403);
+  assert.deepEqual(response.body, {
+    error: "Board synchronization is not available for this session.",
+  });
+  assert.equal(ensuredBoard, false);
+  assert.equal(issued, false);
+});
+
 test("board authorization failure does not prevent content and Bible credentials", async () => {
   let issued;
   const handler = createCouchDbCredentialsHandler({

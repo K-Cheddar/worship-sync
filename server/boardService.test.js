@@ -109,7 +109,7 @@ test("validateBoardPostTextUpdate validates message edits", () => {
   });
 });
 
-test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", () => {
+test("assertAttendeeCanMutateBoardPost requires an owner credential and current board", () => {
   const aliasDoc = {
     aliasId: "sunday",
     currentBoardId: "board-a",
@@ -128,7 +128,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     { ok: true },
   );
@@ -137,7 +137,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
-      requestAuthorId: "other",
+      ownerCredentialValid: false,
     }),
     {
       ok: false,
@@ -150,7 +150,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: { ...postDoc, boardId: "old-board" },
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     {
       ok: false,
@@ -164,7 +164,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: legacyPost,
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     {
       ok: false,
@@ -177,7 +177,7 @@ test("assertAttendeeCanMutateBoardPost enforces alias, session, and author id", 
     assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc: { ...postDoc, deleted: true },
-      requestAuthorId: "p1",
+      ownerCredentialValid: true,
     }),
     {
       ok: false,

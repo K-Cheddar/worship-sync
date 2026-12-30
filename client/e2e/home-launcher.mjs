@@ -12,6 +12,7 @@ const root = process.cwd();
 const buildDirectory = await mkdtemp(join(tmpdir(), "worshipsync-home-launcher-"));
 const outputDirectory = join(buildDirectory, "dist");
 const screenshotDirectory = process.env.WORSHIPSYNC_HOME_SCREENSHOT_DIR;
+const featureHintScreenshotDirectory = process.env.WORSHIPSYNC_FEATURE_HINT_SCREENSHOT_DIR;
 const virtualModules = new Map([
   ["\0home-launcher-menu", `import React from "react"; export default function HomeToolbarMenu(){return React.createElement("button", {"aria-label":"Open menu"}, "Menu");}`],
   ["\0home-launcher-user", `import React from "react"; export default function UserSection(){return React.createElement("div", null, "Account");}`],
@@ -128,6 +129,28 @@ try {
     throw error;
   }
   await page.getByRole("heading", { name: "What's happening" }).waitFor();
+  const featureHint = page.getByRole("group", { name: "Make it yours" });
+  await featureHint.waitFor();
+  assert.ok(await featureHint.getByText(/mobile navigation/i).isVisible(), "phone hint should mention mobile navigation customization");
+  if (featureHintScreenshotDirectory) {
+    await mkdir(featureHintScreenshotDirectory, { recursive: true });
+    await page.screenshot({ path: join(featureHintScreenshotDirectory, "home-feature-hint-mobile.png"), animations: "disabled" });
+  }
+  for (const width of [320, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.ok(await featureHint.isVisible(), `the hint should remain visible at ${width}px`);
+    const hintBounds = await featureHint.boundingBox();
+    assert.ok(hintBounds && hintBounds.x >= 0 && hintBounds.x + hintBounds.width <= width,
+      `the hint should remain within the ${width}px viewport: ${JSON.stringify(hintBounds)}`);
+    if (width === 1440) {
+      assert.ok(await featureHint.getByText("Personalize your home screen with the shortcuts and sections that matter to you.", { exact: true }).isVisible(), "desktop hint should retain the requested copy");
+      assert.equal(await featureHint.getByText(/mobile navigation/i).isVisible(), false, "desktop hint should omit mobile-only guidance");
+      if (featureHintScreenshotDirectory) {
+        await page.screenshot({ path: join(featureHintScreenshotDirectory, "home-feature-hint-desktop.png"), animations: "disabled" });
+      }
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
   const serviceCard = page.getByRole("heading", { name: "Sunday Worship" }).locator("xpath=ancestor::section");
   assert.equal(await page.getByRole("heading", { name: "Sunday Worship" }).count(), 1, "matching service and assignment information should share one card");
   assert.equal(await serviceCard.getByText("Keys").count(), 1);
@@ -359,8 +382,26 @@ try {
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844.png"), animations: "disabled" });
-  await page.getByRole("button", { name: /Display outputs/ }).scrollIntoViewIfNeeded();
-  await page.getByRole("button", { name: /Display outputs/ }).click();
+  const displayOutputsButton = page.getByRole("button", { name: /Display outputs/ });
+  await displayOutputsButton.scrollIntoViewIfNeeded();
+  const displayOutputsHeight = () => displayOutputsButton.evaluate((element) => element.getBoundingClientRect().height);
+  assert.ok((await displayOutputsHeight()) >= 44, "Display outputs meets the 44px mobile touch target");
+  await page.setViewportSize({ width: 767, height: 844 });
+  assert.ok((await displayOutputsHeight()) >= 44, "Display outputs keeps its mobile target below the md breakpoint");
+  await page.setViewportSize({ width: 768, height: 844 });
+  assert.equal(await displayOutputsHeight(), 32, "Display outputs is 32px at the md breakpoint");
+  await page.setViewportSize({ width: 1280, height: 844 });
+  assert.equal(await displayOutputsHeight(), 32, "Display outputs is 32px on desktop");
+  const displayOutputsTransition = await displayOutputsButton.evaluate((element) => getComputedStyle(element).transitionProperty);
+  assert.doesNotMatch(displayOutputsTransition, /(^|,\s*)(all|height|min-height)/, "the control does not animate its dimensions across breakpoints");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await displayOutputsButton.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await displayOutputsButton.evaluate((element) => element.matches(":focus-visible")), true, "keyboard focus remains visible on Display outputs");
+  await page.keyboard.press("Enter");
+  assert.equal(await displayOutputsButton.getAttribute("aria-expanded"), "true", "keyboard activation expands Display outputs");
+  console.log("[home launcher] verified Display outputs: 44px below md, 32px at and above md, visible keyboard focus, and keyboard expansion");
   await page.getByRole("heading", { name: "Fullscreen in the browser" }).waitFor();
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844-bottom.png"), animations: "disabled" });
   const copyOutputLink = page.getByRole("button", { name: "Copy Sanctuary browser source link" });

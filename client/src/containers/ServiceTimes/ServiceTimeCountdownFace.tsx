@@ -1,6 +1,7 @@
 import type { AnimationEvent, CSSProperties } from "react";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { ServiceTime } from "../../types";
+import { resolveServiceTimeCountdownAppearance } from "./serviceTimeCountdownAppearance";
 import { cn } from "@/utils/cnHelper";
 import {
   serviceTimeOverlayContentClassName,
@@ -84,12 +85,15 @@ const clampedNextServiceTimeFontSize = (nameCqw: number, timeCqw: number) => {
 
 export type ServiceTimeCountdownTimeDisplay =
   | "default"
-  /** When `timeText` is `0` (countdown just ended), fade to animated white ellipses instead of the digit. */
+  /** When `timeText` is `0` (countdown just ended), fade to animated ellipses instead of the digit. */
   | "livePulseAtZero";
 
 export type ServiceTimeCountdownFaceProps = {
-  service: Pick<ServiceTime, "name" | "color" | "background"> &
-  Partial<Pick<ServiceTime, "nameFontSize" | "timeFontSize" | "shouldShowName">>;
+  service: Pick<ServiceTime, "name"> &
+  Partial<Pick<
+    ServiceTime,
+    "color" | "background" | "nameFontSize" | "timeFontSize" | "shouldShowName"
+  >>;
   timeText: string;
   timeDisplay?: ServiceTimeCountdownTimeDisplay;
   /** `/stream-info`: `streamFullscreen` (vw). Previews: `previewFrame`. Next-service row: `nextServicePanel`. */
@@ -166,8 +170,9 @@ const ServiceTimeCountdownFace = ({
   nameClassName = "leading-none",
   timeClassName = "leading-none tabular-nums tracking-tight transition-width",
 }: ServiceTimeCountdownFaceProps) => {
-  const nameSize = service.nameFontSize ?? 12;
-  const timeSize = service.timeFontSize ?? 35;
+  const appearance = resolveServiceTimeCountdownAppearance(service);
+  const nameSize = appearance.nameFontSize;
+  const timeSize = appearance.timeFontSize;
   const { nameFontSize, timeFontSize, unit: fontUnit } = getFontSizes(
     fontSpec,
     nameSize,
@@ -185,7 +190,7 @@ const ServiceTimeCountdownFace = ({
     }
     return undefined;
   })();
-  const shouldShowName = service.shouldShowName !== false;
+  const shouldShowName = appearance.shouldShowName;
   const showLivePulse =
     timeDisplay === "livePulseAtZero" && timeText === "0";
   /** Stream-info + Upcoming service: centered time, min width ≈ four tabular digits (5ch — `ch` runs slightly narrow vs tabular glyphs). */
@@ -226,8 +231,8 @@ const ServiceTimeCountdownFace = ({
       className={`${serviceTimeOverlayContentClassName}${includeNameTimeGap ? ` ${serviceTimeOverlayContentGapClassName}` : ""
         } ${paddingClassName(paddingSpec)}`}
       style={{
-        color: service.color || undefined,
-        backgroundColor: service.background || undefined,
+        color: appearance.color,
+        backgroundColor: appearance.background,
         ...containerPaddingStyle,
         ...extraSurfaceStyle,
       }}
@@ -277,15 +282,18 @@ const ServiceTimeCountdownFace = ({
             aria-label="Service is starting"
           >
             <span
-              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full bg-white shadow-[0_0_0.08em_rgba(255,255,255,0.35)] animate-service-time-ellipsis-1 motion-reduce:animate-none motion-reduce:opacity-90"
+              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full animate-service-time-ellipsis-1 motion-reduce:animate-none motion-reduce:opacity-90"
+              style={{ backgroundColor: appearance.color, boxShadow: `0 0 0.08em color-mix(in srgb, ${appearance.color} 35%, transparent)` }}
               aria-hidden
             />
             <span
-              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full bg-white shadow-[0_0_0.08em_rgba(255,255,255,0.35)] animate-service-time-ellipsis-2 motion-reduce:animate-none motion-reduce:opacity-90"
+              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full animate-service-time-ellipsis-2 motion-reduce:animate-none motion-reduce:opacity-90"
+              style={{ backgroundColor: appearance.color, boxShadow: `0 0 0.08em color-mix(in srgb, ${appearance.color} 35%, transparent)` }}
               aria-hidden
             />
             <span
-              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full bg-white shadow-[0_0_0.08em_rgba(255,255,255,0.35)] animate-service-time-ellipsis-3 motion-reduce:animate-none motion-reduce:opacity-90"
+              className="inline-block h-[0.22em] w-[0.52em] shrink-0 rounded-full animate-service-time-ellipsis-3 motion-reduce:animate-none motion-reduce:opacity-90"
+              style={{ backgroundColor: appearance.color, boxShadow: `0 0 0.08em color-mix(in srgb, ${appearance.color} 35%, transparent)` }}
               aria-hidden
             />
           </span>

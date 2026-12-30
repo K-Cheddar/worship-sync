@@ -187,8 +187,8 @@ const FilteredItem = ({
   }
   if (!libraryColumns && compactLayout) {
     rowColumns = selectionMode
-      ? "grid grid-cols-[44px_20px_minmax(0,1fr)_auto] gap-1"
-      : "grid grid-cols-[20px_minmax(0,1fr)_auto] gap-1";
+      ? FILTERED_COMPACT_LIBRARY_SELECTION_GRID_COLUMNS
+      : FILTERED_COMPACT_LIBRARY_GRID_COLUMNS;
   }
 
   const iconColumn = selectionMode ? "col-start-2" : "col-start-1";
@@ -342,10 +342,8 @@ const FilteredItem = ({
             "flex min-w-0 items-center justify-end gap-1",
             compactLayout && stackCompactActions
               ? cn(selectionMode ? "col-span-2 col-start-1" : "col-start-1", "row-start-2")
-              : compactLayout && libraryColumns
+              : compactLayout
                 ? cn(selectionMode ? "col-start-3" : "col-start-2", "row-start-1")
-                : compactLayout
-                  ? cn(selectionMode ? "col-start-4" : "col-start-3", "row-start-1")
                   : libraryColumns
                     ? cn(wideActionsColumn, "row-start-1")
                     : "row-start-1 col-start-3",

@@ -199,12 +199,12 @@ export const validateBoardPostTextUpdate = ({ text }) => {
 
 /**
  * Ensures the post belongs to this board alias and current session, and that
- * `requestAuthorId` matches the post's stored participant id.
+ * the server has verified the owner credential scoped to this exact post.
  */
 export const assertAttendeeCanMutateBoardPost = ({
   aliasDoc,
   postDoc,
-  requestAuthorId,
+  ownerCredentialValid,
 }) => {
   if (!postDoc || postDoc.docType !== "board-post") {
     return { ok: false, status: 404, error: "Post not found." };
@@ -222,10 +222,7 @@ export const assertAttendeeCanMutateBoardPost = ({
     };
   }
 
-  const postAuthorId = normalizeBoardParticipantId(postDoc.authorId);
-  const normalizedRequest = normalizeBoardParticipantId(requestAuthorId);
-
-  if (!postAuthorId) {
+  if (!normalizeBoardParticipantId(postDoc.authorId)) {
     return {
       ok: false,
       status: 403,
@@ -233,7 +230,7 @@ export const assertAttendeeCanMutateBoardPost = ({
     };
   }
 
-  if (!normalizedRequest || normalizedRequest !== postAuthorId) {
+  if (ownerCredentialValid !== true) {
     return {
       ok: false,
       status: 403,

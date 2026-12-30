@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/utils/cnHelper";
 import {
   ArrowRightCircle,
@@ -15,6 +15,10 @@ import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import Input from "../components/Input/Input";
 import TextArea from "../components/TextArea/TextArea";
 import { createBoardPost, deleteOwnBoardPost, updateOwnBoardPost } from "../boards/api";
+import {
+  getBoardPostOwnerCredential,
+  storeBoardPostOwnerCredential,
+} from "../boards/boardPostOwnerCredentials";
 import { useBoardData } from "../boards/useBoardData";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
 import { BoardModeratorReplyBadge } from "../boards/BoardModeratorReplyBadge";
@@ -70,7 +74,11 @@ const BoardPage = () => {
     loadPosts,
     retryNow,
     clearBoard,
-  } = useBoardData(aliasId, { viewerAuthorId: participantId });
+    reconcilePost,
+    beginPostCreation,
+  } = useBoardData(aliasId);
+  const activeAliasIdRef = useRef(aliasId);
+  activeAliasIdRef.current = aliasId;
   const [author, setAuthor] = useState("");
   const [nameLocked, setNameLocked] = useState(false);
   const [text, setText] = useState("");
@@ -264,12 +272,24 @@ const BoardPage = () => {
     if (!aliasId) return;
     setIsSubmitting(true);
     setPostSubmitError("");
+    const postCreateContext = beginPostCreation();
     try {
-      await createBoardPost(aliasId, {
+      const result = await createBoardPost(aliasId, {
         author,
         authorId: participantId,
         text,
+        ...(alias?.currentBoardId ? { expectedBoardId: alias.currentBoardId } : {}),
       });
+      storeBoardPostOwnerCredential({
+        aliasId,
+        postDocId: result.post._id,
+        boardId: result.post.boardId,
+        credential: result.ownerCredential,
+        expiresAt: result.ownerCredentialExpiresAt,
+      });
+      if (activeAliasIdRef.current === aliasId) {
+        reconcilePost(result.post, postCreateContext);
+      }
       setText("");
     } catch (nextError) {
       setPostSubmitError(
@@ -308,8 +328,17 @@ const BoardPage = () => {
     return isCurrentUserPost(post.author);
   };
 
+  const hasOwnerCredential = (post: DBBoardPost) => Boolean(
+    getBoardPostOwnerCredential({
+      aliasId,
+      postDocId: post._id,
+      boardId: post.boardId,
+    }),
+  );
+
   const canMutatePost = (post: DBBoardPost) =>
-    isBoardPostOwnedByParticipant(post, { authorId: participantId });
+    isBoardPostOwnedByParticipant(post, { authorId: participantId }) &&
+    hasOwnerCredential(post);
 
   const openEditPostModal = (post: DBBoardPost) => {
     setEditPost(post);
@@ -330,7 +359,7 @@ const BoardPage = () => {
     setEditPostError("");
     try {
       await updateOwnBoardPost(aliasId, editPost._id, {
-        authorId: participantId,
+        boardId: editPost.boardId,
         text: editPostText,
       });
       closeEditPostModal();
@@ -356,7 +385,7 @@ const BoardPage = () => {
     setDeletePostError("");
     try {
       await deleteOwnBoardPost(aliasId, deletePost._id, {
-        authorId: participantId,
+        boardId: deletePost.boardId,
       });
       closeDeletePostModal();
       void loadPosts();
@@ -615,6 +644,10 @@ const BoardPage = () => {
                   const showAsMine = isMine && !isHiddenFromOthers;
                   const showPostActions =
                     nameLocked && canMutatePost(post);
+                  const showOwnershipLimitation =
+                    !canMutatePost(post) &&
+                    (isBoardPostOwnedByParticipant(post, { authorId: participantId }) ||
+                      (!post.authorId && isCurrentUserPost(post.author)));
                   return (
                     <article
                       key={post._id}
@@ -710,6 +743,11 @@ const BoardPage = () => {
                         text={post.text}
                         isMine={showAsMine}
                       />
+                      {showOwnershipLimitation && (
+                        <p className="mt-3 text-xs text-stone-400">
+                          Ownership can’t be verified on this device, so editing and deleting aren’t available.
+                        </p>
+                      )}
                     </article>
                   );
                 })}

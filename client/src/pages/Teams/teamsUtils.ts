@@ -32,6 +32,7 @@ import { formatPlainDate, parsePlainDate } from "../../utils/plainDate";
 import { calendarDateInTimeZone, getOccurrenceDate, oneTimeServiceInstant } from "../../utils/teamScheduleOccurrences";
 import { buildShareablePublicPathUrl } from "../../utils/environment";
 import { emptyData } from "./teamsConstants";
+import { DEFAULT_SERVICE_TIME_COUNTDOWN_APPEARANCE } from "../../containers/ServiceTimes/serviceTimeCountdownAppearance";
 import {
   DEFAULT_SERVING_FREQUENCY,
   resolveMemberMinorStatus,
@@ -1434,12 +1435,16 @@ export const buildServiceTimeUpdate = (
     id: existing?.id || generateRandomId(),
     name: String(draft.name || "").trim(),
     timerType: "countdown",
-    color: existing?.color,
-    background: existing?.background,
-    position: existing?.position,
-    nameFontSize: existing?.nameFontSize,
-    timeFontSize: existing?.timeFontSize,
-    shouldShowName: existing?.shouldShowName,
+    ...(existing
+      ? {
+          color: existing.color,
+          background: existing.background,
+          position: existing.position,
+          nameFontSize: existing.nameFontSize,
+          timeFontSize: existing.timeFontSize,
+          shouldShowName: existing.shouldShowName,
+        }
+      : DEFAULT_SERVICE_TIME_COUNTDOWN_APPEARANCE),
     positionRequirements:
       draft.positionRequirements ?? existing?.positionRequirements,
     defaultPlanTemplateId: draft.defaultPlanTemplateId || undefined,

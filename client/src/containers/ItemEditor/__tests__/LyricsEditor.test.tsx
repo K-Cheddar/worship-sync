@@ -1,4 +1,4 @@
-import { act } from "react";
+import { StrictMode, act } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ToastData } from "../../../components/Toast/ToastContainer";
 import LyricsEditor from "../LyricsEditor";
@@ -10,6 +10,11 @@ import type { DBItem } from "../../../types";
 import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
 import * as songLibraryEditRecovery from "../../../utils/songLibraryEditRecovery";
 import { createMockGlobalContext } from "../../../test/mocks";
+import "core-js/stable/structured-clone";
+import "fake-indexeddb/auto";
+import PouchDB from "pouchdb-browser";
+import { createSongV2 } from "../../../utils/songV2Writer";
+import { loadSong, saveSong, songToLibraryProjection } from "../../../utils/songPersistence";
 
 type ShowToastArg = string | Omit<ToastData, "id">;
 
@@ -307,6 +312,123 @@ describe("LyricsEditor", () => {
         words: id + " unique lyrics", slideSpan: 1 }],
       songOrder: [{ id: id + "-order", name: "Verse" }],
     }],
+  });
+
+  it("adopts concurrently merged Song V2 children after a save", async () => {
+    const songId = `editor-save-merge-${Date.now()}`;
+    const db = new PouchDB(songId, { adapter: "idb" });
+    jest.spyOn(db, "changes").mockReturnValue({
+      on: jest.fn().mockReturnThis(),
+      cancel: jest.fn(),
+    } as never);
+    const owner = {
+      scopeId: `lyrics-library-test/church-test/${songId}`,
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: songId,
+    };
+    setActiveContentDatabase(owner, db);
+    const source = {
+      _id: songId,
+      type: "song",
+      name: "Concurrent editor song",
+      selectedArrangement: 0,
+      slides: [],
+      songMetadata: { artist: "Original artist" },
+      arrangements: [{
+        id: "main",
+        name: "Master",
+        formattedLyrics: [{ id: "verse", name: "Verse", type: "Verse", words: "Original words", slideSpan: 1 }],
+        songOrder: [{ id: "order-verse", name: "Verse" }],
+        slides: ["A", "B"].map((id) => ({
+          id,
+          name: `Verse ${id}`,
+          type: "Verse",
+          boxes: [{ id: `box-${id}`, words: `Original ${id}`, width: 1280, height: 720 }],
+        })),
+      }],
+    } as unknown as DBItem;
+
+    try {
+      await createSongV2(db, source);
+      const initialBaseline = await loadSong(db, songId);
+      const saveLyrics = jest.fn(async (payload: {
+        baselineSong: DBItem;
+        arrangements: DBItem["arrangements"];
+        selectedArrangement: number;
+        songMetadata?: DBItem["songMetadata"];
+      }) => saveSong(db, {
+        ...payload.baselineSong,
+        arrangements: payload.arrangements,
+        selectedArrangement: payload.selectedArrangement,
+        songMetadata: payload.songMetadata,
+      }, payload.baselineSong));
+      const view = render(
+        <ControllerInfoContext.Provider value={{ db } as never}>
+          <LyricsEditor
+            song={songToLibraryProjection(initialBaseline)}
+            isOpen
+            onClose={jest.fn()}
+            onSaveLyrics={saveLyrics}
+          />
+        </ControllerInfoContext.Provider>,
+      );
+      await waitForLyricsEditorPanelReady();
+
+      act(() => {
+        lastArrangementProps[0].setLocalArrangements((current: DBItem["arrangements"]) =>
+          current.map((arrangement) => ({
+            ...arrangement,
+            slides: arrangement.slides.map((slide) => slide.id === "A"
+              ? { ...slide, boxes: [{ ...slide.boxes[0], words: "Editor A" }] }
+              : slide),
+          })),
+        );
+      });
+
+      const peerDraft = JSON.parse(JSON.stringify(initialBaseline)) as DBItem;
+      peerDraft.arrangements[0].slides[1].boxes[0].words = "Peer B";
+      await saveSong(db, peerDraft, initialBaseline);
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(saveLyrics).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved on this device"));
+      const firstSavedSong = await loadSong(db, songId);
+      expect(firstSavedSong.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A", "Peer B"]);
+      await waitFor(() => {
+        const currentArrangementProps = lastArrangementProps[lastArrangementProps.length - 1];
+        expect(currentArrangementProps.localArrangements[0].slides[1].boxes[0].words).toBe("Peer B");
+      });
+
+      const currentArrangementProps = lastArrangementProps[lastArrangementProps.length - 1];
+      act(() => {
+        currentArrangementProps.setLocalArrangements((current: DBItem["arrangements"]) =>
+          current.map((arrangement) => ({
+            ...arrangement,
+            slides: arrangement.slides.map((slide) => slide.id === "A"
+              ? { ...slide, boxes: [{ ...slide.boxes[0], words: "Editor A second save" }] }
+              : slide),
+          })),
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(saveLyrics).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved on this device"));
+
+      const secondSaveBaseline = saveLyrics.mock.calls[1][0].baselineSong;
+      expect(secondSaveBaseline._rev).toBe(firstSavedSong._rev);
+      expect(secondSaveBaseline.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A", "Peer B"]);
+      const secondSavedSong = await loadSong(db, songId);
+      expect(secondSavedSong.arrangements[0].slides.map((slide) => slide.boxes[0].words))
+        .toEqual(["Editor A second save", "Peer B"]);
+
+      view.unmount();
+    } finally {
+      setActiveContentDatabase(null);
+      await db.destroy();
+    }
   });
 
   it("resets a library draft on song prop change and disables an unchanged save", async () => {
@@ -657,6 +779,129 @@ describe("LyricsEditor", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("keeps one history entry through StrictMode and removes it on repeated closes", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const librarySong = integritySong("history-strict-mode-song");
+    const baseState = { route: "lyrics-editor-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const pushState = jest.spyOn(window.history, "pushState");
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const editor = (open: boolean) => (
+      <StrictMode>
+        <LyricsEditor song={librarySong} isOpen={open} onClose={onClose} onSaveLyrics={jest.fn()} />
+      </StrictMode>
+    );
+    const view = render(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(pushState).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(back).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toEqual(baseState);
+    view.rerender(editor(false));
+    view.rerender(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(pushState).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+    expect(back).toHaveBeenCalledTimes(2);
+    expect(window.history.state).toEqual(baseState);
+    view.unmount();
+    pushState.mockRestore();
+    back.mockRestore();
+  });
+
+  it("consumes the active history guard when its parent tears down the editor", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const baseState = { route: "lyrics-editor-parent-teardown-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const editor = (mounted: boolean) => mounted
+      ? <LyricsEditor song={integritySong("history-parent-teardown-song")} isOpen onClose={onClose} onSaveLyrics={jest.fn()} />
+      : null;
+    const view = render(editor(true));
+    await waitForLyricsEditorPanelReady();
+    expect(window.history.state.worshipSyncLyricsEditorGuard).toEqual(expect.any(String));
+
+    view.rerender(editor(false));
+    await waitFor(() => expect(back).toHaveBeenCalledTimes(1));
+    expect(window.history.state).toEqual(baseState);
+    expect(onClose).not.toHaveBeenCalled();
+    view.unmount();
+    back.mockRestore();
+  });
+
+  it("restores the editor after a cancelled browser Back and consumes its guard after discard", async () => {
+    const owner = {
+      scopeId: "lyrics-library-test/church-test/account-test",
+      databaseKey: "lyrics-library-test",
+      churchId: "church-test",
+      accountId: "account-test",
+    };
+    setActiveContentDatabase(owner, {} as never);
+    const baseState = { route: "lyrics-editor-cancel-test" };
+    const onClose = jest.fn();
+    window.history.replaceState(baseState, "", window.location.href);
+    const pushState = jest.spyOn(window.history, "pushState");
+    const back = jest.spyOn(window.history, "back").mockImplementation(() => {
+      const current = window.history.state as Record<string, unknown>;
+      const previous = current.worshipSyncLyricsEditorPreviousState ?? baseState;
+      window.history.replaceState(previous, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: previous }));
+    });
+    const view = render(<LyricsEditor song={integritySong("history-cancel-song")} isOpen onClose={onClose} onSaveLyrics={jest.fn()} />);
+    await waitForLyricsEditorPanelReady();
+    fireEvent.click(screen.getByRole("button", { name: "Copy Master" }));
+
+    const firstGuard = window.history.state as Record<string, unknown>;
+    const previousState = firstGuard.worshipSyncLyricsEditorPreviousState;
+    window.history.replaceState(previousState, "", window.location.href);
+    fireEvent(window, new PopStateEvent("popstate", { state: previousState }));
+    expect(await screen.findByRole("dialog", { name: "Unsaved changes" })).toBeInTheDocument();
+    expect(pushState).toHaveBeenCalledTimes(2);
+    expect(back).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(window.history.state.worshipSyncLyricsEditorGuard).toBe(firstGuard.worshipSyncLyricsEditorGuard);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close lyrics editor" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(back).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toEqual(baseState);
+    view.unmount();
+    pushState.mockRestore();
+    back.mockRestore();
+  });
+
   it("keeps the editor open and explains a route dismissal attempted during save", async () => {
     const owner = {
       scopeId: "lyrics-library-test/church-test/account-test",
@@ -677,7 +922,10 @@ describe("LyricsEditor", () => {
     await waitFor(() => expect(onSaveLyrics).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "Saving" }));
 
-    fireEvent(window, new PopStateEvent("popstate"));
+    const guardedState = window.history.state as Record<string, unknown>;
+    const previousState = guardedState.worshipSyncLyricsEditorPreviousState;
+    window.history.replaceState(previousState, "", window.location.href);
+    fireEvent(window, new PopStateEvent("popstate", { state: previousState }));
     expect(await screen.findByRole("alert")).toHaveTextContent("A song save is still running on this device");
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Saving" })).toBeDisabled();

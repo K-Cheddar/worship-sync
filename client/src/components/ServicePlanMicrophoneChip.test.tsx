@@ -46,6 +46,26 @@ describe("ServicePlanMicrophoneChip", () => {
     expect(chip).toHaveClass("text-violet-100");
   });
 
+  it("can wrap read-only allocation names without truncating their visible text", () => {
+    render(
+      <ServicePlanMicrophoneChip
+        microphone={{
+          id: "mic-long",
+          name: "Microphone Spare",
+          type: "Handheld",
+          color: "#9333ea",
+        }}
+        details={["Jordan With an Unusually Long Surname"]}
+        allowWrapping
+      />,
+    );
+
+    const chip = screen.getByLabelText("Microphone Spare · Handheld · Jordan With an Unusually Long Surname");
+    expect(chip).toHaveClass("flex-wrap", "overflow-visible", "whitespace-normal");
+    expect(screen.getByText("Microphone Spare")).not.toHaveClass("truncate");
+    expect(screen.getByText(/Jordan With an Unusually Long Surname/)).not.toHaveClass("truncate");
+  });
+
   it("adds right padding when a remove control is present", () => {
     render(
       <ServicePlanMicrophoneChip

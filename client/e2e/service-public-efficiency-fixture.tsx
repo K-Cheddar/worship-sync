@@ -48,6 +48,32 @@ const teamSnapshot: PublicServiceFlowSnapshot = {
   servingTeams: [{ teamId: "worship", teamName: "Worship Team", members: [] }],
 };
 
+const responsiveResourceSnapshot: PublicServiceFlowSnapshot = {
+  ...snapshot,
+  service: {
+    ...snapshot.service,
+    sections: [{
+      id: "chip-sizing",
+      title: "Resource chip sizing",
+      items: [{
+        id: "responsive-resources",
+        title: "Responsive resources",
+        durationSeconds: 60,
+        notes: { blocks: [] },
+        resources: [
+          { type: "text", title: "Call notes", detail: "Bring the spare cable." },
+          { type: "song", title: "A long song title that needs to wrap inside a narrow service viewer chip" },
+          { type: "scripture", title: "Psalm 100:1–5" },
+          { type: "document", title: "Volunteer call sheet" },
+          { type: "audio", title: "Reference audio" },
+          { type: "url", title: "Rehearsal stream", url: "https://example.com/rehearsal" },
+          { type: "custom-document", title: "Presentation slides" },
+        ],
+      }],
+    }],
+  },
+};
+
 const FixtureRoutes = () => {
   const navigate = useNavigate();
 
@@ -61,6 +87,7 @@ const FixtureRoutes = () => {
   return (
     <Routes>
       <Route path="/viewer" element={<ServicePublicView snapshot={snapshot} />} />
+      <Route path="/responsive-resources" element={<ServicePublicView snapshot={responsiveResourceSnapshot} />} />
       <Route path="/viewer-teams" element={<ServicePublicView snapshot={teamSnapshot} />} />
       <Route path="/embedded" element={(
         <main className="min-h-screen w-full bg-gray-950 p-4 text-white">
@@ -76,7 +103,7 @@ const FixtureRoutes = () => {
 
 declare global {
   interface Window {
-    setServicePublicFixtureRoute?: (path: "/viewer" | "/viewer-teams" | "/embedded" | "/home") => void;
+    setServicePublicFixtureRoute?: (path: "/viewer" | "/viewer-teams" | "/embedded" | "/responsive-resources" | "/home") => void;
   }
 }
 

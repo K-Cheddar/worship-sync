@@ -1,0 +1,7 @@
+{
+  "id": "completed-credits-suggestions",
+  "date": "2026-12-28",
+  "type": "fixed",
+  "title": "Credits suggestions follow completed edits",
+  "description": "Credits suggestions now reflect finished edits, so pauses while typing no longer add partial names."
+}

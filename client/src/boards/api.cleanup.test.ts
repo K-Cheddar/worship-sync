@@ -1,4 +1,4 @@
-import { BoardCleanupError, deleteBoardAlias, softResetBoardAlias } from "./api";
+import { BoardCleanupError, deleteBoardAlias, getBoardPosts, softResetBoardAlias } from "./api";
 
 const mockAuthenticatedFetch = jest.fn();
 
@@ -66,5 +66,46 @@ describe("board cleanup API outcomes", () => {
     await expect(deleteBoardAlias("sunday", "board-a")).rejects.toMatchObject({
       outcome: "uncertain",
     });
+  });
+
+  it("sends attendee owner credentials in a request body instead of the posts URL", async () => {
+    mockAuthenticatedFetch.mockResolvedValue(response(200, {
+      aliasId: "sunday",
+      boardId: "board-a",
+      posts: [],
+    }));
+    const credential = `bpo_${"a".repeat(43)}`;
+
+    await expect(getBoardPosts("sunday", {
+      boardId: "board-a",
+      ownerCredentials: { "post:board-a:one": credential },
+    })).resolves.toMatchObject({ aliasId: "sunday", boardId: "board-a" });
+
+    expect(mockAuthenticatedFetch).toHaveBeenCalledWith(
+      "api/boards/sunday/posts/query",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          boardId: "board-a",
+          ownerCredentials: { "post:board-a:one": credential },
+        }),
+      }),
+    );
+    expect(mockAuthenticatedFetch.mock.calls[0][0]).not.toContain(credential);
+  });
+
+  it("keeps public board reads on the session-scoped GET", async () => {
+    mockAuthenticatedFetch.mockResolvedValue(response(200, {
+      aliasId: "sunday",
+      boardId: "board-a",
+      posts: [],
+    }));
+
+    await getBoardPosts("sunday", { boardId: "board-a", ownerCredentials: {} });
+
+    expect(mockAuthenticatedFetch).toHaveBeenCalledWith(
+      "api/boards/sunday/posts?boardId=board-a",
+      expect.any(Object),
+    );
   });
 });

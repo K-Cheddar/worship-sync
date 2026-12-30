@@ -95,3 +95,25 @@ test("query index dates use the church-local day and report unrecoverable period
   });
   assert.equal(scheduleQueryIndexFields({ assignments: { undated: { primary: "member-a" } } }), null);
 });
+
+test("query index uses a moved occurrence's actual church-local date, not its original logical ID date", () => {
+  const moved = {
+    startDate: "2026-10-03",
+    endDate: "2026-10-03",
+    assignments: { "sabbath@2026-10-03": { primary: "member-a" } },
+    occurrences: [{
+      occurrenceId: "sabbath@2026-10-03",
+      logicalOccurrenceId: "sabbath@2026-10-03",
+      originalServiceDate: "2026-10-03",
+      serviceId: "sabbath",
+      serviceDate: "2026-10-10",
+      startsAt: "2026-10-10T14:00:00.000Z",
+    }],
+  };
+  assert.deepEqual(scheduleQueryIndexFields(moved, "America/New_York"), {
+    assignedMemberIds: ["member-a"],
+    occurrenceIds: ["sabbath@2026-10-03"],
+    startDate: "2026-10-03",
+    endDate: "2026-10-10",
+  });
+});

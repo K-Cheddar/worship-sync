@@ -54,6 +54,7 @@ describe("useElectronWindows", () => {
         moveWindowToDisplay: jest.fn().mockResolvedValue("placed"),
         openWindowOnDisplay: jest.fn().mockResolvedValue("placed"),
         setDisplayPreference: jest.fn().mockResolvedValue(true),
+        setWindowAlwaysOnTop: jest.fn().mockResolvedValue(true),
       },
     });
   });
@@ -102,6 +103,18 @@ describe("useElectronWindows", () => {
     await act(async () => resolveDisplays(displays));
     expect(result.current.displayDiscoveryStatus).toBe("ready");
     expect(result.current.displays).toEqual(displays);
+  });
+
+  it("persists a local topmost preference and refreshes the displayed state", async () => {
+    const api = window.electronAPI!;
+    const { result } = renderHook(() => useElectronWindows());
+
+    await act(async () => {
+      await result.current.setWindowAlwaysOnTop("stream", true);
+    });
+
+    expect(api.setWindowAlwaysOnTop).toHaveBeenCalledWith("stream", true);
+    expect(api.getWindowStates).toHaveBeenCalledTimes(2);
   });
 
   it("recovers automatically from an initial display discovery failure", async () => {

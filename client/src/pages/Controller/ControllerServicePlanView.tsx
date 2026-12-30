@@ -36,7 +36,10 @@ import {
 import { useControllerBasePath } from "../../context/activeController";
 import { bibleRefToUrlParams, parseBibleReference } from "../../integrations/servicePlanning/parseBibleReference";
 import { formatServicePlanDuration } from "../Services/servicePlanDuration";
-import { getControllerServicePlanResourcePillClass } from "../Services/servicePlanChipStyles";
+import {
+  getControllerServicePlanResourcePillClass,
+  SERVICE_PLAN_RESOURCE_ICON_CLASS,
+} from "../Services/servicePlanChipStyles";
 import {
   getServicePlanCustomDocumentDisplayLabel,
   getServicePlanResourceDefinition,
@@ -273,9 +276,9 @@ const ControllerResources = ({
             Boolean(scriptureReference || resource.url || resource.detail || resource.richTextContent);
           const content = (
             <>
-              <ResourceIcon className={`size-3.5 shrink-0 ${definition.toneClassName}`} aria-hidden />
+              <ResourceIcon className={`${SERVICE_PLAN_RESOURCE_ICON_CLASS} ${definition.toneClassName}`} aria-hidden />
               <span className="min-w-0 flex-1 whitespace-normal break-words [overflow-wrap:anywhere]">{label}</span>
-              {canPreview ? <Eye className="size-3 shrink-0" aria-hidden /> : null}
+              {canPreview ? <Eye className={SERVICE_PLAN_RESOURCE_ICON_CLASS} aria-hidden /> : null}
             </>
           );
           const chipClassName = getControllerServicePlanResourcePillClass(resourceType);

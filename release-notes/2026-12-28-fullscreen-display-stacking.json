@@ -1,0 +1,7 @@
+{
+  "id": "fullscreen-display-stacking",
+  "date": "2026-12-28",
+  "type": "improved",
+  "title": "Keep fullscreen displays clear",
+  "description": "Fullscreen presentation displays stay above the Windows taskbar, with a local setting to disable this for individual displays."
+}

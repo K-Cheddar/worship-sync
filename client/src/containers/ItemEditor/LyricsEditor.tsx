@@ -1,5 +1,5 @@
 import { ControllerInfoContext } from "../../context/controllerInfo";
-import { loadSong } from "../../utils/songPersistence";
+import { getSongV2DocumentIdentity, loadSong } from "../../utils/songPersistence";
 import Button from "../../components/Button/Button";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -12,6 +12,7 @@ import type { Arrangment, DBItem, SongMetadata } from "../../types";
 import type { ItemContentOwner } from "../../types";
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
 import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
+import { getSongLibraryBaselineSignature } from "../../utils/songLibraryEditSave";
 import { OverlayPortalProvider, useOverlayPortalContainer } from "../../components/FloatingWindow/FloatingWindowPortalContext";
 import { FocusedLyricsEditorContext } from "../../components/ControllerPageShell/FocusedLyricsEditorContext";
 
@@ -120,6 +121,9 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   } | null>(null);
 
   const v2SongId = song?.docType === "song-v2-root" ? song._id : undefined;
+  const v2SongSourceSignature = song?.docType === "song-v2-root"
+    ? getSongLibraryBaselineSignature(song)
+    : null;
   useEffect(() => {
     if (!editorIsOpen || !v2SongId) {
       setLibraryLoad(null);
@@ -132,20 +136,58 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
       setLibraryLoad(null);
       return;
     }
-    let cancelled = false;
-    setLibraryLoad(null);
+    let active = true;
+    let loading = false;
+    let refreshAgain = false;
     const loadingOwnerKey = sessionOwnerKey;
+    const matchesCurrentSong = (current: typeof libraryLoad): current is NonNullable<typeof libraryLoad> =>
+      Boolean(current && current.songId === v2SongId && current.db === db && current.ownerKey === loadingOwnerKey);
+    setLibraryLoad((current) => matchesCurrentSong(current) ? current : null);
+
     const hydrate = async () => {
-      try {
-        const hydrated = await loadSong(db, v2SongId);
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, song: hydrated });
-      } catch {
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, error: "Could not load this song. Close and try again." });
+      if (loading) {
+        refreshAgain = true;
+        return;
       }
+      loading = true;
+      do {
+        refreshAgain = false;
+        try {
+          const hydrated = await loadSong(db, v2SongId);
+          if (active) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, song: hydrated });
+        } catch {
+          if (active) setLibraryLoad((current) => matchesCurrentSong(current) && current.song
+            ? current
+            : { songId: v2SongId, db, ownerKey: loadingOwnerKey, error: "Could not load this song. Close and try again." });
+        }
+      } while (active && refreshAgain);
+      loading = false;
     };
+
     void hydrate();
-    return () => { cancelled = true; };
-  }, [db, editorIsOpen, isLibraryEditor, ownerStatus, recoveryOwner, sessionOwnerKey, v2SongId]);
+    const changes = isLibraryEditor && ownerStatus === "active" && typeof db.changes === "function"
+      ? db.changes({ since: "now", live: true, include_docs: false })
+        .on("change", (change) => {
+          if (getSongV2DocumentIdentity(change.id)?.songId === v2SongId) void hydrate();
+        })
+        .on("error", () => {
+          // A live refresh failure must not discard the last complete editor copy.
+        })
+      : null;
+    return () => {
+      active = false;
+      changes?.cancel();
+    };
+  }, [
+    db,
+    editorIsOpen,
+    isLibraryEditor,
+    ownerStatus,
+    recoveryOwner,
+    sessionOwnerKey,
+    v2SongId,
+    v2SongSourceSignature,
+  ]);
 
   useEffect(() => {
     if (isLibraryEditor) return;

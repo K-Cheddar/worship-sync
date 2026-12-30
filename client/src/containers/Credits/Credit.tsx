@@ -7,7 +7,7 @@ import { useDispatch } from "../../hooks";
 import { cn } from "../../utils/cnHelper";
 import gsap from "gsap";
 
-import { CreditsInfo } from "../../types";
+import { CreditsInfo, DBCredit } from "../../types";
 import { CSS } from "@dnd-kit/utilities";
 import { useSortable } from "@dnd-kit/sortable";
 import {
@@ -36,8 +36,21 @@ import {
 const AUTOSAVE_DELAY_MS = 200;
 
 type EditableFields = Pick<CreditsInfo, "heading" | "text" | "hidden">;
-type Draft = { fields: Partial<EditableFields>; baseline: CreditsInfo; starter?: CreditsInfo[] };
+type Draft = {
+  fields: Partial<EditableFields>;
+  baseline: CreditsInfo;
+  starter?: CreditsInfo[];
+  contentRevision?: number;
+  finalizedContentRevision?: number;
+};
 type RetainedDraft = { session: symbol | null; outlineId?: string; draft: Draft };
+type EditingSession = {
+  heading: string;
+  text: string;
+  currentHeading: string;
+  currentText: string;
+  dirty: boolean;
+};
 const retainedDrafts = new WeakMap<PouchDB.Database, Map<string, RetainedDraft>>();
 
 export function getUnlistedCreditDrafts(db: PouchDB.Database | undefined, outlineId: string | undefined, list: CreditsInfo[]) {
@@ -87,8 +100,10 @@ const Credit = ({
 
   const session = db ? getContentDatabaseSessionToken(db.name) : null;
   const draftKey = JSON.stringify([outlineId, id]);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const canCommit = useCallback(() => Boolean(db && globalDb === db &&
-    getContentDatabaseSessionToken(db.name) === session && !readOnly), [db, session, readOnly]);
+    getContentDatabaseSessionToken(db.name) === session && !readOnlyRef.current), [db, session]);
   const [isDeleting, setIsDeleting] = useState(false);
   const creditRef = useRef<HTMLLIElement | null>(null);
   const retained = db ? retainedDrafts.get(db)?.get(draftKey) : undefined;
@@ -100,6 +115,12 @@ const Credit = ({
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const saving = useRef(false);
   const mounted = useRef(false);
+  const contentRevision = useRef(initialDraft?.contentRevision ?? 0);
+  const finalizedContentRevision = useRef(initialDraft?.finalizedContentRevision);
+  const savedContentRevision = useRef<number | undefined>(undefined);
+  const savedRow = useRef<DBCredit | undefined>(undefined);
+  const historyFlushRevision = useRef<number | undefined>(undefined);
+  const editingSession = useRef<EditingSession | undefined>(undefined);
 
   const retain = useCallback((draft: Draft | undefined) => {
     if (!db || !canCommit()) return;
@@ -108,6 +129,47 @@ const Credit = ({
     else drafts.delete(draftKey);
     retainedDrafts.set(db, drafts);
   }, [db, draftKey, canCommit, outlineId, session]);
+
+  const attemptHistoryFlush = useCallback(() => {
+    const revision = finalizedContentRevision.current;
+    const row = savedRow.current;
+    if (
+      !outlineId ||
+      revision == null ||
+      revision !== contentRevision.current ||
+      savedContentRevision.current !== revision ||
+      pending.current ||
+      !row ||
+      !canCommit() ||
+      historyFlushRevision.current === revision
+    ) return;
+
+    historyFlushRevision.current = revision;
+    if (row.hidden) return;
+    void flushCreditsHistoryFromSavedRow(
+      dispatch,
+      store.getState,
+      db,
+      outlineId,
+      row,
+      () => canCommit() && finalizedContentRevision.current === revision &&
+        contentRevision.current === revision,
+    );
+  }, [db, outlineId, canCommit, dispatch]);
+
+  const finishEditingSession = useCallback(() => {
+    const editing = editingSession.current;
+    editingSession.current = undefined;
+    if (!editing?.dirty ||
+        (editing.currentHeading === editing.heading && editing.currentText === editing.text)) return;
+
+    const revision = contentRevision.current;
+    finalizedContentRevision.current = revision;
+    if (pending.current) {
+      pending.current = { ...pending.current, finalizedContentRevision: revision };
+      retain(pending.current);
+    }
+  }, [retain]);
 
   const save = useCallback(async function saveDraft(overwrite = false) {
     clearTimeout(timer.current);
@@ -138,19 +200,11 @@ const Credit = ({
       if (!result || !canCommit()) throw new Error("Credit save did not complete");
       if (draft.starter) await saveCreditOrder(db, outlineId, [], draft.starter.map(credit => credit.id), true, canCommit);
       if (!canCommit()) return;
+      savedRow.current = result;
+      savedContentRevision.current = draft.contentRevision ?? contentRevision.current;
       const owner = (store.getState() as RootState).undoable?.present.credits.indexOwner;
       if (mounted.current && owner?.database === db.name && owner.outlineId === outlineId) {
         dispatch(updateCredit({ id, ...draft.fields }));
-      }
-      if (didWrite) {
-        void flushCreditsHistoryFromSavedRow(
-          dispatch,
-          store.getState,
-          db,
-          outlineId,
-          result,
-          canCommit,
-        );
       }
       if (didWrite) broadcastCreditsUpdate([result]);
       if (pending.current === draft) {
@@ -166,29 +220,58 @@ const Credit = ({
         setSaveError(null);
       }
       succeeded = true;
+      attemptHistoryFlush();
     } catch (error) {
       if (mounted.current) setSaveError(error instanceof CreditDraftConflict ? "conflict" : "save");
     } finally {
       saving.current = false;
       if (succeeded && pending.current) void saveDraft();
     }
-  }, [db, outlineId, canCommit, id, dispatch, retain]);
+  }, [db, outlineId, canCommit, id, dispatch, retain, attemptHistoryFlush]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      finishEditingSession();
       void save();
     };
-  }, [save]);
+  }, [save, finishEditingSession]);
 
   const edit = (patch: Partial<EditableFields>) => {
     if (readOnly || isDeleting) return;
+    const currentDraft = pending.current;
+    const currentHeading = currentDraft?.fields.heading ?? currentDraft?.baseline.heading ?? heading;
+    const currentText = currentDraft?.fields.text ?? currentDraft?.baseline.text ?? text;
+    const headingChanged = Object.hasOwn(patch, "heading") && patch.heading !== currentHeading;
+    const textChanged = Object.hasOwn(patch, "text") && patch.text !== currentText;
+    const contentChanged = headingChanged || textChanged;
+    if (contentChanged) {
+      if (!editingSession.current) {
+        editingSession.current = {
+          heading: currentHeading,
+          text: currentText,
+          currentHeading,
+          currentText,
+          dirty: false,
+        };
+      }
+      contentRevision.current += 1;
+      finalizedContentRevision.current = undefined;
+      editingSession.current = {
+        ...editingSession.current,
+        currentHeading: patch.heading ?? currentHeading,
+        currentText: patch.text ?? currentText,
+        dirty: true,
+      };
+    }
     const state = (store.getState() as RootState).undoable?.present.credits;
     const draft: Draft = {
-      baseline: pending.current?.baseline ?? { id, heading, text, hidden, ...focus },
-      fields: { ...pending.current?.fields, ...patch },
-      starter: pending.current?.starter ?? (state?.isStarterList ? state.list : undefined),
+      baseline: currentDraft?.baseline ?? { id, heading, text, hidden, ...focus },
+      fields: { ...currentDraft?.fields, ...patch },
+      starter: currentDraft?.starter ?? (state?.isStarterList ? state.list : undefined),
+      contentRevision: contentRevision.current,
+      finalizedContentRevision: contentChanged ? undefined : currentDraft?.finalizedContentRevision,
     };
     pending.current = draft;
     retain(draft);
@@ -258,10 +341,26 @@ const Credit = ({
   };
 
   const isHidden = fields.hidden ?? hidden;
-  const focusField = () => setFocus({ heading, text });
+  const focusField = () => {
+    if (!editingSession.current) {
+      const draft = pending.current;
+      const currentHeading = draft?.fields.heading ?? draft?.baseline.heading ?? heading;
+      const currentText = draft?.fields.text ?? draft?.baseline.text ?? text;
+      editingSession.current = {
+        heading: currentHeading,
+        text: currentText,
+        currentHeading,
+        currentText,
+        dirty: false,
+      };
+    }
+    setFocus({ heading, text });
+  };
   const blurField = () => {
+    finishEditingSession();
     setFocus(undefined);
     if (!saveError) void save();
+    attemptHistoryFlush();
   };
 
   return (
@@ -302,6 +401,8 @@ const Credit = ({
           onBlur={blurField}
           data-ignore-undo="true"
           disabled={readOnly}
+          spellCheck
+          autoCorrect="off"
         />
         <CreditHistoryTextArea
           value={fields.text ?? focus?.text ?? text}
@@ -354,7 +455,14 @@ const Credit = ({
 
 const ScopedCredit = (props: CreditProps) => {
   const { db } = useContext(ControllerInfoContext) ?? {};
-  return <Credit key={JSON.stringify([db?.name, props.outlineId, props.id])} db={db} {...props} />;
+  const session = db ? getContentDatabaseSessionToken(db.name) : null;
+  const identity = useRef({ db, session });
+  const sessionGeneration = useRef(0);
+  if (identity.current.db !== db || identity.current.session !== session) {
+    identity.current = { db, session };
+    sessionGeneration.current += 1;
+  }
+  return <Credit key={JSON.stringify([db?.name, sessionGeneration.current, props.outlineId, props.id])} db={db} {...props} />;
 };
 
 export default memo(ScopedCredit);

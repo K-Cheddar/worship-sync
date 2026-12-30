@@ -33,6 +33,11 @@ import { getDefaultDisplayOutputs } from "../../utils/displayOutputs";
 import type { ServiceTime } from "../../types";
 import { calendarDateInTimeZone } from "../../utils/teamScheduleOccurrences";
 import { getHomeNavigationCacheKey, readHomeNavigationMetadata, writeHomeNavigationMetadata } from "../home/homeNavigationCache";
+import {
+  acknowledgeHomeFeatureHint,
+  hasAcknowledgedHomeFeatureHint,
+  writeHomePreferences,
+} from "../home/homeShortcutPreference";
 import * as platformCapabilities from "../../utils/platformCapabilities";
 
 jest.mock("../pageAppearances", () => {
@@ -228,6 +233,18 @@ const setUserAgent = (userAgent: string) => {
   });
 };
 
+const setVisibleElementLayout = () => jest.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(
+  () => [{ width: 80, height: 44 } as DOMRect] as unknown as DOMRectList,
+);
+
+const homePreferenceIdentity = {
+  loginState: "success",
+  sessionKind: "human",
+  churchId: "church-1",
+  userId: "test-user-id",
+  hostId: "test-host",
+};
+
 describe("Home", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -264,6 +281,94 @@ describe("Home", () => {
     expect(screen.queryByRole("heading", { name: "Controllers" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "All tools", hidden: true })).toHaveAttribute("href", "/more");
     expect(screen.queryByTestId("display-outputs-details")).not.toBeInTheDocument();
+  });
+
+  it("shows a compact customization hint on an eligible first visit", async () => {
+    setHomeViewport(390);
+    const layoutSpy = setVisibleElementLayout();
+    try {
+      renderHomeWithGlobalOverrides();
+      const hint = await screen.findByRole("group", { name: "Make it yours" });
+
+      expect(within(hint).getAllByText(/shortcuts and sections that matter to you/i)).toHaveLength(2);
+      expect(within(hint).getByText(/mobile navigation/i)).toBeInTheDocument();
+      expect(hint).toHaveClass("w-[min(22rem,calc(100vw-3rem))]");
+      expect(within(hint).getByRole("button", { name: "Got it" })).toBeInTheDocument();
+    } finally {
+      layoutSpy.mockRestore();
+    }
+  });
+
+  it("anchors the desktop hint below the Customize control with end alignment", async () => {
+    setHomeViewport(1440);
+    const layoutSpy = setVisibleElementLayout();
+    try {
+      renderHomeWithGlobalOverrides();
+      const hint = await screen.findByRole("group", { name: "Make it yours" });
+      expect(hint).toHaveAttribute("data-side", "bottom");
+      expect(hint).toHaveAttribute("data-align", "end");
+      expect(within(hint).getAllByText(/shortcuts and sections that matter to you/i)[0]).toHaveClass("hidden");
+    } finally {
+      layoutSpy.mockRestore();
+    }
+  });
+
+  it("does not show the hint while authentication preferences are unresolved", async () => {
+    const layoutSpy = setVisibleElementLayout();
+    try {
+      renderHomeWithGlobalOverrides({ bootstrapStatus: "loading" });
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+    } finally {
+      layoutSpy.mockRestore();
+    }
+  });
+
+  it("does not show the hint after acknowledgement or an explicit home customization", async () => {
+    const layoutSpy = setVisibleElementLayout();
+    try {
+      acknowledgeHomeFeatureHint(homePreferenceIdentity, "home-customization-v1");
+      const { unmount } = renderHomeWithGlobalOverrides();
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+      expect(hasAcknowledgedHomeFeatureHint(homePreferenceIdentity, "home-customization-v1")).toBe(true);
+      unmount();
+    } finally {
+      layoutSpy.mockRestore();
+    }
+
+    localStorage.clear();
+    writeHomePreferences(homePreferenceIdentity, ["service-plans"], ["home", "more"]);
+    const secondLayoutSpy = setVisibleElementLayout();
+    try {
+      renderHomeWithGlobalOverrides();
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+    } finally {
+      secondLayoutSpy.mockRestore();
+    }
+  });
+
+  it("dismisses and persists the hint while Customize opens its existing dialog", async () => {
+    const layoutSpy = setVisibleElementLayout();
+    const user = userEvent.setup();
+    try {
+      const { unmount } = renderHomeWithGlobalOverrides();
+      await screen.findByRole("group", { name: "Make it yours" });
+      await user.click(screen.getByRole("button", { name: "Customize" }));
+
+      expect(screen.getByRole("dialog", { name: "Customize Home and navigation" })).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+      expect(hasAcknowledgedHomeFeatureHint(homePreferenceIdentity, "home-customization-v1")).toBe(true);
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+      unmount();
+      renderHomeWithGlobalOverrides();
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
+    } finally {
+      layoutSpy.mockRestore();
+    }
   });
 
   it("loads the shared dashboard data once on desktop layouts", async () => {

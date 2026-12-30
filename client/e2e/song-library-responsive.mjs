@@ -114,7 +114,7 @@ try {
 
   const primaryNavigation = page.getByRole("navigation", { name: "Primary navigation" });
   assert.equal(await primaryNavigation.getByRole("link").count(), 5);
-  assert.equal(await primaryNavigation.getByRole("link", { name: "Songs", exact: true }).getAttribute("aria-current"), "page");
+  assert.equal(await primaryNavigation.getByRole("link", { name: "Song Library", exact: true }).getAttribute("aria-current"), "page");
 
   const longTitle = "A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen";
   const longTitleButton = page.getByRole("button", { name: `View song details for ${longTitle}` });
@@ -1226,8 +1226,81 @@ try {
   const largeLibraryIndex = await largeResults.getByRole("listitem").evaluateAll((rows) => rows.findIndex((row) => row.getAttribute("data-item-id") === "synthetic-song-1"));
   assert(largeResultRows[0].toLowerCase().includes("online song matches") && largeResultRows[1].includes("Test Song") && largeLibraryIndex > 1, "online results remain visible above 2,000 matching local songs");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-online-large-local-results.png"), fullPage: false });
+
+  const pickerPage = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  const pickerPageErrors = [];
+  pickerPage.on("pageerror", (error) => pickerPageErrors.push(error.message));
+  await pickerPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?service-plan-picker=1");
+  await pickerPage.getByRole("button", { name: "Add song", exact: true }).click();
+  const pickerDialog = pickerPage.getByRole("dialog", { name: "Add song" });
+  await waitForOpenDialog(pickerPage);
+  const pickerLongRow = pickerDialog.locator('[role="listitem"][data-item-id="responsive-song-2"]');
+  const pickerArtistRow = pickerDialog.locator('[role="listitem"][data-item-id="responsive-song-1"]');
+  const pickerMissingArtistRow = pickerDialog.locator('[role="listitem"][data-item-id="responsive-song-3"]');
+  const pickerLongMissingArtistRow = pickerDialog.locator('[role="listitem"][data-item-id="responsive-song-long-without-artist"]');
+  await pickerLongRow.waitFor();
+  await pickerLongMissingArtistRow.waitFor();
+  await pickerArtistRow.getByText("Chris Tomlin", { exact: false }).waitFor();
+  assert.equal(await pickerDialog.getByRole("checkbox").count(), 0, "service-plan attach rows do not add selection controls");
+
+  const measurePickerRow = (row) => row.evaluate((element) => {
+    const grid = element.firstElementChild;
+    const titleText = element.querySelector(".text-base");
+    const title = element.querySelector('[data-testid="item-library-title"]') ?? titleText?.parentElement;
+    const attachButton = Array.from(grid.querySelectorAll("button"))
+      .find((button) => button.textContent.trim() === "Attach");
+    const action = attachButton?.parentElement;
+    const gridBounds = grid.getBoundingClientRect();
+    const titleBounds = title?.getBoundingClientRect();
+    const titleTextBounds = titleText?.getBoundingClientRect();
+    const actionBounds = action?.getBoundingClientRect();
+    const attachBounds = attachButton?.getBoundingClientRect();
+    return {
+      columns: getComputedStyle(grid).gridTemplateColumns.split(/\s+/).length,
+      gridWidth: gridBounds.width,
+      titleWidth: titleBounds?.width ?? 0,
+      titleRight: titleBounds?.right ?? 0,
+      titleTextHeight: titleTextBounds?.height ?? 0,
+      actionLeft: actionBounds?.left ?? 0,
+      actionRightGap: gridBounds.right - parseFloat(getComputedStyle(grid).paddingRight) - (attachBounds?.right ?? 0),
+      hasTypeIcon: Boolean(element.querySelector('[role="img"]')),
+    };
+  });
+
+  for (const width of [320, 375, 390, 430, 768, 1280]) {
+    await pickerPage.setViewportSize({ width, height: width < 600 ? 844 : 1024 });
+    await pickerPage.waitForFunction(() => {
+      const results = document.querySelector('[data-testid="filtered-items-results"]');
+      return Boolean(results && results.clientWidth > 0 &&
+        Number(results.getAttribute("data-library-width")) === results.clientWidth);
+    });
+    const longRowMetrics = await measurePickerRow(pickerLongRow);
+    const longMissingArtistMetrics = await measurePickerRow(pickerLongMissingArtistRow);
+    const artistRowMetrics = await measurePickerRow(pickerArtistRow);
+    const missingArtistMetrics = await measurePickerRow(pickerMissingArtistRow);
+    assert.equal(await pickerLongRow.getByRole("button", { name: "Attach", exact: true }).count(), 1, `the long song keeps its Attach action at ${width}px`);
+    assert.equal(await pickerArtistRow.getByTestId("item-library-secondary-metadata").count(), width < 900 ? 1 : 0, `artist metadata follows the active compact layout at ${width}px`);
+    assert.equal(await pickerLongMissingArtistRow.getByTestId("item-library-secondary-metadata").count(), 0, `a long song without artist metadata stays title-only at ${width}px`);
+    assert.equal(await pickerMissingArtistRow.getByTestId("item-library-secondary-metadata").count(), 0, `a short song without artist metadata stays title-only at ${width}px`);
+    assert(artistRowMetrics.titleWidth > 100, `the title with artist metadata keeps useful width at ${width}px`);
+    assert(missingArtistMetrics.titleWidth > 100, `the short title without artist metadata keeps useful width at ${width}px`);
+    assert(longMissingArtistMetrics.titleWidth > 100, `the long title without artist metadata keeps useful width at ${width}px`);
+    assert.equal(longRowMetrics.columns, width < 900 ? 2 : 3, `the service-plan modal uses the expected row tracks at ${width}px`);
+    assert.equal(longRowMetrics.hasTypeIcon, width >= 900, `only the wide row layout reserves a visible type icon at ${width}px`);
+    assert(longRowMetrics.titleWidth > 100, `the long title has useful width at ${width}px (${longRowMetrics.titleWidth.toFixed(1)}px)`);
+    assert(longRowMetrics.actionLeft >= longRowMetrics.titleRight, `the Attach action stays after the title at ${width}px`);
+    assert(Math.abs(longRowMetrics.actionRightGap) <= 1, `the Attach button stays flush with the row's right content edge at ${width}px`);
+    if (width < 600) {
+      assert(longRowMetrics.titleTextHeight > 24, `the long title wraps across lines at ${width}px`);
+      assert(longMissingArtistMetrics.titleTextHeight > 24, `a long title without artist metadata wraps across lines at ${width}px`);
+    }
+  }
+  await pickerPage.getByRole("button", { name: "Close modal" }).click();
+  assert.deepEqual(pickerPageErrors, [], "service-plan picker responsive fixture has no browser errors");
+  await pickerPage.close();
+
   assert.deepEqual(pageErrors, [], "responsive library fixture has no browser errors");
-  console.log(`PASS responsive Song Library at 320, 360, 375, 390, 430, 768, 1024, and 1440px; search, details, read-only access, and controller behavior verified. Screenshots: ${screenshotDir}`);
+  console.log(`PASS responsive Song Library and service-plan picker; the picker was measured at 320, 375, 390, 430, 768, and 1280px. Library search, details, read-only access, controller behavior, and virtualized scrolling verified. Screenshots: ${screenshotDir}`);
 } finally {
   await browser.close();
   await server.close();

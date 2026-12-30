@@ -1,6 +1,5 @@
 import {
   useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
@@ -20,6 +19,7 @@ import Icon from "../Icon/Icon";
 import Menu from "../Menu/Menu";
 import Modal from "../Modal/Modal";
 import { interfaceZoomMenuItem } from "../InterfaceZoomMenuControl/InterfaceZoomMenuControl";
+import { usePageFullscreen } from "../../hooks/usePageFullscreen";
 import { useAboutChangelogMenu } from "../../hooks/useAboutChangelogMenu";
 import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -98,24 +98,10 @@ const HomeToolbarMenu = ({
     };
   }, [exitGuestMode, isGuest]);
 
-  const [isFullscreen, setIsFullscreen] = useState(() =>
-    Boolean(document.fullscreenElement),
-  );
-  useEffect(() => {
-    const updateFullscreen = () =>
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", updateFullscreen);
-    return () =>
-      document.removeEventListener("fullscreenchange", updateFullscreen);
-  }, []);
-
-  const canFullscreen = Boolean(
-    document.fullscreenEnabled &&
-    typeof document.documentElement.requestFullscreen === "function" &&
-    typeof document.exitFullscreen === "function",
-  );
+  const { isFullscreen, canToggleFullscreen, toggleFullscreen } =
+    usePageFullscreen();
   const fullscreenMenuItem = useMemo((): MenuItemType | null => {
-    if (!canFullscreen && !isFullscreen) return null;
+    if (!canToggleFullscreen && !isFullscreen) return null;
     return {
       element: (
         <div className="flex items-center gap-2 max-md:min-h-12">
@@ -123,14 +109,9 @@ const HomeToolbarMenu = ({
           {isFullscreen ? "Exit full screen" : "Enter full screen"}
         </div>
       ),
-      onClick: () => {
-        const transition = document.fullscreenElement
-          ? document.exitFullscreen()
-          : document.documentElement.requestFullscreen();
-        void transition.catch(() => undefined);
-      },
+      onClick: toggleFullscreen,
     };
-  }, [canFullscreen, isFullscreen]);
+  }, [canToggleFullscreen, isFullscreen, toggleFullscreen]);
 
   const menuItems = useMemo(() => {
     const trailing = [
@@ -140,7 +121,6 @@ const HomeToolbarMenu = ({
       capabilities.surface === "capacitor"
         ? nativePreferencesMenuItem
         : interfaceZoomMenuItem,
-      interfaceZoomMenuItem,
       ...(fullscreenMenuItem ? [fullscreenMenuItem] : []),
     ];
     if (hideHomeMenuItem) {

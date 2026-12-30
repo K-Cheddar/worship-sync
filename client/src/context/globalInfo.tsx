@@ -63,6 +63,7 @@ import {
   SessionKind,
   updateWorkstationOperator,
   updateHumanProfile,
+  acknowledgeHumanFeatureHint,
   updateHumanNotificationPreferences,
   verifyEmailCode as verifyEmailCodeRequest,
   resendEmailCode as resendEmailCodeRequest,
@@ -518,6 +519,8 @@ type GlobalInfoContextType = {
     category: NotificationCategory,
     enabled: boolean
   ) => Promise<boolean>;
+  acknowledgedFeatureHints?: string[];
+  acknowledgeFeatureHint?: (featureId: string) => Promise<boolean>;
 };
 
 /** Every category unset; "default" resolves per category at send time. */
@@ -699,6 +702,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   // category or changing who sees it does not need a client release.
   const [notificationPreferences, setNotificationPreferences] =
     useState<MemberNotifications>(emptyNotificationPreferences);
+  const [acknowledgedFeatureHints, setAcknowledgedFeatureHints] = useState<string[]>([]);
   const [notificationCategories, setNotificationCategories] = useState<
     NotificationCategory[]
   >([]);
@@ -1018,6 +1022,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setUser("");
       setUserEmail("");
       setLinkedAuthMethods([]);
+      setAcknowledgedFeatureHints([]);
       setDatabase("");
       setUploadPreset("bpqu4ma5");
       setAccess("full");
@@ -1082,6 +1087,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         bootstrap.device?.label ||
         "Operator";
     setUser(toolbarDisplayName);
+    setAcknowledgedFeatureHints(bootstrap.user?.acknowledgedFeatureHints || []);
     setDatabase(bootstrap.database || "demo");
     setUploadPreset(bootstrap.uploadPreset || "bpqu4ma5");
     const normalizedControllerAccess = normalizeControllerAccess(
@@ -1741,6 +1747,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setUserId("");
       setUser("Demo");
       setUserEmail("");
+      setAcknowledgedFeatureHints([]);
       setDatabase("demo");
       setUploadPreset("bpqu4ma5");
       setAccess("full");
@@ -3725,6 +3732,30 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     [notificationPreferences, refreshAuthBootstrap]
   );
 
+  const acknowledgeFeatureHint = useCallback(async (featureId: string) => {
+    const normalizedFeatureId = featureId.trim();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*-v[1-9]\d*$/.test(normalizedFeatureId)) {
+      return false;
+    }
+    const generation = getAuthenticatedSessionGeneration();
+    setAcknowledgedFeatureHints((current) =>
+      current.includes(normalizedFeatureId)
+        ? current
+        : [...current, normalizedFeatureId],
+    );
+    if (sessionKind !== "human") return true;
+    try {
+      const response = await acknowledgeHumanFeatureHint(normalizedFeatureId);
+      if (generation === getAuthenticatedSessionGeneration()) {
+        setAcknowledgedFeatureHints(response.acknowledgedFeatureHints);
+      }
+      return true;
+    } catch {
+      // The home screen keeps a local account-scoped fallback when offline.
+      return false;
+    }
+  }, [sessionKind]);
+
   const setOperatorName = useCallback((value: string) => {
     setOperatorNameState(value);
     if (sessionKind === "workstation") {
@@ -3907,6 +3938,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       notificationCategories,
       notificationPreferences,
       setNotificationPreference,
+      acknowledgedFeatureHints,
+      acknowledgeFeatureHint,
       sharedDataReady: isSharedDataScopeReady,
       realtimeConnected,
       contentHiddenByOutput:
@@ -3981,6 +4014,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       notificationCategories,
       notificationPreferences,
       setNotificationPreference,
+      acknowledgedFeatureHints,
+      acknowledgeFeatureHint,
       isSharedDataScopeReady,
       realtimeConnected,
       contentHiddenByOutput,

@@ -32,6 +32,8 @@ export interface WindowState {
    * access to the church registry.
    */
   surface?: string;
+  /** Per-workstation override; absent means use the display surface default. */
+  alwaysOnTopPreference?: boolean;
   displayId?: number;
   /** Saved display bounds for matching after reboot (display IDs can change on Windows) */
   displayBounds?: SavedDisplayBounds;
@@ -116,6 +118,19 @@ export class WindowStateManager {
     const existing = this.states.displays[windowType] ?? {};
     if (existing.surface === surface) return;
     this.states.displays[windowType] = { ...existing, surface };
+    this.saveStates();
+  }
+
+  setAlwaysOnTopPreference(
+    windowType: WindowType,
+    enabled: boolean,
+  ): void {
+    const existing = this.states.displays[windowType] ?? {};
+    if (existing.alwaysOnTopPreference === enabled) return;
+    this.states.displays[windowType] = {
+      ...existing,
+      alwaysOnTopPreference: enabled,
+    };
     this.saveStates();
   }
 

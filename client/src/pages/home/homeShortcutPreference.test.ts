@@ -1,5 +1,7 @@
 import {
   getHomeShortcutPreferenceKey,
+  acknowledgeHomeFeatureHint,
+  hasAcknowledgedHomeFeatureHint,
   readHomeShortcutPreference,
   readHomeNavigationPreference,
   writeHomeShortcutPreference,
@@ -34,6 +36,17 @@ describe("Home shortcut preferences", () => {
       .not.toBe(humanKey);
     expect(getHomeShortcutPreferenceKey({ loginState: "success", sessionKind: "workstation", churchId: "church-1", hostId: "host-1" }))
       .not.toBe(humanKey);
+  });
+
+  it("keeps feature-hint acknowledgements with the account across churches", () => {
+    const storage = createStorage();
+    const featureId = "home-customization-v1";
+    expect(hasAcknowledgedHomeFeatureHint(human, featureId, storage)).toBe(false);
+    expect(acknowledgeHomeFeatureHint(human, featureId, storage)).toBe(true);
+    expect(hasAcknowledgedHomeFeatureHint(human, featureId, storage)).toBe(true);
+    expect(hasAcknowledgedHomeFeatureHint({ ...human, churchId: "church-2" }, featureId, storage)).toBe(true);
+    expect(hasAcknowledgedHomeFeatureHint({ ...human, userId: "user-2" }, featureId, storage)).toBe(false);
+    expect(acknowledgeHomeFeatureHint(human, "invalid-id", storage)).toBe(false);
   });
 
   it("distinguishes an intentionally empty selection from an uninitialized one", () => {

@@ -97,11 +97,6 @@ export const listCurrentServiceOccurrences = (
     .sort((left, right) => occurrenceTime(left) - occurrenceTime(right));
 };
 
-/**
- * Preserves the existing controller workspace handoff behavior. The viewer
- * uses resolveCurrentServiceOccurrence below because it has a different UX
- * contract for upcoming and recently ended services.
- */
 export const pickCurrentServiceOccurrence = (
   occurrences: TeamScheduleOccurrence[],
   nowMs = Date.now(),
@@ -128,14 +123,73 @@ export const pickCurrentServiceOccurrence = (
   if (!previous) return next;
   if (!next) return previous;
 
-  const previousEndsAt = Math.min(
+  const handoverAt = getCurrentServiceHandoverAtMs(
+    previousStartsAtMs,
+    nextStartsAtMs,
+  );
+
+  return nowMs < handoverAt ? previous : next;
+};
+
+/** Shared midpoint used by both recommendation and its timer boundary. */
+export const getCurrentServiceHandoverAtMs = (
+  previousStartsAtMs: number,
+  nextStartsAtMs: number,
+): number => {
+  const estimatedPreviousEndMs = Math.min(
     previousStartsAtMs + CURRENT_SERVICE_RUN_WINDOW_MS,
     nextStartsAtMs,
   );
-  const handoverAt =
-    previousEndsAt + (nextStartsAtMs - previousEndsAt) / 2;
+  return estimatedPreviousEndMs +
+    (nextStartsAtMs - estimatedPreviousEndMs) / 2;
+};
 
-  return nowMs < handoverAt ? previous : next;
+/**
+ * The next instant at which pickCurrentServiceOccurrence can recommend a
+ * different occurrence. Adjacent pairs use the same midpoint as the picker.
+ */
+export const getNextCurrentServiceRecommendationBoundaryAtMs = (
+  occurrences: TeamScheduleOccurrence[],
+  nowMs = serverDate().getTime(),
+): number | null => {
+  const sortedOccurrences = sortedFiniteOccurrences(occurrences);
+  let nextBoundaryAtMs = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < sortedOccurrences.length - 1; index += 1) {
+    const boundaryAtMs = getCurrentServiceHandoverAtMs(
+      occurrenceTime(sortedOccurrences[index]),
+      occurrenceTime(sortedOccurrences[index + 1]),
+    );
+    if (boundaryAtMs > nowMs && boundaryAtMs < nextBoundaryAtMs) {
+      nextBoundaryAtMs = boundaryAtMs;
+    }
+  }
+  return Number.isFinite(nextBoundaryAtMs) ? nextBoundaryAtMs : null;
+};
+
+/**
+ * Rebuilds one occurrence from authoritative service definitions and its
+ * original church-local date. This keeps a pinned viewer selection valid as
+ * the rolling occurrence window moves while detecting deletes and reschedules.
+ */
+export const findCurrentServiceOccurrenceByIdentity = (
+  services: ServiceTime[],
+  occurrence: TeamScheduleOccurrence,
+  timeZone = "UTC",
+): TeamScheduleOccurrence | null => {
+  const serviceDate = occurrence.serviceDate ||
+    occurrence.occurrenceId.match(/@((?:\d{4}-\d{2}-\d{2}))$/)?.[1];
+  if (!serviceDate) return null;
+  const activeServices = services
+    .filter((service) => !service.archivedAt)
+    .map(toTeamService);
+  if (activeServices.length === 0) return null;
+  return generateScheduleOccurrences({
+    services: activeServices,
+    serviceIds: activeServices.map((service) => service.serviceId),
+    startDate: serviceDate,
+    endDate: serviceDate,
+    timeZone,
+  }).find((candidate) => candidate.occurrenceId === occurrence.occurrenceId) ?? null;
 };
 
 export const resolveCurrentServiceOccurrence = (
@@ -145,49 +199,30 @@ export const resolveCurrentServiceOccurrence = (
 ): CurrentServiceResolution => {
   const sortedOccurrences = sortedFiniteOccurrences(occurrences);
   const todayKey = serviceDayKey(nowMs, timeZone);
+  const occurrence = pickCurrentServiceOccurrence(sortedOccurrences, nowMs);
+  if (!occurrence) return { occurrence: null, reason: "none" };
 
-  const inProgress = sortedOccurrences
-    .filter((occurrence) => {
-      const startsAt = occurrenceTime(occurrence);
-      return (
-        startsAt <= nowMs &&
-        nowMs < startsAt + CURRENT_SERVICE_RUN_WINDOW_MS
-      );
-    })
-    .at(-1);
-  if (inProgress) {
-    return { occurrence: inProgress, reason: "in-progress" };
+  const startsAt = occurrenceTime(occurrence);
+  if (startsAt > nowMs) {
+    return {
+      occurrence,
+      reason:
+        serviceDayKey(startsAt, timeZone) === todayKey
+          ? "upcoming-today"
+          : "upcoming",
+    };
   }
-
-  const upcomingToday = sortedOccurrences.find(
-    (occurrence) =>
-      occurrenceTime(occurrence) > nowMs &&
-        serviceDayKey(occurrenceTime(occurrence), timeZone) === todayKey,
-  );
-  if (upcomingToday) {
-    return { occurrence: upcomingToday, reason: "upcoming-today" };
+  if (nowMs < startsAt + CURRENT_SERVICE_RUN_WINDOW_MS) {
+    return { occurrence, reason: "in-progress" };
   }
-
-  const recentlyEnded = sortedOccurrences
-    .filter((occurrence) => {
-      const endsAt = occurrenceTime(occurrence) + CURRENT_SERVICE_RUN_WINDOW_MS;
-      return (
-        serviceDayKey(occurrenceTime(occurrence), timeZone) === todayKey &&
-        nowMs >= endsAt &&
-        nowMs <= endsAt + CURRENT_SERVICE_RECENT_GRACE_MS
-      );
-    })
-    .at(-1);
-  if (recentlyEnded) {
-    return { occurrence: recentlyEnded, reason: "recently-ended" };
+  const endedAt = startsAt + CURRENT_SERVICE_RUN_WINDOW_MS;
+  if (
+    serviceDayKey(startsAt, timeZone) === todayKey &&
+    nowMs <= endedAt + CURRENT_SERVICE_RECENT_GRACE_MS
+  ) {
+    return { occurrence, reason: "recently-ended" };
   }
-
-  const upcoming = sortedOccurrences.find(
-    (occurrence) => occurrenceTime(occurrence) > nowMs,
-  );
-  return upcoming
-    ? { occurrence: upcoming, reason: "upcoming" }
-    : { occurrence: null, reason: "none" };
+  return { occurrence: null, reason: "none" };
 };
 
 export const findCurrentServiceOccurrence = (

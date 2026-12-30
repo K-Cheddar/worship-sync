@@ -9,7 +9,10 @@ import {
   volunteerAccountLockKeys,
   withVolunteerIdentityMutationLocks,
 } from "./volunteerIdentity.js";
-import { calendarDateInTimeZone } from "../shared/teamScheduleOccurrences.ts";
+import {
+  calendarDateInTimeZone,
+  resolveOccurrenceServiceDate,
+} from "../shared/teamScheduleOccurrences.ts";
 
 const memberNotAvailable = () =>
   Object.assign(new Error("Your member record is no longer available."), { statusCode: 404 });
@@ -230,10 +233,7 @@ export const createVolunteerOperations = ({
           String(occurrence?.occurrenceId || ""),
           {
             startsAt: Date.parse(String(occurrence?.startsAt || "")),
-            serviceDate: String(occurrence?.serviceDate || "") || (() => {
-              if (!Number.isFinite(Date.parse(String(occurrence?.startsAt || "")))) return "";
-              try { return calendarDateInTimeZone(occurrence.startsAt, serviceTimeZone); } catch { return ""; }
-            })(),
+            serviceDate: resolveOccurrenceServiceDate(occurrence, serviceTimeZone),
           },
         ]),
     );

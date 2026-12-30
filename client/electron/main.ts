@@ -13,6 +13,7 @@ import {
   shell,
   type WebContents,
   type NativeImage,
+  type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
 import { join, dirname } from "node:path";
@@ -45,6 +46,12 @@ import {
   setupWindowEventListeners,
   setupReadyToShow,
   focusWindow,
+  applyAlwaysOnTopPolicy,
+  resolveAlwaysOnTopForSurface,
+  setupAlwaysOnTopPolicy,
+  getFailedWindowRecoveryAction,
+  createDisplayWindowPlacementTracker,
+  createWindowPlacementRequestGuard,
   placeWindowOnDisplay,
   setupDisplayWindowFailureListeners,
   loadDisplayWindow,
@@ -65,6 +72,9 @@ import {
   waitForDisplayWindowReadiness,
   markDisplayWindowReady,
   markDisplayWindowMainFrameLoaded,
+  markDisplayWindowNavigationStarted,
+  beginDisplayWindowLoad,
+  getDisplayWindowLoadAttemptId,
   markDisplayWindowFailed,
   addDisplayWindowCleanup,
 } from "./displayWindowStore";
@@ -82,6 +92,8 @@ import { VideoDownloader } from "./videoDownloader";
 import { VideoDownloadPreferencesStore } from "./videoDownloadPreferences";
 import { resolveVideoToolPaths } from "./videoDownloaderBinaries";
 import { registerVideoDownloaderIpc } from "./videoDownloaderIpc";
+import { registerMediaRevealIpc } from "./mediaRevealIpc";
+import { registerElectronFindInPageIpc } from "./findInPage";
 import {
   DESKTOP_AUTH_CALLBACK_CHANNEL,
   WORSHIPSYNC_PROTOCOL_SCHEME,
@@ -260,18 +272,48 @@ const getChatTaskbarOverlayIcons = (): ChatTaskbarOverlayIcons => {
   return overlayIcons;
 };
 
-/** Attach cut, copy, paste, select all context menu to a window's webContents. */
+/** Attach native editing and spellcheck actions to the interactive controller window. */
 function setupContextMenu(webContents: WebContents): void {
-  webContents.on("context-menu", (_event, _params) => {
+  webContents.on("context-menu", (_event, params) => {
     const win = BrowserWindow.fromWebContents(webContents);
     if (!win || win.isDestroyed()) return;
-    const menu = Menu.buildFromTemplate([
-      { role: "cut", label: "Cut" },
-      { role: "copy", label: "Copy" },
-      { role: "paste", label: "Paste" },
-      { type: "separator" },
-      { role: "selectAll", label: "Select All" },
-    ]);
+    const template: MenuItemConstructorOptions[] = [];
+    const editFlags = params.editFlags;
+    if (params.isEditable && (editFlags.canUndo || editFlags.canRedo)) {
+      if (editFlags.canUndo) template.push({ role: "undo", label: "Undo" });
+      if (editFlags.canRedo) template.push({ role: "redo", label: "Redo" });
+      template.push({ type: "separator" });
+    }
+    if (params.misspelledWord) {
+      for (const suggestion of params.dictionarySuggestions || []) {
+        template.push({
+          label: suggestion,
+          click: () => webContents.replaceMisspelling(suggestion),
+        });
+      }
+      if (params.dictionarySuggestions?.length) {
+        template.push({ type: "separator" });
+      }
+      template.push({
+        label: "Add to Dictionary",
+        click: () => webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      template.push({ type: "separator" });
+    }
+    if (params.isEditable) {
+      if (editFlags.canCut) template.push({ role: "cut", label: "Cut" });
+      if (editFlags.canCopy) template.push({ role: "copy", label: "Copy" });
+      if (editFlags.canPaste) {
+        template.push({ role: "paste", label: "Paste" });
+        template.push({ role: "pasteAndMatchStyle", label: "Paste as plain text" });
+      }
+      if (template.length) template.push({ type: "separator" });
+    } else if (params.selectionText) {
+      template.push({ role: "copy", label: "Copy" });
+      template.push({ type: "separator" });
+    }
+    template.push({ role: "selectAll", label: "Select All" });
+    const menu = Menu.buildFromTemplate(template);
     menu.popup({ window: win });
   });
 }
@@ -335,6 +377,7 @@ app.on("open-url", (event, targetUrl) => {
 });
 
 let mainWindow: BrowserWindow | null = null;
+registerElectronFindInPageIpc(ipcMain, () => mainWindow);
 const chatTaskbarController = createChatTaskbarController({
   platform: process.platform,
   getWindow: () => mainWindow,
@@ -720,21 +763,82 @@ const getActualDisplayId = (window: BrowserWindow): number | undefined => {
   return screen.getDisplayMatching(window.getBounds()).id;
 };
 
+const displayWindowPlacementTracker = createDisplayWindowPlacementTracker(
+  getDisplayById,
+  getActualDisplayId,
+);
+
+const getSurfaceForWindow = (
+  windowKey: string,
+  requestedSurface?: string,
+): string | undefined => {
+  const route = getRouteForWindow(
+    windowKey,
+    requestedSurface ?? windowStateManager.getState(windowKey).surface,
+  );
+  if (route?.startsWith("/projector-full")) return "projector";
+  if (route?.startsWith("/monitor")) return "monitor";
+  if (route?.startsWith("/stream")) return "stream";
+  if (route?.startsWith("/boards/display")) return "board";
+  return undefined;
+};
+
+const getAlwaysOnTopForWindow = (
+  windowKey: string,
+  requestedSurface?: string,
+): boolean => {
+  const state = windowStateManager.getState(windowKey);
+  return resolveAlwaysOnTopForSurface(
+    getSurfaceForWindow(windowKey, requestedSurface),
+    state.alwaysOnTopPreference,
+  );
+};
+
+const focusDisplayWindow = (
+  windowKey: string,
+  window: BrowserWindow | null,
+): Promise<boolean> =>
+  focusWindow(
+    window,
+    () => getAlwaysOnTopForWindow(windowKey),
+    () => getWindowByType(windowKey) === window,
+  );
+
 const createWindowForKey = (
   windowKey: string,
   surface?: string,
   initialDisplay?: Electron.Display,
 ): boolean => {
   if (isAppClosing) return false;
+  if (initialDisplay && !getDisplayById(initialDisplay.id)) return false;
   const existing = getDisplayWindow(windowKey) as BrowserWindow | null;
   if (existing && !existing.isDestroyed()) {
     const previousSurface = windowStateManager.getState(windowKey).surface;
     const lifecycle = getDisplayWindowStatus(windowKey);
-    if (
-      !shouldRebuildWindowForSurface(previousSurface, surface) &&
-      lifecycle?.status !== "failed"
-    ) {
-      if (lifecycle?.status === "ready") void focusWindow(existing);
+    const failedWindowOnWrongDisplay = lifecycle?.status === "failed" && initialDisplay &&
+      getActualDisplayId(existing) !== initialDisplay.id;
+    if (!shouldRebuildWindowForSurface(previousSurface, surface) && !failedWindowOnWrongDisplay) {
+      if (lifecycle?.status === "failed" &&
+        (!initialDisplay || getActualDisplayId(existing) === initialDisplay.id)) {
+        const loadAttemptId = beginDisplayWindowLoad(windowKey, existing);
+        if (loadAttemptId === null) return false;
+        notifyWindowStateChanged();
+        try {
+          existing.webContents.reload();
+        } catch (error) {
+          markDisplayWindowFailed(
+            windowKey,
+            existing,
+            error instanceof Error ? error.message : "The display could not reload.",
+            loadAttemptId,
+          );
+          notifyWindowStateChanged();
+        }
+        return true;
+      }
+      if (lifecycle?.status === "ready") {
+        void focusDisplayWindow(windowKey, existing);
+      }
       return true;
     }
     // The display changed render profile, so this window is on the wrong route.
@@ -751,7 +855,10 @@ const createWindowForKey = (
   const route = getRouteForWindow(windowKey, surface);
   if (!route) return false;
 
-  const display = initialDisplay ?? windowStateManager.getDisplayForWindow(windowKey);
+  const display = initialDisplay
+    ? getDisplayById(initialDisplay.id)
+    : windowStateManager.getDisplayForWindow(windowKey);
+  if (!display) return false;
   const bounds = windowStateManager.getWindowBounds(display);
 
   const newWindow = createDisplayWindow({
@@ -767,38 +874,52 @@ const createWindowForKey = (
 
   windowStateManager.rememberSurface(windowKey, surface);
   setDisplayWindow(windowKey, newWindow);
-  setupContextMenu(newWindow.webContents);
+  const validatePlacement = initialDisplay
+    ? displayWindowPlacementTracker.register(newWindow, initialDisplay.id)
+    : undefined;
+  let alwaysOnTopCleanup = () => undefined;
+  alwaysOnTopCleanup = setupAlwaysOnTopPolicy(newWindow, () =>
+    getAlwaysOnTopForWindow(windowKey, surface),
+  );
+  addDisplayWindowCleanup(windowKey, newWindow, alwaysOnTopCleanup);
   notifyWindowStateChanged();
 
   const isCurrentWindow = () => getDisplayWindow(windowKey) === newWindow;
   let readyCleanup = () => undefined;
   let failureCleanup = () => undefined;
-  const failWindow = (message: string) => {
-    if (markDisplayWindowFailed(windowKey, newWindow, message)) {
-      readyCleanup();
-      failureCleanup();
+  const failWindow = (
+    message: string,
+    loadAttemptId = getDisplayWindowLoadAttemptId(windowKey, newWindow) ?? 0,
+  ) => {
+    if (markDisplayWindowFailed(windowKey, newWindow, message, loadAttemptId)) {
       notifyWindowStateChanged();
     }
   };
   readyCleanup = setupReadyToShow(newWindow, windowKey, windowStateManager, {
     isCurrentWindow,
     saveWindowState: !initialDisplay,
-    ...(initialDisplay
+    applyAlwaysOnTopPolicy: () =>
+      applyAlwaysOnTopPolicy(
+        newWindow,
+        getAlwaysOnTopForWindow(windowKey, surface),
+      ),
+    onMainFrameLoadStarted: () => {
+      const loadAttemptId = markDisplayWindowNavigationStarted(windowKey, newWindow);
+      if (loadAttemptId !== null) notifyWindowStateChanged();
+      return loadAttemptId;
+    },
+    ...(validatePlacement
       ? {
-          validatePlacement: () =>
-            Boolean(
-              getDisplayById(initialDisplay.id) &&
-                getActualDisplayId(newWindow) === initialDisplay.id,
-            ),
+          validatePlacement,
         }
       : {}),
-    onMainFrameLoaded: () => {
-      if (markDisplayWindowMainFrameLoaded(windowKey, newWindow)) {
+    onMainFrameLoaded: (loadAttemptId) => {
+      if (markDisplayWindowMainFrameLoaded(windowKey, newWindow, loadAttemptId)) {
         notifyWindowStateChanged();
       }
     },
-    onReady: () => {
-      if (markDisplayWindowReady(windowKey, newWindow)) {
+    onReady: (loadAttemptId) => {
+      if (markDisplayWindowReady(windowKey, newWindow, loadAttemptId)) {
         notifyWindowStateChanged();
       }
     },
@@ -1797,7 +1918,7 @@ ipcMain.handle("close-window", (_event, windowType: WindowType) => {
 
 ipcMain.handle("focus-window", (_event, windowType: WindowType) => {
   const window = getWindowByType(windowType);
-  return focusWindow(window);
+  return focusDisplayWindow(windowType, window);
 });
 
 ipcMain.handle("toggle-window-fullscreen", (_event, windowType: WindowType) => {
@@ -2016,13 +2137,21 @@ ipcMain.handle("refresh-display-windows", () => {
   let reloaded = 0;
   for (const windowType of getOpenDisplayWindowKeys()) {
     const win = getWindowByType(windowType);
-    if (getDisplayWindowStatus(windowType)?.status === "failed") {
-      if (createWindowForKey(windowType, windowStateManager.getState(windowType).surface)) {
-        reloaded++;
-      }
-    } else if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) continue;
+    const loadAttemptId = beginDisplayWindowLoad(windowType, win);
+    if (loadAttemptId === null) continue;
+    notifyWindowStateChanged();
+    try {
       win.webContents.reload();
       reloaded++;
+    } catch (error) {
+      markDisplayWindowFailed(
+        windowType,
+        win,
+        error instanceof Error ? error.message : "The display could not reload.",
+        loadAttemptId,
+      );
+      notifyWindowStateChanged();
     }
   }
   return reloaded;
@@ -2044,6 +2173,9 @@ const moveWindowToDisplay = async (
       windowStateManager.setDisplayPreference(windowType, selectedDisplayId);
     },
   );
+  if (result === "placed" && window) {
+    displayWindowPlacementTracker.recordPlacedDisplay(window, displayId);
+  }
   if (result === "placed" && window && !window.isDestroyed()) {
     windowStateManager.saveWindowState(windowType, window);
     notifyWindowStateChanged();
@@ -2051,12 +2183,18 @@ const moveWindowToDisplay = async (
   return result;
 };
 
+const windowPlacementRequests = createWindowPlacementRequestGuard();
+
 // Generic IPC handlers
 ipcMain.handle(
   "move-window-to-display",
   async (_event, windowType: WindowType, displayId: number) => {
+    const requestGeneration = windowPlacementRequests.begin(windowType);
     const window = getWindowByType(windowType);
-    return await moveWindowToDisplay(window, windowType, displayId);
+    const result = await moveWindowToDisplay(window, windowType, displayId);
+    return windowPlacementRequests.isCurrent(windowType, requestGeneration)
+      ? result
+      : "superseded";
   },
 );
 
@@ -2069,6 +2207,9 @@ ipcMain.handle(
     surface?: string,
   ): Promise<WindowPlacementResult> => {
     if (isAppClosing) return "shutting-down";
+    const requestGeneration = windowPlacementRequests.begin(windowType);
+    const isCurrentRequest = () =>
+      windowPlacementRequests.isCurrent(windowType, requestGeneration);
     const targetDisplay = getDisplayById(displayId);
     if (!targetDisplay) return "display-unavailable";
 
@@ -2076,8 +2217,27 @@ ipcMain.handle(
     let lifecycle = getDisplayWindowStatus(windowType);
     if (window && !window.isDestroyed() && lifecycle?.status === "loading") {
       const readiness = await waitForDisplayWindowReadiness(windowType, window);
+      if (!isCurrentRequest()) return "superseded";
       if (readiness === "closed") return "window-not-open";
       lifecycle = getDisplayWindowStatus(windowType);
+    }
+
+    if (window && !window.isDestroyed() && lifecycle?.status === "failed" &&
+      !shouldRebuildWindowForSurface(
+        windowStateManager.getState(windowType).surface,
+        surface,
+      )) {
+      const recoveryAction = getFailedWindowRecoveryAction(
+        displayId,
+        getActualDisplayId(window),
+        Boolean(getDisplayById(displayId)),
+      );
+      if (recoveryAction === "unavailable") return "display-unavailable";
+      if (recoveryAction === "move") {
+        const placement = await moveWindowToDisplay(window, windowType, displayId);
+        if (!isCurrentRequest()) return "superseded";
+        if (placement !== "placed") return placement;
+      }
     }
 
     if (
@@ -2090,16 +2250,20 @@ ipcMain.handle(
       )
     ) {
       const result = await moveWindowToDisplay(window, windowType, displayId);
-      if (result === "placed") await focusWindow(window);
+      if (!isCurrentRequest()) return "superseded";
+      if (result === "placed") await focusDisplayWindow(windowType, window);
       return result;
     }
 
+    if (!isCurrentRequest()) return "superseded";
+    if (!getDisplayById(displayId)) return "display-unavailable";
     if (!createWindowForKey(windowType, surface, targetDisplay)) {
       return isAppClosing ? "shutting-down" : "window-load-failed";
     }
     window = getWindowByType(windowType);
     if (!window || window.isDestroyed()) return "window-not-open";
     const readiness = await waitForDisplayWindowReadiness(windowType, window);
+    if (!isCurrentRequest()) return "superseded";
     if (readiness !== "ready") {
       const failedState = getDisplayWindowStatus(windowType);
       if (
@@ -2117,6 +2281,7 @@ ipcMain.handle(
       return readiness === "closed" ? "window-not-open" : "window-load-failed";
     }
 
+    if (!isCurrentRequest()) return "superseded";
     if (isAppClosing) return "shutting-down";
     if (!getDisplayById(displayId)) {
       clearDisplayWindowIfMatches(windowType, window);
@@ -2152,6 +2317,28 @@ ipcMain.handle(
   },
 );
 
+ipcMain.handle(
+  "set-window-always-on-top",
+  (event, windowType: WindowType, enabled: boolean) => {
+    assertControllerIpcSender(event.sender);
+    if (
+      isAppClosing ||
+      typeof windowType !== "string" ||
+      !windowType ||
+      typeof enabled !== "boolean"
+    ) {
+      return false;
+    }
+    windowStateManager.setAlwaysOnTopPreference(windowType, enabled);
+    const window = getWindowByType(windowType);
+    if (window && !window.isDestroyed()) {
+      applyAlwaysOnTopPolicy(window, getAlwaysOnTopForWindow(windowType));
+    }
+    notifyWindowStateChanged();
+    return true;
+  },
+);
+
 /**
  * State for every display window the renderer might show a control for.
  *
@@ -2162,6 +2349,7 @@ ipcMain.handle(
 ipcMain.handle("get-window-states", (_event, windowKeys?: string[]) => {
   const keys = new Set<string>([
     ...BUILT_IN_WINDOW_KEYS,
+    ...windowStateManager.listKeys(),
     ...listDisplayWindowKeys(),
     ...(Array.isArray(windowKeys) ? windowKeys : []),
   ]);
@@ -2233,6 +2421,14 @@ ipcMain.handle("delete-local-asset", async (event, assetId: string) => {
   assertControllerIpcSender(event.sender);
   if (!localAssetStore) return false;
   return localAssetStore.delete(assetId);
+});
+
+registerMediaRevealIpc({
+  ipcMain,
+  assertControllerSender: assertControllerIpcSender,
+  getLocalAssetStore: () => localAssetStore ?? null,
+  getMediaCacheManager: () => mediaCacheManager ?? null,
+  showItemInFolder: (path) => shell.showItemInFolder(path),
 });
 
 // Media cache IPC handlers

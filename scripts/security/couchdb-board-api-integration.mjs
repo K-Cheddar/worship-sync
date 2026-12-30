@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import axios from "axios";
 import { register as registerTsx } from "tsx/esm/api";
@@ -139,12 +139,17 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "COUCHDB_HOST",
     "COUCHDB_USER", "COUCHDB_PASSWORD", "COUCHDB_AUTH_MODE", "COUCHDB_PROVISIONER_USER",
     "COUCHDB_PROVISIONER_PASSWORD", "COUCHDB_JWT_PRIVATE_KEY", "COUCHDB_JWT_KEY_ID",
-    "COUCHDB_JWT_ISSUER", "COUCHDB_JWT_AUDIENCE", "AUTH_SESSION_SECRET", "FIREBASE_PROJECT_ID",
+    "COUCHDB_JWT_ISSUER", "COUCHDB_JWT_AUDIENCE", "COUCHDB_JWT_TTL_SECONDS", "AUTH_SESSION_SECRET", "FIREBASE_PROJECT_ID",
     "FIREBASE_CLIENT_EMAIL", "FIREBASE_PRIVATE_KEY", "WORSHIPSYNC_SERVER_TEST_SUPPORT",
     "WORSHIPSYNC_SERVER_TEST_NO_LISTEN", "WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS", "NODE_ENV", "PORT",
   ];
   const previousEnvironment = new Map(variables.map((name) => [name, process.env[name]]));
   const host = new URL(couchDbUrl).host;
+  const { privateKey: couchJwtPrivateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
   Object.assign(process.env, {
     AZURE_TENANT_ID: "synthetic-board-api-tenant",
     AZURE_CLIENT_ID: "synthetic-board-api-client",
@@ -155,10 +160,11 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     COUCHDB_AUTH_MODE: "scoped",
     COUCHDB_PROVISIONER_USER: adminUser,
     COUCHDB_PROVISIONER_PASSWORD: adminPassword,
-    COUCHDB_JWT_PRIVATE_KEY: "not-used-by-board-api-routes",
+    COUCHDB_JWT_PRIVATE_KEY: couchJwtPrivateKey,
     COUCHDB_JWT_KEY_ID: "board-api-integration",
     COUCHDB_JWT_ISSUER: "board-api-integration",
     COUCHDB_JWT_AUDIENCE: "board-api-integration",
+    COUCHDB_JWT_TTL_SECONDS: "300",
     AUTH_SESSION_SECRET: "synthetic-board-api-session-secret",
     FIREBASE_PROJECT_ID: "",
     FIREBASE_CLIENT_EMAIL: "",
@@ -238,6 +244,30 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
       role: "admin",
       appAccess: "full",
     });
+    const boardViewer = await authService.seedActiveHumanBearerForServerTests({
+      req: { session: {} },
+      userId: `board_api_viewer_${suffix}`,
+      email: `board-api-viewer-${suffix}@example.test`,
+      churchId: ownerChurchId,
+      role: "member",
+      controllerAccess: "view",
+    });
+    const boardModerator = await authService.seedActiveHumanBearerForServerTests({
+      req: { session: {} },
+      userId: `board_api_moderator_${suffix}`,
+      email: `board-api-moderator-${suffix}@example.test`,
+      churchId: ownerChurchId,
+      role: "member",
+      controllerAccess: "full",
+    });
+    const fullController = await authService.seedActiveHumanBearerForServerTests({
+      req: { session: {} },
+      userId: `board_api_full_controller_${suffix}`,
+      email: `board-api-full-controller-${suffix}@example.test`,
+      churchId: ownerChurchId,
+      role: "member",
+      controllerAccess: "full",
+    });
     const other = await authService.seedActiveHumanBearerForServerTests({
       req: { session: {} },
       userId: `board_api_other_admin_${suffix}`,
@@ -280,6 +310,24 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     assert.ok(ownerDatabase, "created alias should identify its validated tenant database");
     const createdBoardId = created.json?.alias?.currentBoardId;
     assert.ok(createdBoardId, "created alias should identify the board incarnation required for deletion");
+    const boardDatabaseName = toWorshipSyncBoardsDbName(ownerDatabase);
+
+    const viewerCredentials = await apiRequest("/api/couchdb/credentials?includeBoardDatabase=true", {
+      token: boardViewer.humanApiToken,
+    });
+    assert.equal(viewerCredentials.status, 403, "a controller without board moderation or full access must not receive board replication credentials");
+
+    const moderatorCredentials = await apiRequest("/api/couchdb/credentials?includeBoardDatabase=true", {
+      token: boardModerator.humanApiToken,
+    });
+    assert.equal(moderatorCredentials.status, 200, "a board moderator should retain private board replication access");
+    assert.ok(moderatorCredentials.json?.authorizedDatabases?.includes(boardDatabaseName));
+
+    const fullControllerCredentials = await apiRequest("/api/couchdb/credentials?includeBoardDatabase=true", {
+      token: fullController.humanApiToken,
+    });
+    assert.equal(fullControllerCredentials.status, 200, "a full controller should retain private board replication access");
+    assert.ok(fullControllerCredentials.json?.authorizedDatabases?.includes(boardDatabaseName));
 
     const crossTenantCreate = await apiRequest("/api/boards/admin/aliases", {
       method: "POST",
@@ -292,17 +340,73 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
     assert.equal(aliasResolution.status, 200, "public alias resolution should read the server-indexed tenant database");
     assert.equal(aliasResolution.json?.alias?.database, ownerDatabase);
 
+    const attendeeId = `attendee-${suffix}`;
     const submitted = await apiRequest(`/api/boards/${aliasId}/posts`, {
       method: "POST",
       body: {
         author: "API attendee",
-        authorId: `attendee-${suffix}`,
+        authorId: attendeeId,
         text: "Submitted through the scoped board API",
       },
     });
     assert.equal(submitted.status, 201, "public submissions should write through the server-only identity");
     const post = submitted.json?.post;
     assert.ok(post?._id);
+    assert.match(submitted.json?.ownerCredential || "", /^bpo_[A-Za-z0-9_-]{43}$/);
+    assert.equal(post.ownerCredential, undefined, "the serialized post must not contain its private owner credential");
+
+    const expiredSubmission = await apiRequest(`/api/boards/${aliasId}/posts`, {
+      method: "POST",
+      body: {
+        author: "Expired attendee",
+        authorId: `expired-attendee-${suffix}`,
+        text: "Post used for expiry verification",
+      },
+    });
+    assert.equal(expiredSubmission.status, 201);
+
+    const wrongPostSubmission = await apiRequest(`/api/boards/${aliasId}/posts`, {
+      method: "POST",
+      body: {
+        author: "Different attendee",
+        authorId: `wrong-post-attendee-${suffix}`,
+        text: "Post used for post binding verification",
+      },
+    });
+    assert.equal(wrongPostSubmission.status, 201);
+
+    const otherAliasId = `${aliasId}-other-tenant`;
+    const otherCreated = await apiRequest("/api/boards/admin/aliases", {
+      method: "POST",
+      token: other.humanApiToken,
+      body: { aliasId: otherAliasId, title: "Other tenant credential source" },
+    });
+    assert.equal(otherCreated.status, 201);
+    const crossTenantSubmission = await apiRequest(`/api/boards/${otherAliasId}/posts`, {
+      method: "POST",
+      body: {
+        author: "API attendee",
+        authorId: attendeeId,
+        text: "Credential belongs to another tenant",
+      },
+    });
+    assert.equal(crossTenantSubmission.status, 201);
+
+    const expiredCredential = `bpo_${randomBytes(32).toString("base64url")}`;
+    const expiredCredentialId = await authService.storeBoardPostOwnerCredential({
+      aliasId,
+      boardId: createdBoardId,
+      postDocId: expiredSubmission.json.post._id,
+      participantId: `expired-attendee-${suffix}`,
+      credential: expiredCredential,
+      expiresAt: Date.now() + 60_000,
+    });
+    await authService.setDoc(
+      authService.COLLECTIONS.boardPostOwnerCredentials,
+      expiredCredentialId,
+      { expiresAt: Date.now() - 1 },
+      { merge: true },
+    );
 
     const wrongTenantModeration = await apiRequest(`/api/boards/admin/posts/${encodeURIComponent(post._id)}/hidden`, {
       method: "POST",
@@ -313,17 +417,113 @@ export const runCouchDbBoardApiIntegration = async ({ couchDbUrl, adminUser, adm
 
     const moderation = await apiRequest(`/api/boards/admin/posts/${encodeURIComponent(post._id)}/hidden`, {
       method: "POST",
-      token: owner.humanApiToken,
+      token: boardModerator.humanApiToken,
       body: { value: true },
     });
-    assert.equal(moderation.status, 200, "the owning church's full-access session should moderate its post");
+    assert.equal(moderation.status, 200, "a board moderator should retain existing moderation functionality");
     assert.equal(moderation.json?.post?.hidden, true);
+    for (const hiddenPost of [expiredSubmission.json.post, wrongPostSubmission.json.post]) {
+      const hidePost = await apiRequest(`/api/boards/admin/posts/${encodeURIComponent(hiddenPost._id)}/hidden`, {
+        method: "POST",
+        token: boardModerator.humanApiToken,
+        body: { value: true },
+      });
+      assert.equal(hidePost.status, 200, "authorized moderators should continue to hide posts");
+    }
 
     const hiddenPublicRead = await apiRequest(`/api/boards/${aliasId}/posts`);
     assert.equal(hiddenPublicRead.status, 200);
-    assert.equal(hiddenPublicRead.json?.posts?.length, 0, "public reads should honor moderator-hidden state");
-    const authorPublicRead = await apiRequest(`/api/boards/${aliasId}/posts?viewerAuthorId=${encodeURIComponent(`attendee-${suffix}`)}`);
-    assert.equal(authorPublicRead.json?.posts?.length, 1, "the post author should still see their own hidden submission");
+    assert.equal(hiddenPublicRead.json?.posts?.length, 0, "public viewers must not retrieve hidden posts");
+    assert.equal(JSON.stringify(hiddenPublicRead.json).includes(submitted.json.ownerCredential), false);
+    const authorPublicRead = await apiRequest(`/api/boards/${aliasId}/posts?viewerAuthorId=${encodeURIComponent(attendeeId)}`);
+    assert.equal(authorPublicRead.json?.posts?.length, 0, "a participant ID alone must not establish ownership through the legacy viewer parameter");
+    const participantOnlyRead = await apiRequest(`/api/boards/${aliasId}/posts/query`, {
+      method: "POST",
+      body: { boardId: createdBoardId, participantId: attendeeId },
+    });
+    assert.equal(participantOnlyRead.status, 200);
+    assert.equal(participantOnlyRead.json?.posts?.length, 0, "participant identity without a credential must not return hidden posts");
+
+    const ownerCredential = submitted.json.ownerCredential;
+    const readWithCredential = (credential, postDocId = post._id) => apiRequest(
+      `/api/boards/${aliasId}/posts/query`,
+      {
+        method: "POST",
+        body: {
+          boardId: createdBoardId,
+          ownerCredentials: { [postDocId]: credential },
+        },
+      },
+    );
+    const incorrectSessionCredential = `bpo_${randomBytes(32).toString("base64url")}`;
+    await authService.storeBoardPostOwnerCredential({
+      aliasId,
+      boardId: "different-board-session",
+      postDocId: post._id,
+      participantId: attendeeId,
+      credential: incorrectSessionCredential,
+      expiresAt: Date.now() + 60_000,
+    });
+    const rejectedCredentialCases = [
+      ["invalid", `bpo_${"x".repeat(43)}`, post._id],
+      ["expired", expiredCredential, expiredSubmission.json.post._id],
+      ["incorrect-post", wrongPostSubmission.json.ownerCredential, post._id],
+      ["incorrect-session", incorrectSessionCredential, post._id],
+      ["cross-tenant", crossTenantSubmission.json.ownerCredential, post._id],
+    ];
+    for (const [description, credential, postDocId] of rejectedCredentialCases) {
+      const rejected = await readWithCredential(credential, postDocId);
+      assert.equal(rejected.status, 200, `${description} owner credential should not turn into an authorized hidden-post read`);
+      assert.equal(rejected.json?.posts?.some((candidate) => candidate._id === postDocId), false);
+      assert.equal(JSON.stringify(rejected.json).includes(credential), false, "private credentials must not appear in post responses");
+
+      const rejectedMutation = await apiRequest(
+        `/api/boards/${aliasId}/posts/${encodeURIComponent(postDocId)}`,
+        { method: "PUT", body: { ownerCredential: credential, text: "Unauthorized edit" } },
+      );
+      assert.equal(rejectedMutation.status, 403, `${description} owner credential must not authorize a post edit`);
+    }
+
+    const ownerRead = await readWithCredential(ownerCredential);
+    assert.equal(ownerRead.status, 200);
+    assert.equal(ownerRead.json?.posts?.length, 1, "a verified owner should retrieve their own hidden post");
+    assert.equal(ownerRead.json.posts[0]._id, post._id);
+    assert.equal(ownerRead.json.posts[0].hidden, true);
+    assert.equal(ownerRead.json.posts[0].ownerCredential, undefined);
+
+    const ownerEdit = await apiRequest(`/api/boards/${aliasId}/posts/${encodeURIComponent(post._id)}`, {
+      method: "PUT",
+      body: { ownerCredential, text: "Edited through verified ownership" },
+    });
+    assert.equal(ownerEdit.status, 200, "a verified owner should edit their own hidden post");
+    assert.equal(ownerEdit.json?.post?.text, "Edited through verified ownership");
+    assert.equal(ownerEdit.json?.post?.ownerCredential, undefined);
+
+    const repeatedParticipantSubmission = await apiRequest(`/api/boards/${aliasId}/posts`, {
+      method: "POST",
+      body: {
+        author: "API attendee",
+        authorId: attendeeId,
+        text: "A later post from the same participant",
+      },
+    });
+    assert.equal(repeatedParticipantSubmission.status, 201, "the same participant can submit again without a false display-name conflict");
+
+    const ownerDelete = await apiRequest(`/api/boards/${aliasId}/posts/${encodeURIComponent(post._id)}`, {
+      method: "DELETE",
+      body: { ownerCredential },
+    });
+    assert.equal(ownerDelete.status, 200, "a verified owner should delete their own hidden post");
+    assert.equal(ownerDelete.json?.post?.deleted, true);
+
+    const otherCreatedBoardId = otherCreated.json?.alias?.currentBoardId;
+    assert.ok(otherCreatedBoardId);
+    const otherTenantDeleted = await apiRequest(`/api/boards/admin/aliases/${otherAliasId}`, {
+      method: "DELETE",
+      token: other.humanApiToken,
+      body: { expectedCurrentBoardId: otherCreatedBoardId },
+    });
+    assert.equal(otherTenantDeleted.status, 200);
 
     const deleted = await apiRequest(`/api/boards/admin/aliases/${aliasId}`, {
       method: "DELETE",

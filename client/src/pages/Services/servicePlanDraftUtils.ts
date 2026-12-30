@@ -88,22 +88,32 @@ export const addSection = (
 export const removeSection = (
   sections: ServicePlanSection[],
   sectionId: string,
-): ServicePlanSection[] =>
-  sections.filter((section) => section.id !== sectionId);
+): ServicePlanSection[] => {
+  const index = sections.findIndex((section) => section.id === sectionId);
+  if (index === -1) return sections;
+  return [...sections.slice(0, index), ...sections.slice(index + 1)];
+};
 
 export const renameSection = (
   sections: ServicePlanSection[],
   sectionId: string,
   name: string,
-): ServicePlanSection[] =>
-  sections.map((section) =>
-    section.id === sectionId ? { ...section, name } : section,
+): ServicePlanSection[] => {
+  const index = sections.findIndex((section) => section.id === sectionId);
+  if (index === -1 || sections[index].name === name) return sections;
+  return sections.map((section, sectionIndex) =>
+    sectionIndex === index ? { ...section, name } : section,
   );
+};
 
 export const reorderSections = (
   sections: ServicePlanSection[],
   orderedSectionIds: string[],
 ): ServicePlanSection[] => {
+  if (
+    orderedSectionIds.length === sections.length &&
+    orderedSectionIds.every((id, index) => id === sections[index].id)
+  ) return sections;
   const byId = new Map(sections.map((section) => [section.id, section]));
   return orderedSectionIds
     .map((id) => byId.get(id))
@@ -144,39 +154,53 @@ export const removeElement = (
   sections: ServicePlanSection[],
   sectionId: string,
   elementId: string,
-): ServicePlanSection[] =>
-  sections.map((section) =>
-    section.id === sectionId
-      ? {
-          ...section,
-          elements: section.elements.filter(
-            (element) => element.id !== elementId,
-          ),
-        }
-      : section,
-  );
+): ServicePlanSection[] => {
+  const sectionIndex = sections.findIndex((section) => section.id === sectionId);
+  if (sectionIndex === -1) return sections;
+  const section = sections[sectionIndex];
+  const elementIndex = section.elements.findIndex((element) => element.id === elementId);
+  if (elementIndex === -1) return sections;
+  const nextSection = {
+    ...section,
+    elements: [
+      ...section.elements.slice(0, elementIndex),
+      ...section.elements.slice(elementIndex + 1),
+    ],
+  };
+  return sections.map((current, index) => index === sectionIndex ? nextSection : current);
+};
 
 export const updateElement = (
   sections: ServicePlanSection[],
   sectionId: string,
   elementId: string,
   changes: Partial<ServicePlanElement>,
-): ServicePlanSection[] =>
-  sections.map((section) =>
-    section.id === sectionId
-      ? {
-          ...section,
-          elements: section.elements.map((element) => {
-            if (element.id !== elementId) return element;
-            const next = { ...element, ...changes };
-            // Kind follows the attachments rather than an operator-picked
-            // type, so attaching/removing a song or scripture keeps the
-            // stored `type` (which the outline bridge reads) correct.
-            return { ...next, type: getServicePlanElementType(next) };
-          }),
-        }
-      : section,
-  );
+): ServicePlanSection[] => {
+  const sectionIndex = sections.findIndex((section) => section.id === sectionId);
+  if (sectionIndex === -1) return sections;
+  const section = sections[sectionIndex];
+  const elementIndex = section.elements.findIndex((element) => element.id === elementId);
+  if (elementIndex === -1) return sections;
+  const element = section.elements[elementIndex];
+  const candidate = { ...element, ...changes };
+  // Kind follows the attachments rather than an operator-picked type, so
+  // attaching/removing a song or scripture keeps the outline bridge correct.
+  const type = getServicePlanElementType(candidate);
+  if (
+    type === element.type &&
+    Object.entries(changes).every(([key, value]) =>
+      Object.is(element[key as keyof ServicePlanElement], value),
+    )
+  ) return sections;
+  const nextElement = { ...candidate, type };
+  const nextSection = {
+    ...section,
+    elements: section.elements.map((current, index) =>
+      index === elementIndex ? nextElement : current,
+    ),
+  };
+  return sections.map((current, index) => index === sectionIndex ? nextSection : current);
+};
 
 type PendingSongReference = Extract<
   ServicePlanSongReference,

@@ -118,6 +118,7 @@ import {
   logicalOccurrenceIdForService,
   matchOccurrencesByIdentity,
   resolveOccurrenceIdentity,
+  resolveOccurrenceServiceDate,
   serviceDateTimeInTimeZone,
   oneTimeServiceInstant,
 } from "../shared/teamScheduleOccurrences.ts";
@@ -1084,13 +1085,42 @@ export const createTeamsAuthHandlers = ({
         startAfterValues,
         includeDocumentId: true,
       });
-      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      schedules.push(...page.map((schedule) => ({ ...schedule, scheduleId: schedule.documentId || schedule.id })));
       const last = page.at(-1);
       startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
         ? [last.startDate, last.endDate, String(last.documentId || last.id || "")]
         : null;
     } while (startAfterValues);
     return schedules;
+  };
+
+  const listVolunteerSchedulesByOccurrencesFromIndex = async (churchId, occurrenceIds) => {
+    const schedulesById = new Map();
+    const uniqueOccurrenceIds = [...new Set((occurrenceIds || []).filter(Boolean))];
+    for (let offset = 0; offset < uniqueOccurrenceIds.length; offset += 30) {
+      const batch = uniqueOccurrenceIds.slice(offset, offset + 30);
+      let startAfterId = "";
+      let page;
+      do {
+        page = await queryDocs(COLLECTIONS.teamSchedules, [
+          { field: "churchId", value: churchId },
+          { field: "occurrenceIds", op: "array-contains-any", value: batch },
+        ], {
+          limit: TEAM_COLLECTION_QUERY_LIMIT,
+          orderById: true,
+          startAfterId,
+          includeDocumentId: true,
+        });
+        page.forEach((schedule) => {
+          const id = schedule.documentId || schedule.id;
+          if (id) schedulesById.set(id, { ...schedule, scheduleId: id });
+        });
+        startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
+          ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
+          : "";
+      } while (startAfterId);
+    }
+    return [...schedulesById.values()];
   };
 
   // Shared read boundary; the caller supplies a server-resolved identity.
@@ -1128,35 +1158,88 @@ export const createTeamsAuthHandlers = ({
       return { success: true, serviceTimeZone, member: null, occurrences: [] };
     }
 
+    const occurrenceIndexCoverage = occurrenceId
+      ? await getDoc(COLLECTIONS.teamScheduleAssignmentIndexCoverage, churchId)
+      : null;
+    const occurrenceIndexReady = occurrenceIndexCoverage?.status === "ready" &&
+      occurrenceIndexCoverage?.version === TEAM_SCHEDULE_ASSIGNMENT_INDEX_VERSION;
+    const indexedOccurrenceScheduleById = new Map();
+    const indexedOccurrenceIdsRead = new Set();
+    const readIndexedOccurrenceSchedules = async (ids) => {
+      const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+      const unreadIds = uniqueIds.filter((id) => !indexedOccurrenceIdsRead.has(id));
+      if (unreadIds.length) {
+        const rows = await listVolunteerSchedulesByOccurrencesFromIndex(churchId, unreadIds);
+        rows.forEach((schedule) => indexedOccurrenceScheduleById.set(schedule.scheduleId, schedule));
+        unreadIds.forEach((id) => indexedOccurrenceIdsRead.add(id));
+      }
+      const requestedIds = new Set(uniqueIds);
+      return [...indexedOccurrenceScheduleById.values()].filter((schedule) =>
+        (schedule.occurrenceIds || []).some((id) => requestedIds.has(id)),
+      );
+    };
+    const listLegacySchedulesForOccurrence = async (targetOccurrenceId) => {
+      // Legacy schedules have no occurrence index, so use the same church and period bounds as the range summary.
+      const date = String(targetOccurrenceId || "").match(/@(\d{4}-\d{2}-\d{2})$/)?.[1];
+      if (!date) return [];
+      const candidates = await listVolunteerSchedulesForRange(
+        churchId,
+        "",
+        { start: date, end: date },
+        false,
+      );
+      return candidates.filter((schedule) =>
+        Object.values(schedule.assignments?.[targetOccurrenceId] || {}).some((cell) =>
+          assignmentCellMemberIds(cell).includes(member.memberId),
+        ),
+      );
+    };
     let schedules;
     if (occurrenceId) {
       if (scheduleId) {
         const exact = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
-        schedules = exact?.churchId === churchId
-          ? [{ scheduleId, ...exact }]
+        const exactInChurch = exact?.churchId === churchId;
+        schedules = exactInChurch
+          ? [{ ...exact, scheduleId }]
           : [];
-        const targetCell = exact?.assignments?.[occurrenceId]?.[verificationCellKey];
-        const targetStillAssigned = verificationCellKey &&
-          readAssignmentCellHolderId(targetCell) === member.memberId;
-        if (exact?.churchId === churchId && (!exact.occurrences?.some((item) => item?.occurrenceId === occurrenceId) ||
-            (verificationCellKey && !targetStillAssigned))) {
-          const related = await queryDocs(COLLECTIONS.teamSchedules, [
-            { field: "churchId", value: churchId },
-            { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
-          ], { limit: 100, includeDocumentId: true });
+        const targetCells = exact?.assignments?.[occurrenceId] || {};
+        const targetCell = targetCells[verificationCellKey];
+        const targetStillAssigned = verificationCellKey
+          ? readAssignmentCellHolderId(targetCell) === member.memberId
+          : Object.values(targetCells).some((cell) =>
+              assignmentCellMemberIds(cell).includes(member.memberId),
+            );
+        if (!exactInChurch || !exact?.occurrences?.some((item) => item?.occurrenceId === occurrenceId) || !targetStillAssigned) {
+          const related = await readIndexedOccurrenceSchedules([occurrenceId]);
           const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
           related.forEach((schedule) => {
             const id = schedule.documentId || schedule.id;
-            if (id !== scheduleId) byId.set(id, { scheduleId: id, ...schedule });
+            if (id !== scheduleId) byId.set(id, { ...schedule, scheduleId: id });
           });
+          if (!occurrenceIndexReady) {
+            const legacy = await listLegacySchedulesForOccurrence(occurrenceId);
+            legacy.forEach((schedule) => {
+              if (schedule.scheduleId !== scheduleId) byId.set(schedule.scheduleId, schedule);
+            });
+          }
           schedules = [...byId.values()];
         }
       } else {
-        schedules = (await queryDocs(COLLECTIONS.teamSchedules, [
-          { field: "churchId", value: churchId },
-          { field: "occurrenceIds", op: "array-contains", value: occurrenceId },
-        ], { limit: 100, includeDocumentId: true }))
-          .map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule }));
+        schedules = await readIndexedOccurrenceSchedules([occurrenceId]);
+        if (!occurrenceIndexReady) {
+          const byId = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
+          const teamScopedSchedules = await listVolunteerSchedulesFromTeamsFallback(churchId, member);
+          teamScopedSchedules.forEach((schedule) => {
+            const cells = schedule.assignments?.[occurrenceId];
+            const assignedToMember = Object.values(cells || {}).some((cell) =>
+              assignmentCellMemberIds(cell).includes(member.memberId),
+            );
+            if (assignedToMember) byId.set(schedule.scheduleId, schedule);
+          });
+          const legacy = await listLegacySchedulesForOccurrence(occurrenceId);
+          legacy.forEach((schedule) => byId.set(schedule.scheduleId, schedule));
+          schedules = [...byId.values()];
+        }
       }
     } else if (upcomingOnly) {
       const today = calendarDateInTimeZone(new Date(), serviceTimeZone);
@@ -1197,16 +1280,7 @@ export const createTeamsAuthHandlers = ({
             : [record?.serviceId || String(occurrenceId).split("@")[0]],
         );
         const occurrence = { ...record, occurrenceId, serviceIds };
-        const identityDate = String(occurrenceId).match(/@(\d{4}-\d{2}-\d{2})$/)?.[1] || "";
-        const date = isValidPortablePlainDate(record?.serviceDate)
-          ? record.serviceDate
-          : isValidPortablePlainDate(identityDate)
-            ? identityDate
-          : resolveOccurrenceIdentity({
-              ...occurrence,
-              serviceDate: "",
-              logicalOccurrenceId: "",
-            }, serviceTimeZone)?.serviceDate || "";
+        const date = resolveOccurrenceServiceDate(occurrence, serviceTimeZone);
         if (upcomingOnly) {
           const startInstant = Date.parse(startsAt);
           const today = calendarDateInTimeZone(new Date(), serviceTimeZone);
@@ -1216,6 +1290,12 @@ export const createTeamsAuthHandlers = ({
         if (rawOccurrenceId && occurrenceId !== rawOccurrenceId) return null;
         entry = {
           occurrenceId,
+          ...(record?.logicalOccurrenceId
+            ? { logicalOccurrenceId: record.logicalOccurrenceId }
+            : {}),
+          ...(record?.originalServiceDate
+            ? { originalServiceDate: record.originalServiceDate }
+            : {}),
           serviceIds,
           // Display name for the service, taken from the schedule's own
           // occurrence record — already joined with " & " when several
@@ -1264,23 +1344,19 @@ export const createTeamsAuthHandlers = ({
     if (loadRoster && (range || occurrenceId) && byOccurrence.size) {
       const scheduleById = new Map(schedules.map((schedule) => [schedule.scheduleId, schedule]));
       const selectedOccurrenceIds = [...byOccurrence.keys()];
-      for (let offset = 0; offset < selectedOccurrenceIds.length; offset += 30) {
-        const batch = selectedOccurrenceIds.slice(offset, offset + 30);
-        let cursor = "";
-        let page;
-        do {
-          page = await queryDocs(COLLECTIONS.teamSchedules, [
-            { field: "churchId", value: churchId },
-            { field: "occurrenceIds", op: "array-contains-any", value: batch },
-          ], { limit: TEAM_COLLECTION_QUERY_LIMIT, orderById: true, startAfterId: cursor, includeDocumentId: true });
-          page.forEach((schedule) => {
-            const id = schedule.documentId || schedule.id;
-            scheduleById.set(id, { scheduleId: id, ...schedule });
-          });
-          cursor = page.length === TEAM_COLLECTION_QUERY_LIMIT
-            ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
-            : "";
-        } while (cursor);
+      const indexedSchedules = await readIndexedOccurrenceSchedules(selectedOccurrenceIds);
+      indexedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+      if (occurrenceId && !occurrenceIndexReady) {
+        for (const entry of byOccurrence.values()) {
+          if (!isValidPortablePlainDate(entry.date)) continue;
+          const dateScopedSchedules = await listVolunteerSchedulesForRange(
+            churchId,
+            "",
+            { start: entry.date, end: entry.date },
+            false,
+          );
+          dateScopedSchedules.forEach((schedule) => scheduleById.set(schedule.scheduleId, schedule));
+        }
       }
       schedules = [...scheduleById.values()];
     }
@@ -1552,7 +1628,10 @@ export const createTeamsAuthHandlers = ({
       const target = schedules.find((schedule) => schedule.scheduleId === scheduleId);
       const targetUsable = target && !target.archivedAt && target.published !== false;
       if (!targetUsable) {
-        assignmentVerification = { status: "unavailable" };
+        const reassigned = schedules.some((schedule) => schedule.scheduleId !== scheduleId &&
+          !schedule.archivedAt && schedule.published !== false &&
+          readAssignmentCellHolderId(schedule.assignments?.[occurrenceId]?.[verificationCellKey]) === member.memberId);
+        assignmentVerification = { status: reassigned ? "reassigned" : "unavailable" };
       } else {
         const occurrenceExists = (target.occurrences || []).some((item) => item?.occurrenceId === occurrenceId);
         const cell = target.assignments?.[occurrenceId]?.[verificationCellKey];
@@ -5636,8 +5715,8 @@ export const createTeamsAuthHandlers = ({
         },
       );
       schedules.push(...page.map((schedule) => ({
-        scheduleId: schedule.documentId || schedule.id,
         ...schedule,
+        scheduleId: schedule.documentId || schedule.id,
       })));
       startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
         ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -5662,7 +5741,7 @@ export const createTeamsAuthHandlers = ({
         startAfterValues,
         includeDocumentId: true,
       });
-      schedules.push(...page.map((schedule) => ({ scheduleId: schedule.documentId || schedule.id, ...schedule })));
+      schedules.push(...page.map((schedule) => ({ ...schedule, scheduleId: schedule.documentId || schedule.id })));
       const last = page.at(-1);
       startAfterValues = page.length === TEAM_COLLECTION_QUERY_LIMIT && last
         ? [last.endDate, String(last.documentId || last.id || "")]
@@ -5707,7 +5786,7 @@ export const createTeamsAuthHandlers = ({
         );
         page.forEach((schedule) => {
           const scheduleId = schedule.documentId || schedule.id;
-          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+          scheduleById.set(scheduleId, { ...schedule, scheduleId });
         });
         startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
           ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -5743,7 +5822,7 @@ export const createTeamsAuthHandlers = ({
         );
         page.forEach((schedule) => {
           const scheduleId = schedule.documentId || schedule.id;
-          scheduleById.set(scheduleId, { scheduleId, ...schedule });
+          scheduleById.set(scheduleId, { ...schedule, scheduleId });
         });
         startAfterId = page.length === TEAM_COLLECTION_QUERY_LIMIT
           ? String(page.at(-1)?.documentId || page.at(-1)?.id || "")
@@ -5951,13 +6030,13 @@ export const createTeamsAuthHandlers = ({
    * for summarized schedules too — so the counts travel with the summary rather
    * than being recomputed from cells the client no longer has.
    */
-  const buildScheduleAssignmentCounts = (assignments, occurrences = []) => {
+  const buildScheduleAssignmentCounts = (assignments, occurrences = [], timeZone = "UTC") => {
     const byMemberId = {};
     const byPositionId = {};
     const lastAssignmentDateByMemberId = {};
     const occurrenceDateById = new Map(
       (Array.isArray(occurrences) ? occurrences : []).flatMap((occurrence) => {
-        const date = occurrence?.serviceDate || String(occurrence?.startsAt || "").slice(0, 10);
+        const date = resolveOccurrenceServiceDate(occurrence, timeZone);
         return occurrence?.occurrenceId && /^\d{4}-\d{2}-\d{2}$/.test(date)
           ? [[occurrence.occurrenceId, date]]
           : [];
@@ -5990,7 +6069,7 @@ export const createTeamsAuthHandlers = ({
     return { byMemberId, byPositionId, lastAssignmentDateByMemberId };
   };
 
-  const summarizeTeamSchedule = (schedule) => {
+  const summarizeTeamSchedule = (schedule, timeZone = "UTC") => {
     const {
       assignments,
       microphoneAssignments,
@@ -6013,6 +6092,7 @@ export const createTeamsAuthHandlers = ({
       assignmentCounts: buildScheduleAssignmentCounts(
         assignments,
         schedule.occurrences,
+        timeZone,
       ),
     };
   };
@@ -6091,6 +6171,7 @@ export const createTeamsAuthHandlers = ({
       qualificationAreas,
       qualificationLevels,
       schedules,
+      church,
       rawIntakeForms,
       intakeSubmissions,
       intakeRecipients,
@@ -6122,6 +6203,7 @@ export const createTeamsAuthHandlers = ({
         churchId,
         { truncatedCollections },
       ),
+      scheduleMode === "summary" ? getDoc(COLLECTIONS.churches, churchId) : null,
       includeAdministrativeTeamsData
         ? listTeamCollectionForChurch(
             COLLECTIONS.teamIntakeForms,
@@ -6191,7 +6273,12 @@ export const createTeamsAuthHandlers = ({
         ? normalizedSchedules.map((schedule) =>
             scheduleOverlapsDateRange(schedule, hydrationStart, hydrationEnd)
               ? schedule
-              : summarizeTeamSchedule(schedule),
+              : summarizeTeamSchedule(
+                  schedule,
+                  isValidPortableTimeZone(church?.serviceTimeZone)
+                    ? church.serviceTimeZone
+                    : "UTC",
+                ),
           )
         : normalizedSchedules;
 
@@ -10937,11 +11024,10 @@ export const createTeamsAuthHandlers = ({
       if (current.startsAt === other.startsAt) return true;
       const includesJoinedServices =
         currentServiceIds.size > 1 || otherServiceIds.size > 1;
-      return (
-        includesJoinedServices &&
-        (current.serviceDate || String(current.startsAt).slice(0, 10)) ===
-          (other.serviceDate || String(other.startsAt).slice(0, 10))
-      );
+      if (!includesJoinedServices) return false;
+      const currentDate = resolveOccurrenceServiceDate(current, options.timeZone || "UTC");
+      const otherDate = resolveOccurrenceServiceDate(other, options.timeZone || "UTC");
+      return !currentDate || !otherDate || currentDate === otherDate;
     }
     return Boolean(options.schedulesOverlap);
   };
@@ -10956,6 +11042,7 @@ export const createTeamsAuthHandlers = ({
     targetCellKeysByOccurrence,
     targetOccurrenceIds,
     targetMemberIdsByOccurrence,
+    timeZone,
   }) => {
     const memberIdSet = memberIds?.size
       ? memberIds
@@ -11000,6 +11087,7 @@ export const createTeamsAuthHandlers = ({
         const otherOccurrences = getScheduleOccurrencesForConflict(otherSchedule)
           .filter((candidate) => scheduleOccurrencesConflict(currentOccurrence, candidate, {
             schedulesOverlap: scheduleDateRangesOverlap(schedule, otherSchedule),
+            timeZone: timeZone || "UTC",
           }));
         otherOccurrences.forEach((otherOccurrence) => {
           const otherRow = otherSchedule.scheduleId === schedule.scheduleId
@@ -11049,6 +11137,7 @@ export const createTeamsAuthHandlers = ({
     targetCellKeysByOccurrence,
     targetOccurrenceIds,
     targetMemberIdsByOccurrence,
+    timeZone,
   }) => {
     const conflicts = findCrossTeamScheduleAssignmentConflicts({
       schedule,
@@ -11060,6 +11149,7 @@ export const createTeamsAuthHandlers = ({
       targetCellKeysByOccurrence,
       targetOccurrenceIds,
       targetMemberIdsByOccurrence,
+      timeZone,
     });
     const canonicalConflicts = [...new Map(conflicts.map((conflict) => [
       JSON.stringify(conflict), conflict,
@@ -11702,7 +11792,7 @@ export const createTeamsAuthHandlers = ({
       !resolvedGuest.guest &&
       shadowAction !== "remove"
     ) {
-      const schedules = await listScheduleConflictCandidates({
+      const conflictCandidates = await listScheduleConflictCandidates({
         churchId,
         schedule,
         occurrenceId: serviceId,
@@ -11710,7 +11800,8 @@ export const createTeamsAuthHandlers = ({
       assertNoCrossTeamScheduleAssignmentConflicts({
         schedule,
         assignments,
-        schedules,
+        schedules: conflictCandidates.schedules,
+        timeZone: conflictCandidates.timeZone,
         memberIds: new Set([normalizedMemberId]),
         confirmedFingerprint: allowCrossTeamConflict,
         targetCellKey: positionSlotKey,
@@ -11720,11 +11811,16 @@ export const createTeamsAuthHandlers = ({
     return { assignments, guests: resolvedGuest.guests };
   };
 
-  const getScheduleConflictDateRange = (schedule, occurrenceId) => {
+  const getScheduleConflictDateRange = (schedule, occurrenceId, timeZone = "UTC") => {
     const occurrence = getScheduleOccurrencesForConflict(schedule).find(
       (item) => item.occurrenceId === occurrenceId,
     );
-    const occurrenceDate = occurrence?.serviceDate || String(occurrence?.startsAt || "").slice(0, 10);
+    const occurrenceDate = occurrence
+      ? resolveOccurrenceServiceDate(occurrence, timeZone)
+      : "";
+    if (occurrence && (occurrence.serviceDate || occurrence.startsAt) && !occurrenceDate) {
+      throw httpError(409, "A service occurrence has conflicting dates, so assignment conflicts cannot be checked safely.");
+    }
     // Most writes target one concrete service date. Query only that day; use
     // the wider custom schedule range only for legacy occurrences without time
     // details, whose conflict relation depends on overlapping parent ranges.
@@ -11740,9 +11836,9 @@ export const createTeamsAuthHandlers = ({
     return { startDate, endDate };
   };
 
-  const getScheduleConflictDateRangeForOccurrences = (schedule, occurrenceIds) => {
+  const getScheduleConflictDateRangeForOccurrences = (schedule, occurrenceIds, timeZone = "UTC") => {
     const ranges = [...new Set(occurrenceIds)].map((occurrenceId) =>
-      getScheduleConflictDateRange(schedule, occurrenceId),
+      getScheduleConflictDateRange(schedule, occurrenceId, timeZone),
     );
     return {
       startDate: ranges.map((range) => range.startDate).sort()[0],
@@ -11758,9 +11854,13 @@ export const createTeamsAuthHandlers = ({
     db,
     occurrenceIds,
   }) => {
+    const church = await getDoc(COLLECTIONS.churches, churchId);
+    const timeZone = isValidPortableTimeZone(church?.serviceTimeZone)
+      ? church.serviceTimeZone
+      : "UTC";
     const { startDate, endDate } = occurrenceIds?.length
-      ? getScheduleConflictDateRangeForOccurrences(schedule, occurrenceIds)
-      : getScheduleConflictDateRange(schedule, occurrenceId);
+      ? getScheduleConflictDateRangeForOccurrences(schedule, occurrenceIds, timeZone)
+      : getScheduleConflictDateRange(schedule, occurrenceId, timeZone);
     const matchesRange = (candidate) => {
       if (!candidate || candidate.churchId !== churchId) return false;
       const candidateStart = candidate.startDate || candidate.endDate || "";
@@ -11777,9 +11877,10 @@ export const createTeamsAuthHandlers = ({
       const docs = await queryDocs(COLLECTIONS.teamSchedules, [
         { field: "churchId", value: churchId },
       ], { limit: 0 });
-      return docs
+      const schedules = docs
         .map((doc) => ({ scheduleId: doc.id, ...doc }))
         .filter(matchesRange);
+      return { schedules, timeZone };
     }
 
     // The parent range is intentionally used here: legacy rows can have
@@ -11793,7 +11894,10 @@ export const createTeamsAuthHandlers = ({
     const snapshot = transaction
       ? await transaction.get(query)
       : await query.get();
-    return snapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
+    return {
+      schedules: snapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() })),
+      timeZone,
+    };
   };
 
   const readTransactionTeamEntity = (
@@ -11960,7 +12064,7 @@ export const createTeamsAuthHandlers = ({
         !resolvedGuest.guest &&
         shadowAction !== "remove"
       ) {
-        const schedules = await listScheduleConflictCandidates({
+      const conflictCandidates = await listScheduleConflictCandidates({
           transaction,
           db,
           churchId,
@@ -11970,7 +12074,8 @@ export const createTeamsAuthHandlers = ({
         assertNoCrossTeamScheduleAssignmentConflicts({
           schedule,
           assignments,
-          schedules,
+          schedules: conflictCandidates.schedules,
+          timeZone: conflictCandidates.timeZone,
           memberIds: new Set([normalizedMemberId]),
           confirmedFingerprint: allowCrossTeamConflict,
           targetCellKey: positionSlotKey,
@@ -12106,6 +12211,10 @@ export const createTeamsAuthHandlers = ({
     operationFingerprint,
   }) => {
     const MAX_SCHEDULE_ASSIGNMENT_BATCH_RECEIPTS = 100;
+    const scheduleChurch = await getDoc(COLLECTIONS.churches, churchId);
+    const serviceTimeZone = isValidPortableTimeZone(scheduleChurch?.serviceTimeZone)
+      ? scheduleChurch.serviceTimeZone
+      : "UTC";
     const db = requireFirestore();
     const receiptFor = (schedule, ledger) => {
       if (!operationId) return null;
@@ -12208,7 +12317,13 @@ export const createTeamsAuthHandlers = ({
           }
         });
 
-        const serviceDate = String(change.serviceDate || occurrence.serviceDate || occurrence.startsAt || "").slice(0, 10);
+        const serviceDate = resolveOccurrenceServiceDate({
+          ...occurrence,
+          ...(change.serviceDate ? { serviceDate: String(change.serviceDate) } : {}),
+        }, serviceTimeZone);
+        if (!serviceDate) {
+          throw httpError(409, "This service has conflicting dates. Reload the schedule before saving assignments.");
+        }
         const normalized = normalizeScheduleAssignmentCell(desired);
         for (const memberId of desiredMemberIds) {
           const member = await assertTeamEntityInChurch("member", memberId, churchId, { label: "Member" });
@@ -12239,6 +12354,7 @@ export const createTeamsAuthHandlers = ({
           schedule,
           assignments,
           schedules: candidateSchedules,
+          timeZone: serviceTimeZone,
           memberIds: introducedMemberIds,
           confirmedFingerprint,
           targetCellKeysByOccurrence,
@@ -12252,6 +12368,7 @@ export const createTeamsAuthHandlers = ({
           schedule,
           assignments,
           schedules: candidateSchedules,
+          timeZone: serviceTimeZone,
           memberIds: new Set(),
           confirmedFingerprint,
           targetCellKeysByOccurrence,
@@ -12272,8 +12389,8 @@ export const createTeamsAuthHandlers = ({
         const replay = receiptFor(schedule, receiptLedger);
         if (replay) return replay;
         const team = await assertTeamEntityInChurch("team", schedule.teamId, churchId, { label: "Team" });
-        const candidateSchedules = await listScheduleConflictCandidates({ churchId, schedule, occurrenceIds: [...new Set(changes.map((change) => change.serviceId))] });
-        const result = await applyBatch(schedule, team, candidateSchedules);
+        const conflictCandidates = await listScheduleConflictCandidates({ churchId, schedule, occurrenceIds: [...new Set(changes.map((change) => change.serviceId))] });
+        const result = await applyBatch(schedule, team, conflictCandidates.schedules);
         const update = {
           assignments: result.assignments,
           assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
@@ -12312,14 +12429,14 @@ export const createTeamsAuthHandlers = ({
       const teamSnap = await transaction.get(db.collection(COLLECTIONS.teams).doc(schedule.teamId));
       const team = readTransactionTeamEntity(teamSnap, "teamId", "Team");
       if (team.churchId !== churchId) throw httpError(404, "Team not found.");
-      const candidateSchedules = await listScheduleConflictCandidates({
+      const conflictCandidates = await listScheduleConflictCandidates({
         transaction,
         db,
         churchId,
         schedule,
         occurrenceIds: [...new Set(changes.map((change) => change.serviceId))],
       });
-      const result = await applyBatch(schedule, team, candidateSchedules);
+      const result = await applyBatch(schedule, team, conflictCandidates.schedules);
       const update = {
         assignments: result.assignments,
         assignedMemberIds: scheduleAssignedMemberIds(result.assignments),
@@ -12362,6 +12479,10 @@ export const createTeamsAuthHandlers = ({
     }
 
     const db = requireFirestore();
+    const church = await getDoc(COLLECTIONS.churches, churchId);
+    const serviceTimeZone = isValidPortableTimeZone(church?.serviceTimeZone)
+      ? church.serviceTimeZone
+      : "UTC";
     if (!db) {
       const schedule = await assertTeamEntityInChurch(
         "schedule",
@@ -12440,6 +12561,7 @@ export const createTeamsAuthHandlers = ({
         schedule,
         assignments,
         schedules,
+        timeZone: serviceTimeZone,
         memberIds: new Set([
           normalizedCurrentMemberId,
           normalizedCandidateMemberId,
@@ -12548,7 +12670,7 @@ export const createTeamsAuthHandlers = ({
         serviceDate,
         allowOccurrenceConflict: allowCrossTeamConflict,
       });
-      const schedules = await listScheduleConflictCandidates({
+      const conflictCandidates = await listScheduleConflictCandidates({
         transaction,
         db,
         churchId,
@@ -12558,7 +12680,8 @@ export const createTeamsAuthHandlers = ({
       assertNoCrossTeamScheduleAssignmentConflicts({
         schedule,
         assignments,
-        schedules,
+        schedules: conflictCandidates.schedules,
+        timeZone: conflictCandidates.timeZone,
         memberIds: new Set([
           normalizedCurrentMemberId,
           normalizedCandidateMemberId,
@@ -13276,6 +13399,14 @@ export const createTeamsAuthHandlers = ({
         409,
         "This service occurrence is no longer on the schedule.",
       );
+    const church = await getDoc(COLLECTIONS.churches, churchId);
+    const serviceTimeZone = isValidPortableTimeZone(church?.serviceTimeZone)
+      ? church.serviceTimeZone
+      : "UTC";
+    const serviceDate = resolveOccurrenceServiceDate(occurrence, serviceTimeZone);
+    if (!serviceDate) {
+      throw httpError(409, "This service has conflicting dates. Reload the schedule before continuing.");
+    }
     const positionId = String(cellKey || "").split("::")[0];
     const cell = schedule.assignments?.[occurrenceId]?.[cellKey];
     const holderId =
@@ -13334,7 +13465,6 @@ export const createTeamsAuthHandlers = ({
         vacancySchedule.assignments[occurrenceId][cellKey] = clearedCell;
       else delete vacancySchedule.assignments[occurrenceId][cellKey];
     }
-    const serviceDate = occurrence.serviceDate || String(occurrence.startsAt || "").slice(0, 10);
     const validated = await buildValidatedScheduleAssignments({
       churchId,
       schedule: vacancySchedule,
@@ -13358,6 +13488,7 @@ export const createTeamsAuthHandlers = ({
       schedule: vacancySchedule,
       assignments: validated.assignments,
       schedules,
+      timeZone: serviceTimeZone,
       memberIds: new Set([memberId]),
       confirmedFingerprint: "",
       targetCellKey: cellKey,
@@ -16704,7 +16835,7 @@ export const createTeamsAuthHandlers = ({
                 const priorOccurrence = existing?.occurrences?.find(
                   (item) =>
                     item.occurrenceId === record.occurrenceId &&
-                    (item.serviceDate || String(item.startsAt || "").slice(0, 10)) === date,
+                    resolveOccurrenceServiceDate(item, serviceTimeZone) === date,
                 );
                 const occurrenceId = String(
                   priorOccurrence?.occurrenceId ||
@@ -17058,6 +17189,7 @@ export const createTeamsAuthHandlers = ({
                 },
                 assignments: payload.assignments,
                 schedules: allSchedules,
+                timeZone,
                 confirmedFingerprint: "",
               });
               let saved;
@@ -21793,14 +21925,15 @@ export const createTeamsAuthHandlers = ({
         );
         const timeZone = await requireConfiguredChurchServiceTimeZone(req.params.churchId);
         if (Object.keys(payload.assignments || {}).length > 0) {
-          const schedules = await listScheduleConflictCandidates({
+          const conflictCandidates = await listScheduleConflictCandidates({
             churchId: req.params.churchId,
             schedule: { churchId: req.params.churchId, ...payload },
           });
           assertNoCrossTeamScheduleAssignmentConflicts({
             schedule: { churchId: req.params.churchId, ...payload },
             assignments: payload.assignments,
-            schedules,
+            schedules: conflictCandidates.schedules,
+            timeZone: conflictCandidates.timeZone,
             confirmedFingerprint: normalizeAllowOccurrenceConflict(req.body),
           });
         }
@@ -21908,7 +22041,7 @@ export const createTeamsAuthHandlers = ({
             nextAssignments: payload.assignments,
           });
         if (Object.keys(newAssignmentConflictChecks).length > 0) {
-          const schedules = await listScheduleConflictCandidates({
+          const conflictCandidates = await listScheduleConflictCandidates({
             churchId: req.params.churchId,
             schedule: { ...existing, ...payload, scheduleId: req.params.scheduleId },
           });
@@ -21919,7 +22052,8 @@ export const createTeamsAuthHandlers = ({
               ...payload,
             },
             assignments: newAssignmentConflictChecks,
-            schedules,
+            schedules: conflictCandidates.schedules,
+            timeZone: conflictCandidates.timeZone,
             confirmedFingerprint: normalizeAllowOccurrenceConflict(req.body),
           });
         }
