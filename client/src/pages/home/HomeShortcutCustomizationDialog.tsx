@@ -10,7 +10,13 @@ import { CSS } from "@dnd-kit/utilities";
 import { Grip, Plus, X } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Modal from "../../components/Modal/Modal";
-import { Tabs, TabsList, TabsTrigger } from "../../components/ui/tabs";
+import {
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  lineTabsListShellClassName,
+  lineTabsTriggerSmClassName,
+} from "../../components/ui/tabs";
 import { useSensors } from "../../utils/dndUtils";
 import { cn } from "../../utils/cnHelper";
 import {
@@ -175,9 +181,9 @@ const HomeShortcutCustomizationDialog = ({
     >
       <div className="space-y-5 overflow-y-auto px-4 pb-4">
         <Tabs value={activeSection} onValueChange={(value) => setActiveSection(value as "quick" | "navigation")}>
-          <TabsList variant="line" size="sm" aria-label="Home preferences" className="grid grid-cols-2">
-            <TabsTrigger value="quick">Quick access</TabsTrigger>
-            <TabsTrigger value="navigation">Bottom navigation</TabsTrigger>
+          <TabsList variant="line" size="sm" aria-label="Home preferences" className={lineTabsListShellClassName}>
+            <TabsTrigger value="quick" className={lineTabsTriggerSmClassName}>Quick access</TabsTrigger>
+            <TabsTrigger value="navigation" className={lineTabsTriggerSmClassName}>Bottom navigation</TabsTrigger>
           </TabsList>
         </Tabs>
         {!isQuick ? <p className="-mt-3 text-xs text-gray-400">Home and More stay fixed. Bottom navigation appears in compact layouts.</p> : null}
