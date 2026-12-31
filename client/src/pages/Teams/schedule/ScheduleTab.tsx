@@ -6618,6 +6618,7 @@ const ScheduleTab = ({
       duplicateFirstNames={duplicateScheduleFirstNames}
       highlightedMemberIdSet={highlightedMemberIdSet}
       onToggleHighlight={toggleHighlightedMember}
+      onClearHighlights={() => setHighlightedMemberIds([])}
       memberPositionFilterIds={memberPositionFilterIds}
       onMemberPositionFilterChange={setMemberPositionFilterIds}
       membersPanelQuery={membersPanelQuery}

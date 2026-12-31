@@ -1,5 +1,5 @@
 import { useCallback, type Dispatch, type SetStateAction } from "react";
-import { ChevronLeft, ChevronRight, Pencil, Users } from "lucide-react";
+import { ChevronLeft, ChevronRight, Eraser, Pencil, Users } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Icon from "../../../components/Icon/Icon";
 import { cn } from "@/utils/cnHelper";
@@ -56,6 +56,7 @@ type ScheduleMembersPanelProps = {
   duplicateFirstNames: Set<string>;
   highlightedMemberIdSet: Set<string>;
   onToggleHighlight: (memberId: string) => void;
+  onClearHighlights: () => void;
   memberPositionFilterIds: string[];
   onMemberPositionFilterChange: (positionIds: string[]) => void;
   membersPanelQuery: string;
@@ -97,6 +98,7 @@ const ScheduleMembersPanel = ({
   duplicateFirstNames,
   highlightedMemberIdSet,
   onToggleHighlight,
+  onClearHighlights,
   memberPositionFilterIds,
   onMemberPositionFilterChange,
   membersPanelQuery,
@@ -406,6 +408,19 @@ const ScheduleMembersPanel = ({
                   onChange={onMemberPositionFilterChange}
                   className="min-w-0 flex-1"
                 />
+                {highlightedMemberIdSet.size > 0 ? (
+                  <Button
+                    type="button"
+                    variant="tertiary"
+                    padding="px-1 py-1"
+                    svg={Eraser}
+                    iconSize="sm"
+                    className="shrink-0 text-amber-300 hover:text-amber-200"
+                    aria-label="Clear all highlights"
+                    title="Clear all highlights"
+                    onClick={onClearHighlights}
+                  />
+                ) : null}
                 {!isAssignMode ? (
                   <ScheduleMembersSort
                     value={membersSort}
