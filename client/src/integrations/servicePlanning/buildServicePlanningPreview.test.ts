@@ -48,6 +48,8 @@ const buildPreview = (
   libraryEntries: ServiceItem[],
   allSongDocs: DBItem[] = [],
   customDocumentLibrary: ServiceItem[] = [],
+  defaultBibleVersion?: string,
+  planConfig = servicePlanning,
 ) =>
   buildServicePlanningPreview({
     importData: {
@@ -55,11 +57,12 @@ const buildPreview = (
       sections: [{ sectionName: "Praise & Prayer", rows: [row] }],
       teamAssignments: [],
     },
-    servicePlanning,
+    servicePlanning: planConfig,
     overlays: [],
     songLibrary: allSongDocs.length ? allSongDocs.map(itemDocumentToLibraryEntry) : libraryEntries,
     customDocumentLibrary,
     activeOutlineList: [],
+    defaultBibleVersion,
   });
 
 const baseRow: EventData = {
@@ -245,6 +248,31 @@ describe("buildServicePlanningPreview scripture matching", () => {
     );
 
     expect(outlineCandidates).toHaveLength(0);
+  });
+
+  it("uses the captured church default for unversioned planning references and keeps explicit versions", () => {
+    const scripturePlanConfig: ServicePlanningConfig = {
+      ...servicePlanning,
+      elementRules: [{
+        ...servicePlanning.elementRules[0],
+        id: "scripture-rule",
+        matchElementType: "Scripture Reading",
+        outlineSync: { enabled: true, itemType: "bible" },
+      }],
+    };
+    const unversioned = buildPreview({
+      elementType: "Scripture Reading",
+      title: "John 3:16",
+      ledBy: "",
+    }, [], [], [], "NLT", scripturePlanConfig);
+    const explicit = buildPreview({
+      elementType: "Scripture Reading",
+      title: "John 3:16 ESV",
+      ledBy: "",
+    }, [], [], [], "NLT", scripturePlanConfig);
+
+    expect(unversioned.outlineCandidates[0].parsedRef?.version).toBe("NLT");
+    expect(explicit.outlineCandidates[0].parsedRef?.version).toBe("ESV");
   });
 });
 

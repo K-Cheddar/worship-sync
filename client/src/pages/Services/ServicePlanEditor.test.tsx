@@ -410,6 +410,26 @@ const editorTree = ({
 const renderEditor = (props: RenderEditorProps = {}) =>
   render(editorTree(props));
 
+const setViewportMediaQueryWidth = (width: number) => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: width,
+  });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: (query: string) => ({
+      matches: query === "(min-width: 1024px)" && width >= 1024,
+      media: query,
+      onchange: null,
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+      dispatchEvent: jest.fn(),
+    }),
+  });
+};
+
 const getShareSubmenuTrigger = () => {
   const items = screen.getAllByRole("menuitem");
   const trigger = items.find((item) => item.textContent?.trim().startsWith("Share"));
@@ -569,6 +589,7 @@ describe("ServicePlanEditor", () => {
       configurable: true,
       value: 1024,
     });
+    Reflect.deleteProperty(window, "matchMedia");
     flushServicePlanRecoveryDraftWrites();
     sessionStorage.clear();
     for (const key of Array.from({ length: localStorage.length }, (_, index) =>
@@ -1944,6 +1965,69 @@ describe("ServicePlanEditor", () => {
     await user.click(screen.getByRole("button", { name: /Next plan/i }));
     expect(onPrevious).toHaveBeenCalledTimes(1);
     expect(onNext).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([320, 375, 390, 430, 768, 900])(
+    "hides plan navigation in mobile edit mode at %ipx and restores it on Done",
+    async (width) => {
+      setViewportMediaQueryWidth(width);
+      mockGetServicePlan.mockResolvedValue({
+        success: true,
+        servicePlan: planWithTwoSections,
+      });
+      const user = userEvent.setup();
+      renderEditor({
+        onBack: jest.fn(),
+        planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+      });
+
+      expect(await screen.findByRole("group", { name: "Plan navigation" }))
+        .toBeInTheDocument();
+      await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+      expect(screen.queryByRole("group", { name: "Plan navigation" }))
+        .not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Previous plan" }))
+        .not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Done" }));
+      expect(await screen.findByRole("group", { name: "Plan navigation" }))
+        .toBeInTheDocument();
+    },
+  );
+
+  it("hides navigation when a mobile entry point opens directly in edit mode", async () => {
+    setViewportMediaQueryWidth(390);
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    renderEditor({
+      initialEditing: true,
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
+
+    expect(await screen.findByRole("button", { name: "Done" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Plan navigation" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("preserves plan navigation while editing on desktop", async () => {
+    setViewportMediaQueryWidth(1024);
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    const user = userEvent.setup();
+    renderEditor({
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("group", { name: "Plan navigation" }))
+      .toBeInTheDocument();
   });
 
   it("disables a missing previous or next plan neighbor in the chrome", async () => {
@@ -4381,12 +4465,16 @@ SMC Worship Experience
   });
 
   it("keeps the mobile header compact through upward scroll and edit mode until the plan returns to the top", async () => {
+    setViewportMediaQueryWidth(390);
     mockGetServicePlan.mockResolvedValue({
       success: true,
       servicePlan: planWithTwoSections,
     });
     const user = userEvent.setup();
-    renderEditor();
+    renderEditor({
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
 
     const planList = await screen.findByRole("region", {
       name: "Service plan",
@@ -4397,6 +4485,7 @@ SMC Worship Experience
     fireEvent.wheel(planList, { deltaY: 80 });
     fireEvent.scroll(planList);
     expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Plan navigation" })).toBeInTheDocument();
 
     planList.scrollTop = 160;
     fireEvent.scroll(planList);
@@ -4413,11 +4502,13 @@ SMC Worship Experience
     await user.click(screen.getByRole("button", { name: /^Edit$/i }));
     expect(screen.getByRole("button", { name: /^Done$/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Plan navigation" })).not.toBeInTheDocument();
     expect(planList.scrollTop).toBe(110);
 
     await user.click(screen.getByRole("button", { name: /^Done$/i }));
     expect(screen.getByRole("button", { name: /^Edit$/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Plan navigation" })).toBeInTheDocument();
     expect(planList.scrollTop).toBe(110);
 
     planList.scrollTop = 3;

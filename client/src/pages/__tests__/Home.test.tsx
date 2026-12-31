@@ -357,7 +357,7 @@ describe("Home", () => {
       await screen.findByRole("group", { name: "Make it yours" });
       await user.click(screen.getByRole("button", { name: "Customize" }));
 
-      expect(screen.getByRole("dialog", { name: "Customize Home and navigation" })).toBeInTheDocument();
+      expect(screen.getByRole("dialog", { name: "Customize Home" })).toBeInTheDocument();
       expect(screen.queryByRole("group", { name: "Make it yours" })).not.toBeInTheDocument();
       expect(hasAcknowledgedHomeFeatureHint(homePreferenceIdentity, "home-customization-v1")).toBe(true);
       await user.click(screen.getByRole("button", { name: "Cancel" }));
@@ -1621,14 +1621,14 @@ describe("Home", () => {
     const workspaceShortcut = screen.getByRole("link", { name: /Current Service Workspace/i });
     expect(workspaceShortcut).toHaveAttribute("href", "/current-service");
     await user.click(screen.getByRole("button", { name: "Customize" }));
-    const dialog = screen.getByRole("dialog", { name: "Customize Home and navigation" });
+    const dialog = screen.getByRole("dialog", { name: "Customize Home" });
     const selectedSection = within(dialog).getByRole("region", { name: "Selected shortcuts" });
     await user.click(within(selectedSection).getByRole("button", { name: "Remove Current Service Workspace" }));
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("link", { name: /Current Service Workspace/i })).toHaveAttribute("href", "/current-service");
 
     await user.click(screen.getByRole("button", { name: "Customize" }));
-    const reopenedDialog = screen.getByRole("dialog", { name: "Customize Home and navigation" });
+    const reopenedDialog = screen.getByRole("dialog", { name: "Customize Home" });
     const reopenedSelection = within(reopenedDialog).getByRole("region", { name: "Selected shortcuts" });
     while (within(reopenedSelection).queryAllByRole("button", { name: /^Remove /i }).length > 0) {
       await user.click(within(reopenedSelection).getAllByRole("button", { name: /^Remove /i })[0]);

@@ -18,7 +18,6 @@ import { GlobalInfoContext } from "../../context/globalInfo";
 import { ToastContext, ToastProvider, useToast } from "../../context/toastContext";
 import { createMockGlobalContext } from "../../test/mocks";
 import {
-  searchTeamRosterCandidates,
   addTeamRosterMemberToTeam,
   getTeamRosterMemberProfile,
   updateTeamRosterMemberProfile,
@@ -182,7 +181,6 @@ jest.mock("../../api/auth", () => ({
   getTeamRosterMemberProfile: jest.fn(),
   updateTeamRosterMemberProfile: jest.fn(),
   manageVolunteerPersonalAccess: jest.fn().mockResolvedValue({ enabled: false }),
-  searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [] }),
   getTeamsBootstrap: jest.fn(),
   getTeamScheduleDetail: jest.fn(),
   getTeamSchedulePublicLink: jest.fn(),
@@ -324,7 +322,7 @@ type UpdateTeamScheduleAssignmentSwapResponse = Awaited<
 
 const asTeamsBootstrapResponse = (
   value: TestTeamsBootstrap,
-): TeamsBootstrapResponse => value;
+): TeamsBootstrapResponse => ({ rosterMembersComplete: true, ...value });
 
 const makeMatchMedia = (matches: boolean): typeof window.matchMedia =>
   jest.fn().mockImplementation((query: string) => ({
@@ -1216,7 +1214,7 @@ describe("Teams", () => {
       canEditTeam: (teamId: string) => teamId === "team-main",
       canViewTeam: (teamId: string) => teamId === "team-main",
     } },
-  ])("keeps Member Close local and explicitly restores the team through the real routes for $access", async ({ editorName, context }) => {
+  ])("keeps Member Close local and explicitly restores the team through the consolidated member workflow for $access", async ({ editorName, context }) => {
     const user = userEvent.setup();
     mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse(scheduleBootstrap));
     jest.mocked(getTeamRosterMemberProfile).mockImplementation(async (_churchId, _teamId, memberId) => ({
@@ -1226,12 +1224,13 @@ describe("Teams", () => {
     } as never));
     renderTeams("/teams-and-services/groups", context);
     await user.click(await screen.findByRole("button", { name: "Edit Main Team" }));
-    await user.click(screen.getByRole("button", { name: "Manage Avery Stone" }));
+    await user.click(screen.getByRole("link", { name: "Manage members" }));
+    await user.click(await screen.findByRole("button", { name: /Avery Stone/ }));
     const editor = await screen.findByRole("region", { name: editorName });
     await user.click(within(editor).getByRole("button", { name: /^(Close|Cancel)$/ }));
     expect(screen.getByTestId("teams-location")).toHaveTextContent('"pathname":"/teams-and-services/members"');
     expect(screen.getAllByRole("button", { name: "Back to Main Team" })).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Edit Morgan Lee" }));
+    await user.click(screen.getByRole("button", { name: /Morgan Lee/ }));
     await screen.findByRole("region", { name: editorName === "Edit member" ? "Edit member" : "Morgan Lee" });
     await user.click(screen.getByRole("button", { name: "Back to Main Team" }));
     expect(await screen.findByRole("heading", { name: "Edit team" })).toBeInTheDocument();
@@ -6803,8 +6802,11 @@ describe("Teams", () => {
     const user = userEvent.setup();
     const member = { memberId: "existing-candidate", churchId: "church-1", firstName: "Jordan", lastName: "Ray", positionIds: ["position-keys", "position-vocal"], blockoutDates: [] };
     const team = { ...scheduleBootstrap.teams[0], memberIds: [...scheduleBootstrap.teams[0].memberIds, member.memberId] };
-    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, schedules: [{ ...scheduleBootstrap.schedules[0], assignments: {} }] }));
-    jest.mocked(searchTeamRosterCandidates).mockResolvedValue({ candidates: [member] });
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      members: [...scheduleBootstrap.members, member],
+      schedules: [{ ...scheduleBootstrap.schedules[0], assignments: {} }],
+    }));
     jest.mocked(addTeamRosterMemberToTeam).mockResolvedValue({ success: true, member, team });
     const profile = { member, teamProfile: { teamId: team.teamId, positionIds: ["position-keys"], desiredPositionIds: [], membership: { isTeamLead: false }, qualifications: [] } };
     jest.mocked(getTeamRosterMemberProfile).mockResolvedValue(profile);
@@ -6815,7 +6817,6 @@ describe("Teams", () => {
     await user.type(combo, "Jordan Ray");
     await user.click(screen.getByRole("button", { name: "Add new member" }));
     const useExisting = await screen.findByRole("button", { name: "Use Jordan Ray" });
-    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, teams: [team], members: [...scheduleBootstrap.members, member] }));
     await user.click(useExisting);
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledWith("church-1", "schedule-july", expect.objectContaining({ memberId: member.memberId, positionSlotKey: "position-vocal::0" })));
     expect(mockCreateTeamRosterMember).not.toHaveBeenCalled();
@@ -6823,7 +6824,6 @@ describe("Teams", () => {
     expect(updateTeamRosterMemberProfile).toHaveBeenCalledWith("church-1", "team-main", member.memberId, {
       positionIds: ["position-keys", "position-vocal"], baseProfile: { positionIds: ["position-keys"] },
     });
-    jest.mocked(searchTeamRosterCandidates).mockResolvedValue({ candidates: [] });
   });
 
 });

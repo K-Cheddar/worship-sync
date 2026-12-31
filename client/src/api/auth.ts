@@ -78,6 +78,7 @@ import type {
   SmsMemberEligibilityStatus,
   TeamIntakeSubmission,
   TeamRosterMember,
+  TeamRosterCandidate,
   TeamMemberQualification,
   TeamSchedule,
   TeamScheduleAssignments,
@@ -98,6 +99,8 @@ import type { SongAudio } from "../types";
 import type { ChurchResource } from "../types/churchResource";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
 import type { ExternalResourceResolution } from "./externalResource";
+
+export type { TeamRosterCandidate };
 
 export type RichLinkPreview = {
   provider: "youtube" | "spotify";
@@ -954,6 +957,7 @@ export const createHumanSession = async (
 export const startDesktopAuth = async (body: {
   provider: DesktopAuthProvider;
   clientType?: "electron" | "capacitor";
+  clientPlatform?: "android" | "ios" | null;
   deviceId: string;
   userAgent: string;
   platform: string;
@@ -1218,6 +1222,27 @@ export const updateChurchServiceTimeZone = async (
   apiFetch<ConfiguredChurchServiceTimeZoneResponse>(
     `api/churches/${churchId}/service-time-zone`,
     { method: "POST", body: JSON.stringify({ serviceTimeZone }) },
+  );
+
+export type ChurchDefaultBibleVersionResponse = {
+  success: boolean;
+  defaultBibleVersion: string;
+};
+
+export const getChurchDefaultBibleVersion = async (churchId: string) =>
+  apiFetch<ChurchDefaultBibleVersionResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/default-bible-version`,
+    { method: "GET", cache: "no-store" },
+    getDisplayToken() ? { "x-display-token": getDisplayToken() } : undefined,
+  );
+
+export const updateChurchDefaultBibleVersion = async (
+  churchId: string,
+  defaultBibleVersion: string,
+) =>
+  apiFetch<ChurchDefaultBibleVersionResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/default-bible-version`,
+    { method: "POST", body: JSON.stringify({ defaultBibleVersion }) },
   );
 
 export const listChurchInvites = async (churchId: string) =>
@@ -2002,19 +2027,7 @@ export const deleteTeamRosterMember = async (
     },
   );
 
-export type TeamRosterCandidate = Pick<
-  TeamRosterMember,
-  "memberId" | "title" | "firstName" | "lastName" | "profileImageUrl"
->;
 type SafeTeamRosterMemberProjection = TeamRosterCandidate & Pick<TeamRosterMember, "churchId">;
-
-export const searchTeamRosterCandidates = async (
-  churchId: string,
-  teamId: string,
-  query: string,
-) => apiFetch<{ candidates: TeamRosterCandidate[]; hasMore?: boolean }>(
-  `api/churches/${churchId}/teams/${teamId}/roster-candidates?q=${encodeURIComponent(query)}`,
-);
 
 export const addTeamRosterMemberToTeam = async (
   churchId: string,

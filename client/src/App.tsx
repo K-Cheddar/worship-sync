@@ -13,6 +13,7 @@ import Login from "./pages/Login";
 import ControllerContextWrapper from "./ControllerContextWrapper";
 import GlobalInfoProvider from "./context/globalInfo";
 import { ChurchServiceTimeZoneProvider } from "./context/churchServiceTimeZone";
+import { ChurchBibleVersionProvider } from "./context/churchBibleVersion";
 import { ToastProvider } from "./context/toastContext";
 import TimerManager from "./components/TimerManager/TimerManager";
 import RoutePersistence from "./components/RoutePersistence/RoutePersistence";
@@ -831,6 +832,7 @@ const App: React.FC = () => {
       <Router>
         <GlobalInfoProvider>
           <ChurchServiceTimeZoneProvider>
+          <ChurchBibleVersionProvider>
             {isElectronCaptureHost ? (
               <Suspense fallback={null}>
                 <LocalVideoCaptureHost />
@@ -847,6 +849,7 @@ const App: React.FC = () => {
                 </RehearsalPlaybackProvider>
               </FloatingWindowZIndexProvider>
             )}
+          </ChurchBibleVersionProvider>
           </ChurchServiceTimeZoneProvider>
         </GlobalInfoProvider>
       </Router>

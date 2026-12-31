@@ -35,6 +35,7 @@ type ControllerPageShellProps = {
   onRootClick?: MouseEventHandler<HTMLDivElement>;
   mainClassName?: string;
   layoutRef?: Ref<HTMLDivElement>;
+  mobilePanelNavigation?: ReactNode;
 };
 
 const ControllerPageShell = ({
@@ -51,6 +52,7 @@ const ControllerPageShell = ({
   onRootClick,
   mainClassName = "flex flex-1 relative min-h-0 bg-homepage-canvas",
   layoutRef,
+  mobilePanelNavigation,
 }: ControllerPageShellProps) => {
   const controllerInfo = useContext(ControllerInfoContext);
   const recovery = controllerInfo?.contentDatabaseRecovery;
@@ -114,6 +116,7 @@ const ControllerPageShell = ({
             <div id="controller-main" className={mainClassName} ref={layoutRef}>
               {children}
             </div>
+            {!toolbarIsHidden ? mobilePanelNavigation : null}
           </div>
         </FocusedLyricsEditorContext.Provider>
       </div>

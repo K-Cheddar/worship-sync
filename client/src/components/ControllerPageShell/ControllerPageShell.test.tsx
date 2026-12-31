@@ -100,6 +100,9 @@ describe("ControllerPageShell thumbnail preview state", () => {
       <ControllerPageShell
         dbProgress={100}
         connectionStatus={{ status: "connected", retryCount: 0 }}
+        mobilePanelNavigation={
+          <nav data-testid="controller-mobile-panel-navigation">Panel navigation</nav>
+        }
       >
         <FocusedLyricsEditorProbe />
       </ControllerPageShell>,
@@ -111,14 +114,23 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(screen.getByTestId("controller-toolbar-region")).not.toHaveClass(
       "hidden",
     );
+    expect(
+      screen.getByTestId("controller-mobile-panel-navigation"),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Open focused editor" }));
     expect(screen.getByTestId("controller-toolbar-region")).toHaveClass("hidden");
+    expect(
+      screen.queryByTestId("controller-mobile-panel-navigation"),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Close focused editor" }));
     expect(screen.getByTestId("controller-toolbar-region")).not.toHaveClass(
       "hidden",
     );
+    expect(
+      screen.getByTestId("controller-mobile-panel-navigation"),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Select Stream from toolbar" }),
     ).toBe(toolbar);

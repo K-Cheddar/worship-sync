@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { serializeAuthError } from "./server/authErrorResponse.js";
+import { getDeviceFingerprintCandidates } from "./server/deviceFingerprint.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
 import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
@@ -1325,13 +1326,16 @@ export const setServerFirestoreForTests = (db) => {
 };
 
 const readDeviceFingerprint = (body = {}) =>
-  hashValue(
-    JSON.stringify({
-      deviceId: body.deviceId || "",
-      userAgent: body.userAgent || "",
-      platform: body.platform || "",
-    }),
-  );
+  getDeviceFingerprintCandidates(body).fingerprintHash;
+
+const readLegacyDeviceFingerprint = (body = {}) =>
+  getDeviceFingerprintCandidates(body).legacyFingerprintHash;
+
+const readDesktopRequestFingerprintCandidates = (request = {}) =>
+  getDeviceFingerprintCandidates({
+    ...request,
+    platform: request.platform ?? request.platformType,
+  });
 
 /** Firestore TTL: policy on `desktopAuthRequests.ttlExpireAt` (Timestamp) — configure in Firebase console. */
 const desktopAuthTtlExpireAtActive = (expiresAtIso) => {
@@ -3700,10 +3704,66 @@ const sendRosterMemberInvite = async ({ churchId, member }) => {
   return { inviteId, email };
 };
 
+const trustedFingerprintMigrationTails = new Map();
+
+const withTrustedFingerprintMigrationLock = async (deviceId, work) => {
+  const previous = trustedFingerprintMigrationTails.get(deviceId) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  trustedFingerprintMigrationTails.set(deviceId, current);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (trustedFingerprintMigrationTails.get(deviceId) === current) {
+      trustedFingerprintMigrationTails.delete(deviceId);
+    }
+  }
+};
+
+const migrateLegacyTrustedHumanDevice = async ({
+  userId,
+  deviceId,
+  legacyFingerprintHash,
+  fingerprintHash,
+}) => {
+  const db = requireFirestore();
+  if (db) {
+    const reference = db.collection(COLLECTIONS.trustedHumanDevices).doc(deviceId);
+    return db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(reference);
+      if (!snapshot.exists) return null;
+      const current = { id: snapshot.id, ...snapshot.data() };
+      if (current.userId !== userId || current.revokedAt) return null;
+      if (current.deviceFingerprintHash === fingerprintHash) return current;
+      if (current.deviceFingerprintHash !== legacyFingerprintHash) return null;
+      transaction.update(reference, { deviceFingerprintHash: fingerprintHash });
+      return { ...current, deviceFingerprintHash: fingerprintHash };
+    });
+  }
+
+  return withTrustedFingerprintMigrationLock(deviceId, async () => {
+    const current = await getDoc(COLLECTIONS.trustedHumanDevices, deviceId);
+    if (!current || current.userId !== userId || current.revokedAt) return null;
+    if (current.deviceFingerprintHash === fingerprintHash) return current;
+    if (current.deviceFingerprintHash !== legacyFingerprintHash) return null;
+    await setDoc(
+      COLLECTIONS.trustedHumanDevices,
+      deviceId,
+      { deviceFingerprintHash: fingerprintHash },
+      { merge: true },
+    );
+    return { ...current, deviceFingerprintHash: fingerprintHash };
+  });
+};
+
 const getTrustedHumanDeviceByFingerprint = async ({
   userId,
   fingerprintHash,
+  legacyFingerprintHash = null,
 }) => {
+  if (!fingerprintHash) return null;
   const devices = await queryDocs(
     COLLECTIONS.trustedHumanDevices,
     [
@@ -3712,20 +3772,47 @@ const getTrustedHumanDeviceByFingerprint = async ({
     ],
     { limit: 20 },
   );
-  const device = devices.find((item) => !item.revokedAt) || null;
-  return device ? { deviceId: device.id, ...device } : null;
+  if (devices.length > 0) {
+    const active = devices.find((item) => !item.revokedAt);
+    return active ? { deviceId: active.id, ...active } : null;
+  }
+  if (!legacyFingerprintHash) return null;
+
+  const legacyDevices = await queryDocs(
+    COLLECTIONS.trustedHumanDevices,
+    [
+      { field: "userId", value: userId },
+      { field: "deviceFingerprintHash", value: legacyFingerprintHash },
+    ],
+    { limit: 20 },
+  );
+  for (const legacyDevice of legacyDevices) {
+    if (legacyDevice.revokedAt) continue;
+    const migrated = await migrateLegacyTrustedHumanDevice({
+      userId,
+      deviceId: legacyDevice.id,
+      legacyFingerprintHash,
+      fingerprintHash,
+    });
+    if (migrated) return { deviceId: legacyDevice.id, ...migrated };
+  }
+  return null;
 };
 
 const createTrustedHumanDevice = async ({
   userId,
   fingerprintHash,
+  legacyFingerprintHash = null,
   label,
   platformType,
 }) => {
-  const existing = await getTrustedHumanDeviceByFingerprint({
-    userId,
-    fingerprintHash,
-  });
+  const existing = fingerprintHash
+    ? await getTrustedHumanDeviceByFingerprint({
+        userId,
+        fingerprintHash,
+        legacyFingerprintHash,
+      })
+    : null;
 
   if (existing) {
     const updatedDevice = {
@@ -3749,7 +3836,7 @@ const createTrustedHumanDevice = async ({
   const deviceId = createId("humanDevice");
   const device = {
     userId,
-    deviceFingerprintHash: fingerprintHash,
+    deviceFingerprintHash: fingerprintHash || null,
     label: label || platformType || "Trusted device",
     platformType: platformType || null,
     createdAt: nowIso(),
@@ -4759,6 +4846,7 @@ const findActiveEmailChallengeForDevice = async ({
   userId,
   fingerprintHash,
 }) => {
+  if (!fingerprintHash) return null;
   const challenges = await queryDocs(
     COLLECTIONS.emailCodeChallenges,
     [
@@ -4788,6 +4876,7 @@ const resolveHumanSignInDecision = async ({
   church,
   membership,
   fingerprintHash,
+  legacyFingerprintHash,
   deviceLabel,
   platformType,
   requestNewCode = true,
@@ -4795,6 +4884,7 @@ const resolveHumanSignInDecision = async ({
   const trustedDevice = await getTrustedHumanDeviceByFingerprint({
     userId: user.uid,
     fingerprintHash,
+    legacyFingerprintHash,
   });
   if (trustedDevice) {
     await setDoc(
@@ -8308,6 +8398,7 @@ export const authHandlers = {
           church: existingChurch,
           membership: existingMembership,
           fingerprintHash: readDeviceFingerprint(req.body),
+          legacyFingerprintHash: readLegacyDeviceFingerprint(req.body),
           deviceLabel,
           platformType: platform,
         });
@@ -8397,6 +8488,7 @@ export const authHandlers = {
         church,
         membership,
         fingerprintHash: readDeviceFingerprint(req.body),
+        legacyFingerprintHash: readLegacyDeviceFingerprint(req.body),
         deviceLabel,
         platformType: platform,
       });
@@ -8447,6 +8539,7 @@ export const authHandlers = {
         church,
         membership,
         fingerprintHash: readDeviceFingerprint(req.body),
+        legacyFingerprintHash: readLegacyDeviceFingerprint(req.body),
         deviceLabel,
         platformType: platform,
         requestNewCode,
@@ -8537,6 +8630,7 @@ export const authHandlers = {
         fingerprintHash: readDeviceFingerprint(req.body),
         deviceId: String(req.body?.deviceId || "").trim(),
         deviceLabel: String(req.body?.deviceLabel || "").trim(),
+        clientPlatform: String(req.body?.clientPlatform || "").trim(),
         platformType: String(req.body?.platform || "").trim(),
         userAgent: String(req.body?.userAgent || "").trim(),
         requestedPath: String(req.body?.requestedPath || "").trim(),
@@ -8653,11 +8747,13 @@ export const authHandlers = {
       const { church, membership } = await getHumanContext({
         uid: verified.uid,
       });
+      const deviceFingerprint = readDesktopRequestFingerprintCandidates(request);
       const signInDecision = await resolveHumanSignInDecision({
         user,
         church,
         membership,
-        fingerprintHash: request.fingerprintHash,
+        fingerprintHash: deviceFingerprint.fingerprintHash,
+        legacyFingerprintHash: deviceFingerprint.legacyFingerprintHash,
         deviceLabel: request.deviceLabel,
         platformType: request.platformType,
         requestNewCode: true,
@@ -8673,6 +8769,7 @@ export const authHandlers = {
             churchId: church.churchId,
             membershipId: membership.membershipId,
             trustedDeviceId: signInDecision.trustedDevice.deviceId,
+            fingerprintHash: deviceFingerprint.fingerprintHash,
             pendingAuthId: null,
             exchangeCodeHash: null,
             exchangeCodeExpiresAt: null,
@@ -8706,6 +8803,7 @@ export const authHandlers = {
             churchId: church.churchId,
             membershipId: membership.membershipId,
             trustedDeviceId: null,
+            fingerprintHash: deviceFingerprint.fingerprintHash,
             pendingAuthId: signInDecision.pendingAuthId,
             exchangeCodeHash: null,
             exchangeCodeExpiresAt: null,
@@ -9030,10 +9128,25 @@ export const authHandlers = {
             "That verification request does not match this desktop sign-in.",
           );
         }
-        const fingerprintHash = readDeviceFingerprint(req.body);
-        if (fingerprintHash !== desktopRequest.fingerprintHash) {
+        const storedFingerprint = readDesktopRequestFingerprintCandidates({
+          ...desktopRequest,
+          clientPlatform: desktopRequest.clientPlatform || req.body?.clientPlatform,
+        });
+        const currentFingerprint = getDeviceFingerprintCandidates({
+          ...req.body,
+          clientType: req.body?.clientType || desktopRequest.clientType,
+          clientPlatform: req.body?.clientPlatform || desktopRequest.clientPlatform,
+        });
+        if (
+          desktopRequest.fingerprintHash !== storedFingerprint.fingerprintHash &&
+          desktopRequest.fingerprintHash !== storedFingerprint.legacyFingerprintHash
+        ) {
           throw httpError(403, "Please sign in again.");
         }
+        if (currentFingerprint.fingerprintHash !== storedFingerprint.fingerprintHash) {
+          throw httpError(403, "Please sign in again.");
+        }
+        const fingerprintHash = currentFingerprint.fingerprintHash;
         const storedUser = await getDoc(
           COLLECTIONS.users,
           desktopRequest.userId,
@@ -9052,6 +9165,7 @@ export const authHandlers = {
         const trustedDevice = await getTrustedHumanDeviceByFingerprint({
           userId: user.uid,
           fingerprintHash,
+          legacyFingerprintHash: storedFingerprint.legacyFingerprintHash,
         });
         if (trustedDevice) {
           await setDoc(
@@ -9103,6 +9217,7 @@ export const authHandlers = {
           desktopAuthIdTrim,
           {
             pendingAuthId: nextPendingId,
+            fingerprintHash,
             ttlExpireAt: desktopAuthTtlExpireAtActive(desktopRequest.expiresAt),
           },
           { merge: true },
@@ -9126,6 +9241,7 @@ export const authHandlers = {
       const trustedDevice = await getTrustedHumanDeviceByFingerprint({
         userId: user.uid,
         fingerprintHash,
+        legacyFingerprintHash: readLegacyDeviceFingerprint(req.body),
       });
 
       if (trustedDevice) {
@@ -9230,9 +9346,28 @@ export const authHandlers = {
         uid: challenge.userId,
         churchId: challenge.churchId,
       });
+      let verifiedFingerprint = getDeviceFingerprintCandidates(req.body);
+      if (challenge.desktopAuthId) {
+        const desktopRequest = await getDoc(
+          COLLECTIONS.desktopAuthRequests,
+          challenge.desktopAuthId,
+        );
+        if (desktopRequest) {
+          verifiedFingerprint = readDesktopRequestFingerprintCandidates({
+            ...desktopRequest,
+            clientPlatform: desktopRequest.clientPlatform || req.body?.clientPlatform,
+          });
+        }
+      } else if (!verifiedFingerprint.fingerprintHash && challenge.fingerprintHash) {
+        verifiedFingerprint = {
+          fingerprintHash: challenge.fingerprintHash,
+          legacyFingerprintHash: null,
+        };
+      }
       const device = await createTrustedHumanDevice({
         userId: user.uid,
-        fingerprintHash: challenge.fingerprintHash,
+        fingerprintHash: verifiedFingerprint.fingerprintHash,
+        legacyFingerprintHash: verifiedFingerprint.legacyFingerprintHash,
         label: deviceLabel || challenge.deviceLabel,
         platformType: platform || challenge.platformType,
       });

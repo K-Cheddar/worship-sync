@@ -871,6 +871,8 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
           navigationCatalog={navigationCatalog}
           selectedIds={selectedIds.filter((id) => catalogById.has(id))}
           navigationSelectedIds={selectedNavigationIds.filter((id) => navigationCatalog.some((entry) => entry.id === id))}
+          navigationAccess={accessContext}
+          navigationCapabilities={capabilities}
           recommendedIds={recommendedIds}
           recommendedNavigationIds={recommendedNavigationIds}
           hiddenCount={hiddenPreferenceIds.length}

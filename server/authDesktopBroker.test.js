@@ -12,6 +12,7 @@ process.env.AUTH_DESKTOP_AUTH_TTL_MS = "2000";
 
 import { createHash } from "node:crypto";
 import { createDigestFirestore } from "./fixtures/digestFirestore.js";
+import { getDeviceFingerprintCandidates } from "./deviceFingerprint.js";
 
 const auth = await import("../authService.js");
 const secondServer = await import("../authService.js?desktop-auth-second-instance");
@@ -37,7 +38,7 @@ const hash = (value) => createHash("sha256").update(String(value)).digest("hex")
 const seedBroker = async ({ userIds = ["broker-user"], clientType = "capacitor" } = {}) => {
   const deviceId = "native-device-1";
   const deviceIdForFingerprint = "device-1";
-  const userAgent = "android-test";
+  const userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36; wv";
   const platform = "Android";
   const fingerprintHash = hash(JSON.stringify({
     deviceId: deviceIdForFingerprint,
@@ -312,6 +313,19 @@ test("concurrent exchanges across service instances consume one code and expose 
   const completedBrowser = await completeBrowserHandoff({ start: fixture.start });
   assert.equal(completedBrowser.statusCode, 200);
   assert.equal(completedBrowser.payload?.status, "awaiting_exchange");
+  const migratedDevice = fixture.db.read(
+    COLLECTIONS.trustedHumanDevices,
+    `${fixture.deviceId}_broker-user`,
+  );
+  assert.equal(
+    migratedDevice.deviceFingerprintHash,
+    getDeviceFingerprintCandidates({
+      deviceId: "device-1",
+      clientType: "capacitor",
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36; wv",
+      platform: "Android",
+    }).fingerprintHash,
+  );
   const status = await desktopStatus(fixture.start);
   assert.equal(status.statusCode, 200);
   assert.equal(status.payload?.status, "awaiting_exchange");
@@ -346,6 +360,46 @@ test("concurrent exchanges across service instances consume one code and expose 
   const replayResponse = createRes();
   await secondServer.authHandlers.exchangeDesktopAuth(createReq(exchangeBody), replayResponse);
   assert.notEqual(replayResponse.statusCode, 200);
+});
+
+test("concurrent Capacitor broker completions migrate one legacy device without duplicates", async () => {
+  const fixture = await seedBroker();
+  const secondStart = createRes();
+  await secondServer.authHandlers.startDesktopAuth(createReq({
+    provider: "google",
+    clientType: "capacitor",
+    deviceId: "device-1",
+    userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36; wv",
+    platform: "Android",
+    deviceLabel: "Test native device",
+  }), secondStart);
+
+  const [first, second] = await Promise.all([
+    completeBrowserHandoff({ start: fixture.start }),
+    (async () => {
+      const response = createRes();
+      await secondServer.authHandlers.completeDesktopAuth(createReq({
+        desktopAuthId: secondStart.payload.desktopAuthId,
+        idToken: fixture.tokenFor("broker-user"),
+      }), response);
+      return response;
+    })(),
+  ]);
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  const trustedDevices = await fixture.db.collection(COLLECTIONS.trustedHumanDevices)
+    .where("userId", "==", "broker-user")
+    .get();
+  assert.equal(trustedDevices.size, 1);
+  assert.equal(
+    fixture.db.read(COLLECTIONS.trustedHumanDevices, "native-device-1_broker-user").deviceFingerprintHash,
+    getDeviceFingerprintCandidates({
+      deviceId: "device-1",
+      clientType: "capacitor",
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36; wv",
+      platform: "Android",
+    }).fingerprintHash,
+  );
 });
 
 test("concurrent browser completion has one durable owner", async () => {

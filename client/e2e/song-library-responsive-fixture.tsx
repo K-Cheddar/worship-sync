@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { configureStore } from "@reduxjs/toolkit";
-import { ArrowLeftFromLine, ArrowRightFromLine } from "lucide-react";
 import { Provider } from "react-redux";
 import { MemoryRouter } from "react-router-dom";
 import "../src/index.css";
@@ -15,6 +14,8 @@ import { ToastProvider } from "../src/context/toastContext";
 import { PresentationControllerModeProvider } from "../src/context/presentationControllerMode";
 import { ActiveControllerProvider } from "../src/context/activeController";
 import ControllerPageShell from "../src/components/ControllerPageShell/ControllerPageShell";
+import ControllerPanelNavigation from "../src/components/ControllerPanelNavigation/ControllerPanelNavigation";
+import { useControllerPanelNavigation } from "../src/components/ControllerPanelNavigation/useControllerPanelNavigation";
 import PrimaryNavigation from "../src/components/PrimaryNavigation/PrimaryNavigation";
 import Button from "../src/components/Button/Button";
 import CreateItem from "../src/containers/CreateItem/CreateItem";
@@ -458,9 +459,21 @@ const ControllerEditorFixture = () => (
 );
 
 const ControllerLibraryFixture = () => {
-  const [leftPanelOpen, setLeftPanelOpen] = useState(false);
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const {
+    activePanel,
+    togglePanel,
+    handleRootClick,
+  } = useControllerPanelNavigation();
   const outlineItems = useSelector((state) => state.undoable.present.itemList.list);
+  const canOpenMedia = globalInfo.access === "full";
+  const panelNavigationItems = [
+    { side: "left" as const, label: "Outline", panelId: "controller-left-panel" },
+    ...(canOpenMedia
+      ? [{ side: "right" as const, label: "Media", panelId: "controller-right-panel" }]
+      : []),
+  ];
+  const leftPanelRef = useRef<HTMLElement | null>(null);
+  const rightPanelRef = useRef<HTMLElement | null>(null);
 
   return (
     <ActiveControllerProvider profileId={PRESENTATION_CONTROLLER_ID}>
@@ -469,35 +482,33 @@ const ControllerLibraryFixture = () => {
         churchName={globalInfo.churchName}
         dbProgress={100}
         connectionStatus={{ status: "connected", retryCount: 0 }}
+        onRootClick={(event) =>
+          handleRootClick(event, {
+            left: leftPanelRef,
+            right: rightPanelRef,
+          })
+        }
+        mobilePanelNavigation={
+          <ControllerPanelNavigation
+            activePanel={activePanel}
+            items={panelNavigationItems}
+            onToggle={togglePanel}
+          />
+        }
       >
-        <Button
-          className="lg:hidden mr-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10"
-          svg={leftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
-          iconSize="sm"
-          aria-label={leftPanelOpen ? "Close outline panel" : "Open outline panel"}
-          aria-expanded={leftPanelOpen}
-          aria-controls="controller-left-panel"
-          onClick={() => setLeftPanelOpen((open) => !open)}
-        />
         <aside
           id="controller-left-panel"
           data-testid="controller-left-panel"
-          className={`flex flex-col border-r-2 border-gray-500 bg-homepage-canvas h-full lg:w-[15%] max-lg:absolute max-lg:left-0 transition-all ${leftPanelOpen ? "w-[60%] max-lg:z-10" : "w-0 max-lg:z-[-1]"}`}
+          ref={leftPanelRef}
+          className={`flex h-full min-h-0 min-w-0 flex-col border-r-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[15%] max-lg:absolute max-lg:inset-y-0 max-lg:left-0 ${activePanel === "left" ? "w-[60%] max-lg:z-20" : "w-0 max-lg:z-[-1]"}`}
         >
-          <Button
-            className="lg:hidden text-sm mb-2 justify-center"
-            aria-label="Close outline panel"
-            onClick={() => setLeftPanelOpen(false)}
-          >
-            Close Panel
-          </Button>
           <div className="p-3">
             <h2 className="font-semibold">Service outline</h2>
             <p className="mt-3 rounded-md bg-cyan-950/30 p-2 text-sm text-cyan-100">Amazing Grace</p>
           </div>
         </aside>
         <main
-          className="relative flex h-full min-h-0 min-w-0 w-[60%] flex-1 flex-col overflow-hidden"
+          className="relative flex h-full min-h-0 min-w-0 w-[60%] max-lg:w-full flex-1 flex-col overflow-hidden"
           data-testid="controller-library-panel"
         >
           <ItemLibrary usageContext="controller-item-library" />
@@ -505,29 +516,14 @@ const ControllerLibraryFixture = () => {
         <output data-testid="controller-outline-items" className="sr-only">
           {JSON.stringify(outlineItems.map((item) => item._id))}
         </output>
-        {globalInfo.access === "full" ? (
+        {canOpenMedia ? (
           <>
-            <Button
-              className="lg:hidden ml-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10"
-              svg={rightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
-              iconSize="sm"
-              aria-label={rightPanelOpen ? "Close media panel" : "Open media panel"}
-              aria-expanded={rightPanelOpen}
-              aria-controls="controller-right-panel"
-              onClick={() => setRightPanelOpen((open) => !open)}
-            />
             <aside
               id="controller-right-panel"
               data-testid="controller-right-panel"
-              className={`flex flex-col h-full lg:w-[25%] bg-homepage-canvas border-gray-500 transition-all border-l-2 max-lg:right-0 max-lg:absolute ${rightPanelOpen ? "w-[65%] max-lg:z-10" : "w-0 max-lg:z-[-1]"}`}
+              ref={rightPanelRef}
+              className={`flex h-full min-h-0 min-w-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[25%] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 ${activePanel === "right" ? "w-[65%] max-lg:z-20" : "w-0 max-lg:z-[-1]"}`}
             >
-              <Button
-                className="lg:hidden text-sm mb-2 justify-center"
-                aria-label="Close media panel"
-                onClick={() => setRightPanelOpen(false)}
-              >
-                Close Panel
-              </Button>
               <div className="p-3">
                 <h2 className="font-semibold">Media and outputs</h2>
               </div>

@@ -9,6 +9,7 @@ import type {
   TeamQualificationArea,
   TeamQualificationLevel,
   TeamRole,
+  TeamRosterCandidate,
   TeamRosterMember,
   TeamSchedule,
   TeamScheduleShadowKind,
@@ -19,6 +20,10 @@ import type { TeamSchedulePayload } from "../../api/auth";
 
 export type TeamsData = {
   members: TeamRosterMember[];
+  /** Minimal identity directory for scoped Team editors. */
+  teamRosterCandidateDirectory: TeamRosterCandidate[];
+  /** Completeness of the canonical member collection, separate from other caps. */
+  rosterMembersComplete: boolean;
   positions: TeamPosition[];
   teams: TeamRecord[];
   teamRoles: TeamRole[];
@@ -42,7 +47,7 @@ export type TeamsData = {
 
 export type TeamsScheduleDrafts = Record<string, TeamSchedulePayload>;
 
-export type TeamsDataKey = Exclude<keyof TeamsData, "services" | "smsEligibilityByMemberId" | "truncated">;
+export type TeamsDataKey = Exclude<keyof TeamsData, "services" | "smsEligibilityByMemberId" | "truncated" | "rosterMembersComplete">;
 
 export type TeamsTab =
   | "schedule"

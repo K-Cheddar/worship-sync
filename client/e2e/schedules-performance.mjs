@@ -124,7 +124,8 @@ const baselineSource = (file) => execFileSync("git", ["show", `HEAD:${file}`], {
 });
 const baselineFiles = baselineMode ? {
   scheduleTab: baselineSource("client/src/pages/Teams/schedule/ScheduleTab.tsx"),
-  scheduleToolbar: baselineSource("client/src/pages/Teams/schedule/ScheduleWorkspaceToolbar.tsx"),
+  scheduleToolbar: baselineSource("client/src/pages/Teams/schedule/ScheduleToolbar.tsx"),
+  scheduleToolbarCss: baselineSource("client/src/pages/Teams/schedule/scheduleToolbar.css"),
   staffingSummary: baselineSource("client/src/pages/Teams/schedule/ScheduleStaffingSummary.tsx"),
   rangeSelector: baselineSource("client/src/pages/Teams/components/RangeSelector.tsx"),
 } : null;
@@ -132,7 +133,7 @@ const baselineSourcePlugin = baselineMode ? {
   name: "schedule-toolbar-before-source",
   enforce: "pre",
   resolveId(source, importer) {
-    if (source === "./ScheduleWorkspaceToolbar" && importer?.replaceAll("\\", "/").endsWith("/schedule/ScheduleTab.tsx")) {
+    if (source === "./ScheduleToolbar" && importer?.replaceAll("\\", "/").endsWith("/schedule/ScheduleTab.tsx")) {
       return resolve(root, "src/pages/Teams/schedule/ScheduleToolbar.tsx");
     }
   },
@@ -140,6 +141,7 @@ const baselineSourcePlugin = baselineMode ? {
     const normalized = id.replaceAll("\\", "/");
     if (normalized.endsWith("/schedule/ScheduleTab.tsx")) return baselineFiles.scheduleTab;
     if (normalized.endsWith("/schedule/ScheduleToolbar.tsx")) return baselineFiles.scheduleToolbar;
+    if (normalized.endsWith("/schedule/scheduleToolbar.css")) return baselineFiles.scheduleToolbarCss;
     if (normalized.endsWith("/schedule/ScheduleStaffingSummary.tsx")) return baselineFiles.staffingSummary;
     if (normalized.endsWith("/Teams/components/RangeSelector.tsx")) return baselineFiles.rangeSelector;
   },
@@ -204,7 +206,7 @@ try {
   const nav = page.getByRole("navigation", { name: "Teams and Services sections" });
   const schedulesLink = nav.getByRole("link", { name: "Schedules", exact: true });
   const membersLink = nav.getByRole("link", { name: "Members", exact: true });
-  const scheduleReady = page.locator('[aria-label="Team schedule identity"]');
+  const scheduleReady = page.locator('[aria-label="Team schedule toolbar"]');
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Profiler.enable");
   await cdp.send("Profiler.setSamplingInterval", { interval: 100 });
@@ -255,28 +257,20 @@ try {
         path: resolve(root, `../test-results/schedule-toolbar-before-${viewport.name}.png`),
         fullPage: true,
       });
-      await page.getByRole("button", { name: "More schedule options" }).click();
-      await page.getByRole("menu").waitFor({ state: "visible" });
-      await page.waitForTimeout(450);
-      await page.screenshot({
-        path: resolve(root, `../test-results/schedule-toolbar-before-overflow-${viewport.name}.png`),
-        fullPage: true,
+      const beforeMeasurements = await page.evaluate(() => {
+        const toolbar = document.querySelector('[aria-label="Team schedule toolbar"]');
+        const bounds = toolbar?.getBoundingClientRect();
+        return {
+          toolbarHeight: bounds?.height ?? null,
+          buttons: Array.from(toolbar?.querySelectorAll("button[aria-label]") || []).map((button) => {
+            const rect = button.getBoundingClientRect();
+            return { label: button.getAttribute("aria-label"), width: rect.width, height: rect.height };
+          }),
+        };
       });
-      await page.keyboard.press("Escape");
-      await page.getByRole("menu").waitFor({ state: "hidden" });
-      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
-      await page.getByRole("button", { name: "More schedule actions" }).click();
-      await page.getByRole("menu").waitFor({ state: "visible" });
-      await page.waitForTimeout(450);
-      await page.screenshot({
-        path: resolve(root, `../test-results/schedule-toolbar-before-workspace-overflow-${viewport.name}.png`),
-        fullPage: true,
-      });
-      await page.keyboard.press("Escape");
-      await page.getByRole("menu").waitFor({ state: "hidden" });
-      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+      console.log(`BEFORE ${viewport.name} ${JSON.stringify(beforeMeasurements)}`);
     }
-    console.log("PASS captured the pre-refactor two-menu layout at four responsive widths");
+    console.log("PASS captured the existing schedule layout at four responsive widths");
     await browser.close();
     await previewServer?.close();
     process.exit(0);
@@ -290,7 +284,9 @@ try {
   await scheduleToolbar.waitFor({ state: "visible" });
   for (const viewport of [
     { width: 320, height: 720 },
+    { width: 375, height: 812 },
     { width: 390, height: 844 },
+    { width: 430, height: 932 },
     { width: 768, height: 1024 },
     { width: 1024, height: 900 },
     { width: 1038, height: 900 },
@@ -320,6 +316,10 @@ try {
       const toolbarBounds = toolbar.getBoundingClientRect();
       const controlBounds = controls.getBoundingClientRect();
       const moreBounds = moreButton.getBoundingClientRect();
+      const actionButtons = Array.from(toolbar.querySelectorAll('button[aria-label]')).map((button) => {
+        const bounds = button.getBoundingClientRect();
+        return { label: button.getAttribute("aria-label"), top: bounds.top, width: bounds.width, height: bounds.height };
+      });
       const selectionBounds = selection.getBoundingClientRect();
       const rangeBounds = rangeControls.getBoundingClientRect();
       const titleBounds = title.getBoundingClientRect();
@@ -339,6 +339,7 @@ try {
         toolbar: {
           top: toolbarBounds.top,
           bottom: toolbarBounds.bottom,
+          height: toolbarBounds.height,
           left: toolbarBounds.left,
           right: toolbarBounds.right,
           clientWidth: toolbar.clientWidth,
@@ -377,6 +378,7 @@ try {
           scrollWidth: controls.scrollWidth,
         },
         moreButton: { left: moreBounds.left, right: moreBounds.right, width: moreBounds.width, height: moreBounds.height, className: moreButton.className, minWidth: getComputedStyle(moreButton).minWidth, minHeight: getComputedStyle(moreButton).minHeight, mediaWidth: document.documentElement.clientWidth },
+        actionButtons,
         moreButtonCount: toolbar.querySelectorAll('[aria-label="More schedule actions"]').length,
         documentScrollWidth: document.documentElement.scrollWidth,
         viewportWidth: window.innerWidth,
@@ -409,7 +411,17 @@ try {
       `schedule should not overflow horizontally at ${viewport.width}px: ${JSON.stringify(layout)}`);
     assert(layout.moreButton.left >= 0 && layout.moreButton.right <= viewport.width,
       `More schedule actions should remain visible at ${viewport.width}px: ${JSON.stringify(layout.moreButton)}`);
+    if (viewport.width === 320 || viewport.width === 375 || viewport.width === 390 || viewport.width === 430 || viewport.width === 1440) {
+      console.log(`AFTER ${viewport.width}px ${JSON.stringify({ toolbarHeight: layout.toolbar.height, controls: layout.actionButtons })}`);
+    }
     const expectedTouchTarget = viewport.width < 768 ? 44 : 32;
+    if (viewport.width < 768) {
+      assert.equal(layout.toolbar.height, 44, `phone toolbar should measure exactly 44px at ${viewport.width}px: ${JSON.stringify(layout.toolbar)}`);
+      assert(layout.actionButtons.every((button) => button.height === 44 && button.width === 44),
+        `phone toolbar controls should measure 44x44px at ${viewport.width}px: ${JSON.stringify(layout.actionButtons)}`);
+      assert(layout.actionButtons.every((button) => Math.abs(button.top - layout.toolbar.top) <= 1),
+        `phone toolbar actions should stay in one row at ${viewport.width}px: ${JSON.stringify(layout.actionButtons)}`);
+    }
     assert(layout.moreButton.width >= expectedTouchTarget && layout.moreButton.height >= expectedTouchTarget,
       `More schedule actions should meet the ${expectedTouchTarget}px control target at ${viewport.width}px: ${JSON.stringify(layout.moreButton)}`);
     assert.equal(layout.moreButtonCount, 1, `exactly one schedule-wide overflow trigger is mounted at ${viewport.width}px`);
@@ -464,6 +476,40 @@ try {
     assert.equal(resizeCheck.overflow, false, `continuous resize should not introduce horizontal overflow at ${width}px`);
     assert(resizeCheck.dateLines <= 1 && resizeCheck.dateHeight <= 20, `date navigation should remain single-line during resize at ${width}px: ${JSON.stringify(resizeCheck)}`);
   }
+  for (const width of [390, 768]) {
+    await page.setViewportSize({ width, height: width < 500 ? 500 : 600 });
+    const stickyLayout = await page.evaluate(async () => {
+      const scrollOwner = document.querySelector(".teams-section-scroll");
+      const toolbar = document.querySelector('[aria-label="Team schedule toolbar"]');
+      const selection = document.querySelector('[aria-label="Schedule selection"]');
+      const banner = document.querySelector('[aria-label="Schedule status banner"]');
+      const summary = document.querySelector('[aria-label="Schedule staffing summary"]');
+      if (!scrollOwner || !toolbar || !selection || !banner || !summary) return null;
+      scrollOwner.scrollTop = scrollOwner.scrollHeight;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const rect = (element) => {
+        const bounds = element.getBoundingClientRect();
+        return { top: bounds.top, bottom: bounds.bottom };
+      };
+      return { scrollTop: scrollOwner.scrollTop, maxScroll: scrollOwner.scrollHeight - scrollOwner.clientHeight, scrollOwner: { ...rect(scrollOwner), paddingTop: getComputedStyle(scrollOwner).paddingTop }, toolbar: rect(toolbar), selection: rect(selection), banner: rect(banner), summary: rect(summary) };
+    });
+    assert(stickyLayout && stickyLayout.maxScroll > 100, `schedule should expose a real deep scroll at ${width}px: ${JSON.stringify(stickyLayout)}`);
+    assert(stickyLayout.toolbar.top >= stickyLayout.scrollOwner.top && stickyLayout.toolbar.top - stickyLayout.scrollOwner.top <= Number.parseFloat(stickyLayout.scrollOwner.paddingTop) + 2,
+      `toolbar should remain at the schedule scrollport top at ${width}px: ${JSON.stringify(stickyLayout)}`);
+    assert(stickyLayout.selection.bottom <= stickyLayout.toolbar.bottom && stickyLayout.banner.bottom <= stickyLayout.toolbar.bottom && stickyLayout.summary.bottom <= stickyLayout.toolbar.bottom,
+      `selectors, lifecycle banner, and staffing summary should scroll away at ${width}px: ${JSON.stringify(stickyLayout)}`);
+    await page.locator('[aria-label="More schedule actions"]').click();
+    await page.getByRole("menu").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "hidden" });
+    assert.equal(await page.locator('[aria-label="More schedule actions"]').evaluate((element) => element === document.activeElement), true,
+      `sticky overflow action should open and restore focus at ${width}px`);
+    if (width === 390) {
+      await mkdir(resolve(root, "../test-results"), { recursive: true });
+      await page.screenshot({ path: resolve(root, "../test-results/schedule-toolbar-mobile-sticky.png"), fullPage: true });
+    }
+    await page.evaluate(() => { const scrollOwner = document.querySelector(".teams-section-scroll"); if (scrollOwner) scrollOwner.scrollTop = 0; });
+  }
   await page.keyboard.press("Escape");
   await page.locator('[role="menu"]').waitFor({ state: "hidden" }).catch(() => {});
   await page.setViewportSize({ width: 390, height: 844 });
@@ -481,7 +527,7 @@ try {
   assert.equal(await page.getByRole("button", { name: "Expand sections" }).count(), 1, "Teams sidebar should collapse without losing schedule controls");
   assert.equal(await page.locator('[aria-label="More schedule actions"]').count(), 1, "schedule actions remain available when the sidebar is collapsed");
   await page.getByRole("button", { name: "Expand sections" }).click();
-  console.log("PASS schedule layout and range controls at nine widths plus continuous resize transitions");
+  console.log("PASS schedule layout and range controls at eleven widths plus continuous resize transitions");
   const openLayoutSubmenu = async () => {
     await page.getByRole("button", { name: "More schedule actions" }).click();
     await page.getByRole("menuitem", { name: "Layout" }).hover();

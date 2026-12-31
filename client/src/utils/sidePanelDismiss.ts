@@ -17,15 +17,27 @@ export function eventTouchesPortaledOverlayChrome(event: ReactMouseEvent): boole
   const path = event.nativeEvent.composedPath();
   for (const n of path) {
     if (!(n instanceof Element)) continue;
+    if (n.hasAttribute("data-controller-panel-navigation")) return true;
     const ds = n.getAttribute?.("data-slot");
     if (
       ds === "dropdown-menu-content" ||
+      ds === "dropdown-menu-trigger" ||
       ds === "dropdown-menu-item" ||
       ds === "dropdown-menu-sub-content" ||
       ds === "dropdown-menu-sub-trigger" ||
       ds === "popover-content" ||
       ds === "popover-trigger" ||
+      ds === "dialog-content" ||
+      ds === "dialog-overlay" ||
+      ds === "dialog-trigger" ||
+      ds === "alert-dialog-content" ||
+      ds === "alert-dialog-overlay" ||
+      ds === "alert-dialog-trigger" ||
+      ds === "sheet-content" ||
+      ds === "sheet-overlay" ||
+      ds === "sheet-trigger" ||
       ds === "select-content" ||
+      ds === "select-trigger" ||
       ds === "select-item"
     ) {
       return true;

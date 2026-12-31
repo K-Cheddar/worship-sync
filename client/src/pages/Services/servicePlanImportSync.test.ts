@@ -4951,7 +4951,7 @@ describe("refreshing reviewed source-owned occurrences", () => {
     );
 
     expect(applied[0].elements[0].scriptureRefs).toEqual([
-      { ...nextRef, id: "source-psalm", label: "Psalms 97" }, manualRef,
+      { ...nextRef, id: "source-psalm", label: "Psalms 97 NKJV", version: "nkjv" }, manualRef,
     ]);
   });
 

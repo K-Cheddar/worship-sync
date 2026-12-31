@@ -684,6 +684,33 @@ describe("buildServicePlanSectionsFromImport", () => {
     });
   });
 
+  it("stores the captured church default on imported references without a version", () => {
+    const [section] = buildServicePlanSectionsFromImport(
+      {
+        ...data,
+        sections: [{
+          sectionName: "Message",
+          rows: [{
+            elementType: "Scripture Reading",
+            title: "John 3:16",
+            contentTitle: "John 3:16",
+            ledBy: "Reader",
+          }],
+        }],
+      },
+      [],
+      { defaultBibleVersion: "NLT" },
+    );
+
+    expect(section.elements[0].scriptureRef).toMatchObject({
+      label: "John 3:16 NLT",
+      book: "John",
+      chapter: "3",
+      verseRange: "16",
+      version: "NLT",
+    });
+  });
+
   it("uses content when Element is blank and falls back to a generic item", () => {
     const [section] = buildServicePlanSectionsFromImport(
       {

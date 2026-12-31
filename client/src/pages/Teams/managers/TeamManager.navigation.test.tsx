@@ -12,12 +12,12 @@ import { TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 
 jest.mock("../../../api/auth", () => ({
   archiveTeam: jest.fn(), createTeam: jest.fn(), deleteTeam: jest.fn(), updateTeam: jest.fn(),
-  searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [], hasMore: false }),
 }));
 
 const team: TeamRecord = { churchId: "church-1", teamId: "team-worship", name: "Worship", memberIds: [] };
 const data: TeamsData = {
-  members: [], positions: [], teams: [team], teamRoles: [], qualificationAreas: [],
+  members: [], teamRosterCandidateDirectory: [], rosterMembersComplete: true,
+  positions: [], teams: [team], teamRoles: [], qualificationAreas: [],
   qualificationLevels: [], services: [], schedules: [], intakeForms: [],
   intakeSubmissions: [], intakeRecipients: [],
 };
@@ -27,7 +27,7 @@ const returnTo = {
 };
 const LocationProbe = () => {
   const location = useLocation();
-  return <output data-testid="location">{JSON.stringify({ pathname: location.pathname, state: location.state })}</output>;
+  return <output data-testid="location">{JSON.stringify({ pathname: location.pathname, search: location.search, state: location.state })}</output>;
 };
 
 beforeEach(() => jest.mocked(updateTeam).mockReset());
@@ -37,7 +37,7 @@ it("closes a dirty Team editor locally and retains its explicit return action", 
   render(<MemoryRouter initialEntries={[{ pathname: TEAMS_SECTION_PATHS.groups, state: { teamsReturnTo: returnTo } }]}>
     <GlobalInfoContext.Provider value={{ churchId: "church-1", churchBranding: { colors: [] } } as never}>
       <ToastProvider><TeamsNavigationGuardProvider>
-        <TeamManager teams={[team]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+        <TeamManager teams={[team]} positions={[]} roles={[]} qualificationAreas={[]}
           data={data} canEditTeams canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} />
         <LocationProbe />
       </TeamsNavigationGuardProvider></ToastProvider>
@@ -64,11 +64,11 @@ const renderScopedTeam = () => {
         <ToastProvider><TeamsNavigationGuardProvider>
           <Routes>
             <Route path={TEAMS_SECTION_PATHS.groups} element={<TeamManager
-              teams={[team]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+              teams={[team]} positions={[]} roles={[]} qualificationAreas={[]}
               data={data} canEditTeams={false} canEditTeam={() => true}
               onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()}
             />} />
-            <Route path={TEAMS_SECTION_PATHS.members} element={<p>Member creation destination</p>} />
+            <Route path={TEAMS_SECTION_PATHS.members} element={<p>Members destination</p>} />
           </Routes>
           <LocationProbe />
         </TeamsNavigationGuardProvider></ToastProvider>
@@ -77,37 +77,31 @@ const renderScopedTeam = () => {
   );
 };
 
-it("guards Create new member and preserves the scoped team draft when staying", async () => {
+it("guards Manage members and preserves scoped team settings when staying", async () => {
   const user = userEvent.setup();
   renderScopedTeam();
   await user.click(screen.getByText("Worship"));
   await user.type(screen.getByLabelText(/^Description/i), "Unsaved settings");
-  await user.click(screen.getByRole("button", { name: "Create new member" }));
+  await user.click(screen.getByRole("link", { name: /Manage members/ }));
   expect(screen.getByRole("dialog", { name: "Unsaved changes" })).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Stay" }));
   expect(screen.getByLabelText(/^Description/i)).toHaveValue("Unsaved settings");
   expect(screen.getByTestId("location")).toHaveTextContent(TEAMS_SECTION_PATHS.groups);
-  await user.click(screen.getByRole("button", { name: "Create new member" }));
+  await user.click(screen.getByRole("link", { name: /Manage members/ }));
   await user.click(screen.getByRole("button", { name: "Discard changes" }));
-  expect(screen.getByText("Member creation destination")).toBeInTheDocument();
-  expect(screen.getByTestId("location")).toHaveTextContent(JSON.stringify({
-    pathname: TEAMS_SECTION_PATHS.members,
-    state: { teamsCreateMember: { teamId: team.teamId } },
-  }));
+  expect(screen.getByText("Members destination")).toBeInTheDocument();
+  expect(screen.getByTestId("location")).toHaveTextContent(`filterTeamId=${team.teamId}`);
   expect(updateTeam).not.toHaveBeenCalled();
 });
 
-it("opens member creation immediately from a clean scoped team draft", async () => {
+it("opens the filtered Members list immediately from a clean scoped team", async () => {
   const user = userEvent.setup();
   renderScopedTeam();
   await user.click(screen.getByText("Worship"));
-  await user.click(screen.getByRole("button", { name: "Create new member" }));
+  await user.click(screen.getByRole("link", { name: /Manage members/ }));
   expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
-  expect(screen.getByText("Member creation destination")).toBeInTheDocument();
-  expect(screen.getByTestId("location")).toHaveTextContent(JSON.stringify({
-    pathname: TEAMS_SECTION_PATHS.members,
-    state: { teamsCreateMember: { teamId: team.teamId } },
-  }));
+  expect(screen.getByText("Members destination")).toBeInTheDocument();
+  expect(screen.getByTestId("location")).toHaveTextContent(`filterTeamId=${team.teamId}`);
 });
 
 it("keeps an edited team open and returns to its originating schedule only on Back", async () => {
@@ -119,7 +113,7 @@ it("keeps an edited team open and returns to its originating schedule only on Ba
         <ToastProvider><TeamsNavigationGuardProvider>
           <Routes>
             <Route path={TEAMS_SECTION_PATHS.groups} element={<TeamManager
-              teams={[team]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+              teams={[team]} positions={[]} roles={[]} qualificationAreas={[]}
               data={data} canEditTeams canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()}
             />} />
             <Route path={TEAMS_SECTION_PATHS.schedules} element={<p>Schedule origin</p>} />
@@ -145,6 +139,7 @@ it("keeps an edited team open and returns to its originating schedule only on Ba
   expect(screen.getByText("Schedule origin")).toBeInTheDocument();
   expect(screen.getByTestId("location")).toHaveTextContent(JSON.stringify({
     pathname: TEAMS_SECTION_PATHS.schedules,
+    search: "",
     state: { teamsRestore: returnTo.restore },
   }));
 });
@@ -159,7 +154,7 @@ it("keeps a legacy team icon until an icon is selected, then saves the structure
     <MemoryRouter initialEntries={[TEAMS_SECTION_PATHS.groups]}>
       <GlobalInfoContext.Provider value={{ churchId: "church-1", churchBranding: { colors: [] } } as never}>
         <ToastProvider><TeamsNavigationGuardProvider>
-          <TeamManager teams={[legacyTeam]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+          <TeamManager teams={[legacyTeam]} positions={[]} roles={[]} qualificationAreas={[]}
             data={{ ...data, teams: [legacyTeam] }} canEditTeams canEditTeam={() => true} onSaved={onSaved} onArchived={jest.fn()} onRemoved={jest.fn()} />
         </TeamsNavigationGuardProvider></ToastProvider>
       </GlobalInfoContext.Provider>
@@ -190,7 +185,7 @@ it("preserves an existing legacy icon when saving another team field", async () 
     <MemoryRouter initialEntries={[TEAMS_SECTION_PATHS.groups]}>
       <GlobalInfoContext.Provider value={{ churchId: "church-1", churchBranding: { colors: [] } } as never}>
         <ToastProvider><TeamsNavigationGuardProvider>
-          <TeamManager teams={[legacyTeam]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+          <TeamManager teams={[legacyTeam]} positions={[]} roles={[]} qualificationAreas={[]}
             data={{ ...data, teams: [legacyTeam] }} canEditTeams canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} />
         </TeamsNavigationGuardProvider></ToastProvider>
       </GlobalInfoContext.Provider>
@@ -214,7 +209,7 @@ it("rebases a normalized team name from the server without a false discard promp
     <MemoryRouter initialEntries={[{ pathname: TEAMS_SECTION_PATHS.groups, state: { teamsReturnTo: returnTo } }]}>
       <GlobalInfoContext.Provider value={{ churchId: "church-1", churchBranding: { colors: [] } } as never}>
         <ToastProvider><TeamsNavigationGuardProvider>
-          <TeamManager teams={[team]} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+          <TeamManager teams={[team]} positions={[]} roles={[]} qualificationAreas={[]}
             data={data} canEditTeams canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} />
         </TeamsNavigationGuardProvider></ToastProvider>
       </GlobalInfoContext.Provider>
@@ -246,7 +241,7 @@ it("omits an unchanged roster when a team settings save sees a newer roster", as
     <MemoryRouter initialEntries={[TEAMS_SECTION_PATHS.groups]}>
       <GlobalInfoContext.Provider value={{ churchId: "church-1", churchBranding: { colors: [] } } as never}>
         <ToastProvider><TeamsNavigationGuardProvider>
-          <TeamManager teams={teams} positions={[]} roles={[]} qualificationAreas={[]} members={[]}
+          <TeamManager teams={teams} positions={[]} roles={[]} qualificationAreas={[]}
             data={{ ...data, teams }} canEditTeams canEditTeam={() => true} onSaved={onSaved} onArchived={jest.fn()} onRemoved={jest.fn()} />
         </TeamsNavigationGuardProvider></ToastProvider>
       </GlobalInfoContext.Provider>

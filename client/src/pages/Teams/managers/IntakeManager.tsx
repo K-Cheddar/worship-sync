@@ -2586,7 +2586,7 @@ const IntakeManager = ({
                             : `${formatPlainDateRangeLabel(suggestion.startDate, suggestion.endDate)} · ${suggestion.occurrenceCount} upcoming ${suggestion.occurrenceCount === 1 ? "date" : "dates"} missing`}
                         </p>
                       </div>
-                      <Button variant="secondary" className="shrink-0" onClick={() => openUpcomingAvailabilityDraft(suggestion)}>Review form</Button>
+                      <Button variant="secondary" className="w-full shrink-0 justify-center sm:w-auto" onClick={() => openUpcomingAvailabilityDraft(suggestion)}>Review form</Button>
                     </section>
                   );
                 })}

@@ -17,6 +17,7 @@ export const isTeamsNavigationReload = () => {
 
 /** Shared deep-link param for team-scoped sections (positions, roles, qualifications). */
 export const TEAMS_TEAM_SEARCH_PARAM = "teamId";
+export const TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM = "filterTeamId";
 export const TEAMS_MEMBER_EDIT_SEARCH_PARAM = "editMember";
 export const TEAMS_POSITION_EDIT_SEARCH_PARAM = "editPosition";
 
@@ -339,6 +340,10 @@ export const buildTeamsMemberEditPath = (memberId: string, teamId?: string) =>
   `${TEAMS_SECTION_PATHS.members}?${TEAMS_MEMBER_EDIT_SEARCH_PARAM}=${encodeURIComponent(memberId)}${
     teamId ? `&${TEAMS_TEAM_SEARCH_PARAM}=${encodeURIComponent(teamId)}` : ""
   }`;
+
+/** Opens Members with a single team applied as a list filter. */
+export const buildTeamsMembersTeamPath = (teamId: string) =>
+  `${TEAMS_SECTION_PATHS.members}?${TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM}=${encodeURIComponent(teamId)}`;
 
 export const buildTeamsTeamScopedPath = (
   section: TeamsTeamScopedSection,

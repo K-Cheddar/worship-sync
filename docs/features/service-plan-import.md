@@ -2,9 +2,9 @@
 
 **Contract status:** Mixed; Planning Center discovery, matching, and review rules are confirmed, broader workflow remains inventory only
 
-**Approval source:** User requests, 2026-10-16 (cross-section matching, review, selection, and ordering), 2026-10-18 (saved-plan outline fallbacks and whole-chapter Scripture), 2026-11-01 (Planning Center discovery and update suggestions), and 2026-11-02 (stable-ID account reorders, explicit discovery retries, and bounded date lookup)
+**Approval source:** User requests, 2026-10-16 (cross-section matching, review, selection, and ordering), 2026-10-18 (saved-plan outline fallbacks and whole-chapter Scripture), 2026-11-01 (Planning Center discovery and update suggestions), 2026-11-02 (stable-ID account reorders, explicit discovery retries, and bounded date lookup), and 2026-12-29 (church Bible version resolution; see [Church default Bible version](church-bible-version.md))
 
-**Last reviewed:** 2026-11-02
+**Last reviewed:** 2026-12-29
 
 ## Planning Center discovery and update suggestions (confirmed 2026-11-01 and 2026-11-02)
 
@@ -112,6 +112,7 @@ The current user request authorizes these rules for syncing a saved Service Plan
 - Automatic outline sync adds a library song only when its document ID is absent from the outline and from earlier planned insertions; existing manual repetitions and their customizations remain intact. Informational resources and dismissed inferred references are ignored, while unresolved explicit attachments are reported with identifying details. Preview and the compact result summary distinguish already-present content from skipped attachments. (Confirmed by the current request, 2026-10-29.)
 - Library refreshes caused by indexing imported Bible items do not interrupt the remaining saved-plan attachments; outline, database, source-plan, and component ownership checks still apply.
 - Newly synced Scripture uses the configured Bible background, media, brightness, and font mode. Repeated passage names must receive unused document IDs so an older document cannot replace the generated slides. Existing outline items and their operator edits remain untouched. (Confirmed by the current request, 2026-10-29.)
+- Unversioned service planning Scripture references use the church default Bible version captured once for that import or plan-to-outline push. An explicit imported version or the saved version on an existing attachment takes precedence; previews, generated names, stored metadata, and fetched text use the same resolved version. (Confirmed by the current user request, 2026-12-29; see [Church default Bible version](church-bible-version.md).)
 
 Regression coverage: `servicePlanOutlineBridge.test.ts`, `useServicePlanOutlinePush.test.tsx`, `ServicePlanningSyncFloatingWindow.test.tsx`.
 

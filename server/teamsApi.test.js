@@ -2164,12 +2164,81 @@ test("church service timezone is stored separately from Chat browser hints", asy
   assert.equal(savedChurch.serviceTimeZone, "America/New_York");
   assert.equal(savedChurch.otherSetting, "preserved");
 
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "unsupported-version",
+  }, { merge: true });
+  const invalidStoredValue = await callHandler(authHandlers.getChurchDefaultBibleVersion, {
+    context,
+  });
+  assert.equal(invalidStoredValue.statusCode, 200);
+  assert.equal(invalidStoredValue.payload.defaultBibleVersion, "nkjv");
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "nlt",
+  }, { merge: true });
+
   const invalid = await callHandler(authHandlers.updateChurchServiceTimeZone, {
     context,
     params: { churchId: context.churchId },
     body: { serviceTimeZone: "Not/A_Timezone" },
   });
   assert.equal(invalid.statusCode, 400);
+});
+
+test("church default Bible version falls back, normalizes and is admin-only", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("church_default_bible_version");
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    churchId: context.churchId,
+    name: "Bible Version Church",
+    serviceTimeZone: "America/New_York",
+    otherSetting: "preserved",
+  });
+
+  const initial = await callHandler(authHandlers.getChurchDefaultBibleVersion, {
+    context,
+  });
+  assert.equal(initial.statusCode, 200);
+  assert.equal(initial.payload.defaultBibleVersion, "nkjv");
+
+  const updated = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context,
+    body: { defaultBibleVersion: " NLT " },
+  });
+  assert.equal(updated.statusCode, 200);
+  assert.equal(updated.payload.defaultBibleVersion, "nlt");
+  assert.deepEqual(await callHandler(authHandlers.getChurchDefaultBibleVersion, { context }).then((res) => res.payload), {
+    success: true,
+    defaultBibleVersion: "nlt",
+  });
+  const savedChurch = await getDoc(COLLECTIONS.churches, context.churchId);
+  assert.equal(savedChurch.defaultBibleVersion, "nlt");
+  assert.equal(savedChurch.serviceTimeZone, "America/New_York");
+  assert.equal(savedChurch.otherSetting, "preserved");
+
+  const invalid = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context,
+    body: { defaultBibleVersion: "not-a-translation" },
+  });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
+
+  const member = await createHumanContext("church_default_bible_version_member", {
+    role: "member",
+  });
+  const unauthorized = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: member,
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(unauthorized.statusCode, 403);
+
+  const otherChurchAdmin = await createAdminContext("church_default_bible_version_other_church");
+  const crossChurch = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: otherChurchAdmin,
+    params: { churchId: context.churchId },
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(crossChurch.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
 });
 
 test("church service timezone returns a stable revision and emits only on a changed setting", async (t) => {
@@ -20389,6 +20458,7 @@ test("effective Teams reads do not infer a unique account link from a capped ros
   assert.equal(full.statusCode, 200);
   assert.equal(full.payload.truncated, true);
   assert.equal(full.payload.members.length, 5000);
+  assert.equal(full.payload.rosterMembersComplete, false);
 });
 
 // Iteration 4: full church-wide channels require broad stored/session access.
@@ -20986,12 +21056,6 @@ test("scoped managers can mutate one Team roster without editing shared member r
   }, { merge: false });
   await setDoc(COLLECTIONS.teams, fixture.ids.av, { memberIds: [fixture.sharedId, linkedSarahId] }, { merge: true });
 
-  const candidates = await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "sarah" });
-  assert.equal(candidates.statusCode, 200);
-  assert.deepEqual(candidates.payload.candidates.map(({ memberId }) => memberId), [linkedSarahId]);
-  assert.equal(candidates.payload.hasMore, false);
-  assert.deepEqual(Object.keys(candidates.payload.candidates[0]).sort(), ["firstName", "lastName", "memberId"]);
-
   for (let index = 24; index >= 1; index -= 1) {
     const suffix = String(index).padStart(2, "0");
     await setDoc(COLLECTIONS.teamRosterMembers, `${fixture.churchId}_candidate_${suffix}`, {
@@ -21003,16 +21067,64 @@ test("scoped managers can mutate one Team roster without editing shared member r
       positionIds: [], desiredPositionIds: [], blockoutDates: [], qualifications: [], teamMemberships: {},
     }, { merge: false });
   }
-  const broadSearch = await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "candidate" });
-  assert.equal(broadSearch.statusCode, 200);
-  assert.equal(broadSearch.payload.hasMore, true);
-  assert.equal(broadSearch.payload.candidates.length, 20);
+  const scopedBootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
+    context: manager,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  });
+  assert.equal(scopedBootstrap.statusCode, 200);
+  assert.equal(scopedBootstrap.payload.rosterMembersComplete, true);
+  assert.ok(scopedBootstrap.payload.teamRosterCandidateDirectory.some(
+    ({ memberId }) => memberId === linkedSarahId,
+  ));
   assert.deepEqual(
-    broadSearch.payload.candidates.map(({ firstName }) => firstName),
-    Array.from({ length: 20 }, (_, index) => `Candidate ${String(index + 1).padStart(2, "0")}`),
+    scopedBootstrap.payload.teamRosterCandidateDirectory
+      .filter(({ firstName }) => firstName.startsWith("Candidate"))
+      .map(({ firstName }) => firstName)
+      .sort(),
+    Array.from({ length: 24 }, (_, index) =>
+      `Candidate ${String(index + 1).padStart(2, "0")}`,
+    ),
   );
-  assert.equal((await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "s" })).statusCode, 400);
-  assert.equal((await run(authHandlers.searchTeamRosterCandidates, noTeamsAccess, {}, {}, { q: "sarah" })).statusCode, 403);
+  assert.deepEqual(
+    Object.keys(scopedBootstrap.payload.teamRosterCandidateDirectory.find(
+      ({ memberId }) => memberId === linkedSarahId,
+    )).sort(),
+    ["firstName", "lastName", "memberId"],
+  );
+  assert.equal(scopedBootstrap.payload.teamRosterCandidateDirectory.find(
+    ({ memberId }) => memberId === linkedSarahId,
+  ).email, undefined);
+  const legacySearch = await run(
+    authHandlers.searchTeamRosterCandidates,
+    manager,
+    {},
+    {},
+    { q: "candidate 24" },
+  );
+  assert.equal(legacySearch.statusCode, 200);
+  assert.deepEqual(legacySearch.payload.candidates.map(({ firstName }) => firstName), ["Candidate 24"]);
+  assert.equal(legacySearch.payload.candidates[0].email, undefined);
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, noTeamsAccess, {}, {}, { q: "candidate" })).statusCode, 403);
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, manager, {}, {}, { q: "c" })).statusCode, 400);
+  assert.equal((await callHandler(authHandlers.getTeamsBootstrap, {
+    context: noTeamsAccess,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  })).statusCode, 403);
+
+  const viewOnly = await createHumanContext("roster_2b1_view_only", {
+    churchId: fixture.churchId, role: "member",
+    permissions: { teams: "view", teamScopes: {} },
+  });
+  assert.equal((await run(authHandlers.searchTeamRosterCandidates, viewOnly, {}, {}, { q: "candidate" })).statusCode, 403);
+  const readOnlyBootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
+    context: viewOnly,
+    params: { churchId: fixture.churchId },
+    query: { schedules: "summary" },
+  });
+  assert.equal(readOnlyBootstrap.statusCode, 200);
+  assert.equal(readOnlyBootstrap.payload.teamRosterCandidateDirectory, undefined);
   assert.equal((await run(authHandlers.addTeamRosterMember, avManager, { memberId: linkedSarahId })).statusCode, 403);
   assert.equal((await run(authHandlers.addTeamRosterMember, noTeamsAccess, { memberId: linkedSarahId })).statusCode, 403);
 
@@ -21178,9 +21290,9 @@ test("scoped managers can mutate one Team roster without editing shared member r
   await setDoc(COLLECTIONS.teams, fixture.ids.worship, {
     memberIds: [...new Set([...(await getDoc(COLLECTIONS.teams, fixture.ids.worship)).memberIds, scopedOnlyId])],
   }, { merge: true });
-  const scopedBootstrap = await callHandler(authHandlers.getTeamsBootstrap, { context: manager });
-  assert.equal(scopedBootstrap.payload.selfMemberId, null);
-  const scopedMember = scopedBootstrap.payload.members.find(({ memberId }) => memberId === scopedOnlyId);
+  const scopedPrivateBootstrap = await callHandler(authHandlers.getTeamsBootstrap, { context: manager });
+  assert.equal(scopedPrivateBootstrap.payload.selfMemberId, null);
+  const scopedMember = scopedPrivateBootstrap.payload.members.find(({ memberId }) => memberId === scopedOnlyId);
   assert.equal(scopedMember.email, undefined);
   assert.equal(scopedMember.phoneNumber, undefined);
   assert.equal(scopedMember.notes, undefined);

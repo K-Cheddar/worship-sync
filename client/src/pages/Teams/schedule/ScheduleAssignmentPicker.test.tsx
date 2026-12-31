@@ -2,19 +2,19 @@ import userEvent from "@testing-library/user-event";
 import ScheduleQuickMemberForm from "./ScheduleQuickMemberForm";
 import ScheduleMemberConsentFollowup from "./ScheduleMemberConsentFollowup";
 import { ToastProvider } from "../../../context/toastContext";
-import { AuthApiError, getTeamsBootstrap, recordMemberSmsConsent, searchTeamRosterCandidates } from "../../../api/auth";
+import { AuthApiError, getTeamsBootstrap, recordMemberSmsConsent } from "../../../api/auth";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useCallback, useRef, useState } from "react";
 import type {
   TeamRosterMember,
+  TeamRosterCandidate,
   TeamScheduleGuest,
 } from "../../../api/authTypes";
 import type { MemberAssignmentActionIssues } from "./MemberAssignmentSubmenu";
 import ScheduleAssignmentPicker from "./ScheduleAssignmentPicker";
 import { CurrentMemberIdentityProvider } from "../components/CurrentUserMemberIndicator";
 
-jest.mock("../../../api/auth", () => ({ AuthApiError: class extends Error { isReachabilityError = true; }, getTeamsBootstrap: jest.fn(), recordMemberSmsConsent: jest.fn(), searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [] }) }));
-const searchCandidates = jest.mocked(searchTeamRosterCandidates);
+jest.mock("../../../api/auth", () => ({ AuthApiError: class extends Error { isReachabilityError = true; }, getTeamsBootstrap: jest.fn(), recordMemberSmsConsent: jest.fn() }));
 
 const PickerHarness = ({
   currentPrimaryMemberId,
@@ -32,6 +32,7 @@ const PickerHarness = ({
   onAssignmentAction,
   onClose,
   onCreateMember,
+  candidateDirectory,
   onSelectMember,
   initialPositionId,
 }: {
@@ -49,6 +50,7 @@ const PickerHarness = ({
   getAssignmentActionIssues?: (memberId: string) => MemberAssignmentActionIssues;
   onAssignmentAction?: jest.Mock;
   onCreateMember?: jest.Mock;
+  candidateDirectory?: TeamRosterCandidate[];
   onClose?: jest.Mock;
   onSelectMember?: jest.Mock;
   initialPositionId: string;
@@ -117,6 +119,7 @@ const PickerHarness = ({
         teamId="team-1"
         teamName="Worship"
         onCreateMember={onCreateMember}
+        candidateDirectory={candidateDirectory}
         anchorEl={anchorEl}
         label="Sunday Camera"
         positionId={positionId}
@@ -160,6 +163,7 @@ const renderPicker = ({
   onAssignmentAction,
   onClose = jest.fn(),
   onCreateMember,
+  candidateDirectory = [],
   selfMemberId = null,
   positionId = "camera",
   onSelectMember = jest.fn(),
@@ -179,6 +183,7 @@ const renderPicker = ({
   onAssignmentAction?: jest.Mock;
   onClose?: jest.Mock;
   onCreateMember?: jest.Mock;
+  candidateDirectory?: TeamRosterCandidate[];
   selfMemberId?: string | null;
   positionId?: string;
   onSelectMember?: jest.Mock;
@@ -201,6 +206,7 @@ const renderPicker = ({
         onAssignmentAction={onAssignmentAction}
         onClose={onClose}
         onCreateMember={onCreateMember}
+        candidateDirectory={candidateDirectory}
         onSelectMember={onSelectMember}
         initialPositionId={positionId}
       />
@@ -718,11 +724,13 @@ describe("ScheduleAssignmentPicker occupied slots", () => {
 
 describe("quick member creation", () => {
   const newMember = { memberId: "new", churchId: "church-1", firstName: "Jordan", lastName: "Ray", positionIds: ["camera"], blockoutDates: [] };
-  beforeEach(() => { searchCandidates.mockReset(); searchCandidates.mockResolvedValue({ candidates: [] }); });
 
-  const openForm = async (onCreateMember = jest.fn().mockResolvedValue({ member: newMember })) => {
+  const openForm = async (
+    onCreateMember = jest.fn().mockResolvedValue({ member: newMember }),
+    candidateDirectory: TeamRosterCandidate[] = [],
+  ) => {
     const user = userEvent.setup();
-    renderPicker({ onCreateMember });
+    renderPicker({ onCreateMember, candidateDirectory });
     await user.click(screen.getByRole("button", { name: "Add new member" }));
     return { user, onCreateMember };
   };
@@ -783,8 +791,9 @@ describe("quick member creation", () => {
   });
 
   it("requires an explicit distinct-person decision for a duplicate name", async () => {
-    searchCandidates.mockResolvedValue({ candidates: [{ memberId: "existing", firstName: "Jordan", lastName: "Ray" }] });
-    const { user, onCreateMember } = await openForm();
+    const { user, onCreateMember } = await openForm(jest.fn().mockResolvedValue({ member: newMember }), [
+      { memberId: "existing", firstName: "Jordan", lastName: "Ray" },
+    ]);
     await user.type(screen.getByRole("textbox", { name: /First name/ }), "Jordan");
     await user.type(screen.getByRole("textbox", { name: /Last name/ }), "Ray");
     await screen.findByRole("button", { name: "Use Jordan Ray" });
@@ -795,8 +804,9 @@ describe("quick member creation", () => {
   });
 
   it("uses an explicitly selected candidate without creating a new person", async () => {
-    searchCandidates.mockResolvedValue({ candidates: [{ memberId: "existing", firstName: "Jordan", lastName: "Ray" }] });
-    const { user, onCreateMember } = await openForm();
+    const { user, onCreateMember } = await openForm(jest.fn().mockResolvedValue({ member: newMember }), [
+      { memberId: "existing", firstName: "Jordan", lastName: "Ray" },
+    ]);
     await user.type(screen.getByRole("textbox", { name: /First name/ }), "Jordan");
     await user.type(screen.getByRole("textbox", { name: /Last name/ }), "Ray");
     await user.click(await screen.findByRole("button", { name: "Use Jordan Ray" }));
@@ -815,24 +825,22 @@ describe("quick member creation", () => {
     await act(async () => { finish({ member: newMember }); });
   });
 
-  it("ignores stale duplicate lookups after editing a name", async () => {
-    let resolveOld!: (value: Awaited<ReturnType<typeof searchTeamRosterCandidates>>) => void;
-    searchCandidates.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+  it("filters the bootstrap directory locally as the typed name changes", async () => {
     const user = userEvent.setup();
-    render(<ScheduleQuickMemberForm churchId="church-1" teamId="team-1" teamName="Worship" positionName="Camera" initialName="Jordan Ray" members={[]} onSubmit={jest.fn()} onCancel={jest.fn()} onSuccess={jest.fn()} />);
-    await waitFor(() => expect(searchCandidates).toHaveBeenCalledWith("church-1", "team-1", "jordan ray"));
+    render(<ScheduleQuickMemberForm churchId="church-1" teamName="Worship" positionName="Camera" initialName="Jordan Ray" members={[]} candidateDirectory={[{ memberId: "existing", firstName: "Jordan", lastName: "Ray" }]} onSubmit={jest.fn()} onCancel={jest.fn()} onSuccess={jest.fn()} />);
+    expect(screen.getByRole("button", { name: "Use Jordan Ray" })).toBeInTheDocument();
     await user.clear(screen.getByRole("textbox", { name: /First name/ }));
     await user.type(screen.getByRole("textbox", { name: /First name/ }), "Jane");
     await waitFor(() => expect(screen.getByRole("button", { name: "Add & assign" })).toBeEnabled());
-    await act(async () => { resolveOld({ candidates: [{ memberId: "old", firstName: "Jordan", lastName: "Ray" }] }); });
     expect(screen.queryByRole("button", { name: "Use Jordan Ray" })).not.toBeInTheDocument();
+    expect(getTeamsBootstrap).not.toHaveBeenCalled();
   });
 
   it("ignores completion after the form unmounts", async () => {
     let finish!: (value: { member: TeamRosterMember }) => void;
     const onSuccess = jest.fn();
     const user = userEvent.setup();
-    const view = render(<ScheduleQuickMemberForm churchId="church-1" teamId="team-1" teamName="Worship" positionName="Camera" initialName="Jordan Ray" members={[]} onSubmit={() => new Promise((resolve) => { finish = resolve; })} onCancel={jest.fn()} onSuccess={onSuccess} />);
+    const view = render(<ScheduleQuickMemberForm churchId="church-1" teamName="Worship" positionName="Camera" initialName="Jordan Ray" members={[]} onSubmit={() => new Promise((resolve) => { finish = resolve; })} onCancel={jest.fn()} onSuccess={onSuccess} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Add & assign" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Add & assign" }));
     view.unmount();
@@ -847,7 +855,7 @@ describe("quick member creation", () => {
     await user.click(screen.getByRole("button", { name: "Add & assign" }));
     await screen.findByRole("button", { name: "Check roster" });
     expect(screen.getByRole("button", { name: "Add & assign" })).toBeDisabled();
-    jest.mocked(getTeamsBootstrap).mockResolvedValue({ success: true, teams: [], positions: [], schedules: [], members: [newMember] });
+    jest.mocked(getTeamsBootstrap).mockResolvedValue({ success: true, teams: [], positions: [], schedules: [], members: [newMember], rosterMembersComplete: true });
     await user.click(screen.getByRole("button", { name: "Check roster" }));
     await screen.findByRole("button", { name: "Use Jordan Ray" });
     expect(screen.getByRole("button", { name: "Add & assign" })).toBeDisabled();

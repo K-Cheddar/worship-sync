@@ -213,7 +213,10 @@ export const usePageFind = (resetKey: string | null | undefined) => {
         query: searchQuery,
         sessionId,
         forward,
-        findNext,
+        // Electron uses true to begin a search and false to move within it.
+        // Every startRequest call creates a new session, including Enter before
+        // the debounced search has had a chance to run.
+        findNext: true,
       });
       void Promise.resolve(request).then((accepted) => {
         if (!accepted && sessionIdRef.current === sessionId) {
@@ -322,7 +325,7 @@ export const usePageFind = (resetKey: string | null | undefined) => {
         query: searchQuery,
         sessionId,
         forward,
-        findNext: true,
+        findNext: false,
       });
       void Promise.resolve(request).then((accepted) => {
         if (!accepted && sessionIdRef.current === sessionId) {

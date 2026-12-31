@@ -23,6 +23,14 @@ describe("Button mobile touch sizing", () => {
     );
   });
 
+  it("supports an explicit 32px compact control on narrow screens", () => {
+    render(<Button controlSize="compact">Compact Bible control</Button>);
+
+    expect(
+      screen.getByRole("button", { name: "Compact Bible control" }),
+    ).toHaveClass("min-h-[32px]", "max-md:min-h-[32px]", "max-md:min-w-[32px]");
+  });
+
   it("preserves text-link and explicit compact sizing", () => {
     render(
       <>

@@ -248,6 +248,7 @@ describe("usePageFind", () => {
     act(() => jest.advanceTimersByTime(100));
     await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
     const initialRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+    expect(api.findInPage.mock.calls[0][0]).toEqual(expect.objectContaining({ findNext: true }));
     act(() => resultsListener?.({
       sessionId: initialRequest.sessionId,
       activeMatchOrdinal: 1,
@@ -257,9 +258,68 @@ describe("usePageFind", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Next match" }));
     await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(2));
-    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({ findNext: true }));
+    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({ findNext: false }));
     act(() => jest.advanceTimersByTime(200));
     expect(api.findInPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts new Electron searches, navigates existing matches both ways, and wraps results", async () => {
+    jest.useFakeTimers();
+    render(<FindHarness resetKey="service-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open find" }));
+    const input = screen.getByRole("searchbox", { name: "Find on page" });
+    fireEvent.change(input, { target: { value: "three matches" } });
+    act(() => jest.advanceTimersByTime(100));
+    await waitFor(() => expect(api.findInPage).toHaveBeenCalledTimes(1));
+    const initialRequest = api.findInPage.mock.calls[0][0] as { sessionId: string };
+    expect(api.findInPage.mock.calls[0][0]).toEqual(expect.objectContaining({ findNext: true }));
+
+    act(() => resultsListener?.({
+      sessionId: initialRequest.sessionId,
+      activeMatchOrdinal: 3,
+      matches: 3,
+      finalUpdate: true,
+    }));
+    expect(screen.getByText("3 of 3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+    expect(api.findInPage.mock.calls[1][0]).toEqual(expect.objectContaining({
+      query: "three matches",
+      forward: true,
+      findNext: false,
+    }));
+    const nextRequest = api.findInPage.mock.calls[1][0] as { sessionId: string };
+    act(() => resultsListener?.({
+      sessionId: nextRequest.sessionId,
+      activeMatchOrdinal: 1,
+      matches: 3,
+      finalUpdate: true,
+    }));
+    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Previous match" }));
+    expect(api.findInPage.mock.calls[2][0]).toEqual(expect.objectContaining({
+      query: "three matches",
+      forward: false,
+      findNext: false,
+    }));
+    const previousRequest = api.findInPage.mock.calls[2][0] as { sessionId: string };
+    act(() => resultsListener?.({
+      sessionId: previousRequest.sessionId,
+      activeMatchOrdinal: 3,
+      matches: 3,
+      finalUpdate: true,
+    }));
+    expect(screen.getByText("3 of 3")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "updated query" } });
+    expect(api.stopFindInPage).toHaveBeenCalledWith(previousRequest.sessionId);
+    act(() => jest.advanceTimersByTime(100));
+    expect(api.findInPage).toHaveBeenCalledTimes(4);
+    expect(api.findInPage.mock.calls[3][0]).toEqual(expect.objectContaining({
+      query: "updated query",
+      findNext: true,
+    }));
   });
 
   it("keeps browser and PWA search shortcuts browser-owned", () => {

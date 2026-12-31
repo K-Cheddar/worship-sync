@@ -34,7 +34,7 @@ const FeatureHint = ({
   open,
   side = "bottom",
   align = "end",
-  sideOffset = 8,
+  sideOffset = 2,
   onAcknowledge,
 }: FeatureHintProps) => {
   const [anchorVisible, setAnchorVisible] = useState(false);
@@ -114,7 +114,18 @@ const FeatureHint = ({
           data-feature-hint={featureId}
           className="w-[min(22rem,calc(100vw-3rem))] rounded-xl border border-gray-700 bg-gray-900 p-3 text-white shadow-xl motion-reduce:animate-none motion-reduce:transition-none"
         >
-          <PopoverArrow className="fill-gray-900 text-gray-700" width={12} height={6} />
+          <PopoverArrow asChild width={16} height={8}>
+            <svg aria-hidden="true" viewBox="0 0 16 8" overflow="visible">
+              <path d="M0 0 8 8 16 0Z" className="fill-gray-900" />
+              <path
+                d="M0 0 8 8 16 0"
+                className="fill-none stroke-gray-700"
+                strokeWidth={1}
+                strokeLinejoin="round"
+              />
+              <path d="M0 -1h16v1H0z" className="fill-gray-900" />
+            </svg>
+          </PopoverArrow>
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
               <h2 id={`${featureId}-title`} className="text-sm font-semibold leading-5 text-white">

@@ -155,7 +155,11 @@ import {
   reloadElectronDisplayWindows,
   usesHumanBearerAuthentication,
 } from "../utils/environment";
-import { getTrustedDeviceLabel } from "../utils/deviceInfo";
+import {
+  getAuthClientPlatform,
+  getAuthClientType,
+  getTrustedDeviceLabel,
+} from "../utils/deviceInfo";
 import {
   getHumanPostAuthPath,
   isPostAuthDestination,
@@ -1210,6 +1214,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           {
             idToken,
             deviceId: getOrCreateDeviceId(),
+            clientType: getAuthClientType(),
+            clientPlatform: getAuthClientPlatform(),
             userAgent: navigator.userAgent,
             platform: navigator.platform,
             deviceLabel: getTrustedDeviceLabel(),
@@ -1928,6 +1934,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const restoredSession = await createHumanSession({
             idToken,
             deviceId: getOrCreateDeviceId(),
+            clientType: getAuthClientType(),
+            clientPlatform: getAuthClientPlatform(),
             userAgent: navigator.userAgent,
             platform: navigator.platform,
             deviceLabel: getTrustedDeviceLabel(),
@@ -3216,6 +3224,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       const response = await createHumanSession({
         idToken,
         deviceId: getOrCreateDeviceId(),
+        clientType: getAuthClientType(),
+        clientPlatform: getAuthClientPlatform(),
         userAgent: navigator.userAgent,
         platform: navigator.platform,
         deviceLabel: getTrustedDeviceLabel(),
@@ -3427,6 +3437,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             pendingAuthId: normalizedPendingAuthId,
             code,
             deviceId: getOrCreateDeviceId(),
+            clientType: getAuthClientType(),
+            clientPlatform: getAuthClientPlatform(),
             userAgent: navigator.userAgent,
             platform: navigator.platform,
             deviceLabel: getTrustedDeviceLabel(),
@@ -3532,6 +3544,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             : {}),
           pendingAuthId,
           deviceId: getOrCreateDeviceId(),
+          clientType: getAuthClientType(),
+          clientPlatform: getAuthClientPlatform(),
           userAgent: navigator.userAgent,
           platform: navigator.platform,
           deviceLabel: getTrustedDeviceLabel(),
@@ -3637,6 +3651,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         adminName,
         provisioningAttemptId,
         deviceId: getOrCreateDeviceId(),
+        clientType: getAuthClientType(),
+        clientPlatform: getAuthClientPlatform(),
         userAgent: navigator.userAgent,
         platform: navigator.platform,
         deviceLabel: getTrustedDeviceLabel(),

@@ -1,7 +1,5 @@
 import ControllerItemInitialization from "./ControllerItemInitialization";
 import { isControllerWorkspacePath } from "../../utils/controllerWorkspace";
-// import { Resizable } from "re-resizable";
-import { ArrowRightFromLine, ArrowLeftFromLine } from "lucide-react";
 import EditorButtons from "../../containers/PanelButtons/PanelButtons";
 import Media from "../../containers/Media/Media";
 import ServiceItems from "../../containers/ServiceItems/ServiceItems";
@@ -9,7 +7,7 @@ import TransmitHandler from "../../containers/TransmitHandler/TransmitHandler";
 
 import LyricsEditor from "../../containers/ItemEditor/LyricsEditor";
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef } from "react";
 import Overlays from "../../containers/Overlays/Overlays";
 import Bible from "../../containers/Bible/Bible";
 import { useDispatch, useSelector } from "../../hooks";
@@ -24,16 +22,13 @@ import Preferences from "./Preferences";
 import QuickLinks from "./QuickLinks";
 import Displays from "./Displays";
 import DisplayRegistry from "./DisplayRegistry";
-import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { setIsLyricsEditorOpen } from "../../store/itemSlice";
 import { setRequestOpenMediaPanel } from "../../store/preferencesSlice";
-import cn from "classnames";
 import { RootState } from "../../store/store";
 import { useControllerPageLifecycle } from "./useControllerPageLifecycle";
 import ControllerPageShell from "../../components/ControllerPageShell/ControllerPageShell";
 import ControllerViewRouteGuard from "../../components/ControllerViewRouteGuard/ControllerViewRouteGuard";
-import { sidePanelInteractionShouldRemainOpen } from "../../utils/sidePanelDismiss";
 import { useServicePlanningSyncRunner } from "./useServicePlanningSyncRunner";
 import ServicePlanningSyncFloatingWindow from "./ServicePlanningSyncFloatingWindow";
 import { ActiveControllerProvider } from "../../context/activeController";
@@ -45,6 +40,8 @@ import { useSensors } from "../../utils/dndUtils";
 import MediaDragOverlay from "../../containers/Media/MediaDragOverlay";
 import { PresentationControllerModeProvider } from "../../context/presentationControllerMode";
 import ControllerMediaPreparationPublisher from "../../containers/Media/ControllerMediaPreparationPublisher";
+import ControllerPanelNavigation from "../../components/ControllerPanelNavigation/ControllerPanelNavigation";
+import { useControllerPanelNavigation } from "../../components/ControllerPanelNavigation/useControllerPanelNavigation";
 
 const Controller = () => {
   const dispatch = useDispatch();
@@ -71,8 +68,12 @@ const Controller = () => {
   const syncStatus = useSelector((s: RootState) => s.servicePlanningImport.sync.status);
   const syncMode = useSelector((s: RootState) => s.servicePlanningImport.sync.mode);
 
-  const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(false);
-  const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
+  const {
+    activePanel,
+    setActivePanel,
+    togglePanel,
+    handleRootClick: handlePanelRootClick,
+  } = useControllerPanelNavigation();
   const sensors = useSensors();
 
   const leftPanelRef = useRef<HTMLDivElement | null>(null);
@@ -83,40 +84,38 @@ const Controller = () => {
       location.pathname === "/controller" ||
       location.pathname === "/controller/"
     ) {
-      setIsLeftPanelOpen(true);
+      setActivePanel("left");
     }
     if (!isControllerWorkspacePath(location.pathname)) {
       dispatch(setIsLyricsEditorOpen(false));
     }
-  }, [location.pathname, dispatch]);
+  }, [location.pathname, dispatch, setActivePanel]);
 
   useEffect(() => {
     if (!requestOpenMediaPanel) return;
-    setIsRightPanelOpen(true);
+    setActivePanel("right");
     dispatch(setRequestOpenMediaPanel(false));
-  }, [requestOpenMediaPanel, dispatch]);
+  }, [requestOpenMediaPanel, dispatch, setActivePanel]);
 
   useEffect(() => {
     if (syncStatus === "running" && (syncMode === "outline" || syncMode === "both")) {
-      setIsLeftPanelOpen(true);
+      setActivePanel("left");
     }
-  }, [syncStatus, syncMode]);
+  }, [setActivePanel, syncStatus, syncMode]);
 
   const handleElementClick = (element: React.MouseEvent) => {
-    if (
-      !sidePanelInteractionShouldRemainOpen(leftPanelRef, element) &&
-      isLeftPanelOpen
-    ) {
-      setIsLeftPanelOpen(false);
-    }
-
-    if (
-      !sidePanelInteractionShouldRemainOpen(rightPanelRef, element) &&
-      isRightPanelOpen
-    ) {
-      setIsRightPanelOpen(false);
-    }
+    handlePanelRootClick(element, {
+      left: leftPanelRef,
+      right: rightPanelRef,
+    });
   };
+
+  const panelNavigationItems = [
+    { side: "left" as const, label: "Outline", panelId: "controller-left-panel" },
+    ...(access === "full"
+      ? [{ side: "right" as const, label: "Media", panelId: "controller-right-panel" }]
+      : []),
+  ];
 
   return (
     <ActiveControllerProvider profileId={PRESENTATION_CONTROLLER_ID}>
@@ -134,37 +133,28 @@ const Controller = () => {
       hideToolbar={isLyricsEditorOpen}
       onRootClick={handleElementClick}
       layoutRef={layoutRef}
+      mobilePanelNavigation={
+        <ControllerPanelNavigation
+          activePanel={activePanel}
+          items={panelNavigationItems}
+          onToggle={togglePanel}
+        />
+      }
     >
       <ControllerItemInitialization />
       <ControllerMediaPreparationPublisher />
       <ServicePlanningSyncFloatingWindow />
       {(access === "full" || access === "music") && <LyricsEditor />}
-      <Button
-        className={cn("lg:hidden mr-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10", isLyricsEditorOpen && "hidden")}
-        svg={isLeftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
-        iconSize="sm"
-        aria-label={isLeftPanelOpen ? "Close outline panel" : "Open outline panel"}
-        aria-expanded={isLeftPanelOpen}
-        aria-controls="controller-left-panel"
-        onClick={() => setIsLeftPanelOpen(!isLeftPanelOpen)}
-      />
       <div
         id="controller-left-panel"
-        className={`flex flex-col border-r-2 border-gray-500 bg-homepage-canvas h-full lg:w-[15%] max-lg:absolute max-lg:left-0 transition-all ${isLeftPanelOpen ? "w-[60%] max-lg:z-10" : "w-0 max-lg:z-[-1]"
-          }`}
         ref={leftPanelRef}
+        className={`flex h-full min-h-0 min-w-0 flex-col border-r-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[15%] max-lg:absolute max-lg:inset-y-0 max-lg:left-0 ${activePanel === "left" ? "w-[60%] max-lg:z-20" : "w-0 max-lg:z-[-1]"
+          }`}
       >
-        <Button
-          className="lg:hidden text-sm mb-2 justify-center"
-          svg={isLeftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
-          onClick={() => setIsLeftPanelOpen(!isLeftPanelOpen)}
-        >
-          Close Panel
-        </Button>
         <EditorButtons access={access} />
         <ServiceItems />
       </div>
-      <div className="relative flex h-full min-h-0 min-w-0 w-[60%] flex-1 flex-col overflow-hidden">
+      <div className="relative flex h-full min-h-0 min-w-0 w-[60%] max-lg:w-full flex-1 flex-col overflow-hidden">
         <ControllerViewRouteGuard>
           <Routes>
             <Route path="/" element={<Item />} />
@@ -191,34 +181,12 @@ const Controller = () => {
 
       {access === "full" && (
         <>
-          <Button
-            className={cn(
-              "lg:hidden ml-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10",
-              isLyricsEditorOpen && "hidden"
-            )}
-            svg={isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
-            iconSize="sm"
-            aria-label={isRightPanelOpen ? "Close media panel" : "Open media panel"}
-            aria-expanded={isRightPanelOpen}
-            aria-controls="controller-right-panel"
-            onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-          />
           <div
             id="controller-right-panel"
-            className={`flex flex-col h-full lg:w-[25%] bg-homepage-canvas border-gray-500 transition-all border-l-2 max-lg:right-0 max-lg:absolute ${isRightPanelOpen ? "w-[65%] max-lg:z-10" : "w-0 max-lg:z-[-1]"
-              }`}
             ref={rightPanelRef}
+            className={`flex h-full min-h-0 min-w-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[25%] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 ${activePanel === "right" ? "w-[65%] max-lg:z-20" : "w-0 max-lg:z-[-1]"
+              }`}
           >
-            <Button
-              className="lg:hidden text-sm mb-2 justify-center"
-              svg={
-                isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine
-              }
-              iconSize="sm"
-              onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-            >
-              Close Panel
-            </Button>
             <TransmitHandler maxQuickLinks={4} />
             <Media />
           </div>

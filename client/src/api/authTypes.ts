@@ -311,6 +311,12 @@ export type TeamRosterMember = {
   scheduleGuest?: boolean;
 };
 
+/** Minimal active roster identity used by local team candidate pickers. */
+export type TeamRosterCandidate = Pick<
+  TeamRosterMember,
+  "memberId" | "firstName" | "lastName"
+> & Partial<Pick<TeamRosterMember, "title" | "profileImageUrl" | "archivedAt">>;
+
 export type TeamMemberMembership = {
   teamId: string;
   roleId?: string | null;
@@ -623,6 +629,10 @@ export type TeamsBootstrap = {
   selfMemberId?: string | null;
   success: boolean;
   members: TeamRosterMember[];
+  /** Present only for scoped Team editors; excludes contact and profile details. */
+  teamRosterCandidateDirectory?: TeamRosterCandidate[];
+  /** Whether the canonical member collection was read without hitting its cap. */
+  rosterMembersComplete?: boolean;
   positions: TeamPosition[];
   teams: TeamRecord[];
   teamRoles?: TeamRole[];

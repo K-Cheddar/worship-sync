@@ -1,4 +1,3 @@
-import { Home as HomeIcon, LoaderCircle, MoreHorizontal } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useContext, useEffect, useState } from "react";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -15,18 +14,19 @@ import {
   getActivePrimaryDestination,
   getPrimaryNavigationDestinations,
   isPrimaryNavigationRoute,
-  type PrimaryDestinationId,
   type ContextualPrimaryNavigation,
 } from "../../utils/primaryNavigation";
-import Icon from "../Icon/Icon";
 import { cn } from "../../utils/cnHelper";
 import { PRIMARY_NAVIGATION_HEIGHT_STYLE } from "./primaryNavigationShell";
+import {
+  getPrimaryNavigationItemToneClassName,
+  PRIMARY_NAVIGATION_ITEM_CLASS,
+  PrimaryNavigationItemContent,
+} from "./PrimaryNavigationItem";
 import {
   isUnmodifiedLeftClick,
   PendingNavigationLink,
 } from "../../hooks/usePendingRouteNavigation";
-
-const icons: Record<string, typeof HomeIcon> = { home: HomeIcon, more: MoreHorizontal };
 
 const matchesDestinationPath = (pathname: string, path: string) =>
   pathname === path || pathname.startsWith(`${path}/`);
@@ -115,28 +115,13 @@ const PrimaryNavigation = ({
     >
       {destinations.map((destination) => {
         const active = destination.id === activeDestination;
-        const DestinationIcon = destination.icon ?? icons[destination.id as PrimaryDestinationId] ?? MoreHorizontal;
         const pending = Boolean(
           contextual?.pendingPath &&
             [destination.path, ...(destination.activePaths ?? [])].some((path) =>
               matchesDestinationPath(contextual.pendingPath!, path),
             ),
         );
-        const content = (isPending: boolean) => (
-          <>
-            <span
-              aria-hidden="true"
-              className={cn(
-                "flex size-7 items-center justify-center rounded-full transition-colors",
-                active ? "bg-cyan-500/15 text-cyan-300" : "text-gray-400",
-              )}
-            >
-              {isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Icon svg={DestinationIcon} size="sm" />}
-            </span>
-            <span data-primary-navigation-label className="max-w-full whitespace-normal break-words text-center text-[10px] leading-[1.05] md:text-[11px]">{destination.label}</span>
-          </>
-        );
-        const linkClassName = "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300";
+        const linkClassName = PRIMARY_NAVIGATION_ITEM_CLASS;
         if (destination.pending) {
           return (
             <div key={destination.id} role="status" aria-label={destination.accessibleLabel} className={cn(linkClassName, "text-gray-500")}>
@@ -159,9 +144,9 @@ const PrimaryNavigation = ({
                 event.preventDefault();
                 if (!pending) contextual.onNavigate?.(destination.path);
               }}
-              className={cn(linkClassName, active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200")}
+              className={cn(linkClassName, getPrimaryNavigationItemToneClassName(active))}
             >
-              {content(pending)}
+              <PrimaryNavigationItemContent destination={destination} active={active} pending={pending} />
               {pending ? <span className="sr-only" role="status" aria-live="polite">Opening {destination.label}.</span> : null}
             </Link>
           ) : (
@@ -171,9 +156,15 @@ const PrimaryNavigation = ({
               pendingLabel={destination.label}
               aria-label={destination.accessibleLabel ?? destination.label}
               aria-current={active ? "page" : undefined}
-              className={cn(linkClassName, active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200")}
+              className={cn(linkClassName, getPrimaryNavigationItemToneClassName(active))}
             >
-              {content}
+              {(isPending) => (
+                <PrimaryNavigationItemContent
+                  destination={destination}
+                  active={active}
+                  pending={isPending}
+                />
+              )}
             </PendingNavigationLink>
           )
         );

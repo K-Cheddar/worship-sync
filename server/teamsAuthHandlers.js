@@ -1,4 +1,5 @@
 import { normalizeServicePlanSourceImport, normalizePlanningCenterPdfMatchKey, normalizeServicePlanImportSourceState } from "../shared/servicePlanImportMetadata.ts";
+import { DEFAULT_BIBLE_VERSION, normalizeBibleVersion } from "../shared/bibleVersions.ts";
 import crypto from "node:crypto";
 import { createVolunteerMutations } from "./volunteerMutations.js";
 import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "./volunteerPersonalAccess.js";
@@ -6284,6 +6285,9 @@ export const createTeamsAuthHandlers = ({
 
     return {
       members,
+      rosterMembersComplete: !truncatedCollections.includes(
+        COLLECTIONS.teamRosterMembers,
+      ),
       positions: sortPositionsByOrder(positions),
       teams,
       teamRoles,
@@ -18891,10 +18895,11 @@ export const createTeamsAuthHandlers = ({
       }
     },
 
+    // Retained for clients released before the shared bootstrap directory.
+    // New clients search their already-loaded, permission-aware projection.
     async searchTeamRosterCandidates(req, res) {
       try {
-        const churchId = req.params.churchId;
-        const teamId = req.params.teamId;
+        const { churchId, teamId } = req.params;
         const team = await assertTeamEntityInChurch("team", teamId, churchId, {
           label: "Team", active: false,
         });
@@ -18911,7 +18916,7 @@ export const createTeamsAuthHandlers = ({
           churchId,
         );
         const alreadyOnTeam = new Set(Array.isArray(team.memberIds) ? team.memberIds : []);
-        const matchingCandidates = members
+        const candidates = members
           .filter((member) => !member.archivedAt && !alreadyOnTeam.has(member.memberId))
           .filter((member) => `${member.firstName || ""} ${member.lastName || ""}`.toLocaleLowerCase().includes(query))
           .map((member) => ({
@@ -18927,8 +18932,7 @@ export const createTeamsAuthHandlers = ({
             return leftName.localeCompare(rightName, undefined, { sensitivity: "base" }) ||
               left.memberId.localeCompare(right.memberId);
           });
-        const hasMore = matchingCandidates.length > 20;
-        return res.json({ candidates: matchingCandidates.slice(0, 20), hasMore });
+        return res.json({ candidates: candidates.slice(0, 20), hasMore: candidates.length > 20 });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not search roster candidates.");
       }
@@ -22535,6 +22539,54 @@ export const createTeamsAuthHandlers = ({
           res,
           error,
           "Could not update the church service timezone.",
+        );
+      }
+    },
+
+    async getChurchDefaultBibleVersion(req, res) {
+      try {
+        const churchId = req.params.churchId;
+        await authorizeChurchServiceTimeZoneRead(req, churchId);
+        const church = await getDoc(COLLECTIONS.churches, churchId);
+        if (!church) throw httpError(404, "Church settings were not found.");
+        return res.json({
+          success: true,
+          defaultBibleVersion:
+            normalizeBibleVersion(church.defaultBibleVersion) || DEFAULT_BIBLE_VERSION,
+        });
+      } catch (error) {
+        return sendTeamsJsonError(
+          res,
+          error,
+          "Could not load the church default Bible version.",
+        );
+      }
+    },
+
+    async updateChurchDefaultBibleVersion(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        await requireAdminSession(req, churchId);
+        const defaultBibleVersion = normalizeBibleVersion(
+          req.body?.defaultBibleVersion,
+        );
+        if (!defaultBibleVersion) {
+          throw httpError(400, "Choose a supported Bible version.");
+        }
+        // Recheck membership and administrator status at the mutation boundary.
+        await requireAdminSession(req, churchId);
+        const church = await getDoc(COLLECTIONS.churches, churchId);
+        if (!church) throw httpError(404, "Church settings were not found.");
+        await updateDocFields(COLLECTIONS.churches, churchId, {
+          defaultBibleVersion,
+        });
+        return res.json({ success: true, defaultBibleVersion });
+      } catch (error) {
+        return sendTeamsJsonError(
+          res,
+          error,
+          "Could not update the church default Bible version.",
         );
       }
     },

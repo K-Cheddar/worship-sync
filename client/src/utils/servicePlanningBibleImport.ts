@@ -11,10 +11,14 @@ import type {
 } from "../types";
 import { bibleStructure } from "./bibleStructure";
 import { createNewBible, getBibleItemName } from "./itemUtil";
+import {
+  DEFAULT_BIBLE_VERSION,
+  resolveBibleVersion,
+} from "./bibleVersions";
 
 type PouchLike = Pick<PouchDB.Database, "get" | "put">;
 
-const DEFAULT_BIBLE_IMPORT_VERSION = "nkjv";
+const DEFAULT_BIBLE_IMPORT_VERSION = DEFAULT_BIBLE_VERSION;
 
 const normalizeBibleBookName = (value: string): string =>
   String(value || "")
@@ -30,7 +34,7 @@ const BIBLE_BOOK_ALIASES: Record<string, string> = {
 };
 
 const normalizeBibleImportVersion = (value?: string) =>
-  String(value || DEFAULT_BIBLE_IMPORT_VERSION).trim().toLowerCase();
+  resolveBibleVersion(value);
 
 const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -75,7 +79,7 @@ const parseVerseRange = (value?: string) => {
 
 export const getBibleImportDisplayName = (
   ref: ParsedBibleRef,
-  version = DEFAULT_BIBLE_IMPORT_VERSION,
+  version: string = DEFAULT_BIBLE_IMPORT_VERSION,
 ) =>
   `${ref.book} ${ref.chapter}${ref.verseRange ? `:${ref.verseRange}` : ""} ${version.toUpperCase()}`.trim();
 

@@ -42,6 +42,7 @@ import {
   getServicePlanCustomDocumentId,
   getServicePlanElementContentResources,
 } from "../../types/servicePlan";
+import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "../../utils/bibleVersions";
 
 export type ServicePlanOutlinePushResult = {
   /** New actionable content items to insert into resolved outline sections. */
@@ -198,6 +199,7 @@ const planElementOutlineItems = (
   element: ServicePlanElement,
   songs: ServiceItem[],
   customDocuments: Pick<DBItem, "_id" | "name" | "type">[],
+  defaultBibleVersion: string,
 ): ElementOutlinePlan => {
   const title = richTextToPlainText(element.title).trim() || "Untitled";
   const planned: PlannedOutlineItem[] = [];
@@ -240,7 +242,10 @@ const planElementOutlineItems = (
             ? resource.data as unknown as ServicePlanScriptureReference
             : undefined;
       const parsedReference = scriptureRef?.book && scriptureRef.chapter
-        ? parseBibleReference(`${scriptureRef.book} ${scriptureRef.chapter}${scriptureRef.verseRange ? `:${scriptureRef.verseRange}` : ""}`)
+        ? parseBibleReference(
+            `${scriptureRef.book} ${scriptureRef.chapter}${scriptureRef.verseRange ? `:${scriptureRef.verseRange}` : ""}`,
+            defaultBibleVersion,
+          )
         : null;
       const [startVerse, endVerse = startVerse] = parsedReference?.verseRange.split("-").map(Number) ?? [];
       const validRange = !parsedReference?.verseRange || (startVerse >= 1 && endVerse >= startVerse);
@@ -251,7 +256,9 @@ const planElementOutlineItems = (
           scriptureRef: {
             ...parsedReference,
             label: scriptureRef.label,
-            version: scriptureRef.version || parsedReference.version,
+            version: resolveBibleVersion(
+              scriptureRef.version || parsedReference.version || defaultBibleVersion,
+            ).toUpperCase(),
           },
         });
       } else {
@@ -302,6 +309,7 @@ export const buildServicePlanOutlineItem = async ({
   mediaInfo,
   brightness = 100,
   fontMode = "fit",
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
 }: {
   step: ServicePlanOutlineStep;
   list: ServiceItem[];
@@ -311,6 +319,7 @@ export const buildServicePlanOutlineItem = async ({
   mediaInfo?: MediaType;
   brightness?: number;
   fontMode?: BibleFontMode;
+  defaultBibleVersion?: string;
 }): Promise<ServiceItem> => {
   const { planned } = step;
   if (planned.kind === "song") {
@@ -336,6 +345,7 @@ export const buildServicePlanOutlineItem = async ({
       mediaInfo,
       brightness,
       fontMode,
+      defaultVersion: resolveBibleVersion(defaultBibleVersion),
     });
     return {
       ...itemDocumentToLibraryEntry(created),
@@ -359,6 +369,7 @@ export const planServicePlanOutlineItems = ({
   songs,
   customDocuments = [],
   sectionRules = [],
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
 }: {
   plan: ServicePlan;
   currentList: ServiceItem[];
@@ -368,6 +379,7 @@ export const planServicePlanOutlineItems = ({
   /** Current church free-form library, used to resolve custom-document refs. */
   customDocuments?: Pick<DBItem, "_id" | "name" | "type">[];
   sectionRules?: ServicePlanningSectionRule[];
+  defaultBibleVersion?: string;
 }): ServicePlanOutlinePlan => {
   const steps: ServicePlanOutlineStep[] = [];
   const previewEntries: ServicePlanOutlinePreviewEntry[] = [];
@@ -382,7 +394,12 @@ export const planServicePlanOutlineItems = ({
       outline: workingList,
     });
     const elementPlans = section.elements.map((element) =>
-      planElementOutlineItems(element, songs, customDocuments),
+      planElementOutlineItems(
+        element,
+        songs,
+        customDocuments,
+        resolveBibleVersion(defaultBibleVersion),
+      ),
     );
 
     // A song with nothing behind it in the library is the operator's to fix, so
@@ -501,6 +518,7 @@ export const buildServicePlanOutlineItems = async ({
   fontMode,
   customDocuments = [],
   sectionRules = [],
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
   isContextCurrent = () => true,
 }: {
   plan: ServicePlan;
@@ -514,6 +532,7 @@ export const buildServicePlanOutlineItems = async ({
   fontMode?: BibleFontMode;
   customDocuments?: Pick<DBItem, "_id" | "name" | "type">[];
   sectionRules?: ServicePlanningSectionRule[];
+  defaultBibleVersion?: string;
   isContextCurrent?: () => boolean;
 }): Promise<ServicePlanOutlinePushResult> => {
   const assertCurrentContext = () => {
@@ -521,7 +540,14 @@ export const buildServicePlanOutlineItems = async ({
       throw new Error("The selected outline changed before the service plan could be imported.");
     }
   };
-  const planned = planServicePlanOutlineItems({ plan, currentList, songs, customDocuments, sectionRules });
+  const planned = planServicePlanOutlineItems({
+    plan,
+    currentList,
+    songs,
+    customDocuments,
+    sectionRules,
+    defaultBibleVersion,
+  });
   const items: ServiceItem[] = [];
   const placementFallbacks: ServicePlanOutlinePlacementFallback[] = [];
   let workingList = currentList;
@@ -529,7 +555,15 @@ export const buildServicePlanOutlineItems = async ({
     assertCurrentContext();
     // eslint-disable-next-line no-await-in-loop -- build and append in content order
     const item = await buildServicePlanOutlineItem({
-      step, list: workingList, db, bibleDb, background, mediaInfo, brightness, fontMode,
+      step,
+      list: workingList,
+      db,
+      bibleDb,
+      background,
+      mediaInfo,
+      brightness,
+      fontMode,
+      defaultBibleVersion,
     });
     assertCurrentContext();
     const placed = placeServicePlanOutlineItem(workingList, item, step);
