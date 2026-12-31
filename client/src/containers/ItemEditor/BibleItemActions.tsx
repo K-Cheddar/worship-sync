@@ -7,8 +7,9 @@ import { getVerses as getVersesApi } from "../../api/getVerses";
 import Button from "../../components/Button/Button";
 import Select from "../../components/Select/Select";
 import { formatBibleItemForVersion } from "../../utils/itemUtil";
-import { openBibleAtLocation } from "../../store/bibleSlice";
+import { beginVersionScope, openBibleAtLocation } from "../../store/bibleSlice";
 import { bibleVersions } from "../../utils/bibleVersions";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import {
   updateBibleInfo,
   updateSlides,
@@ -33,6 +34,7 @@ const BibleItemActions = ({
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const controllerBasePath = useControllerBasePath();
+  const churchBibleVersion = useChurchBibleVersion();
   const isSectionLoading = useSelector(
     (state: RootState) => state.undoable.present.item.isSectionLoading
   );
@@ -40,6 +42,7 @@ const BibleItemActions = ({
   const handleOpenChapter = useCallback(() => {
     const info = item.bibleInfo;
     if (!info?.book || !info?.chapter || !info?.version) return;
+    dispatch(beginVersionScope(churchBibleVersion.scopeKey));
     dispatch(
       openBibleAtLocation({
         book: info.book,
@@ -48,7 +51,7 @@ const BibleItemActions = ({
       }),
     );
     navigate(`${controllerBasePath}/bible`);
-  }, [item.bibleInfo, controllerBasePath, dispatch, navigate]);
+  }, [item.bibleInfo, churchBibleVersion.scopeKey, controllerBasePath, dispatch, navigate]);
 
   const handleVersionChange = useCallback(
     async (newVersion: string) => {

@@ -124,9 +124,18 @@ const scriptureKey = (reference: { book: string; chapter: string; verseRange: st
 const parseScripturePart = (
   value: string,
   references: ReturnType<typeof getServicePlanElementScriptureRefs>,
+  resolvedReference?: ReturnType<typeof getServicePlanElementScriptureRefs>[number],
 ) => {
   const explicit = parseBibleReferenceExplicitVersion(value);
   if (explicit) return explicit;
+  if (resolvedReference) {
+    return {
+      book: resolvedReference.book,
+      chapter: resolvedReference.chapter,
+      verseRange: resolvedReference.verseRange,
+      version: resolvedReference.version || DEFAULT_BIBLE_VERSION,
+    };
+  }
   const parsed = parseBibleReference(value, references[0]?.version || DEFAULT_BIBLE_VERSION);
   if (!parsed) return parsed;
   const matchingReferences = references.filter((reference) =>
@@ -312,10 +321,21 @@ export const reconcileReviewedServicePlanParts = (
   const nextAmbiguity = incoming.importAmbiguity;
   if (!oldAmbiguity && !nextAmbiguity) return { element: current };
 
-  let next = { ...current };
+  let next = {
+    ...current,
+    ...(current.scriptureRefs ? { scriptureRefs: [...current.scriptureRefs] } : {}),
+  };
   let conflict = false;
   const oldParts = oldAmbiguity?.parts || [];
   const incomingParts = (nextAmbiguity?.parts || []).map((part) => ({ ...part }));
+  const incomingScriptureRefs = getServicePlanElementScriptureRefs(incoming);
+  const incomingScriptures = incomingParts.map((part) => {
+    if (part.destination !== "scripture") return undefined;
+    const resolvedReference = part.managed?.kind === "scripture"
+      ? incomingScriptureRefs.find((reference) => reference.id === part.managed!.id)
+      : undefined;
+    return parseScripturePart(part.value, incomingScriptureRefs, resolvedReference);
+  });
   const processedOld = new Set<number>();
   const processedIncoming = new Set<number>();
   const blockedSourceFields = new Set<string>();
@@ -360,7 +380,7 @@ export const reconcileReviewedServicePlanParts = (
     return false;
   };
 
-  const installIncoming = (part: Part) => {
+  const installIncoming = (part: Part, parsedScripture?: ReturnType<typeof parseScripturePart>) => {
     if (part.destination === "notes") {
       const existing = part.managed?.kind === "note"
         ? next.notes?.blocks.find((block) => block.id === part.managed!.id)
@@ -373,19 +393,15 @@ export const reconcileReviewedServicePlanParts = (
     }
     if (part.destination !== "scripture" && part.destination !== "resource" && part.destination !== "content" && part.destination !== "assignee") return part;
     if (part.kind === "scripture" && part.destination === "scripture") {
-      const parsed = parseScripturePart(
-        part.value,
-        getServicePlanElementScriptureRefs(next),
-      );
-      if (!parsed) return part;
+      if (!parsedScripture) return part;
       const id = part.managed?.kind === "scripture" ? part.managed.id : generateRandomId();
       const reference = {
         id,
-        label: getBibleImportDisplayName(parsed, parsed.version),
-        book: parsed.book,
-        chapter: parsed.chapter,
-        verseRange: parsed.verseRange,
-        version: parsed.version,
+        label: getBibleImportDisplayName(parsedScripture, parsedScripture.version),
+        book: parsedScripture.book,
+        chapter: parsedScripture.chapter,
+        verseRange: parsedScripture.verseRange,
+        version: parsedScripture.version,
       };
       const refs = getServicePlanElementScriptureRefs(next);
       const index = part.managed?.kind === "scripture" ? refs.findIndex((ref) => ref.id === id) : -1;
@@ -495,7 +511,10 @@ export const reconcileReviewedServicePlanParts = (
     }
     if (oldPart.value !== freshPart.value || oldPart.destination !== freshPart.destination) {
       if (oldPart.destination !== freshPart.destination) removeExact(oldPart);
-      const installed = installIncoming({ ...freshPart, managed: oldPart.destination === freshPart.destination ? managed : undefined });
+      const installed = installIncoming(
+        { ...freshPart, managed: oldPart.destination === freshPart.destination ? managed : undefined },
+        incomingScriptures[incomingIndex],
+      );
       incomingParts[incomingIndex] = installed;
     } else {
       const unchanged = { ...freshPart, destination: oldPart.destination, managed };
@@ -541,24 +560,17 @@ export const reconcileReviewedServicePlanParts = (
         conflict = true;
         return part;
       }
-      const parsedScripture = part.destination === "scripture"
-        ? parseScripturePart(part.value, getServicePlanElementScriptureRefs(next))
-        : undefined;
+      const parsedScripture = incomingScriptures[index];
       if (parsedScripture && preexistingScriptureKeys.has(scriptureKey(parsedScripture))) return part;
       if (part.destination === "resource" && preexistingResourceUrls.has(urlKey(part.value))) return part;
       if (part.destination === "content" && preexistingTextResources.has(part.value.replace(/\r\n?/g, "\n").trim())) return part;
-      const installed = installIncoming(part);
+      const installed = installIncoming(part, parsedScripture);
       if ((part.destination === "scripture" || part.destination === "resource" ||
         part.destination === "content" || part.destination === "notes" || part.destination === "assignee") &&
         !installed.managed) {
         const alreadyPresent = part.destination === "scripture"
-          ? getServicePlanElementScriptureRefs(next).some((reference) => {
-              const parsed = parseScripturePart(
-                part.value,
-                getServicePlanElementScriptureRefs(next),
-              );
-              return parsed && scriptureKey(reference) === scriptureKey(parsed);
-            })
+          ? Boolean(parsedScripture && getServicePlanElementScriptureRefs(next).some((reference) =>
+              scriptureKey(reference) === scriptureKey(parsedScripture)))
           : part.destination === "assignee"
             ? getServicePlanElementAssignees(next).some((person) => person.name?.trim().toLocaleLowerCase() === part.value.trim().toLocaleLowerCase())
             : part.destination === "resource" || part.destination === "content"
