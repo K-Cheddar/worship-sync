@@ -16,6 +16,10 @@ import {
   createMockGlobalContext,
 } from "../../test/mocks";
 import { usePwaInstallPrompt } from "../../hooks/usePwaInstallPrompt";
+import {
+  PendingRouteNavigationProvider,
+  PendingRouteReady,
+} from "../../hooks/usePendingRouteNavigation";
 import { getAppOs } from "../../utils/platform";
 import { isCapacitorNative } from "../../utils/environment";
 import * as authApi from "../../api/auth";
@@ -179,6 +183,11 @@ const HomeLocationProbe = () => {
   return <output data-testid="home-location-state">{JSON.stringify(location.state)}</output>;
 };
 
+const HomePathProbe = () => {
+  const location = useLocation();
+  return <output data-testid="home-location-path">{location.pathname}</output>;
+};
+
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -202,6 +211,20 @@ const homeWithGlobalContext = (globalInfo: unknown) => (
 
 const renderHomeWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
   render(homeWithGlobalContext(createMockGlobalContext(overrides)));
+
+const homeWithTeamsNavigationContext = (globalInfo: unknown) => (
+  <MemoryRouter initialEntries={["/home"]}>
+    <PendingRouteNavigationProvider>
+      <GlobalInfoContext.Provider value={globalInfo as any}>
+        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+          <Home />
+          <HomePathProbe />
+          <PendingRouteReady routePath="/teams-and-services/groups" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
+    </PendingRouteNavigationProvider>
+  </MemoryRouter>
+);
 
 const moreWithGlobalContext = (globalInfo: unknown) => (
   <MemoryRouter initialEntries={["/more"]}>
@@ -274,7 +297,7 @@ describe("Home", () => {
 
   it("keeps Home focused on the dashboard and exposes the shared All tools route on desktop", () => {
     setHomeViewport(1440);
-    renderHomeWithGlobalOverrides();
+    render(homeWithTeamsNavigationContext(createMockGlobalContext()));
 
     expect(screen.getByTestId("home-quick-access")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Management" })).not.toBeInTheDocument();
@@ -1040,7 +1063,7 @@ describe("Home", () => {
     });
     expect(
       screen.getAllByRole("link", { name: /^Teams\b/ })[0],
-    ).toHaveAttribute("href", "/teams-and-services/members");
+    ).toHaveAttribute("href", "/teams-and-services/groups");
     unmount();
 
     renderHomeWithGlobalOverrides({
@@ -1058,12 +1081,17 @@ describe("Home", () => {
     const managementIds = ["teams-and-services", "service-plans", "manage-schedules"];
     writeHomePreferences(homePreferenceIdentity, managementIds, managementIds);
     const user = userEvent.setup();
-    renderHomeWithGlobalOverrides();
+    render(homeWithTeamsNavigationContext(createMockGlobalContext()));
     const quickAccess = screen.getByTestId("home-quick-access");
 
-    expect(within(quickAccess).getByRole("link", { name: /^Teams\b/ })).toHaveAttribute("href", "/teams-and-services/members");
+    expect(within(quickAccess).getByRole("link", { name: /^Teams\b/ })).toHaveAttribute("href", "/teams-and-services/groups");
     expect(within(quickAccess).getByRole("link", { name: /^Services\b/ })).toHaveAttribute("href", "/teams-and-services/services");
     expect(within(quickAccess).getByRole("link", { name: /^Scheduling\b/ })).toHaveAttribute("href", "/teams-and-services/schedules");
+
+    await user.click(within(quickAccess).getByRole("link", { name: /^Teams\b/ }));
+    await waitFor(() => {
+      expect(screen.getByTestId("home-location-path")).toHaveTextContent("/teams-and-services/groups");
+    });
 
     await user.click(screen.getByRole("button", { name: "Customize" }));
     const dialog = screen.getByRole("dialog", { name: "Customize Home" });
@@ -1793,7 +1821,7 @@ describe("Home", () => {
 
     expect(screen.getAllByRole("link", { name: /^Teams\b/i })[0]).toHaveAttribute(
       "href",
-      "/teams-and-services/members",
+      "/teams-and-services/groups",
     );
     expect(screen.queryByRole("link", { name: /My teams/ })).not.toBeInTheDocument();
   });

@@ -145,7 +145,7 @@ const LastUsedBadge = ({ show }: { show: boolean }) => {
   if (!show) return null;
   return (
     <span
-      className="inline-flex shrink-0 items-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold leading-none tracking-wide text-emerald-200/95"
+      className="inline-flex shrink-0 items-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold leading-none tracking-wide text-emerald-200/95 max-md:py-0"
       aria-label="Last sign-in method used on this device"
     >
       Last used
@@ -1885,7 +1885,7 @@ const Login = () => {
                         Continue with Google
                       </Button>
                       <div
-                        className="pointer-events-none absolute inset-y-0 right-2 flex items-center"
+                        className="pointer-events-none absolute top-1 right-2 max-md:top-0"
                         aria-hidden={lastSignInMethod !== "google"}
                       >
                         <LastUsedBadge show={lastSignInMethod === "google"} />
@@ -1908,7 +1908,7 @@ const Login = () => {
                         Continue with Microsoft
                       </Button>
                       <div
-                        className="pointer-events-none absolute inset-y-0 right-2 flex items-center"
+                        className="pointer-events-none absolute top-1 right-2 max-md:top-0"
                         aria-hidden={lastSignInMethod !== "microsoft"}
                       >
                         <LastUsedBadge show={lastSignInMethod === "microsoft"} />
@@ -1923,10 +1923,14 @@ const Login = () => {
                 ) : null}
                 {!hasPendingDesktopAuth ? (
                   <>
-                    <div className="relative mt-3 min-h-6 text-center text-sm leading-6 text-gray-400">
+                    <div
+                      className={`relative mt-3 min-h-6 text-center text-sm leading-6 text-gray-400 ${
+                        lastSignInMethod === "password" ? "pr-16" : ""
+                      }`}
+                    >
                       <span>{supportsProviderAuthentication ? "Or use email and password" : "Sign in with email and password"}</span>
                       <div
-                        className="pointer-events-none absolute inset-y-0 right-0 flex items-center"
+                        className="pointer-events-none absolute top-1 right-0 max-md:top-0"
                         aria-hidden={lastSignInMethod !== "password"}
                       >
                         <LastUsedBadge show={lastSignInMethod === "password"} />

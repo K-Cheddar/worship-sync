@@ -49,18 +49,18 @@ import {
   saveTeamsAndServicesRoute,
 } from "./teamsRoutePersistence";
 
-const TeamsSchedulesPage = lazyRoute(() => import("./pages/TeamsSchedulesPage"));
-const TeamsMessagesPage = lazyRoute(() => import("./pages/TeamsMessagesPage"));
-const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"));
-const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"));
-const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"));
-const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"));
-const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"));
-const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"));
-const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"));
-const TeamsTemplatesPage = lazyRoute(() => import("./pages/TeamsTemplatesPage"));
-const TeamsMicrophonesPage = lazyRoute(() => import("./pages/TeamsMicrophonesPage"));
-const TeamsServiceSettingsPage = lazyRoute(() => import("./pages/TeamsServiceSettingsPage"));
+const TeamsSchedulesPage = lazyRoute(() => import("./pages/TeamsSchedulesPage"), "teams:schedules");
+const TeamsMessagesPage = lazyRoute(() => import("./pages/TeamsMessagesPage"), "teams:messages");
+const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"), "teams:forms");
+const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"), "teams:members");
+const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"), "teams:positions");
+const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"), "teams:groups");
+const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"), "teams:roles");
+const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"), "teams:qualifications");
+const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"), "teams:plans");
+const TeamsTemplatesPage = lazyRoute(() => import("./pages/TeamsTemplatesPage"), "teams:templates");
+const TeamsMicrophonesPage = lazyRoute(() => import("./pages/TeamsMicrophonesPage"), "teams:microphones");
+const TeamsServiceSettingsPage = lazyRoute(() => import("./pages/TeamsServiceSettingsPage"), "teams:service-settings");
 
 const TeamsSectionLoadingFallback = () => {
   const location = useLocation();

@@ -125,7 +125,7 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
   {
     id: "teams-and-services",
     title: "Teams",
-    to: "/teams-and-services/members",
+    to: "/teams-and-services/groups",
     ...PAGE_APPEARANCES.teamsAndServices,
     description: "Manage teams, members, positions and responsibilities.",
     group: "teams",
@@ -297,7 +297,13 @@ export const isHomeShortcutDefinitionEligible = (
   context: NavigationAccessContext,
   capabilities: PlatformCapabilities = getPlatformCapabilities(),
 ) => {
-  return isNavigationPathEligible(definition.to, context, capabilities) &&
+  // Keep the main Teams shortcut's original broad roster permission boundary.
+  // The Groups destination can also be reached by membership-derived access,
+  // which is exposed separately as the My Teams shortcut.
+  const accessPath = definition.id === "teams-and-services"
+    ? "/teams-and-services/members"
+    : definition.to;
+  return isNavigationPathEligible(accessPath, context, capabilities) &&
     (definition.id !== "manage-schedules" || canManageSchedules(context));
 };
 

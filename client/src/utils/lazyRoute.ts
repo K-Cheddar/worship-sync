@@ -6,46 +6,43 @@ import { lazy, type ComponentType, type LazyExoticComponent } from "react";
  *
  * A deploy replaces hashed chunk filenames. A session opened before the deploy
  * still references the old names, so navigating to a route whose chunk was not
- * already loaded can 404 — showing the error boundary, potentially mid-service.
- * Electron is immune (chunks load from disk); web and installed PWA are not.
- *
- * Recovery ladder, cheapest first:
- *   1. Retry the import once — clears transient network blips without disruption.
- *   2. Reload the page once — picks up the new asset manifest.
- *   3. Rethrow — let the error boundary handle a genuinely broken chunk.
- *
- * Step 3 is what stops a reload loop: the flag is only cleared after a load
- * succeeds, so a chunk that fails again immediately after reloading throws
- * instead of reloading forever.
+ * already loaded can 404. Retry the import once, then reload once for that
+ * route. If the route still fails after reload, let its error boundary handle
+ * the error instead of entering a reload loop.
  */
 
-const RELOAD_FLAG = "worshipsync:chunk-reload";
+const RELOAD_FLAG_PREFIX = "worshipsync:chunk-reload:";
 const RETRY_DELAY_MS = 300;
 
 type ModuleLoader<T> = () => Promise<{ default: T }>;
+type ReloadAttemptState = "available" | "already-attempted" | "unavailable";
 
-/** sessionStorage throws in some privacy modes; degrade to "no reload attempted". */
-const hasReloaded = (): boolean => {
+const getReloadFlag = (recoveryKey: string) =>
+  `${RELOAD_FLAG_PREFIX}${encodeURIComponent(recoveryKey)}`;
+
+/**
+ * Storage can be disabled by browser privacy settings. In that case automatic
+ * reload is unsafe because the guard would not survive the reload, so fail
+ * closed and let the surrounding error boundary show its normal fallback.
+ */
+const markReloadAttempt = (recoveryKey: string): ReloadAttemptState => {
   try {
-    return window.sessionStorage.getItem(RELOAD_FLAG) === "1";
+    const storage = window.sessionStorage;
+    const flag = getReloadFlag(recoveryKey);
+    if (storage.getItem(flag) === "1") return "already-attempted";
+
+    storage.setItem(flag, "1");
+    return storage.getItem(flag) === "1" ? "available" : "unavailable";
   } catch {
-    return false;
+    return "unavailable";
   }
 };
 
-const markReloaded = (): void => {
+const clearReloadAttempt = (recoveryKey: string): void => {
   try {
-    window.sessionStorage.setItem(RELOAD_FLAG, "1");
+    window.sessionStorage.removeItem(getReloadFlag(recoveryKey));
   } catch {
-    // Non-fatal: worst case we skip the reload guard.
-  }
-};
-
-const clearReloaded = (): void => {
-  try {
-    window.sessionStorage.removeItem(RELOAD_FLAG);
-  } catch {
-    // Non-fatal.
+    // A failed clear leaves recovery disabled for this route, which is safe.
   }
 };
 
@@ -60,12 +57,13 @@ const reloadPage = (): void => {
 
 export const loadChunk = async <T>(
   load: ModuleLoader<T>,
+  recoveryKey: string,
   /** Injectable so the reload path is testable; jsdom forbids stubbing location. */
   reload: () => void = reloadPage,
 ): Promise<{ default: T }> => {
   try {
     const loaded = await load();
-    clearReloaded();
+    clearReloadAttempt(recoveryKey);
     return loaded;
   } catch {
     await wait(RETRY_DELAY_MS);
@@ -73,13 +71,13 @@ export const loadChunk = async <T>(
 
   try {
     const loaded = await load();
-    clearReloaded();
+    clearReloadAttempt(recoveryKey);
     return loaded;
   } catch (error) {
-    if (hasReloaded()) {
+    const reloadAttempt = markReloadAttempt(recoveryKey);
+    if (reloadAttempt !== "available") {
       throw error;
     }
-    markReloaded();
     reload();
     // Never settles: the reload replaces the document. Resolving or throwing
     // here would flash the error boundary in the moment before navigation.
@@ -89,4 +87,6 @@ export const loadChunk = async <T>(
 
 export const lazyRoute = <T extends ComponentType<any>>(
   load: ModuleLoader<T>,
-): LazyExoticComponent<T> => lazy(() => loadChunk(load));
+  /** Stable across deployments so a broken route keeps its own reload guard. */
+  recoveryKey: string,
+): LazyExoticComponent<T> => lazy(() => loadChunk(load, recoveryKey));

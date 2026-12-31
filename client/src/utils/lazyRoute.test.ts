@@ -1,6 +1,8 @@
 import { loadChunk } from "./lazyRoute";
 
-const RELOAD_FLAG = "worshipsync:chunk-reload";
+const RELOAD_FLAG_PREFIX = "worshipsync:chunk-reload:";
+const getReloadFlag = (recoveryKey: string) =>
+  `${RELOAD_FLAG_PREFIX}${encodeURIComponent(recoveryKey)}`;
 
 describe("loadChunk", () => {
   let reload: jest.Mock;
@@ -12,6 +14,7 @@ describe("loadChunk", () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -27,7 +30,7 @@ describe("loadChunk", () => {
     const mod = { default: "Component" };
     const load = jest.fn().mockResolvedValue(mod);
 
-    await expect(loadChunk(load, reload)).resolves.toBe(mod);
+    await expect(loadChunk(load, "teams:members", reload)).resolves.toBe(mod);
     expect(load).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
   });
@@ -39,62 +42,109 @@ describe("loadChunk", () => {
       .mockRejectedValueOnce(new Error("Failed to fetch module"))
       .mockResolvedValue(mod);
 
-    const promise = loadChunk(load, reload);
+    const promise = loadChunk(load, "teams:members", reload);
     await flush();
 
     await expect(promise).resolves.toBe(mod);
     expect(load).toHaveBeenCalledTimes(2);
-    // A transient blip must not disrupt the operator with a reload.
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it("reloads once when both attempts fail", async () => {
+  it("reloads once when both attempts fail and records the route key", async () => {
     const load = jest.fn().mockRejectedValue(new Error("404"));
 
-    loadChunk(load, reload);
+    loadChunk(load, "teams:members", reload);
     await flush();
 
     expect(load).toHaveBeenCalledTimes(2);
     expect(reload).toHaveBeenCalledTimes(1);
-    expect(window.sessionStorage.getItem(RELOAD_FLAG)).toBe("1");
+    expect(window.sessionStorage.getItem(getReloadFlag("teams:members"))).toBe("1");
+  });
+
+  it("allows one reload attempt for each independently failing route", async () => {
+    for (const [index, recoveryKey] of ["teams:members", "teams:groups"].entries()) {
+      loadChunk(jest.fn().mockRejectedValue(new Error("404")), recoveryKey, reload);
+      await flush();
+
+      expect(reload).toHaveBeenCalledTimes(index + 1);
+      expect(window.sessionStorage.getItem(getReloadFlag(recoveryKey))).toBe("1");
+    }
   });
 
   it("never settles while the reload is in flight", async () => {
     const load = jest.fn().mockRejectedValue(new Error("404"));
     const settled = jest.fn();
 
-    void loadChunk(load, reload).then(settled, settled);
+    void loadChunk(load, "teams:members", reload).then(settled, settled);
     await flush();
 
     // Settling here would flash the error boundary before navigation.
     expect(settled).not.toHaveBeenCalled();
   });
 
-  it("rethrows instead of reloading again after a reload already happened", async () => {
-    window.sessionStorage.setItem(RELOAD_FLAG, "1");
-    const error = new Error("still 404");
-    const load = jest.fn().mockRejectedValue(error);
+  it("rethrows when the same nested route fails after reload", async () => {
+    const error = new Error("members chunk still 404");
+    const failingMembersLoad = jest.fn().mockRejectedValue(error);
 
-    // Attach the handler immediately so the rejection is never unhandled,
-    // then assert on the captured error after the retry delay drains.
-    const caught = loadChunk(load, reload).catch((e: unknown) => e);
+    loadChunk(failingMembersLoad, "teams:members", reload);
     await flush();
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // The parent Teams route succeeds after reload. Its success must not clear
+    // the failed Members route's recovery marker.
+    await loadChunk(
+      jest.fn().mockResolvedValue({ default: "Teams shell" }),
+      "app:teams-and-services",
+      reload,
+    );
+    expect(window.sessionStorage.getItem(getReloadFlag("teams:members"))).toBe("1");
+
+    const caught = loadChunk(failingMembersLoad, "teams:members", reload).catch(
+      (caughtError: unknown) => caughtError,
+    );
+    await flush();
+
     await expect(caught).resolves.toBe(error);
-
-    // This is the loop guard: a chunk broken after reloading must not reload again.
-    expect(reload).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
-  it("clears the guard after a successful load so a later deploy can recover", async () => {
-    window.sessionStorage.setItem(RELOAD_FLAG, "1");
-    const load = jest.fn().mockResolvedValue({ default: "Component" });
+  it("does not let an unrelated successful import reset another route's guard", async () => {
+    const error = new Error("members chunk still 404");
+    const failingMembersLoad = jest.fn().mockRejectedValue(error);
 
-    await loadChunk(load, reload);
+    loadChunk(failingMembersLoad, "teams:members", reload);
+    await flush();
+    await loadChunk(
+      jest.fn().mockResolvedValue({ default: "Groups" }),
+      "teams:groups",
+      reload,
+    );
 
-    expect(window.sessionStorage.getItem(RELOAD_FLAG)).toBeNull();
+    const caught = loadChunk(failingMembersLoad, "teams:members", reload).catch(
+      (caughtError: unknown) => caughtError,
+    );
+    await flush();
+
+    await expect(caught).resolves.toBe(error);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem(getReloadFlag("teams:members"))).toBe("1");
   });
 
-  it("still reloads when sessionStorage is unavailable", async () => {
+  it("clears only that route's guard after it loads successfully", async () => {
+    window.sessionStorage.setItem(getReloadFlag("teams:members"), "1");
+    window.sessionStorage.setItem(getReloadFlag("teams:groups"), "1");
+
+    await loadChunk(
+      jest.fn().mockResolvedValue({ default: "Members" }),
+      "teams:members",
+      reload,
+    );
+
+    expect(window.sessionStorage.getItem(getReloadFlag("teams:members"))).toBeNull();
+    expect(window.sessionStorage.getItem(getReloadFlag("teams:groups"))).toBe("1");
+  });
+
+  it("fails safely when sessionStorage is unavailable", async () => {
     const getItem = jest
       .spyOn(Storage.prototype, "getItem")
       .mockImplementation(() => {
@@ -105,12 +155,17 @@ describe("loadChunk", () => {
       .mockImplementation(() => {
         throw new Error("blocked");
       });
-    const load = jest.fn().mockRejectedValue(new Error("404"));
+    const error = new Error("404");
+    const load = jest.fn().mockRejectedValue(error);
 
-    loadChunk(load, reload);
+    const caught = loadChunk(load, "teams:members", reload).catch(
+      (caughtError: unknown) => caughtError,
+    );
     await flush();
 
-    expect(reload).toHaveBeenCalledTimes(1);
+    await expect(caught).resolves.toBe(error);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(reload).not.toHaveBeenCalled();
 
     getItem.mockRestore();
     setItem.mockRestore();

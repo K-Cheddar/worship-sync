@@ -59,7 +59,7 @@ describe("Home shortcut catalog", () => {
       expect.objectContaining({
         id: "teams-and-services",
         title: "Teams",
-        to: "/teams-and-services/members",
+        to: "/teams-and-services/groups",
         description: "Manage teams, members, positions and responsibilities.",
       }),
       expect.objectContaining({

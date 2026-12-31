@@ -81,87 +81,104 @@ import {
  */
 
 // Presentation / operator
-const Controller = lazyRoute(() => import("./pages/Controller/Controller"));
+const Controller = lazyRoute(() => import("./pages/Controller/Controller"), "app:controller");
 const CurrentServiceWorkspace = lazyRoute(
   () => import("./pages/Controller/CurrentServiceWorkspace"),
+  "app:current-service-workspace",
 );
 const CurrentServiceViewer = lazyRoute(
   () => import("./pages/CurrentServiceViewer"),
+  "app:current-service-viewer",
 );
 const OverlayController = lazyRoute(
   () => import("./pages/OverlayController/OverlayController"),
+  "app:overlay-controller",
 );
 const AuxController = lazyRoute(
   () => import("./pages/AuxController/AuxController"),
+  "app:aux-controller",
 );
-const Projector = lazyRoute(() => import("./pages/Projector"));
-const ProjectorFull = lazyRoute(() => import("./pages/ProjectorFull"));
-const Monitor = lazyRoute(() => import("./pages/Monitor"));
-const Stream = lazyRoute(() => import("./pages/Stream"));
-const StreamInfo = lazyRoute(() => import("./pages/StreamInfo"));
-const Credits = lazyRoute(() => import("./pages/Credits"));
+const Projector = lazyRoute(() => import("./pages/Projector"), "app:projector");
+const ProjectorFull = lazyRoute(() => import("./pages/ProjectorFull"), "app:projector-full");
+const Monitor = lazyRoute(() => import("./pages/Monitor"), "app:monitor");
+const Stream = lazyRoute(() => import("./pages/Stream"), "app:stream");
+const StreamInfo = lazyRoute(() => import("./pages/StreamInfo"), "app:stream-info");
+const Credits = lazyRoute(() => import("./pages/Credits"), "app:credits");
 const CreditsEditor = lazyRoute(
   () => import("./pages/CreditsEditor/CreditsEditor"),
+  "app:credits-editor",
 );
-const BoardController = lazyRoute(() => import("./pages/BoardController"));
-const BoardDisplay = lazyRoute(() => import("./pages/BoardDisplay"));
-const BoardPage = lazyRoute(() => import("./pages/BoardPage"));
-const BoardPresent = lazyRoute(() => import("./pages/BoardPresent"));
+const BoardController = lazyRoute(() => import("./pages/BoardController"), "app:board-controller");
+const BoardDisplay = lazyRoute(() => import("./pages/BoardDisplay"), "app:board-display");
+const BoardPage = lazyRoute(() => import("./pages/BoardPage"), "app:board-page");
+const BoardPresent = lazyRoute(() => import("./pages/BoardPresent"), "app:board-present");
 const LocalVideoCaptureHost = lazyRoute(
   () => import("./pages/LocalVideoCaptureHost"),
+  "app:local-video-capture-host",
 );
 const PreparedVideoSurfaces = lazyRoute(
   () => import("./pages/PreparedVideoSurfaces"),
+  "app:prepared-video-surfaces",
 );
 const NativeStorageDiagnostics = lazyRoute(
   () => import("./pages/NativeStorageDiagnostics"),
+  "app:native-storage-diagnostics",
 );
-const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"));
+const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"), "app:song-library");
 
 // Planning / people
-const MySchedule = lazyRoute(() => import("./pages/MySchedule"));
-const More = lazyRoute(() => import("./pages/More"));
-const Account = lazyRoute(() => import("./pages/Account"));
-const Resources = lazyRoute(() => import("./pages/Resources"));
+const MySchedule = lazyRoute(() => import("./pages/MySchedule"), "app:my-schedule");
+const More = lazyRoute(() => import("./pages/More"), "app:more");
+const Account = lazyRoute(() => import("./pages/Account"), "app:account");
+const Resources = lazyRoute(() => import("./pages/Resources"), "app:resources");
 const TeamsAndServices = lazyRoute(
   () => import("./pages/Teams/TeamsAndServices"),
+  "app:teams-and-services",
 );
 const ScheduleResponsePublic = lazyRoute(
   () => import("./pages/Teams/ScheduleResponsePublic"),
+  "app:schedule-response-public",
 );
 const TeamIntakePublic = lazyRoute(
   () => import("./pages/Teams/TeamIntakePublic"),
+  "app:team-intake-public",
 );
 const TeamSchedulePublic = lazyRoute(
   () => import("./pages/Teams/TeamSchedulePublic"),
+  "app:team-schedule-public",
 );
-const ServicePublic = lazyRoute(() => import("./pages/ServicePublic"));
+const ServicePublic = lazyRoute(() => import("./pages/ServicePublic"), "app:service-public");
 
 // Auth / pairing side trips
-const DesktopSsoComplete = lazyRoute(() => import("./pages/DesktopSsoComplete"));
+const DesktopSsoComplete = lazyRoute(() => import("./pages/DesktopSsoComplete"), "app:desktop-sso-complete");
 const RestreamConnectComplete = lazyRoute(
   () => import("./pages/RestreamConnectComplete"),
+  "app:restream-connect-complete",
 );
 const YouTubeConnectComplete = lazyRoute(
   () => import("./pages/YouTubeConnectComplete"),
+  "app:youtube-connect-complete",
 );
 const CanvaConnectComplete = lazyRoute(
   () => import("./pages/CanvaConnectComplete"),
+  "app:canva-connect-complete",
 );
 const PlanningCenterConnectComplete = lazyRoute(
   () => import("./pages/PlanningCenterConnectComplete"),
+  "app:planning-center-connect-complete",
 );
-const WorkstationPair = lazyRoute(() => import("./pages/WorkstationPair"));
-const DevicePairingApprove = lazyRoute(() => import("./pages/DevicePairingApprove"));
+const WorkstationPair = lazyRoute(() => import("./pages/WorkstationPair"), "app:workstation-pair");
+const DevicePairingApprove = lazyRoute(() => import("./pages/DevicePairingApprove"), "app:device-pairing-approve");
 const WorkstationOperator = lazyRoute(
   () => import("./pages/WorkstationOperator"),
+  "app:workstation-operator",
 );
-const InviteAccept = lazyRoute(() => import("./pages/InviteAccept"));
-const PasswordReset = lazyRoute(() => import("./pages/PasswordReset"));
-const RecoveryConfirm = lazyRoute(() => import("./pages/RecoveryConfirm"));
-const PrivacyPolicy = lazyRoute(() => import("./pages/Legal/PrivacyPolicy"));
-const TermsOfService = lazyRoute(() => import("./pages/Legal/TermsOfService"));
-const Support = lazyRoute(() => import("./pages/Support"));
+const InviteAccept = lazyRoute(() => import("./pages/InviteAccept"), "app:invite-accept");
+const PasswordReset = lazyRoute(() => import("./pages/PasswordReset"), "app:password-reset");
+const RecoveryConfirm = lazyRoute(() => import("./pages/RecoveryConfirm"), "app:recovery-confirm");
+const PrivacyPolicy = lazyRoute(() => import("./pages/Legal/PrivacyPolicy"), "app:privacy-policy");
+const TermsOfService = lazyRoute(() => import("./pages/Legal/TermsOfService"), "app:terms-of-service");
+const Support = lazyRoute(() => import("./pages/Support"), "app:support");
 
 gsap.registerPlugin(useGSAP, ScrollToPlugin);
 gsap.ticker.lagSmoothing(0);
