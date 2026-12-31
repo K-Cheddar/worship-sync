@@ -51,12 +51,19 @@ const GROUPS: Array<{ id: HomeShortcutGroup; label: string }> = [
 const DestinationTitle = ({
   title,
   mobileLabel,
+  description,
 }: {
   title: string;
   mobileLabel?: string;
+  description?: string;
 }) => (
   <span className="min-w-0 flex-1 leading-tight">
     <span className="block break-words text-sm font-medium text-white">{title}</span>
+    {description ? (
+      <span className="mt-0.5 block break-words text-xs font-normal text-gray-400">
+        {description}
+      </span>
+    ) : null}
     {mobileLabel && mobileLabel !== title ? (
       <span className="mt-0.5 block break-words text-xs font-normal text-gray-400">
         Shown as “{mobileLabel}”
@@ -316,11 +323,11 @@ const HomeShortcutCustomizationDialog = ({
                       return (
                         <li key={entry.id} className="flex min-h-12 items-center gap-2 px-2">
                           <HomeNavigationIcon icon={entry.icon} iconColorClass={entry.iconColorClass} iconRef={entry.iconRef} size="sm" />
-                          {isQuick ? (
-                            <span className="min-w-0 flex-1 break-words py-2 text-sm text-gray-200">{getHomeShortcutTitle(entry)}</span>
-                          ) : (
-                            <DestinationTitle title={getHomeShortcutTitle(entry)} mobileLabel={navigationDestinationById.get(entry.id)?.label} />
-                          )}
+                          <DestinationTitle
+                            title={getHomeShortcutTitle(entry)}
+                            description={entry.description}
+                            mobileLabel={isQuick ? undefined : navigationDestinationById.get(entry.id)?.label}
+                          />
                           <Button
                             type="button"
                             variant="tertiary"

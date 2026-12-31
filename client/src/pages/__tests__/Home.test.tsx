@@ -1642,6 +1642,40 @@ describe("Home", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
+  it("shows catalog descriptions in both customization tabs while keeping selected rows compact", async () => {
+    setHomeViewport(375);
+    localStorage.setItem("worshipsync.home-descriptions.v1", "false");
+    const configuredControllerDescription = "Configured controller description for this church.";
+    const profiles = getDefaultControllerProfiles().map((profile) => profile.id === "presentation"
+      ? { ...profile, name: "Sunday Slides", description: configuredControllerDescription }
+      : profile);
+    const user = userEvent.setup();
+    render(homeWithGlobalContext(createMockGlobalContext()), { profiles });
+
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    const dialog = screen.getByRole("dialog", { name: "Customize Home" });
+    const availableTools = within(dialog).getByRole("region", { name: "Available tools" });
+    const selectedShortcuts = within(dialog).getByRole("region", { name: "Selected shortcuts" });
+
+    expect(within(availableTools).getByText("Prepare and manage the service plan.", { exact: true })).toBeInTheDocument();
+    expect(within(availableTools).getByText(configuredControllerDescription, { exact: true })).toBeInTheDocument();
+    await user.click(within(availableTools).getByRole("button", { name: "Add Sunday Slides" }));
+    expect(within(selectedShortcuts).getByRole("button", { name: "Remove Sunday Slides" })).toBeInTheDocument();
+    expect(within(selectedShortcuts).queryByText("Prepare and manage the service plan.", { exact: true })).not.toBeInTheDocument();
+    expect(within(selectedShortcuts).queryByText(configuredControllerDescription, { exact: true })).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("tab", { name: "Mobile navigation" }));
+    const availableNavigation = within(dialog).getByRole("region", { name: "Available tools" });
+    const selectedDestinations = within(dialog).getByRole("region", { name: "Selected destinations" });
+    expect(within(availableNavigation).getByText("Service Plans", { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).getByText("Browse plans and prepare upcoming services.", { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).getByText(configuredControllerDescription, { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).getByText(/Shown as “Services”/)).toBeInTheDocument();
+    expect(within(selectedDestinations).getByRole("button", { name: "Remove Service Plans" })).toBeInTheDocument();
+    expect(within(selectedDestinations).queryByText("Browse plans and prepare upcoming services.", { exact: true })).not.toBeInTheDocument();
+    expect(within(selectedDestinations).queryByText(configuredControllerDescription, { exact: true })).not.toBeInTheDocument();
+  });
+
   it.each(["none", "view", "music", "full"] as const)(
     "gives a %s Controller human without normal Teams access a My teams entry",
     (access) => {

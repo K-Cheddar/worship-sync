@@ -260,7 +260,26 @@ try {
   await page.getByRole("button", { name: "Customize" }).click();
   const shortcutDialog = page.getByRole("dialog", { name: "Customize Home" });
   const selectedShortcutRows = shortcutDialog.locator("section[aria-labelledby='home-shortcuts-selected-heading'] li");
-  for (const width of [320, 375, 390, 768, 1024, 1440, 1920]) {
+  const measureAvailableRows = () => shortcutDialog.locator("section[aria-labelledby='home-shortcuts-available-heading'] li").evaluateAll((rows) => rows.map((row) => {
+    const content = row.querySelector(".min-w-0.flex-1");
+    const description = content?.children[1];
+    const action = row.querySelector("button");
+    const contentBounds = content?.getBoundingClientRect();
+    const descriptionBounds = description?.getBoundingClientRect();
+    const actionBounds = action?.getBoundingClientRect();
+    const rowBounds = row.getBoundingClientRect();
+    return {
+      hasDescription: Boolean(description?.textContent?.trim()),
+      contentRight: contentBounds?.right ?? 0,
+      descriptionHeight: descriptionBounds?.height ?? 0,
+      descriptionBottom: descriptionBounds?.bottom ?? 0,
+      actionLeft: actionBounds?.left ?? 0,
+      rowBottom: rowBounds.bottom,
+      contentWidth: content?.clientWidth ?? 0,
+      contentScrollWidth: content?.scrollWidth ?? 0,
+    };
+  }));
+  for (const width of [320, 375, 390, 440, 768, 1024, 1440, 1920]) {
     await page.setViewportSize({ width, height: 844 });
     await shortcutDialog.getByRole("tab", { name: "Mobile navigation" }).click();
     const preview = shortcutDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] > div");
@@ -273,12 +292,22 @@ try {
     }));
     assert.ok(dialogMetrics.left >= 0 && dialogMetrics.right <= dialogMetrics.viewportWidth, `dialog should stay inside the viewport at ${width}px`);
     assert.ok(dialogMetrics.previewWidth > 0, `preview should remain visible at ${width}px`);
+    const navigationRows = await measureAvailableRows();
+    assert.ok(navigationRows.length > 0 && navigationRows.every((row) => row.hasDescription), `mobile navigation tools should show descriptions at ${width}px`);
+    assert.ok(navigationRows.every((row) => row.contentRight <= row.actionLeft + 1), `mobile navigation descriptions should not overlap action buttons at ${width}px`);
+    assert.ok(navigationRows.every((row) => row.descriptionBottom <= row.rowBottom && row.contentScrollWidth <= row.contentWidth + 1), `mobile navigation rows should wrap descriptions and grow naturally at ${width}px`);
+    if (width === 375) assert.ok(navigationRows.some((row) => row.descriptionHeight > 20), "mobile navigation should naturally wrap longer descriptions at 375px");
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-navigation.png`), animations: "disabled" });
     if (screenshotDirectory && [390, 1440].includes(width)) {
       const suffix = width === 390 ? "mobile" : "desktop";
       await page.screenshot({ path: join(screenshotDirectory, `home-customize-${suffix}-navigation.png`), animations: "disabled" });
     }
     await shortcutDialog.getByRole("tab", { name: "Quick access" }).click();
+    const quickRows = await measureAvailableRows();
+    assert.ok(quickRows.length > 0 && quickRows.every((row) => row.hasDescription), `Quick access tools should show descriptions at ${width}px`);
+    assert.ok(quickRows.every((row) => row.contentRight <= row.actionLeft + 1), `Quick access descriptions should not overlap action buttons at ${width}px`);
+    assert.ok(quickRows.every((row) => row.descriptionBottom <= row.rowBottom && row.contentScrollWidth <= row.contentWidth + 1), `Quick access rows should wrap descriptions and grow naturally at ${width}px`);
+    if (width === 375) assert.ok(quickRows.some((row) => row.descriptionHeight > 20), "Quick access should naturally wrap longer descriptions at 375px");
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-quick.png`), animations: "disabled" });
     if (screenshotDirectory && [390, 1440].includes(width)) {
       const suffix = width === 390 ? "mobile" : "desktop";
