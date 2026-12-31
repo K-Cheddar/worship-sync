@@ -2586,7 +2586,7 @@ describe("ServicePlanEditor", () => {
     });
   });
 
-  it("applies a saved template to an empty plan", async () => {
+  it("applies a template associated with another service to an empty plan", async () => {
     mockListServicePlanTemplates.mockResolvedValue({
       success: true,
       templates: [
@@ -2594,7 +2594,7 @@ describe("ServicePlanEditor", () => {
           templateId: "tpl-1",
           churchId: "church-1",
           name: "Standard Sabbath",
-          serviceId: "service-1",
+          serviceId: "service-2",
           sections: [
             {
               id: "tpl-section",
@@ -2689,7 +2689,7 @@ describe("ServicePlanEditor", () => {
           templateId: "tpl-default",
           churchId: "church-1",
           name: "Standard Sabbath",
-          serviceId: "service-1",
+          serviceId: "service-2",
           sections: [
             {
               id: "tpl-section",

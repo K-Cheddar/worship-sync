@@ -2837,16 +2837,13 @@ const ServicePlanEditor = ({
   // empty section, so it does not bounce back into this empty state.
   const defaultPlanTemplate =
     planTemplates.find(
-      (template) =>
-        template.templateId === defaultPlanTemplateId &&
-        (!template.serviceId || template.serviceId === service.serviceId),
+      (template) => template.templateId === defaultPlanTemplateId,
     ) || null;
   const defaultPlanTemplateMissing = Boolean(
     defaultPlanTemplateId && !planTemplatesLoading && !defaultPlanTemplate,
   );
   const primaryTemplate = resolvePrimaryServicePlanTemplate({
     templates: planTemplates,
-    serviceId: service.serviceId,
     defaultTemplateId: defaultPlanTemplateId,
     lastUsedTemplateId: lastUsedTemplateIds[service.serviceId],
   });

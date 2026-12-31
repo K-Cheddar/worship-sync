@@ -630,14 +630,14 @@ export type ServicePlanSection = {
  * picks, who's assigned, outline-push pointers) deliberately stripped, since
  * those belong to one dated service rather than to the pattern.
  *
- * Optionally scoped to one service, so a church can keep e.g. a "Standard
- * Sabbath" alongside a "Communion Sunday" and a general-purpose one.
+ * Optionally associated with a service to sort it first in that service's
+ * template picker. Every template remains available to every church service.
  */
 export type ServicePlanTemplate = {
   templateId: string;
   churchId: string;
   name: string;
-  /** When set, the template is offered for this service first. */
+  /** When set, the template is sorted first for this service. */
   serviceId?: string;
   sections: ServicePlanSection[];
   /** Incremented by the server on each save for conflict detection. */

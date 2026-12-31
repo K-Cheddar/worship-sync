@@ -1,0 +1,7 @@
+{
+  "id": "2026-12-31-service-plan-template-reuse",
+  "date": "2026-12-31",
+  "type": "improved",
+  "title": "Reuse plan templates across services",
+  "description": "Set any church plan template as a service default and apply it to standalone or combined service plans."
+}

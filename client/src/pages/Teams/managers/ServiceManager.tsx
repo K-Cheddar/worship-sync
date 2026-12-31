@@ -83,6 +83,11 @@ const applyPositionCountDrafts = (
   return [...byPositionId].map(([positionId, count]) => ({ positionId, count }));
 };
 
+const normalizePositionRequirements = (value: unknown): unknown =>
+  value == null || (Array.isArray(value) && value.length === 0)
+    ? undefined
+    : value;
+
 type ServiceManagerProps = {
   services: TeamService[];
   positions: TeamPosition[];
@@ -351,6 +356,7 @@ const ServiceManager = ({
   const normalizeServiceDraft = (value: typeof draft) => ({
     ...value,
     daysOfWeek: [...(value.daysOfWeek || [])].sort((a, b) => a.day - b.day),
+    positionRequirements: normalizePositionRequirements(value.positionRequirements),
   });
   const hasPendingChanges =
     failedEditorKeys.has(editorKey) ||
@@ -395,8 +401,14 @@ const ServiceManager = ({
     ) =>
       Boolean(actual) && Object.entries(expected).every(([key, value]) =>
         key === "updatedAt" || _.isEqual(
-          normalizePersistedValue(actual?.[key as keyof ServiceTime]),
-          normalizePersistedValue(value),
+          normalizePersistedValue(
+            key === "positionRequirements"
+              ? normalizePositionRequirements(actual?.[key as keyof ServiceTime])
+              : actual?.[key as keyof ServiceTime],
+          ),
+          normalizePersistedValue(
+            key === "positionRequirements" ? normalizePositionRequirements(value) : value,
+          ),
         ),
       );
     const completedKeys: string[] = [];
@@ -474,20 +486,16 @@ const ServiceManager = ({
     !listQuery.trim() && !listFilters.includeArchived
       ? "Archived services are hidden. Open Filter to show them."
       : "No matches.";
-  const eligiblePlanTemplates = planTemplates.filter(
-    (template) =>
-      !template.serviceId || template.serviceId === editing?.serviceId,
-  );
   const selectedDefaultTemplateId = draft.defaultPlanTemplateId || "";
   const selectedDefaultTemplateIsMissing = Boolean(
     selectedDefaultTemplateId &&
-    !eligiblePlanTemplates.some(
+    !planTemplates.some(
       (template) => template.templateId === selectedDefaultTemplateId,
     ),
   );
   const defaultPlanTemplateOptions = [
     { label: "No default template", value: "" },
-    ...eligiblePlanTemplates.map((template) => ({
+    ...planTemplates.map((template) => ({
       label: template.name,
       value: template.templateId,
     })),
