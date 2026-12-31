@@ -7,7 +7,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Grip, Plus, X } from "lucide-react";
+import { Check, Grip, Plus, X } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Modal from "../../components/Modal/Modal";
 import {
@@ -345,11 +345,13 @@ const HomeShortcutCustomizationDialog = ({
         </section>
         {saveError ? <p role="alert" className="text-sm text-red-200">{saveError}</p> : null}
       </div>
-      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-800 px-4 py-3">
+      <footer className="flex flex-nowrap items-center gap-1 border-t border-gray-800 px-3 py-2">
         <Button
           type="button"
           variant="tertiary"
-          className="min-h-10"
+          padding="px-1.5 py-1"
+          gap="gap-1"
+          className="min-w-0 flex-1 justify-start text-xs sm:text-sm"
           onClick={() => {
             (isQuick ? setDraftIds : setDraftNavigationIds)(currentRecommendedIds.slice(0, currentMax));
             if (isQuick) setResetShortcuts(true);
@@ -357,11 +359,33 @@ const HomeShortcutCustomizationDialog = ({
             setSaveError("");
           }}
         >
-          Restore recommended defaults
+          <span className="block min-w-0 truncate">Restore defaults</span>
         </Button>
-        <div className="ml-auto flex gap-2">
-          <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button type="button" variant="primary" onClick={handleSave}>Save</Button>
+        <div className="ml-auto flex shrink-0 flex-nowrap gap-1">
+          <Button
+            type="button"
+            variant="secondary"
+            svg={X}
+            iconSize="xs"
+            padding="px-1.5 py-1"
+            gap="gap-1"
+            className="text-xs sm:text-sm"
+            onClick={onClose}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            svg={Check}
+            iconSize="xs"
+            padding="px-1.5 py-1"
+            gap="gap-1"
+            className="text-xs sm:text-sm"
+            onClick={handleSave}
+          >
+            Save
+          </Button>
         </div>
       </footer>
     </Modal>
