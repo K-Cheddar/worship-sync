@@ -1261,11 +1261,11 @@ const MemberManager = ({
       if (profileImagePublicIdToDelete) {
         void deleteCloudinaryAsset(profileImagePublicIdToDelete, "image", churchId);
       }
-      if (
+      const submittedEditorIsUnchanged =
         activeEditorSessionRef.current === editorSession &&
         draftRevisionRef.current === submittedDraftRevision &&
-        profileImageSelectionRevisionRef.current === submittedImageRevision
-      ) {
+        profileImageSelectionRevisionRef.current === submittedImageRevision;
+      if (submittedEditorIsUnchanged) {
         if (!profileImageUploadFailed) {
           setPendingProfileImage(null);
           setPendingProfileImagePreviewUrl("");
@@ -1319,7 +1319,11 @@ const MemberManager = ({
         const created = finalMember;
         if (activeEditorSessionRef.current === editorSession) {
           setEditing((current) => (current === null ? created : current));
-          if (returnToListAfterContextualCreateRef.current && !profileImageUploadFailed) reset();
+          if (
+            returnToListAfterContextualCreateRef.current &&
+            submittedEditorIsUnchanged &&
+            !profileImageUploadFailed
+          ) reset();
         }
       }
     } catch (error) {

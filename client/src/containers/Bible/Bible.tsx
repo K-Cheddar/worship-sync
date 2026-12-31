@@ -157,6 +157,9 @@ const Bible = () => {
   const [fetchedChapters, setFetchedChapters] = useState<Set<string>>(
     new Set(),
   );
+  const inFlightChapterRequestsRef = useRef(
+    new Map<string, Promise<verseType[]>>(),
+  );
   const [bulkImportText, setBulkImportText] = useState("");
   const [bulkImportOpen, setBulkImportOpen] = useState(false);
   const [isBulkImporting, setIsBulkImporting] = useState(false);
@@ -354,16 +357,18 @@ const Bible = () => {
           if (!newVerses.length) {
             try {
               const chapterKey = `${bookName}-${chapterName}-${selectedVersion}`;
-              if (!fetchedChapters.has(chapterKey)) {
-                setFetchedChapters((prev) => new Set(prev).add(chapterKey));
-                // Fetch from Bible Gateway if we don't have an updated version.
-                const data = await getVersesApi({
-                  book: bookName,
-                  chapter: selectedChapterIndex,
-                  version: selectedVersion,
-                });
-                if (data?.verses?.length) {
-                  newVerses = data.verses;
+              const pendingRequest = inFlightChapterRequestsRef.current.get(chapterKey);
+              if (pendingRequest) {
+                newVerses = await pendingRequest;
+              } else if (!fetchedChapters.has(chapterKey)) {
+                const request = (async () => {
+                  // Fetch from Bible Gateway if we don't have an updated version.
+                  const data = await getVersesApi({
+                    book: bookName,
+                    chapter: selectedChapterIndex,
+                    version: selectedVersion,
+                  });
+                  if (!data?.verses?.length) return chapterDoc?.verses || [];
 
                   try {
                     chapterDoc = (await bibleDb.get(key)) as DBBibleChapter;
@@ -375,8 +380,16 @@ const Bible = () => {
                   } catch (error) {
                     console.error(error);
                   }
-                } else {
-                  newVerses = chapterDoc?.verses || [];
+                  setFetchedChapters((prev) => new Set(prev).add(chapterKey));
+                  return data.verses;
+                })();
+                inFlightChapterRequestsRef.current.set(chapterKey, request);
+                try {
+                  newVerses = await request;
+                } finally {
+                  if (inFlightChapterRequestsRef.current.get(chapterKey) === request) {
+                    inFlightChapterRequestsRef.current.delete(chapterKey);
+                  }
                 }
               } else {
                 newVerses = chapterDoc?.verses || [];

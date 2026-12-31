@@ -1067,6 +1067,63 @@ describe("MemberManager member preferences", () => {
     expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
   });
 
+  it("keeps newer contextual-create edits and adopts the created member", async () => {
+    const user = userEvent.setup();
+    let resolveCreate: (value: { success: true; member: TeamRosterMember; membershipTeamIds: string[]; teams: TeamRecord[] }) => void = () => undefined;
+    mockCreateTeamRosterMember.mockImplementation(
+      () => new Promise((resolve) => { resolveCreate = resolve; }),
+    );
+    mockUpdateTeamRosterMember.mockResolvedValue({
+      success: true,
+      member: { ...worshipMember, memberId: "member-created", firstName: "Tommy", lastName: "Chen" },
+      membershipTeamIds: [worshipTeam.teamId],
+      teams: [{ ...worshipTeam, memberIds: ["member-created"] }],
+    });
+    renderManager({
+      data: joinedData(),
+      initialEntry: {
+        pathname: TEAMS_SECTION_PATHS.members,
+        search: "?filterTeamId=team-worship&view=active",
+        state: { teamsCreateMember: {
+          teamId: worshipTeam.teamId,
+          searchName: "Tommy Garcia",
+          returnToListAfterSave: true,
+        } },
+      },
+    });
+
+    expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    await user.click(saveButton());
+    await waitFor(() => expect(mockCreateTeamRosterMember).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Creating…" })).toBeInTheDocument();
+
+    const lastName = screen.getByLabelText(/^Last name/i);
+    expect(lastName).toBeEnabled();
+    await user.clear(lastName);
+    await user.type(lastName, "Chen");
+    expect(lastName).toHaveValue("Chen");
+    await act(async () => resolveCreate({
+      success: true,
+      member: { ...worshipMember, memberId: "member-created", firstName: "Tommy", lastName: "Garcia" },
+      membershipTeamIds: [worshipTeam.teamId],
+      teams: [{ ...worshipTeam, memberIds: ["member-created"] }],
+    }));
+
+    expect(screen.getByRole("heading", { name: "Edit member" })).toBeInTheDocument();
+    expect(lastName).toHaveValue("Chen");
+    expect(saveButton()).toHaveAccessibleName("Save member");
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+
+    await user.click(saveButton());
+    await waitFor(() => expect(mockUpdateTeamRosterMember).toHaveBeenCalledTimes(1));
+    expect(mockCreateTeamRosterMember).toHaveBeenCalledTimes(1);
+    expect(mockUpdateTeamRosterMember).toHaveBeenCalledWith(
+      "church-1",
+      "member-created",
+      expect.objectContaining({ lastName: "Chen" }),
+    );
+  });
+
   it("shows create, pending, and saved states after a successful member save", async () => {
     const user = userEvent.setup();
     let resolveCreate: (value: { success: true; member: TeamRosterMember }) => void = () => undefined;

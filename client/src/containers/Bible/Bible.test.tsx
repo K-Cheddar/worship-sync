@@ -414,6 +414,132 @@ describe("Bible", () => {
     }
   });
 
+  it("uses an in-flight NKJV chapter result after switching away and back", async () => {
+    let resolveNkjv!: (value: { name: string; index: number; verses: { name: string; index: number; text: string }[] }) => void;
+    mockedGetVerses.mockImplementation(({ version }) => new Promise((resolve) => {
+      if (version === "nkjv") resolveNkjv = resolve;
+    }));
+    jest.useFakeTimers();
+    try {
+      const store = createBibleStore();
+      const bibleDb = {
+        get: jest.fn().mockResolvedValue({
+          verses: [],
+          lastUpdated: new Date(0).toISOString(),
+          isFromBibleGateway: false,
+        }),
+        put: jest.fn(),
+      };
+
+      render(
+        <Provider store={store}>
+          <ControllerInfoContext.Provider value={createMockControllerContext({ bibleDb }) as any}>
+            <MemoryRouter initialEntries={["/controller/bible"]}>
+              <Bible />
+            </MemoryRouter>
+          </ControllerInfoContext.Provider>
+        </Provider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mockedGetVerses).toHaveBeenCalledTimes(1);
+      expect(mockedGetVerses).toHaveBeenCalledWith({ book: "John", chapter: 0, version: "nkjv" });
+
+      act(() => store.dispatch(setVersion("esv")));
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mockedGetVerses).toHaveBeenCalledWith({ book: "John", chapter: 0, version: "esv" });
+
+      act(() => store.dispatch(setVersion("nkjv")));
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mockedGetVerses).toHaveBeenCalledTimes(2);
+      expect(mockedGetVerses.mock.calls.filter(([request]) => request.version === "nkjv")).toHaveLength(1);
+
+      await act(async () => {
+        resolveNkjv({ name: "3", index: 0, verses: [{ name: "1", index: 0, text: "Current NKJV verse" }] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(store.getState().bible.version).toBe("nkjv");
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(true);
+      expect(store.getState().bible.verses[0]?.text).toBe("Current NKJV verse");
+      expect(screen.getByText("Current NKJV verse")).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("retries a chapter after the provider returns no verses", async () => {
+    let nkjvAttempts = 0;
+    mockedGetVerses.mockImplementation(({ version }) => {
+      if (version !== "nkjv") return Promise.resolve(null);
+      nkjvAttempts += 1;
+      return Promise.resolve(nkjvAttempts === 1 ? null : {
+        name: "3",
+        index: 0,
+        verses: [{ name: "1", index: 0, text: "Retried NKJV verse" }],
+      });
+    });
+    jest.useFakeTimers();
+    try {
+      const store = createBibleStore();
+      const bibleDb = {
+        get: jest.fn().mockResolvedValue({
+          verses: [],
+          lastUpdated: new Date(0).toISOString(),
+          isFromBibleGateway: false,
+        }),
+        put: jest.fn(),
+      };
+      render(
+        <Provider store={store}>
+          <ControllerInfoContext.Provider value={createMockControllerContext({ bibleDb }) as any}>
+            <MemoryRouter initialEntries={["/controller/bible"]}>
+              <Bible />
+            </MemoryRouter>
+          </ControllerInfoContext.Provider>
+        </Provider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nkjvAttempts).toBe(1);
+
+      act(() => store.dispatch(setVersion("esv")));
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      act(() => store.dispatch(setVersion("nkjv")));
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(nkjvAttempts).toBe(2);
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(true);
+      expect(screen.getByText("Retried NKJV verse")).toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("hydrates Bible from routed search and version params", async () => {
     const store = createBibleStore();
 
