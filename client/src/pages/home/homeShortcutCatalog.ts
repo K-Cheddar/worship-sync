@@ -124,10 +124,10 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
   },
   {
     id: "teams-and-services",
-    title: "Teams and Services",
-    to: "/teams-and-services",
+    title: "Teams",
+    to: "/teams-and-services/members",
     ...PAGE_APPEARANCES.teamsAndServices,
-    description: "Organize volunteers, schedules, and services.",
+    description: "Manage teams, members, positions and responsibilities.",
     group: "teams",
     moreSection: "Management",
     includeInQuickAccess: true,
@@ -136,11 +136,11 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
   },
   {
     id: "manage-schedules",
-    title: "Manage schedules",
+    title: "Scheduling",
     to: "/teams-and-services/schedules",
     icon: CalendarDays,
     iconColorClass: "text-blue-300",
-    description: "Build and update team schedules.",
+    description: "Manage volunteer schedules, forms and messages.",
     group: "teams",
     includeInQuickAccess: true,
     moreSection: "Management",
@@ -187,12 +187,12 @@ const HOME_SHORTCUT_DEFINITIONS: readonly HomeShortcutDefinition[] = [
   },
   {
     id: "service-plans",
-    title: "Service Plans",
-    desktopTitle: "Service Plans",
+    title: "Services",
+    desktopTitle: "Services",
     to: "/teams-and-services/services",
     icon: CalendarClock,
     iconColorClass: "text-blue-300",
-    description: "Browse plans and prepare upcoming services.",
+    description: "Manage services and prepare service plans.",
     group: "service-preparation",
     moreSection: "Personal and service tools",
     includeInQuickAccess: true,
@@ -292,16 +292,22 @@ const canManageSchedules = (context: NavigationAccessContext) =>
   context.permissions?.teams === "edit" ||
   Object.values(context.permissions?.teamScopes ?? {}).some((scope) => scope === "edit");
 
+export const isHomeShortcutDefinitionEligible = (
+  definition: Pick<HomeShortcutDefinition, "id" | "to">,
+  context: NavigationAccessContext,
+  capabilities: PlatformCapabilities = getPlatformCapabilities(),
+) => {
+  return isNavigationPathEligible(definition.to, context, capabilities) &&
+    (definition.id !== "manage-schedules" || canManageSchedules(context));
+};
+
 export const getHomeShortcutCatalog = (
   context: NavigationAccessContext,
   capabilities: PlatformCapabilities = getPlatformCapabilities(),
   options: HomeShortcutCatalogOptions = {},
 ): HomeShortcutCatalogEntry[] => {
   const staticEntries = HOME_SHORTCUT_DEFINITIONS
-    .filter((definition) =>
-      isNavigationPathEligible(definition.to, context, capabilities) &&
-      (definition.id !== "manage-schedules" || canManageSchedules(context)),
-    )
+    .filter((definition) => isHomeShortcutDefinitionEligible(definition, context, capabilities))
     .map((definition) => ({ ...definition }));
   const controllerAccess = context.controllerAccess ?? context.access;
   const controllerEntries = options.controllerProfilesReady === true &&

@@ -74,6 +74,25 @@ describe("Home shortcut preferences", () => {
     expect(readHomeNavigationPreference(human, storage).selectedIds).toEqual(["controller:overlay", "my-schedule"]);
   });
 
+  it("preserves saved IDs for the split Teams, Services, and Scheduling destinations", () => {
+    const storage = createStorage();
+    const key = getHomeShortcutPreferenceKey(human)!;
+    storage.setItem(key, JSON.stringify({
+      version: 2,
+      selectedIds: ["teams-and-services", "service-plans", "manage-schedules", "my-teams", "my-schedule"],
+      navigationIds: ["teams-and-services", "service-plans", "manage-schedules"],
+    }));
+
+    expect(readHomeShortcutPreference(human, storage)).toEqual({
+      initialized: true,
+      selectedIds: ["teams-and-services", "service-plans", "manage-schedules", "my-teams", "my-schedule"],
+    });
+    expect(readHomeNavigationPreference(human, storage)).toEqual({
+      initialized: true,
+      selectedIds: ["teams-and-services", "service-plans", "manage-schedules"],
+    });
+  });
+
   it("keeps stable unknown entries for later when a shortcut is unavailable", () => {
     const storage = createStorage();
     writeHomeShortcutPreference(human, ["controller:custom-stage", "resources"], storage);

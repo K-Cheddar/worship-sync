@@ -160,7 +160,7 @@ try {
   assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
     "Resources",
     "Administration",
-    "Teams and Services",
+    "Teams",
     "Current Service Workspace",
     "Current Service Viewer",
     "My Schedule",
@@ -347,10 +347,9 @@ try {
   await navigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
   const navigationPreviewLabels = () => navigationDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] [data-primary-navigation-label]").allTextContents();
   const selectedDestinations = navigationDialog.getByRole("region", { name: "Selected destinations" });
-  assert.ok(await navigationDialog.getByText('Shown as “Services”').count() >= 1, "full destination names should show their actual mobile label");
   assert.ok(await navigationDialog.getByText('Shown as “Songs”').count() >= 1, "shortened labels should be shown below destination names");
   assert.equal(await navigationDialog.getByText('Shown as “My Schedule”').count(), 0, "identical full and mobile labels should omit the secondary line");
-  await selectedDestinations.getByRole("button", { name: "Remove Service Plans" }).click();
+  await selectedDestinations.getByRole("button", { name: "Remove Services" }).click();
   assert.deepEqual(await navigationPreviewLabels(), ["Home", "Songs", "My Schedule", "More"], "removing a destination should immediately update the preview");
   await selectedDestinations.getByRole("button", { name: "Remove My Schedule" }).click();
   await navigationDialog.getByRole("button", { name: "Add Text Master" }).click();
@@ -451,7 +450,7 @@ try {
   await page.getByRole("heading", { name: "Personal and service tools" }).waitFor();
   assert.ok(await page.getByRole("link", { name: /Current Service Viewer/ }).count() === 1);
   assert.ok(await page.getByRole("link", { name: /Current Service Workspace/ }).count() === 1);
-  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams and Services", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
+  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams", "Services", "Scheduling", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
     assert.equal(await page.getByRole("link", { name: new RegExp(label, "i") }).count(), 1, `More should expose ${label} for the admin fixture`);
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
