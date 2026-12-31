@@ -70,11 +70,11 @@ describe("primary navigation destinations", () => {
       "manage-schedules",
     ]);
     expect(destinations.slice(1, -1).map(({ label, accessibleLabel, path }) => ({ label, accessibleLabel, path }))).toEqual([
-      { label: "Teams", accessibleLabel: "Teams", path: "/teams-and-services/members" },
+      { label: "Teams", accessibleLabel: "Teams", path: "/teams-and-services/groups" },
       { label: "Services", accessibleLabel: "Services", path: "/teams-and-services/services" },
       { label: "Scheduling", accessibleLabel: "Scheduling", path: "/teams-and-services/schedules" },
     ]);
-    expect(getActivePrimaryDestination("/teams-and-services/members", destinations)).toBe("teams-and-services");
+    expect(getActivePrimaryDestination("/teams-and-services/groups", destinations)).toBe("teams-and-services");
     expect(getActivePrimaryDestination("/teams-and-services/templates", destinations)).toBe("service-plans");
     expect(getActivePrimaryDestination("/teams-and-services/messages", destinations)).toBe("manage-schedules");
     const teamsAndPersonal = getPrimaryNavigationDestinations(access, web, undefined, [

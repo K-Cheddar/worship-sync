@@ -30,7 +30,7 @@ describe("More navigation", () => {
     const sections = getMoreSections(signedInAdmin, web);
     const entries = sections.flatMap((section) => section.links);
     expect(entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ label: "Teams", to: "/teams-and-services/members" }),
+      expect.objectContaining({ label: "Teams", to: "/teams-and-services/groups" }),
       expect.objectContaining({ label: "Services", to: "/teams-and-services/services" }),
       expect.objectContaining({ label: "Scheduling", to: "/teams-and-services/schedules" }),
     ]));
@@ -39,7 +39,7 @@ describe("More navigation", () => {
     expect(entries).toContainEqual(expect.objectContaining({ label: "My Schedule", to: "/my-schedule" }));
     expect(new Set(entries
       .filter(({ label }) => ["Teams", "Services", "Scheduling", "My Teams", "My Schedule"].includes(label))
-      .map(({ to }) => to)).size).toBe(5);
+      .map(({ to }) => to)).size).toBe(4);
   });
 
   it("shows enabled customized controller profiles in registry order and hides disabled profiles", () => {
