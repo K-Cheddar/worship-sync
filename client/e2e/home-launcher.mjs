@@ -368,7 +368,7 @@ try {
   await page.getByRole("button", { name: "Customize" }).click();
   const restoreNavigationDialog = page.getByRole("dialog", { name: "Customize Home" });
   await restoreNavigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
-  await restoreNavigationDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
+  await restoreNavigationDialog.getByRole("button", { name: "Restore defaults" }).click();
   assert.deepEqual(await restoreNavigationDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] [data-primary-navigation-label]").allTextContents(), ["Home", "Services", "Songs", "My Schedule", "More"], "restoring recommended defaults should immediately update the preview");
   await restoreNavigationDialog.getByRole("button", { name: "Save" }).click();
   assert.deepEqual((await page.getByTestId("primary-navigation").locator("a").allTextContents()).map((label) => label.trim()), ["Home", "Services", "Songs", "My Schedule", "More"]);
@@ -399,7 +399,7 @@ try {
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading'] div.grid a").count(), 8);
   await page.getByRole("button", { name: "Customize" }).click();
   const restoreDialog = page.getByRole("dialog", { name: "Customize Home" });
-  await restoreDialog.getByRole("button", { name: "Restore recommended defaults" }).click();
+  await restoreDialog.getByRole("button", { name: "Restore defaults" }).click();
   await restoreDialog.getByRole("button", { name: "Save" }).click();
   assert.equal(await page.locator("section[aria-labelledby='home-quick-access-heading']").getByRole("link", { name: /^Song Library/ }).count(), 0, "restoring defaults should remove the explicit primary destination");
 
