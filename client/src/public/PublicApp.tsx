@@ -21,24 +21,27 @@ import { isTransparentDisplayRoute } from "../utils/displayRoutes";
  * operator app stays on HashRouter (Electron `file://` + multi-window).
  */
 
-const ServicePublic = lazyRoute(() => import("../pages/ServicePublic"));
+const ServicePublic = lazyRoute(() => import("../pages/ServicePublic"), "public:service");
 const ScheduleResponsePublic = lazyRoute(
   () => import("../pages/Teams/ScheduleResponsePublic"),
+  "public:schedule-response",
 );
 const TeamIntakePublic = lazyRoute(
   () => import("../pages/Teams/TeamIntakePublic"),
+  "public:team-intake",
 );
 const TeamSchedulePublic = lazyRoute(
   () => import("../pages/Teams/TeamSchedulePublic"),
+  "public:team-schedule",
 );
-const BoardPage = lazyRoute(() => import("../pages/BoardPage"));
-const BoardPresent = lazyRoute(() => import("../pages/BoardPresent"));
-const InviteAccept = lazyRoute(() => import("../pages/InviteAccept"));
-const PrivacyPolicy = lazyRoute(() => import("../pages/Legal/PrivacyPolicy"));
-const TermsOfService = lazyRoute(() => import("../pages/Legal/TermsOfService"));
-const Support = lazyRoute(() => import("../pages/Support"));
-const SmsOptIn = lazyRoute(() => import("../pages/SmsOptIn"));
-const VolunteerPortal = lazyRoute(() => import("../pages/VolunteerPortal"));
+const BoardPage = lazyRoute(() => import("../pages/BoardPage"), "public:board-page");
+const BoardPresent = lazyRoute(() => import("../pages/BoardPresent"), "public:board-present");
+const InviteAccept = lazyRoute(() => import("../pages/InviteAccept"), "public:invite-accept");
+const PrivacyPolicy = lazyRoute(() => import("../pages/Legal/PrivacyPolicy"), "public:privacy-policy");
+const TermsOfService = lazyRoute(() => import("../pages/Legal/TermsOfService"), "public:terms-of-service");
+const Support = lazyRoute(() => import("../pages/Support"), "public:support");
+const SmsOptIn = lazyRoute(() => import("../pages/SmsOptIn"), "public:sms-opt-in");
+const VolunteerPortal = lazyRoute(() => import("../pages/VolunteerPortal"), "public:volunteer-portal");
 
 const PublicFallback = () => {
   const { pathname } = useLocation();
