@@ -1,3 +1,10 @@
+## [2.59.2](https://github.com/K-Cheddar/worship-sync/compare/v2.59.1...v2.59.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* Minor fixes for service plans ([f83ab5f](https://github.com/K-Cheddar/worship-sync/commit/f83ab5feaa3cccfc1e92ad4ea96a79400de3c6c2))
+
 ## [2.59.1](https://github.com/K-Cheddar/worship-sync/compare/v2.59.0...v2.59.1) (2026-12-31)
 
 
