@@ -49,6 +49,21 @@ describe("ElectronFindInPageController", () => {
     expect(webContents.stopFindInPage).toHaveBeenCalledWith("clearSelection");
   });
 
+  it("passes Electron's start-search and existing-match navigation flags through", () => {
+    const { webContents } = makeWebContents();
+    const controller = new ElectronFindInPageController(webContents);
+
+    controller.find({ query: "cue", sessionId: "search", forward: true, findNext: true });
+    controller.find({ query: "cue", sessionId: "next", forward: true, findNext: false });
+    controller.find({ query: "cue", sessionId: "previous", forward: false, findNext: false });
+
+    expect(webContents.findInPage.mock.calls).toEqual([
+      ["cue", { forward: true, findNext: true }],
+      ["cue", { forward: true, findNext: false }],
+      ["cue", { forward: false, findNext: false }],
+    ]);
+  });
+
   it("validates requests and authorizes IPC only for the controller renderer", () => {
     const { webContents } = makeWebContents();
     const controllerWindow = {

@@ -14,20 +14,22 @@ public class NativePageFindPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     @objc func getCapabilities(_ call: CAPPluginCall) {
-        guard #available(iOS 16.0, *), let webView = bridge?.webView else {
-            call.resolve(["supported": false, "provider": "unsupported"])
-            return
+        DispatchQueue.main.async {
+            guard #available(iOS 16.0, *), let webView = self.bridge?.webView else {
+                call.resolve(["supported": false, "provider": "unsupported"])
+                return
+            }
+            webView.isFindInteractionEnabled = true
+            call.resolve(["supported": webView.findInteraction != nil, "provider": "ios-wkwebview"])
         }
-        webView.isFindInteractionEnabled = true
-        call.resolve(["supported": webView.findInteraction != nil, "provider": "ios-wkwebview"])
     }
 
     @objc func presentFind(_ call: CAPPluginCall) {
-        guard #available(iOS 16.0, *), let webView = bridge?.webView else {
-            call.reject("Page search requires iOS 16 or later.")
-            return
-        }
         DispatchQueue.main.async {
+            guard #available(iOS 16.0, *), let webView = self.bridge?.webView else {
+                call.reject("Page search requires iOS 16 or later.")
+                return
+            }
             webView.isFindInteractionEnabled = true
             guard let interaction = webView.findInteraction else {
                 call.reject("Page search is unavailable.")
@@ -39,24 +41,30 @@ public class NativePageFindPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func dismissFind(_ call: CAPPluginCall) {
-        if #available(iOS 16.0, *), let interaction = bridge?.webView?.findInteraction {
-            DispatchQueue.main.async { interaction.dismissFindNavigator() }
+        DispatchQueue.main.async {
+            if #available(iOS 16.0, *), let interaction = self.bridge?.webView?.findInteraction {
+                interaction.dismissFindNavigator()
+            }
+            call.resolve()
         }
-        call.resolve()
     }
 
     @objc func findNext(_ call: CAPPluginCall) {
-        if #available(iOS 16.0, *), let interaction = bridge?.webView?.findInteraction {
-            DispatchQueue.main.async { interaction.findNext() }
+        DispatchQueue.main.async {
+            if #available(iOS 16.0, *), let interaction = self.bridge?.webView?.findInteraction {
+                interaction.findNext()
+            }
+            call.resolve()
         }
-        call.resolve()
     }
 
     @objc func findPrevious(_ call: CAPPluginCall) {
-        if #available(iOS 16.0, *), let interaction = bridge?.webView?.findInteraction {
-            DispatchQueue.main.async { interaction.findPrevious() }
+        DispatchQueue.main.async {
+            if #available(iOS 16.0, *), let interaction = self.bridge?.webView?.findInteraction {
+                interaction.findPrevious()
+            }
+            call.resolve()
         }
-        call.resolve()
     }
 }
 
