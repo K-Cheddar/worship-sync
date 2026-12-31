@@ -1,3 +1,10 @@
+## [2.59.1](https://github.com/K-Cheddar/worship-sync/compare/v2.59.0...v2.59.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* Minor mobile correction ([e7c8155](https://github.com/K-Cheddar/worship-sync/commit/e7c81552b02c4cc83495387fd7e28aa4480f91b1))
+
 # [2.59.0](https://github.com/K-Cheddar/worship-sync/compare/v2.58.0...v2.59.0) (2026-12-31)
 
 
