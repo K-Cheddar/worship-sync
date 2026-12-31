@@ -1,6 +1,6 @@
 import {
-  getApiBasePath,
   isPackagedElectronRenderer,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
 import {
   getCsrfToken,
@@ -8,6 +8,7 @@ import {
   getWorkstationToken,
 } from "../utils/authStorage";
 import { requestAuthRecovery } from "../api/authErrorBus";
+import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import type { ChatContextInfo, ChatMessage, ChatStreamEvent } from "./types";
 import type { ChatImageUpload } from "./types";
 
@@ -19,7 +20,7 @@ const createChatHeaders = ({ mutation = false } = {}) => {
   const workstationToken = getWorkstationToken();
   const humanApiToken = getHumanApiToken();
   if (workstationToken) headers.set("x-workstation-token", workstationToken);
-  if (isPackagedElectronRenderer() && humanApiToken) {
+  if (usesHumanBearerAuthentication() && humanApiToken) {
     headers.set("Authorization", `Bearer ${humanApiToken}`);
   }
   if (mutation && getCsrfToken()) {
@@ -43,7 +44,7 @@ const fetchChatJson = async <T>(
   const headers = createChatHeaders({ mutation: method !== "GET" });
   if (init.body) headers.set("Content-Type", "application/json");
   try {
-    const response = await fetch(`${getApiBasePath()}${path}`, {
+    const response = await authenticatedApiFetchWithRecovery(path, {
       ...init,
       credentials: "include",
       headers,
@@ -195,8 +196,8 @@ export const uploadChatImage = async (
     headers.set("Content-Type", file.type);
     try {
       onProgress?.(0);
-      const response = await fetch(
-        `${getApiBasePath()}${chatPath(churchId)}/images/upload-from-app?${new URLSearchParams({ fileName: file.name })}`,
+      const response = await authenticatedApiFetchWithRecovery(
+        `${chatPath(churchId)}/images/upload-from-app?${new URLSearchParams({ fileName: file.name })}`,
         {
           method: "POST",
           credentials: "include",
@@ -324,8 +325,8 @@ export const streamChatEvents = async ({
 }) => {
   const headers = createChatHeaders();
   headers.set("Accept", "text/event-stream");
-  const response = await fetch(
-    `${getApiBasePath()}${chatPath(churchId)}/stream?${new URLSearchParams({ dayKey })}`,
+  const response = await authenticatedApiFetchWithRecovery(
+    `${chatPath(churchId)}/stream?${new URLSearchParams({ dayKey })}`,
     { credentials: "include", headers, signal },
   );
   if (!response.ok || !response.body) {

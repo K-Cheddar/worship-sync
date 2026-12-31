@@ -46,10 +46,10 @@ import DebouncedInput from "../../components/DebouncedInput/DebouncedInput";
 import Input from "../../components/Input/Input";
 import SearchInput from "../../components/Input/SearchInput";
 import Select from "../../components/Select/Select";
-import Checkbox from "../../components/Checkbox/Checkbox";
 import TimePicker from "../../components/TimePicker/TimePicker";
 import {
   formatServicePlanDuration,
+  getServicePlanDurationSeconds,
   parseServicePlanDuration,
 } from "./servicePlanDuration";
 import RichTextEditor from "../../components/RichTextEditor/RichTextEditor";
@@ -107,6 +107,7 @@ import ServicePlanSongSuggestionPopover from "./ServicePlanSongSuggestionPopover
 import { roleNoteMatchesServicePlanTeam } from "./servicePlanRoleNoteTeam";
 import {
   SERVICE_PLAN_ATTACHMENT_CHIP_CLASS,
+  SERVICE_PLAN_RESOURCE_ICON_CLASS,
   SERVICE_PLAN_SCRIPTURE_CHIP_CLASS,
   SERVICE_PLAN_SONG_CHIP_CLASS,
   SERVICE_PLAN_SONG_ICON_CLASS,
@@ -141,7 +142,7 @@ import { getServicePlanSongReferencesUpdate } from "./servicePlanSongAttachmentU
 export const elementDndId = (elementId: string) => `element:${elementId}`;
 
 const SERVICE_PLAN_REMOVE_ATTACHMENT_BUTTON_CLASS =
-  "h-full max-h-full w-7 shrink-0 cursor-pointer items-center justify-center border-0 leading-none max-md:min-h-0";
+  "h-full max-h-full min-h-0 w-[1.75rem] max-md:w-[2rem] shrink-0 cursor-pointer items-center justify-center border-0 leading-none";
 
 /** Stable DOM id for scrolling the plan list to a live element. */
 export const servicePlanElementDomId = (elementId: string) =>
@@ -351,7 +352,7 @@ const NoteAccordionTrigger = ({
     <button
       type="button"
       className={cn(
-        "flex min-h-8 cursor-pointer items-center gap-1.5 rounded px-0.5 py-1.5 text-left hover:bg-gray-800/60",
+        "flex min-h-[32px] cursor-pointer items-center gap-1.5 rounded px-0.5 py-1.5 text-left hover:bg-gray-800/60",
         titleControl ? "shrink-0" : "min-w-0 flex-1",
       )}
       aria-expanded={expanded}
@@ -740,17 +741,23 @@ const RoleNoteAudiencePicker = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const filteredOptions = options.filter((option) =>
-    !normalizedQuery
-    || `${roleOptionName(option)} ${option.teamName || ""}`
-      .toLocaleLowerCase()
-      .includes(normalizedQuery),
+  const filteredOptions = useMemo(
+    () => open ? options.filter((option) =>
+      !normalizedQuery
+      || `${roleOptionName(option)} ${option.teamName || ""}`
+        .toLocaleLowerCase()
+        .includes(normalizedQuery),
+    ) : [],
+    [normalizedQuery, open, options],
   );
-  const selectedRoles = options.filter((option) => value.includes(option.positionId));
-  const selectedNames = selectedRoles
-    .map((role) => roleOptionDisplayLabel(role, options))
-    .join(", ");
-
+  const selectedRoles = useMemo(
+    () => options.filter((option) => value.includes(option.positionId)),
+    [options, value],
+  );
+  const selectedNames = useMemo(
+    () => selectedRoles.map((role) => roleOptionDisplayLabel(role, options)).join(", "),
+    [options, selectedRoles],
+  );
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -778,7 +785,8 @@ const RoleNoteAudiencePicker = ({
           )}
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(24rem,calc(100vw-1rem))] border-gray-700 bg-gray-900 p-2 text-gray-100">
+      {open ? (
+              <PopoverContent align="end" className="w-[min(24rem,calc(100vw-1rem))] border-gray-700 bg-gray-900 p-2 text-gray-100">
         <SearchInput
           value={query}
           onChange={(next) => setQuery(String(next))}
@@ -830,7 +838,8 @@ const RoleNoteAudiencePicker = ({
             <p className="px-2 py-3 text-xs text-gray-400">No matching roles.</p>
           ) : null}
         </div>
-      </PopoverContent>
+        </PopoverContent>
+      ) : null}
     </Popover>
   );
 };
@@ -861,6 +870,18 @@ const ItemActionsMenu = ({
   onRemove,
 }: ItemActionsMenuProps) => {
   const [open, setOpen] = useState(false);
+  const availableMicrophones = open
+    ? microphones.filter((microphone) =>
+      !assignees.some((assignee) =>
+        (assignee.microphoneIds || []).includes(microphone.id),
+      ),
+    )
+    : [];
+  const availableIemEquipment = open && structureOnly
+    ? iemEquipment
+      .filter((item) => item.category === "iem")
+      .filter((item) => !assignees.some((assignee) => (assignee.iemIds || []).includes(item.id)))
+    : [];
   return (
     <DropdownMenu modal={false} open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
@@ -911,42 +932,27 @@ const ItemActionsMenu = ({
             </DropdownMenuSubTrigger>
             <DropdownMenuSubContent className="overflow-hidden p-0">
               <div className="scrollbar-portal max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height,24rem))] overflow-x-hidden overflow-y-auto overscroll-contain p-1">
-                {microphones
-                  .filter((microphone) =>
-                    !assignees.some((assignee) =>
-                      (assignee.microphoneIds || []).includes(microphone.id),
-                    ),
-                  )
-                  .map((microphone) => (
-                    <DropdownMenuItem
-                      key={microphone.id}
-                      onSelect={(event) => {
-                        // Keep the catalog open so consecutive microphones can
-                        // be assigned in their intended order.
-                        event.preventDefault();
-                        onAddMicrophone(microphone.id);
-                      }}
-                    >
-                      <span className="truncate">
-                        {microphone.name} · {microphone.type}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
+                {availableMicrophones.map((microphone) => (
+                  <DropdownMenuItem
+                    key={microphone.id}
+                    onSelect={(event) => {
+                      event.preventDefault();
+                      onAddMicrophone(microphone.id);
+                    }}
+                  >
+                    <span className="truncate">{microphone.name} · {microphone.type}</span>
+                  </DropdownMenuItem>
+                ))}
               </div>
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         ) : null}
-        {structureOnly
-          ? iemEquipment
-            .filter((item) => item.category === "iem")
-            .filter((item) => !assignees.some((assignee) => (assignee.iemIds || []).includes(item.id)))
-            .map((iem) => (
-              <DropdownMenuItem key={iem.id} onSelect={() => onAddIem(iem.id)}>
-                <UserRound className="size-4" aria-hidden />
-                {iem.name}
-              </DropdownMenuItem>
-            ))
-          : null}
+        {availableIemEquipment.map((iem) => (
+          <DropdownMenuItem key={iem.id} onSelect={() => onAddIem(iem.id)}>
+            <UserRound className="size-4" aria-hidden />
+            {iem.name}
+          </DropdownMenuItem>
+        ))}
         {canAddTeamNote ? (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
@@ -1131,6 +1137,8 @@ type ServicePlanElementRowProps = {
    * canEdit, show editable fields — stacked on small screens, columns on md+.
    */
   isEditing?: boolean;
+  /** Collapsed rows retain state but do not construct editing controls. */
+  isSectionExpanded?: boolean;
   /** Editor-local selection used to place the next added item. */
   isSelected?: boolean;
   onSelect?: () => void;
@@ -1243,6 +1251,7 @@ const ServicePlanElementRowContent = ({
   scheduledAssignmentRows = [],
   onOpenScheduledAssignment,
   isEditing = false,
+  isSectionExpanded = true,
   isSelected = false,
   onSelect,
   onViewSongLyrics,
@@ -1268,6 +1277,7 @@ const ServicePlanElementRowContent = ({
   const [expandedTeamNoteIds, setExpandedTeamNoteIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const previousEditingModeRef = useRef(isEditing);
   const [songPickerOpen, setSongPickerOpen] = useState(false);
   const [songPickerStartInCreate, setSongPickerStartInCreate] = useState(false);
   /** When set, the library picker replaces that song index; otherwise it appends. */
@@ -1297,38 +1307,74 @@ const ServicePlanElementRowContent = ({
   const [durationText, setDurationText] = useState(formattedDuration);
 
   useEffect(() => {
+    const wasEditing = previousEditingModeRef.current;
+    previousEditingModeRef.current = isEditing;
+    if (wasEditing === isEditing) return;
+
+    setNotesEditorOpen(false);
+    setNotesExpanded(false);
+    setExpandedTeamNoteIds(new Set());
+  }, [isEditing]);
+
+  useEffect(() => {
     setDurationText(formattedDuration);
   }, [formattedDuration]);
-  const allowEdit = canEdit && isEditing;
+  const allowEdit = canEdit && isEditing && isSectionExpanded;
   const usesContentPanel = allowEdit && Boolean(onOpenContent);
   const noteEditorClassName = cn(
     SERVICE_PLAN_INLINE_EDITOR_CLASS,
     !allowEdit && "opacity-100",
   );
 
-  const scopedNotes = element.teamNotes || [];
-  const assignees = getServicePlanElementAssignees(element);
-  const teamNotes = scopedNotes.filter((note) => note.scope !== "role");
-  const roleNotes = scopedNotes.filter((note) => note.scope === "role");
-  const visibleTeamNotes = teamNotesFilter
-    ? teamNotes.filter((note) => note.label.trim() === teamNotesFilter)
-    : teamNotes;
-  const teamScopedRoleNotes = roleNotes.filter((note) =>
-    roleNoteMatchesServicePlanTeam(note, teamNotesFilter),
+  const scopedNotes = useMemo(() => element.teamNotes || [], [element.teamNotes]);
+  const assignees = useMemo(() => getServicePlanElementAssignees(element), [element]);
+  const teamNotes = useMemo(
+    () => scopedNotes.filter((note) => note.scope !== "role"),
+    [scopedNotes],
   );
-  const visibleRoleNotes = roleNotesFilter
-    ? teamScopedRoleNotes.filter((note) =>
-      getServicePlanRoleNotePositionIds(note).includes(roleNotesFilter),
-    )
-    : teamScopedRoleNotes;
-  const titleText = richTextToPlainText(element.title);
+  const roleNotes = useMemo(
+    () => scopedNotes.filter((note) => note.scope === "role"),
+    [scopedNotes],
+  );
+  const visibleTeamNotes = useMemo(
+    () => teamNotesFilter
+      ? teamNotes.filter((note) => note.label.trim() === teamNotesFilter)
+      : teamNotes,
+    [teamNotes, teamNotesFilter],
+  );
+  const teamScopedRoleNotes = useMemo(
+    () => roleNotes.filter((note) => roleNoteMatchesServicePlanTeam(note, teamNotesFilter)),
+    [roleNotes, teamNotesFilter],
+  );
+  const visibleRoleNotes = useMemo(
+    () => roleNotesFilter
+      ? teamScopedRoleNotes.filter((note) =>
+        getServicePlanRoleNotePositionIds(note).includes(roleNotesFilter),
+      )
+      : teamScopedRoleNotes,
+    [roleNotesFilter, teamScopedRoleNotes],
+  );
+  const roleNoteAudienceLabels = useMemo(
+    () => new Map(roleNotes.map((note) => [note.id, roleAudienceLabel(note, roleNoteOptions)])),
+    [roleNoteOptions, roleNotes],
+  );
+  const notePreviews = useMemo(
+    () => new Map(scopedNotes.map((note) => [note.id, richTextOneLinePreview(note.note)])),
+    [scopedNotes],
+  );
+  const generalNotesPreview = useMemo(
+    () => richTextOneLinePreview(element.notes),
+    [element.notes],
+  );
+  const titleText = useMemo(() => richTextToPlainText(element.title), [element.title]);
   const itemLabel = titleText.trim() || "item";
   // What the plan means today: the stored reference, unless a song it couldn't
   // find at import time has since been added to the library.
-  const storedSongRefs = getServicePlanElementSongRefs(element);
-  if (!storedSongRefs.length && element.songRef) {
-    storedSongRefs.push(element.songRef);
-  }
+  const storedSongRefs = useMemo(() => {
+    const references = getServicePlanElementSongRefs(element);
+    if (!references.length && element.songRef) references.push(element.songRef);
+    return references;
+  }, [element]);
   // The Controller can recognize a source row as a song before it has a
   // durable library reference. Keep the editor's row in the same pending
   // state so it does not fall back to the generic Add content control.
@@ -1350,7 +1396,10 @@ const ServicePlanElementRowContent = ({
   const songRefs = resolvedOrStoredSongRefs.length
     ? resolvedOrStoredSongRefs
     : inferredSongRefs;
-  const scriptureRefs = getServicePlanElementScriptureRefs(element);
+  const scriptureRefs = useMemo(
+    () => getServicePlanElementScriptureRefs(element),
+    [element],
+  );
   const pickerTargetSong =
     songPickerTargetIndex !== null ? songRefs[songPickerTargetIndex] : undefined;
   const pendingSongTitle =
@@ -1372,10 +1421,14 @@ const ServicePlanElementRowContent = ({
   const canAddTeamNote = !hideNotes && teamNoteOptions.length > 0;
   const canAddRoleNote = !hideNotes && roleNoteOptions.length > 0;
   const leadAssignee = getServicePlanElementLead(element);
-  const participantAssignees = assignees.filter(
-    (assignee) => !isUnassignedServicePlanAssignee(assignee),
+  const participantAssignees = useMemo(
+    () => assignees.filter((assignee) => !isUnassignedServicePlanAssignee(assignee)),
+    [assignees],
   );
-  const namedAssignees = participantAssignees.filter((assignee) => assignee.name?.trim());
+  const namedAssignees = useMemo(
+    () => participantAssignees.filter((assignee) => assignee.name?.trim()),
+    [participantAssignees],
+  );
   const [leadInputAssigneeId, setLeadInputAssigneeId] = useState<string | undefined>(
     leadAssignee?.id,
   );
@@ -1411,34 +1464,48 @@ const ServicePlanElementRowContent = ({
   const participantDetailsLabel = participantCount
     ? `Show all ${participantCount} participant${participantCount === 1 ? "" : "s"} for ${itemLabel}`
     : undefined;
-  const scheduledPositionIds = element.scheduledPositionIds ??
-    (element.positionId ? [element.positionId] : []);
-  const scheduledPositionLabel = scheduledPositionIds.length
-    ? `${scheduledPositionIds.length} scheduled role${scheduledPositionIds.length === 1 ? "" : "s"}`
-    : "Scheduled roles";
-  const scheduledRows = scheduledAssignmentRows.filter((row) =>
-    scheduledPositionIds.includes(row.positionId),
+  const scheduledPositionIds = useMemo(
+    () => element.scheduledPositionIds ?? (element.positionId ? [element.positionId] : []),
+    [element.positionId, element.scheduledPositionIds],
   );
-  const effectiveScheduledPositionOptions = scheduledPositionOptions.length
-    ? scheduledPositionOptions
-    : Array.from(
-      new Map(
-        scheduledAssignmentRows.map((row) => [row.positionId, {
-          positionId: row.positionId,
-          roleName: row.positionName,
-          label: row.positionName,
-          teamName: row.teamName,
-        }]),
-      ).values(),
-    );
-  const hasAssignedEquipment = assignees.some(hasServicePlanAssigneeEquipment);
-  const hasEquipmentConflict = assignees.some((assignee) =>
-    [...(assignee.microphoneIds || []), ...(assignee.iemIds || [])].some(
-      (equipmentId) => (scheduledEquipmentHolders?.get(equipmentId) || []).length > 0,
+  const scheduledRows = useMemo(
+    () => scheduledAssignmentRows.filter((row) =>
+      scheduledPositionIds.includes(row.positionId),
     ),
+    [scheduledAssignmentRows, scheduledPositionIds],
   );
-  const hasMissingExpectedEquipment = hasAssignedEquipment && assignees.some(
-    (assignee) => Boolean(assignee.name?.trim()) && !hasServicePlanAssigneeEquipment(assignee),
+  const effectiveScheduledPositionOptions = useMemo(
+    () => scheduledPositionOptions.length
+      ? scheduledPositionOptions
+      : Array.from(
+        new Map(
+          scheduledAssignmentRows.map((row) => [row.positionId, {
+            positionId: row.positionId,
+            roleName: row.positionName,
+            label: row.positionName,
+            teamName: row.teamName,
+          }]),
+        ).values(),
+      ),
+    [scheduledAssignmentRows, scheduledPositionOptions],
+  );
+  const hasAssignedEquipment = useMemo(
+    () => assignees.some(hasServicePlanAssigneeEquipment),
+    [assignees],
+  );
+  const hasEquipmentConflict = useMemo(
+    () => assignees.some((assignee) =>
+      [...(assignee.microphoneIds || []), ...(assignee.iemIds || [])].some(
+        (equipmentId) => (scheduledEquipmentHolders?.get(equipmentId) || []).length > 0,
+      ),
+    ),
+    [assignees, scheduledEquipmentHolders],
+  );
+  const hasMissingExpectedEquipment = useMemo(
+    () => hasAssignedEquipment && assignees.some(
+      (assignee) => Boolean(assignee.name?.trim()) && !hasServicePlanAssigneeEquipment(assignee),
+    ),
+    [assignees, hasAssignedEquipment],
   );
   const shouldShowAssigneesBlock = structureOnly
     ? assignees.length > 0
@@ -1904,7 +1971,8 @@ const ServicePlanElementRowContent = ({
             <>
               <Icon
                 svg={Music}
-                size="xs"
+                size={14}
+                mobileSize={16}
                 className={cn(
                   "shrink-0",
                   isSongUnlinked
@@ -1937,8 +2005,8 @@ const ServicePlanElementRowContent = ({
             <button
               type="button"
               className={cn(
-                "box-border flex !h-[2rem] !min-h-0 min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded py-0 text-left leading-none focus-visible:outline-none focus-visible:ring-1",
-                placement === "summary" && "px-1.5",
+                "box-border flex h-full min-h-0 min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded py-0 text-left leading-none focus-visible:outline-none focus-visible:ring-1",
+                placement === "summary" && "px-2",
                 isSongUnlinked
                   ? "hover:bg-amber-400/10 focus-visible:ring-amber-300"
                   : "hover:bg-cyan-500/10 focus-visible:ring-cyan-400",
@@ -1963,7 +2031,7 @@ const ServicePlanElementRowContent = ({
               {songChipContent}
             </button>
           ) : (
-            <span className={cn("flex h-[2rem] min-w-0 items-center gap-0.5", placement === "summary" && "self-stretch px-1.5")}>
+            <span className={cn("flex h-full min-w-0 items-center gap-[0.25rem]", placement === "summary" && "self-stretch px-2")}>
               {songChipContent}
             </span>
           );
@@ -2078,8 +2146,8 @@ const ServicePlanElementRowContent = ({
                   <button
                     type="button"
                     className={cn(
-                      "flex h-[2rem] min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300",
-                      placement === "summary" && "px-1.5",
+                      "flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300",
+                      placement === "summary" && "px-2",
                     )}
                     aria-label={`Edit scripture ${scriptureLabel}`}
                     onClick={(event) => {
@@ -2088,7 +2156,8 @@ const ServicePlanElementRowContent = ({
                   >
                     <Icon
                       svg={BookOpen}
-                      size="xs"
+                      size={14}
+                      mobileSize={16}
                       className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)}
                     />
                     <span className="min-w-0 flex-1 truncate leading-5">{scriptureLabel}</span>
@@ -2097,12 +2166,13 @@ const ServicePlanElementRowContent = ({
               />
             ) : (
               <span className={cn(
-                "flex h-[2rem] min-w-0 items-center gap-0.5",
-                placement === "summary" && "self-stretch px-1.5",
+                "flex h-full min-w-0 items-center gap-[0.25rem]",
+                placement === "summary" && "self-stretch px-2",
               )}>
                 <Icon
                   svg={BookOpen}
-                  size="xs"
+                  size={14}
+                  mobileSize={16}
                   className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)}
                 />
                 <span className="min-w-0 flex-1 truncate leading-5">{scriptureLabel}</span>
@@ -2153,20 +2223,20 @@ const ServicePlanElementRowContent = ({
                   anchor={(
                     <button
                       type="button"
-                      className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300"
+                      className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-start gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-orange-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-300"
                       aria-label={`Edit scripture ${additionalScripture.label}`}
                       onClick={(event) => {
                         if (usesContentPanel) openContent(event.currentTarget);
                       }}
                     >
-                      <Icon svg={BookOpen} size="xs" className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)} />
+                      <Icon svg={BookOpen} size={14} mobileSize={16} className={cn("shrink-0", SERVICE_PLAN_SCRIPTURE_ICON_CLASS)} />
                       <span className="min-w-0 flex-1 truncate leading-5">{additionalScripture.label}</span>
                     </button>
                   )}
                 />
               ) : (
-                <span className="flex h-[2rem] min-w-0 items-center gap-0.5">
-                  <Icon svg={BookOpen} size="xs" className={SERVICE_PLAN_SCRIPTURE_ICON_CLASS} />
+                <span className="flex h-full min-w-0 items-center gap-[0.25rem]">
+                  <Icon svg={BookOpen} size={14} mobileSize={16} className={SERVICE_PLAN_SCRIPTURE_ICON_CLASS} />
                   <span className="min-w-0 flex-1 truncate leading-5">{additionalScripture.label}</span>
                 </span>
               )}
@@ -2214,8 +2284,8 @@ const ServicePlanElementRowContent = ({
               <button
                 type="button"
                 className={cn(
-                  "box-border flex h-[2rem] min-w-0 flex-1 cursor-pointer items-center gap-1 overflow-hidden rounded text-left leading-none hover:bg-cyan-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300",
-                  placement === "summary" && "px-1.5",
+                  "box-border flex h-full min-w-0 flex-1 cursor-pointer items-center gap-[0.25rem] overflow-hidden rounded text-left leading-none hover:bg-cyan-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300",
+                  placement === "summary" && "px-2",
                 )}
                 aria-label={allowEdit ? `Manage content for ${itemLabel}` : `Preview ${resourceLabel}`}
                 title={resourceLabel}
@@ -2235,7 +2305,7 @@ const ServicePlanElementRowContent = ({
                   }
                 }}
               >
-                <ResourceIcon className={cn("size-3.5 shrink-0", definition.toneClassName)} aria-hidden />
+                <ResourceIcon className={cn(SERVICE_PLAN_RESOURCE_ICON_CLASS, definition.toneClassName)} aria-hidden />
                 <span className="min-w-0 flex-1 truncate leading-5">{resourceLabel}</span>
               </button>
               {allowEdit ? (
@@ -2355,7 +2425,7 @@ const ServicePlanElementRowContent = ({
             icon={StickyNote}
             iconClassName={SERVICE_PLAN_NOTE_ICON_CLASS}
             title="Notes"
-            preview={richTextOneLinePreview(element.notes)}
+            preview={generalNotesPreview}
             emptyPreview="Empty note"
             expanded={notesExpanded}
             expandLabel="Expand notes"
@@ -2399,7 +2469,7 @@ const ServicePlanElementRowContent = ({
                 icon={Users}
                 iconClassName={SERVICE_PLAN_TEAM_NOTE_ICON_CLASS}
                 title={teamTitle}
-                preview={richTextOneLinePreview(teamNote.note)}
+                preview={notePreviews.get(teamNote.id) || ""}
                 emptyPreview="Empty note"
                 expanded={teamExpanded}
                 expandLabel={`Expand ${teamTitle}`}
@@ -2482,7 +2552,7 @@ const ServicePlanElementRowContent = ({
       )}
     >
       {visibleRoleNotes.map((roleNote) => {
-        const roleTitle = roleAudienceLabel(roleNote, roleNoteOptions);
+        const roleTitle = roleNoteAudienceLabels.get(roleNote.id) || roleAudienceLabel(roleNote, roleNoteOptions);
         const roleExpanded = expandedTeamNoteIds.has(roleNote.id);
         return (
           <ExpandableNotePanel
@@ -2493,7 +2563,7 @@ const ServicePlanElementRowContent = ({
                 icon={UserRound}
                 iconClassName={SERVICE_PLAN_TEAM_NOTE_ICON_CLASS}
                 title={roleTitle}
-                preview={richTextOneLinePreview(roleNote.note)}
+                preview={notePreviews.get(roleNote.id) || ""}
                 emptyPreview="Empty note"
                 expanded={roleExpanded}
                 expandLabel={`Expand ${roleTitle}`}
@@ -2678,7 +2748,9 @@ const ServicePlanElementRowContent = ({
                     return;
                   }
                   setDurationText(raw);
-                  onDurationChange(seconds);
+                  if (seconds !== getServicePlanDurationSeconds(element)) {
+                    onDurationChange(seconds);
+                  }
                 }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") event.currentTarget.blur();
@@ -2829,48 +2901,6 @@ const ServicePlanElementRowContent = ({
 
       {allowEdit ? (
         <div className="flex flex-wrap items-center gap-1">
-          <div className="hidden" aria-hidden="true">
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button
-                  type="button"
-                  variant="tertiary"
-                  className="mx-1 mb-1 border border-dashed border-gray-600/80 px-1.5 py-1 text-left text-xs text-gray-300 hover:border-cyan-500/50 hover:text-cyan-50"
-                  aria-label={`Scheduled roles for ${itemLabel}`}
-                >
-                  {scheduledPositionLabel}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="start" className="w-72 p-2">
-                <p className="px-2 pb-2 text-xs font-semibold text-gray-100">Scheduled roles</p>
-                <div className="max-h-60 space-y-1 overflow-y-auto">
-                  {scheduledPositionOptions.map((option) => {
-                    const checked = scheduledPositionIds.includes(option.positionId);
-                    return (
-                      <Checkbox
-                        key={option.positionId}
-                        checked={checked}
-                        label={`${option.teamName ? `${option.teamName} · ` : ""}${option.roleName || option.label}`}
-                        labelClassName="text-xs"
-                        onCheckedChange={(next) => {
-                          const ids = next
-                            ? [...scheduledPositionIds, option.positionId]
-                            : scheduledPositionIds.filter((id) => id !== option.positionId);
-                          onUpdate({
-                            scheduledPositionIds: Array.from(new Set(ids)),
-                            ...(ids.length === 1 ? { positionId: ids[0] } : { positionId: undefined }),
-                          });
-                        }}
-                      />
-                    );
-                  })}
-                  {!scheduledPositionOptions.length ? (
-                    <p className="px-2 py-2 text-xs text-gray-400">No active positions available.</p>
-                  ) : null}
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
           {visibleReadOnlyAssigneesBlock}
           {!visibleReadOnlyAssigneesBlock && structureOnly ? (
             <Button

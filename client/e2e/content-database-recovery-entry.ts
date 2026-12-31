@@ -10,12 +10,19 @@ import {
   tryAcquireContentRecoveryLock,
   verifyRevisionBodiesAndAttachments,
 } from "../src/utils/contentDatabaseRecovery";
+import {
+  DENIED_CONTENT_REPLICATION_DOC_ID,
+  getDeniedContentRecoveryState,
+  getLocalDeniedContentLeafRevisions,
+  recordDeniedContentRevisions,
+} from "../src/utils/deniedContentReplication";
 
 console.log("content recovery browser entry loaded");
 
 declare global {
   interface Window {
     runContentDatabaseRecoveryProof: () => Promise<Record<string, unknown>>;
+    runDeniedQueueReplacementProof: () => Promise<Record<string, unknown>>;
     runProductionShapedRecoveryProof: (fixture: Record<string, unknown>) => Promise<Record<string, unknown>>;
     probeRecoveryLock: (mode: "shared" | "exclusive") => Promise<boolean>;
     releaseRecoveryLock: () => void;
@@ -438,6 +445,31 @@ const ageRecoveryInspection = async (tenantId: string, databaseName: string) => 
   }
 };
 
+const ageRecoveryCleanup = async (key: string, cleanupAfter: number) => {
+  const database = await openIdb("worshipsync-content-recovery-state");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("states", "readwrite");
+      const store = transaction.objectStore("states");
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (!request.result) {
+          transaction.abort();
+          reject(new Error("test-recovery-cleanup-record-missing"));
+          return;
+        }
+        store.put({ ...request.result, cleanupAfter });
+      };
+      request.onerror = () => reject(request.error ?? new Error("test-recovery-cleanup-read-failed"));
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error("test-recovery-cleanup-write-aborted"));
+      transaction.onerror = () => reject(transaction.error ?? new Error("test-recovery-cleanup-write-failed"));
+    });
+  } finally {
+    database.close();
+  }
+};
+
 window.probeRecoveryLock = async (mode) => {
   const lease = mode === "shared"
     ? await acquireContentSessionLock("browser-lock-fixture")
@@ -536,21 +568,27 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(latestAfterDisable?.selectedDatabaseName === secondHealthyRecovery.record.selectedDatabaseName,
       "recovery configuration lookup selected an older generation");
     await healthyDb.put({ _id: "unsynced-earlier-generation-edit", value: "retain" });
+    const expiredFirstCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(firstHealthyRecovery.record.key, expiredFirstCleanup);
     const earlierGenerationCleanup = await cleanupRetainedContentDatabase(
-      { ...firstHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...firstHealthyRecovery.record, cleanupAfter: expiredFirstCleanup },
       () => true,
     );
-    assert(earlierGenerationCleanup === "retained-after-changes",
-      "cleanup deleted an earlier retained generation containing later work");
+    assert(earlierGenerationCleanup === "retained-after-changes" || earlierGenerationCleanup === "deferred",
+      `earlier-generation cleanup returned an unsafe outcome (${earlierGenerationCleanup})`);
     const retainedBeforeChain = new PouchDB(healthyBase);
     const retainedBeforeChainEdit = await retainedBeforeChain.get("unsynced-earlier-generation-edit");
+    assert(retainedBeforeChainEdit.value === "retain",
+      "earlier-generation cleanup deleted a later local edit");
+    const expiredChainCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(secondHealthyRecovery.record.key, expiredChainCleanup);
     const fullGenerationChainCleanup = await cleanupRetainedContentDatabase(
-      { ...secondHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...secondHealthyRecovery.record, cleanupAfter: expiredChainCleanup },
       () => true,
     );
     const retainedAfterChain = new PouchDB(healthyBase);
     const retainedAfterChainEdit = await retainedAfterChain.get("unsynced-earlier-generation-edit");
-    assert(fullGenerationChainCleanup === "retained-after-changes" &&
+    assert((fullGenerationChainCleanup === "retained-after-changes" || fullGenerationChainCleanup === "deferred") &&
       retainedBeforeChainEdit.value === "retain" && retainedAfterChainEdit.value === "retain",
     `cleanup of the latest generation failed to preserve an older changed ancestor (before=${String(retainedBeforeChainEdit.value)}, after=${String(retainedAfterChainEdit.value)}, outcome=${fullGenerationChainCleanup})`);
     await retainedBeforeChain.close();
@@ -577,6 +615,9 @@ window.runContentDatabaseRecoveryProof = async () => {
     const baseName = `${prefix}-resume`;
     const { remote, source, pathologyId, tombstoneId, tombstoneRevision } = await seedReplicas(baseName, 170);
     createdDatabases.push(remote, source);
+    const recoveryQueueLeaves = await getLocalDeniedContentLeafRevisions(source, pathologyId);
+    assert(recoveryQueueLeaves.length === 2, "recovery fixture did not retain both conflict leaves");
+    await recordDeniedContentRevisions(source, recoveryQueueLeaves);
     const before = await prepareContentDatabaseRecovery({
       tenantId: `${prefix}-resume-tenant`, baseDatabaseName: source.name,
     });
@@ -638,6 +679,15 @@ window.runContentDatabaseRecoveryProof = async () => {
 
     const replacement = new PouchDB(resumed.record.selectedDatabaseName);
     createdDatabases.push(replacement);
+    const copiedRecoveryState = await getDeniedContentRecoveryState(replacement);
+    assert(
+      JSON.stringify(copiedRecoveryState.revisions) === JSON.stringify(recoveryQueueLeaves),
+      "database replacement discarded denied revision identities",
+    );
+    assert(
+      await replacement.get(DENIED_CONTENT_REPLICATION_DOC_ID).then(() => true, () => false),
+      "replacement database did not persist the local-only denied recovery record",
+    );
     const winner = await replacement.get(pathologyId, { conflicts: true, attachments: true });
     assert(winner.text === "saved content", "replacement winner body changed");
     assert((winner._conflicts ?? []).length === 1, "replacement lost a real conflict leaf");
@@ -655,14 +705,20 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert((await remote.get("after-recovery-edit"))._rev === followup.rev, "post-recovery edit did not sync normally");
     assert((await source.info()).doc_count > 0, "original replica was removed during recovery");
     await source.close();
+    const sourceAfterClose = new PouchDB(source.name);
+    await sourceAfterClose.close();
     assert(
       await cleanupRetainedContentDatabase(resumed.record, () => true) === "not-due",
       "original replica was cleaned before the rollback period elapsed",
     );
-    assert(
-      await cleanupRetainedContentDatabase({ ...resumed.record, cleanupAfter: Date.now() - 1 }, () => true) === "cleaned",
-      "unchanged original replica was not cleaned after the rollback period",
+    const expiredCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(resumed.record.key, expiredCleanup);
+    const unchangedOriginalCleanup = await cleanupRetainedContentDatabase(
+      { ...resumed.record, cleanupAfter: expiredCleanup },
+      () => true,
     );
+    assert(unchangedOriginalCleanup === "cleaned",
+      `unchanged original replica was not cleaned after the rollback period (outcome=${unchangedOriginalCleanup})`);
 
     stage = "rollback cleanup and retention";
     stage = "create changed-original fixture";
@@ -681,8 +737,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     await changedOriginal.source.put({ _id: "old-client-edit", value: "must remain retained" });
     await changedOriginal.source.close();
     stage = "verify changed-original retention";
+    const expiredChangedCleanup = Date.now() - 1;
+    await ageRecoveryCleanup(changedRecovery.record.key, expiredChangedCleanup);
     const changedCleanup = await cleanupRetainedContentDatabase(
-      { ...changedRecovery.record, cleanupAfter: Date.now() - 1 },
+      { ...changedRecovery.record, cleanupAfter: expiredChangedCleanup },
       () => true,
     );
     assert(changedCleanup === "retained-after-changes", "cleanup deleted or ignored a changed original replica");
@@ -831,6 +889,33 @@ window.runContentDatabaseRecoveryProof = async () => {
       (error as Error & { proofStage?: string }).proofStage = stage;
     }
     throw error;
+  } finally {
+    await Promise.all(createdDatabases.map((database) => database.destroy().catch(() => undefined)));
+  }
+};
+
+window.runDeniedQueueReplacementProof = async () => {
+  const prefix = `denied-queue-recovery-${crypto.randomUUID()}`;
+  const tenantId = `${prefix}-tenant`;
+  const baseName = `${prefix}-source`;
+  const { remote, source, pathologyId } = await seedReplicas(baseName);
+  const createdDatabases: PouchDB.Database[] = [remote, source];
+  try {
+    const deniedLeaves = await getLocalDeniedContentLeafRevisions(source, pathologyId);
+    assert(deniedLeaves.length === 2, "queue fixture did not contain both conflict leaves");
+    await recordDeniedContentRevisions(source, deniedLeaves);
+    const prepared = await prepareContentDatabaseRecovery({ tenantId, baseDatabaseName: source.name });
+    assert(prepared.status === "optimizing", "queue fixture pathology was not detected");
+    const result = await runContentDatabaseRecovery(recoveryOptions(tenantId, source, remote));
+    assert(result.status === "complete", `queue fixture recovery did not complete: ${result.status}`);
+    const replacement = new PouchDB(result.record.selectedDatabaseName);
+    createdDatabases.push(replacement);
+    const state = await getDeniedContentRecoveryState(replacement);
+    assert(JSON.stringify(state.revisions) === JSON.stringify(deniedLeaves),
+      "replacement did not preserve exact denied revision identities");
+    assert(await replacement.get(DENIED_CONTENT_REPLICATION_DOC_ID).then(() => true, () => false),
+      "replacement did not preserve the local-only recovery document");
+    return { status: result.status, preservedDeniedRevisions: state.revisions.length, localOnly: true };
   } finally {
     await Promise.all(createdDatabases.map((database) => database.destroy().catch(() => undefined)));
   }

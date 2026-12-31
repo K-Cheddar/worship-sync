@@ -3,6 +3,7 @@ import ServiceTimeCountdownFace, {
   serviceTimeStreamInfoFaceLayoutProps,
 } from "../../containers/ServiceTimes/ServiceTimeCountdownFace";
 import { ServiceTime } from "../../types";
+import { resolveServiceTimeCountdownAppearance } from "../../containers/ServiceTimes/serviceTimeCountdownAppearance";
 
 type Props = {
   upcomingService?: ServiceTime | null;
@@ -10,9 +11,9 @@ type Props = {
 };
 
 const StreamInfo = ({ upcomingService, timeText }: Props) => {
+  const appearance = resolveServiceTimeCountdownAppearance(upcomingService);
   const positionClasses = useMemo(() => {
-    const pos = upcomingService?.position ?? "top-right";
-    switch (pos) {
+    switch (appearance.position) {
       case "top-left":
         return "top-[1%] left-[1%]";
       case "bottom-left":
@@ -25,7 +26,7 @@ const StreamInfo = ({ upcomingService, timeText }: Props) => {
       default:
         return "top-[1%] right-[1%]";
     }
-  }, [upcomingService?.position]);
+  }, [appearance.position]);
 
   if (!upcomingService || !timeText) return null;
 

@@ -21,6 +21,7 @@ import { findOverlayForServicePlanningCandidate, planNativeOverlaySync } from ".
 import { findBestServicePlanningSongMatch } from "./findServicePlanningSongMatch";
 import { cleanPlanningTitle } from "./cleanPlanningTitle";
 import { parseBibleReference, type ParsedBibleRef } from "./parseBibleReference";
+import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "../../utils/bibleVersions";
 import { findParticipantTemplateForSync } from "./servicePlanningOverlayClone";
 import { isOutlineCandidatePresentInList } from "../../utils/servicePlanningOutlineImport";
 import { matchesServicePlanningSectionName } from "./servicePlanningSectionResolution";
@@ -175,6 +176,8 @@ export type BuildServicePlanningPreviewInput = {
   nativeOverlayCandidates?: ServicePlanningMappedRow[];
   /** Native participant lookup state shown when no candidates are available. */
   nativeOverlaySummary?: ServicePlanningPreview["nativeOverlaySummary"];
+  /** Captured once by the caller so all unversioned Scripture rows agree. */
+  defaultBibleVersion?: string;
 };
 
 export const buildServicePlanningPreview = ({
@@ -188,7 +191,9 @@ export const buildServicePlanningPreview = ({
   teamAssignments,
   nativeOverlayCandidates,
   nativeOverlaySummary,
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
 }: BuildServicePlanningPreviewInput): ServicePlanningPreview => {
+  const capturedDefaultBibleVersion = resolveBibleVersion(defaultBibleVersion);
   const sections = importData.sections;
   const sectionNameByRow = new WeakMap<EventData, string>();
   const sectionRowIndexByRow = new WeakMap<EventData, number>();
@@ -433,13 +438,16 @@ export const buildServicePlanningPreview = ({
       } else if (outlineItemType === "bible") {
         const parsedTitleRef = attachedScriptureRefs.length
           ? null
-          : parseBibleReference(row.contentTitle || row.title);
+          : parseBibleReference(
+              row.contentTitle || row.title,
+              capturedDefaultBibleVersion,
+            );
         parsedRefs = attachedScriptureRefs.length
           ? attachedScriptureRefs.map(({ book, chapter, verseRange, version }) => ({
               book,
               chapter,
               verseRange,
-              version,
+              version: resolveBibleVersion(version || capturedDefaultBibleVersion).toUpperCase(),
             }))
           : parsedTitleRef
             ? [parsedTitleRef]

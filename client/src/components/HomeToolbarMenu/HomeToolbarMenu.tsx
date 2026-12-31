@@ -1,14 +1,31 @@
-import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { useLocation } from "react-router-dom";
-import { CircleAlert, Home as HomeIcon, LogOut, Maximize2, Menu as MenuIcon, Minimize2 } from "lucide-react";
+import {
+  CircleAlert,
+  Home as HomeIcon,
+  LogOut,
+  Maximize2,
+  Menu as MenuIcon,
+  Minimize2,
+  SlidersHorizontal,
+} from "lucide-react";
 import Button from "../Button/Button";
 import Icon from "../Icon/Icon";
 import Menu from "../Menu/Menu";
+import Modal from "../Modal/Modal";
 import { interfaceZoomMenuItem } from "../InterfaceZoomMenuControl/InterfaceZoomMenuControl";
+import { usePageFullscreen } from "../../hooks/usePageFullscreen";
 import { useAboutChangelogMenu } from "../../hooks/useAboutChangelogMenu";
 import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import type { MenuItemType } from "../../types";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import InterfaceZoomMenuControl from "../InterfaceZoomMenuControl/InterfaceZoomMenuControl";
 
 export type HomeToolbarMenuProps = {
   /** Inserted after optional Home, before Changelog and About */
@@ -25,19 +42,32 @@ const HomeToolbarMenu = ({
   menuRenderer,
 }: HomeToolbarMenuProps = {}) => {
   const { pathname } = useLocation();
+  const capabilities = getPlatformCapabilities();
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
   const hideHomeMenuItem = pathname === "/home";
-  const { loginState, sessionKind, exitGuestMode } = useContext(GlobalInfoContext) || {};
+  const { loginState, sessionKind, exitGuestMode } =
+    useContext(GlobalInfoContext) || {};
   const isGuest = loginState === "guest";
-  const mayOpenHomeDirectly = isGuest || (
-    loginState === "success" &&
-    (sessionKind === "human" || sessionKind === "workstation")
-  );
-  const {
-    aboutChangelogMenuItems,
-    aboutChangelogModals,
-    updateReadyVersion,
-  } = useAboutChangelogMenu();
+  const mayOpenHomeDirectly =
+    isGuest ||
+    (loginState === "success" &&
+      (sessionKind === "human" || sessionKind === "workstation"));
+  const { aboutChangelogMenuItems, aboutChangelogModals, updateReadyVersion } =
+    useAboutChangelogMenu();
   useInterfaceZoom();
+
+  const nativePreferencesMenuItem = useMemo<MenuItemType>(
+    () => ({
+      element: (
+        <div className="flex items-center gap-2 max-md:min-h-12">
+          <Icon svg={SlidersHorizontal} color="#d1d5dc" />
+          Preferences
+        </div>
+      ),
+      onClick: () => setPreferencesOpen(true),
+    }),
+    [],
+  );
 
   const homeMenuItem = useMemo((): MenuItemType => {
     return {
@@ -68,20 +98,10 @@ const HomeToolbarMenu = ({
     };
   }, [exitGuestMode, isGuest]);
 
-  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement));
-  useEffect(() => {
-    const updateFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", updateFullscreen);
-    return () => document.removeEventListener("fullscreenchange", updateFullscreen);
-  }, []);
-
-  const canFullscreen = Boolean(
-    document.fullscreenEnabled &&
-    typeof document.documentElement.requestFullscreen === "function" &&
-    typeof document.exitFullscreen === "function"
-  );
+  const { isFullscreen, canToggleFullscreen, toggleFullscreen } =
+    usePageFullscreen();
   const fullscreenMenuItem = useMemo((): MenuItemType | null => {
-    if (!canFullscreen && !isFullscreen) return null;
+    if (!canToggleFullscreen && !isFullscreen) return null;
     return {
       element: (
         <div className="flex items-center gap-2 max-md:min-h-12">
@@ -89,21 +109,18 @@ const HomeToolbarMenu = ({
           {isFullscreen ? "Exit full screen" : "Enter full screen"}
         </div>
       ),
-      onClick: () => {
-        const transition = document.fullscreenElement
-          ? document.exitFullscreen()
-          : document.documentElement.requestFullscreen();
-        void transition.catch(() => undefined);
-      },
+      onClick: toggleFullscreen,
     };
-  }, [canFullscreen, isFullscreen]);
+  }, [canToggleFullscreen, isFullscreen, toggleFullscreen]);
 
   const menuItems = useMemo(() => {
     const trailing = [
       ...(exitDemoMenuItem ? [exitDemoMenuItem] : []),
       ...(extraMenuItems ?? []),
       ...aboutChangelogMenuItems,
-      interfaceZoomMenuItem,
+      capabilities.surface === "capacitor"
+        ? nativePreferencesMenuItem
+        : interfaceZoomMenuItem,
       ...(fullscreenMenuItem ? [fullscreenMenuItem] : []),
     ];
     if (hideHomeMenuItem) {
@@ -112,11 +129,13 @@ const HomeToolbarMenu = ({
     return [homeMenuItem, ...trailing];
   }, [
     aboutChangelogMenuItems,
+    capabilities.surface,
     exitDemoMenuItem,
     extraMenuItems,
     fullscreenMenuItem,
     hideHomeMenuItem,
     homeMenuItem,
+    nativePreferencesMenuItem,
   ]);
 
   return (
@@ -132,7 +151,7 @@ const HomeToolbarMenu = ({
               TriggeringButton={
                 <Button
                   variant="tertiary"
-                  className="w-fit max-md:min-h-0 max-md:px-1 max-md:py-0.5"
+                  className="w-fit max-md:min-h-[44px] max-md:min-w-[44px] max-md:p-2"
                   aria-label="Open menu"
                   svg={MenuIcon}
                   iconSize="md"
@@ -152,6 +171,18 @@ const HomeToolbarMenu = ({
         </>
       )}
       {aboutChangelogModals}
+      {capabilities.surface === "capacitor" ? (
+        <Modal
+          isOpen={preferencesOpen}
+          onClose={() => setPreferencesOpen(false)}
+          title="Preferences"
+          description="Adjust the interface size for this device."
+          size="sm"
+        >
+          <h2 className="mb-2 text-sm font-semibold text-white">Appearance</h2>
+          <InterfaceZoomMenuControl />
+        </Modal>
+      ) : null}
     </>
   );
 };

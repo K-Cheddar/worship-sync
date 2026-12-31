@@ -234,6 +234,7 @@ export const projectTeamsBootstrapForAccess = ({ data, access } = {}) => {
       .filter((member) => member?.memberId && !member.archivedAt)
       .map((member) => [member.memberId, member]),
   );
+  const rosterMembersComplete = rawSource.rosterMembersComplete === true;
 
   const members = [];
   const editableMemberIds = [];
@@ -498,6 +499,7 @@ export const projectTeamsBootstrapForAccess = ({ data, access } = {}) => {
 
   const result = {
     members,
+    rosterMembersComplete,
     editableMemberIds,
     teamProfileReadyMemberIds,
     positions,
@@ -513,6 +515,24 @@ export const projectTeamsBootstrapForAccess = ({ data, access } = {}) => {
           : projectViewOnlySchedule(schedule),
       ),
   };
+  if (editableTeamIds.size > 0) {
+    const candidateDirectoryById = new Map();
+    for (const member of Array.isArray(source.members) ? source.members : []) {
+      if (
+        !member || typeof member !== "object" || member.archivedAt ||
+        typeof member.memberId !== "string" || !member.memberId.trim() ||
+        candidateDirectoryById.has(member.memberId)
+      ) continue;
+      candidateDirectoryById.set(member.memberId, copyDefinedFields(member, [
+        "memberId",
+        "title",
+        "firstName",
+        "lastName",
+        "profileImageUrl",
+      ]));
+    }
+    result.teamRosterCandidateDirectory = [...candidateDirectoryById.values()];
+  }
   if (source.scheduleHydrationWindow) {
     result.scheduleHydrationWindow = {
       startDate: source.scheduleHydrationWindow.startDate,

@@ -168,7 +168,7 @@ const MemberReviewCard = ({ row, selected, onActionChange, disabled, alreadyComp
       {needsReview && <div className="mt-3 rounded-md border border-amber-700/70 bg-gray-950/65 p-3">
         <p className="text-sm font-medium text-amber-100">{row.candidates.length > 0 ? "We found more than one possible member." : row.action === "invalid" ? "This member cannot be imported yet." : "This information needs your review."}</p>
         <p className="mt-1 text-sm text-gray-200">{row.candidates.length > 0 ? "Choose which member to update, or add a new member." : "Choose an available action or skip this member."}</p>
-        <Select aria-label={(row.candidates.length > 0 ? "Choose which member to update or add for " : "Choose an action for ") + name} selectClassName="mt-2 min-h-11 w-full rounded border border-gray-600 bg-gray-900 px-3 text-sm text-white" value={selected} onChange={onActionChange} disabled={disabled || alreadyCompleted || row.action === "invalid"} options={actionOptions} />
+        <Select aria-label={(row.candidates.length > 0 ? "Choose which member to update or add for " : "Choose an action for ") + name} selectClassName="mt-2 w-full rounded border border-gray-600 bg-gray-900 px-3 text-sm text-white" value={selected} onChange={onActionChange} disabled={disabled || alreadyCompleted || row.action === "invalid"} options={actionOptions} />
       </div>}
       {row.issues.map((issue, index) => <p key={issue.code + "-" + index} className="mt-2 text-sm text-amber-100">{memberIssueMessage(issue)}</p>)}
       {row.issues.filter((issue) => issue.candidates?.length && ["ambiguous_reference", "foreign_or_unknown_reference_id"].includes(issue.code)).map((issue) => {

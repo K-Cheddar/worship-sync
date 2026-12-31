@@ -10,7 +10,8 @@
 // To learn more about the benefits of this model and instructions on how to
 // opt-in, read https://cra.link/PWA
 
-import { isElectron } from "./utils/environment";
+import { getApiUrl } from "./utils/environment";
+import { getPlatformCapabilities } from "./utils/platformCapabilities";
 
 const frontEndHost = import.meta.env.DEV
   ? "local.worshipsync.net"
@@ -59,12 +60,13 @@ export const subscribeToWebUpdateReady = (
 };
 
 export function reloadPage() {
-  window.location.reload();
+  if (getPlatformCapabilities().webUpdates) {
+    window.location.reload();
+  }
 }
 
 export function register(config?: Config) {
-  // Don't register service worker in Electron
-  if (isElectron()) {
+  if (!getPlatformCapabilities().webUpdates) {
     return;
   }
 
@@ -115,7 +117,7 @@ function startVersionPolling(registration: ServiceWorkerRegistration) {
 
   const check = async () => {
     try {
-      const res = await fetch("/api/version", { cache: "no-store" });
+      const res = await fetch(getApiUrl("api/version"), { cache: "no-store" });
       if (!res.ok) return;
       const { version } = await res.json();
       if (knownVersion === null) {
@@ -270,6 +272,7 @@ async function activateWaitingWorker(
  * promotes a waiting worker and reloads the page.
  */
 export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  if (!getPlatformCapabilities().webUpdates) return "unavailable";
   if (!("serviceWorker" in navigator)) return "unavailable";
   const registration = await navigator.serviceWorker.getRegistration();
   if (!registration) return "unavailable";

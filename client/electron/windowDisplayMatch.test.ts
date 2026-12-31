@@ -1,6 +1,8 @@
 import {
   findDisplayByBounds,
   findDisplayById,
+  getAccessibleMainWindowBounds,
+  hasMeaningfulWorkAreaIntersection,
   pickFallbackDisplay,
 } from "./windowDisplayMatch";
 
@@ -39,5 +41,63 @@ describe("windowDisplayMatch", () => {
     expect(
       pickFallbackDisplay([displays[0]], "projector", displays[0]).id,
     ).toBe(10);
+  });
+
+  it.each([
+    ["projector", 10],
+    ["monitor", 30],
+    ["board", 30],
+    ["lobby", 10],
+  ])("finds the primary by ID when it appears elsewhere for %s", (windowType, expected) => {
+    const ordered = [displays[0], displays[2], displays[1]];
+    expect(pickFallbackDisplay(ordered, windowType, displays[1]).id).toBe(expected);
+  });
+
+  it("keeps an accessible negative-coordinate layout", () => {
+    const saved = { x: -1600, y: -120, width: 1280, height: 800 };
+    expect(
+      getAccessibleMainWindowBounds(
+        saved,
+        [
+          {
+            id: 10,
+            bounds: { x: -1920, y: -200, width: 1920, height: 1200 },
+            workArea: { x: -1920, y: -200, width: 1920, height: 1160 },
+          },
+        ],
+        displays[0],
+      ),
+    ).toEqual(saved);
+  });
+
+  it("moves inaccessible saved bounds into the current primary work area and clamps size", () => {
+    const currentPrimary = {
+      id: 10,
+      bounds: { x: -100, y: 0, width: 900, height: 700 },
+      workArea: { x: -100, y: 30, width: 900, height: 650 },
+    };
+    expect(
+      getAccessibleMainWindowBounds(
+        { x: 5000, y: 4000, width: 1200, height: 800 },
+        [currentPrimary],
+        currentPrimary,
+      ),
+    ).toEqual({ x: -100, y: 30, width: 900, height: 650 });
+  });
+
+  it("requires usable work-area overlap rather than a center-point match", () => {
+    const workArea = { x: 0, y: 0, width: 800, height: 600 };
+    expect(
+      hasMeaningfulWorkAreaIntersection(
+        { x: 799, y: 20, width: 1000, height: 500 },
+        workArea,
+      ),
+    ).toBe(false);
+    expect(
+      hasMeaningfulWorkAreaIntersection(
+        { x: 700, y: 20, width: 1000, height: 500 },
+        workArea,
+      ),
+    ).toBe(true);
   });
 });

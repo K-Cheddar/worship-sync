@@ -4,7 +4,7 @@ import Icon from "../components/Icon/Icon";
 import WhatsNewModal from "../components/WhatsNewModal/WhatsNewModal";
 import AboutModal from "../components/AboutModal/AboutModal";
 import type { MenuItemType } from "../types";
-import { useElectronWindows } from "./useElectronWindows";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import {
   getBuildTimeVersion,
   getServerVersion,
@@ -16,13 +16,13 @@ export const useAboutChangelogMenu = (): {
   aboutChangelogModals: ReactNode;
   updateReadyVersion: string;
 } => {
-  const { isElectron } = useElectronWindows();
+  const capabilities = getPlatformCapabilities();
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [updateReadyVersion, setUpdateReadyVersion] = useState("");
 
   useEffect(() => {
-    if (!isElectron || !window.electronAPI?.onUpdateDownloaded) {
+    if (!capabilities.desktopUpdates || !window.electronAPI?.onUpdateDownloaded) {
       return;
     }
 
@@ -52,10 +52,10 @@ export const useAboutChangelogMenu = (): {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [isElectron]);
+  }, [capabilities.desktopUpdates]);
 
   useEffect(() => {
-    if (isElectron) {
+    if (!capabilities.webUpdates) {
       return;
     }
 
@@ -78,7 +78,7 @@ export const useAboutChangelogMenu = (): {
     return () => {
       cancelled = true;
     };
-  }, [isElectron]);
+  }, [capabilities.webUpdates]);
 
   const aboutChangelogMenuItems = useMemo(
     () => [

@@ -2,6 +2,7 @@ import {
   parseBibleSearchReference,
   resolveBibleBookName,
 } from "../../utils/bibleReferenceParser";
+import { resolveBibleVersion } from "../../utils/bibleVersions";
 
 export type ParsedBibleRef = {
   book: string;
@@ -49,7 +50,10 @@ const referenceCandidates = (title: string): string[] => {
  * to a real Bible book — the search box matches partial books while an operator
  * types, but a planning row that says "Welcome 5" is not scripture.
  */
-export const parseBibleReference = (title: string): ParsedBibleRef | null => {
+export const parseBibleReference = (
+  title: string,
+  defaultVersion?: string,
+): ParsedBibleRef | null => {
   if (/https?:\/\/|\.org|\.com/i.test(title)) return null;
 
   for (const candidate of referenceCandidates(title)) {
@@ -65,7 +69,37 @@ export const parseBibleReference = (title: string): ParsedBibleRef | null => {
       verseRange: parsed.startVerse
         ? `${parsed.startVerse}${parsed.endVerse ? `-${parsed.endVerse}` : ""}`
         : "",
-      version: parsed.version.toUpperCase(),
+      version: parsed.version
+        ? resolveBibleVersion(parsed.version).toUpperCase()
+        : defaultVersion
+          ? resolveBibleVersion(defaultVersion).toUpperCase()
+          : "",
+    };
+  }
+
+  return null;
+};
+
+/** Parse only a version written in the reference label, without adding a default. */
+export const parseBibleReferenceExplicitVersion = (
+  title: string,
+): ParsedBibleRef | null => {
+  if (/https?:\/\/|\.org|\.com/i.test(title)) return null;
+
+  for (const candidate of referenceCandidates(title)) {
+    const parsed = parseBibleSearchReference(candidate);
+    if (!parsed?.chapter || !parsed.version) continue;
+
+    const book = resolveBibleBookName(parsed.book);
+    if (!book) continue;
+
+    return {
+      book,
+      chapter: parsed.chapter,
+      verseRange: parsed.startVerse
+        ? `${parsed.startVerse}${parsed.endVerse ? `-${parsed.endVerse}` : ""}`
+        : "",
+      version: resolveBibleVersion(parsed.version).toUpperCase(),
     };
   }
 

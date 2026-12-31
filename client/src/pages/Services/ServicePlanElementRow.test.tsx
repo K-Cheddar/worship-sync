@@ -205,7 +205,10 @@ const renderRow = (
     roleNotesFilter?: string;
     teamNoteOptions?: ServicePlanTeamNoteOption[];
     roleNoteOptions?: ServicePlanRoleNoteOption[];
+    scheduledPositionOptions?: ServicePlanRoleNoteOption[];
     onUpdate?: jest.Mock;
+    onDurationChange?: jest.Mock;
+    onStartTimeChange?: jest.Mock;
     onSelect?: jest.Mock;
     onViewSongLyrics?: jest.Mock;
     onOpenContent?: jest.Mock;
@@ -237,8 +240,8 @@ const renderRow = (
           onRemove={jest.fn()}
           onUpdate={overrides.onUpdate ?? jest.fn()}
           onSelect={overrides.onSelect}
-          onDurationChange={jest.fn()}
-          onStartTimeChange={jest.fn()}
+          onDurationChange={overrides.onDurationChange ?? jest.fn()}
+          onStartTimeChange={overrides.onStartTimeChange ?? jest.fn()}
           assignedToHistoryValues={[]}
           toneIndex={overrides.toneIndex}
           isServiceDay={overrides.isServiceDay ?? false}
@@ -250,6 +253,7 @@ const renderRow = (
           roleNotesFilter={overrides.roleNotesFilter}
           teamNoteOptions={overrides.teamNoteOptions}
           roleNoteOptions={overrides.roleNoteOptions}
+          scheduledPositionOptions={overrides.scheduledPositionOptions}
           onViewSongLyrics={overrides.onViewSongLyrics}
           onOpenContent={overrides.onOpenContent}
           onReviewImportAmbiguity={overrides.onReviewImportAmbiguity}
@@ -404,6 +408,21 @@ describe("ServicePlanElementRow", () => {
     window.matchMedia = originalMatchMedia;
   });
 
+  it("does not emit an unchanged seconds-based duration on blur", () => {
+    const onDurationChange = jest.fn();
+    renderRow({
+      onDurationChange,
+      element: { ...baseElement, durationMinutes: 3, durationSeconds: 185 },
+    });
+
+    const duration = screen.getByPlaceholderText("5 min");
+    expect(duration).toHaveValue("3:05");
+    fireEvent.focus(duration);
+    fireEvent.blur(duration);
+
+    expect(onDurationChange).not.toHaveBeenCalled();
+  });
+
   it("keeps content and notes in separate contextual Add menus", async () => {
     const user = userEvent.setup();
     renderRow({ teamNoteOptions: [{ teamId: "band", label: "Band" }] });
@@ -419,6 +438,25 @@ describe("ServicePlanElementRow", () => {
     expect(
       screen.getByRole("menuitem", { name: /Team-specific note/i }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps scheduled-role editing available through the visible item actions menu", async () => {
+    const user = userEvent.setup();
+    renderRow({
+      scheduledPositionOptions: [{
+        positionId: "keys",
+        roleName: "Keys",
+        label: "Keys",
+        teamId: "band",
+        teamName: "Band",
+      }],
+    });
+
+    await user.click(screen.getByRole("button", {
+      name: "More actions for Pastoral Greetings",
+    }));
+    await user.hover(await screen.findByRole("menuitem", { name: /Scheduled roles/i }));
+    expect(await screen.findByRole("menuitem", { name: "Keys" })).toBeVisible();
   });
 
   // Covers the menu-to-popover handoff: picking Scripture should leave the
@@ -1325,8 +1363,41 @@ describe("ServicePlanElementRow", () => {
       },
     });
 
-    expect(screen.getByRole("button", { name: "Remove resource Notes" })).toBeInTheDocument();
+    const remove = screen.getByRole("button", { name: "Remove resource Notes" });
+    expect(remove).toBeInTheDocument();
+    expect(remove).toHaveClass("min-h-0", "w-[1.75rem]", "max-md:w-[2rem]");
+    // eslint-disable-next-line testing-library/no-node-access -- The parent is the shared rendered attachment chip.
+    expect(remove.parentElement).toHaveClass(
+      "!h-[2rem]", "max-h-[2rem]!", "min-h-0!", "max-md:text-sm",
+    );
     expect(screen.getAllByRole("button", { name: "Manage content for Pastoral Greetings" })).toHaveLength(2);
+  });
+
+  it("keeps read-only service-plan resource chips fixed at desktop and mobile target heights", async () => {
+    const user = userEvent.setup();
+    renderRow({
+      canEdit: false,
+      isEditing: false,
+      element: {
+        ...baseElement,
+        resources: [
+          { id: "notes", type: "url", title: "Notes", url: "https://example.com/notes" },
+          { id: "agenda", type: "text", title: "Agenda", data: { text: "Plan notes" } },
+        ],
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: "View content for Pastoral Greetings" }));
+    const previews = await screen.findAllByRole("button", { name: "Preview Notes" });
+    expect(previews).toHaveLength(2);
+    const preview = previews[1];
+    // eslint-disable-next-line testing-library/no-node-access -- The parent is the shared rendered attachment chip.
+    expect(preview.parentElement).toHaveClass(
+      "h-[1.75rem]", "max-h-[1.75rem]", "max-md:h-[2rem]", "max-md:max-h-[2rem]",
+      "gap-[0.25rem]", "px-[0.5rem]", "max-md:text-sm",
+    );
+    // eslint-disable-next-line testing-library/no-node-access -- The decorative SVG size is part of the compact chip layout.
+    expect(preview.querySelector("svg")).toHaveClass("size-[14px]", "max-md:size-[16px]");
   });
 
   it("previews titled and untitled linked resources in view mode without selecting the row", async () => {

@@ -1,6 +1,7 @@
 import type PouchDB from "pouchdb-browser";
-import type { DBBoardPost } from "../types";
-import { getBoardPostRange, sortBoardPostsAscending } from "./boardUtils";
+import type { DBBoard, DBBoardAlias, DBBoardPost, DBBoardSession } from "../types";
+import { allDocsByRangeBatched } from "../utils/nativeDatabaseQueries";
+import { getBoardDocId, getBoardPostRange, sortBoardPostsAscending } from "./boardUtils";
 
 type AllDocsResult<T> = {
   rows: Array<{ doc?: T }>;
@@ -11,7 +12,7 @@ export const getLocalBoardPosts = async (
   db: PouchDB.Database,
   boardId: string,
 ): Promise<DBBoardPost[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardPost>(db, {
     include_docs: true,
     ...getBoardPostRange(boardId),
   })) as AllDocsResult<DBBoardPost>;
@@ -19,4 +20,29 @@ export const getLocalBoardPosts = async (
   return sortBoardPostsAscending(
     result.rows.flatMap((row) => (row.doc ? [row.doc] : [])),
   );
+};
+
+export const getBoardPostsForSession = async (
+  db: PouchDB.Database,
+  alias: DBBoardAlias,
+  boardId: string,
+): Promise<DBBoardPost[]> => {
+  if ((alias.schemaVersion ?? 1) >= 2 && Array.isArray(alias.sessions)) {
+    const session = alias.sessions.find((candidate) => candidate.id === boardId);
+    return sortBoardPostsAscending(session?.posts || []);
+  }
+  return getLocalBoardPosts(db, boardId);
+};
+
+export const getBoardSessionForId = async (
+  db: PouchDB.Database,
+  alias: DBBoardAlias,
+  boardId: string,
+): Promise<DBBoard | DBBoardSession> => {
+  if ((alias.schemaVersion ?? 1) >= 2 && Array.isArray(alias.sessions)) {
+    const session = alias.sessions.find((candidate) => candidate.id === boardId);
+    if (session) return session;
+    throw new Error("The discussion board session could not be found.");
+  }
+  return (await db.get(getBoardDocId(boardId))) as DBBoard;
 };

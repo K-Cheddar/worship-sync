@@ -13,11 +13,11 @@ import { TeamsNavigationGuardProvider } from "./TeamsNavigationGuardContext";
 import TeamsAndServices from "./TeamsAndServices";
 import { TeamsPageProvider } from "./TeamsPageContext";
 import TeamsMobileNavigation from "./components/TeamsMobileNavigation";
+import PrimaryNavigation from "../../components/PrimaryNavigation/PrimaryNavigation";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { ToastContext, ToastProvider, useToast } from "../../context/toastContext";
 import { createMockGlobalContext } from "../../test/mocks";
 import {
-  searchTeamRosterCandidates,
   addTeamRosterMemberToTeam,
   getTeamRosterMemberProfile,
   updateTeamRosterMemberProfile,
@@ -145,7 +145,7 @@ jest.mock("../../components/HomeToolbarMenu/HomeToolbarMenu", () => {
     menuRenderer?: (menuItems: import("../../types").MenuItemType[]) => import("react").ReactNode;
   }) =>
     window.matchMedia("(max-width: 640px)").matches && menuRenderer
-      ? menuRenderer([])
+      ? menuRenderer([{ text: "Home", to: "/home" }])
       : react.createElement("button", { type: "button" }, "Menu");
 });
 
@@ -181,7 +181,6 @@ jest.mock("../../api/auth", () => ({
   getTeamRosterMemberProfile: jest.fn(),
   updateTeamRosterMemberProfile: jest.fn(),
   manageVolunteerPersonalAccess: jest.fn().mockResolvedValue({ enabled: false }),
-  searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [] }),
   getTeamsBootstrap: jest.fn(),
   getTeamScheduleDetail: jest.fn(),
   getTeamSchedulePublicLink: jest.fn(),
@@ -323,7 +322,7 @@ type UpdateTeamScheduleAssignmentSwapResponse = Awaited<
 
 const asTeamsBootstrapResponse = (
   value: TestTeamsBootstrap,
-): TeamsBootstrapResponse => value;
+): TeamsBootstrapResponse => ({ rosterMembersComplete: true, ...value });
 
 const makeMatchMedia = (matches: boolean): typeof window.matchMedia =>
   jest.fn().mockImplementation((query: string) => ({
@@ -581,6 +580,7 @@ const renderTeams = (
           <ToastObserver>
           <Routes>
             <Route path="/teams-and-services/*" element={<TeamsAndServices />} />
+            <Route path="/home" element={<><main data-testid="home-route">Home</main><PrimaryNavigation /></>} />
           </Routes>
           <TeamsLocationProbe />
           </ToastObserver>
@@ -633,7 +633,7 @@ const waitForScheduleGrid = async () => {
   await waitForTeamsBootstrap();
   if (screen.queryAllByRole("button", { name: /Vocal/i }).length === 0) {
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /July/i }));
   }
@@ -805,7 +805,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
 
-    const title = screen.getByTestId("app-workspace-title");
+    const title = screen.getByTestId("app-toolbar-title");
     const titleIcon = title.querySelector("svg");
     expect(title).toHaveTextContent("Teams and Services");
     expect(titleIcon?.innerHTML).toBe(
@@ -814,9 +814,9 @@ describe("Teams", () => {
     expect(titleIcon?.parentElement).toHaveClass(
       PAGE_APPEARANCES.teamsAndServices.iconColorClass,
     );
-    expect(screen.getByTestId("app-workspace-toolbar")).toHaveClass(
-      "h-[48px]",
-      "min-h-[48px]",
+    expect(screen.getByTestId("app-toolbar")).toHaveClass(
+      "h-[calc(48px+env(safe-area-inset-top))]",
+      "min-h-[calc(48px+env(safe-area-inset-top))]",
     );
   });
 
@@ -929,6 +929,10 @@ describe("Teams", () => {
     lazyRouteTestControl.delayNextImport = true;
     await user.click(sectionNavigation().getByRole("link", { name: "Qualifications" }));
 
+    const contextualNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(contextualNavigation).getByRole("link", { name: "Teams" })).toHaveAttribute("aria-current", "page");
+    expect(within(contextualNavigation).getByRole("link", { name: "Teams" })).toHaveAttribute("aria-busy", "true");
+
     expect(window.location.hash).toBe("#/teams-and-services/qualifications");
     expect(document.title).toBe("Qualifications | WorshipSync");
     expect(sectionNavigation().getByRole("link", { name: "Qualifications" })).toHaveAttribute(
@@ -941,7 +945,7 @@ describe("Teams", () => {
     );
     const pendingQualificationsLink = sectionNavigation().getByRole("link", { name: "Qualifications" });
     expect(within(pendingQualificationsLink).getByTestId("teams-navigation-loading-indicator")).toBeInTheDocument();
-    expect(screen.getAllByRole("heading", { name: /Qualifications/ }).length).toBeGreaterThan(0);
+    expect(screen.getByRole("heading", { name: "Teams and Services" })).toBeInTheDocument();
     expect(screen.getByRole("status", { name: "Loading qualifications" })).toBeInTheDocument();
     expect(lazyRouteTestControl.delayedImports).toHaveLength(1);
     expect(screen.queryByRole("button", { name: /Create area/i })).not.toBeInTheDocument();
@@ -950,6 +954,7 @@ describe("Teams", () => {
 
     expect(await screen.findByRole("button", { name: /Create area/i })).toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "Loading qualifications" })).not.toBeInTheDocument();
+    expect(within(contextualNavigation).getByRole("link", { name: "Teams" })).not.toHaveAttribute("aria-busy");
     expect(sectionNavigation().getByRole("link", { name: "Qualifications" })).toHaveAttribute(
       "aria-current",
       "page",
@@ -1053,11 +1058,11 @@ describe("Teams", () => {
     expect(screen.queryByRole("dialog", { name: "Menu" })).not.toBeInTheDocument();
     expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-current", "page");
     expect(within(screen.getByRole("navigation", { name: "Scheduling pages" })).getByRole("tab", { name: "Messages" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getAllByRole("heading", { name: /Messages/ }).length).toBeGreaterThan(0);
+    expect(screen.getByTestId("app-toolbar-title")).toHaveTextContent("Messages");
     expect(screen.getByRole("status", { name: "Loading messages" })).toBeInTheDocument();
 
     await act(async () => lazyRouteTestControl.delayedImports[0]());
-    expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+    expect(screen.getByTestId("app-toolbar-title")).toHaveTextContent("Messages");
     expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1);
   });
 
@@ -1209,7 +1214,7 @@ describe("Teams", () => {
       canEditTeam: (teamId: string) => teamId === "team-main",
       canViewTeam: (teamId: string) => teamId === "team-main",
     } },
-  ])("keeps Member Close local and explicitly restores the team through the real routes for $access", async ({ editorName, context }) => {
+  ])("keeps Member Close local and explicitly restores the team through the consolidated member workflow for $access", async ({ editorName, context }) => {
     const user = userEvent.setup();
     mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse(scheduleBootstrap));
     jest.mocked(getTeamRosterMemberProfile).mockImplementation(async (_churchId, _teamId, memberId) => ({
@@ -1219,12 +1224,13 @@ describe("Teams", () => {
     } as never));
     renderTeams("/teams-and-services/groups", context);
     await user.click(await screen.findByRole("button", { name: "Edit Main Team" }));
-    await user.click(screen.getByRole("button", { name: "Manage Avery Stone" }));
+    await user.click(screen.getByRole("link", { name: "Manage members" }));
+    await user.click(await screen.findByRole("button", { name: /Avery Stone/ }));
     const editor = await screen.findByRole("region", { name: editorName });
     await user.click(within(editor).getByRole("button", { name: /^(Close|Cancel)$/ }));
     expect(screen.getByTestId("teams-location")).toHaveTextContent('"pathname":"/teams-and-services/members"');
     expect(screen.getAllByRole("button", { name: "Back to Main Team" })).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Edit Morgan Lee" }));
+    await user.click(screen.getByRole("button", { name: /Morgan Lee/ }));
     await screen.findByRole("region", { name: editorName === "Edit member" ? "Edit member" : "Morgan Lee" });
     await user.click(screen.getByRole("button", { name: "Back to Main Team" }));
     expect(await screen.findByRole("heading", { name: "Edit team" })).toBeInTheDocument();
@@ -1333,7 +1339,10 @@ describe("Teams", () => {
   });
 
   it("keeps a future period virtual until the first assignment and then uses the persisted id", async () => {
-    const user = userEvent.setup();
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
+    setServerTimeOffset(0);
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
     const serviceId = "service-next-period";
     const positionId = "position-vocal";
     mockState = {
@@ -1381,7 +1390,10 @@ describe("Teams", () => {
       };
       return { success: true, created: true, schedule: ensuredSchedule };
     });
-    const firstFuturePeriod = shiftRange("upcoming", calendarMonthRange(new Date()), 1);
+    // Upcoming finds the next Saturday in January across the December boundary;
+    // Next period must therefore create February, then March.
+    const januaryOccurrenceMonth = calendarMonthRange(new Date("2027-01-02T15:00:00.000Z"));
+    const firstFuturePeriod = shiftRange("upcoming", januaryOccurrenceMonth, 1);
     const secondFuturePeriod = shiftRange("upcoming", firstFuturePeriod, 1);
     mockUpdateTeamScheduleAssignment.mockImplementation(async (_churchId, scheduleId, body) => ({
       success: true,
@@ -1407,8 +1419,8 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    expect(screen.getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Upcoming" }));
+    expect(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" })).toBeInTheDocument();
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
     expect(await screen.findByRole("group", { name: "Team schedule identity" })).toBeInTheDocument();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
@@ -1463,7 +1475,10 @@ describe("Teams", () => {
   });
 
   it("keeps a pending virtual-period assignment visible and saves it after switching periods", async () => {
-    const user = userEvent.setup();
+    jest.useFakeTimers({ advanceTimers: true });
+    jest.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
+    setServerTimeOffset(0);
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
     const serviceId = "service-next-period";
     const positionId = "position-vocal";
     mockState = {
@@ -1495,7 +1510,10 @@ describe("Teams", () => {
       schedules: [],
     }));
 
-    const firstFuturePeriod = shiftRange("upcoming", calendarMonthRange(new Date()), 1);
+    // Pin the upcoming service month to January so the first Next action crosses
+    // into February and the second lands in March.
+    const januaryOccurrenceMonth = calendarMonthRange(new Date("2027-01-02T15:00:00.000Z"));
+    const firstFuturePeriod = shiftRange("upcoming", januaryOccurrenceMonth, 1);
     const secondFuturePeriod = shiftRange("upcoming", firstFuturePeriod, 1);
     const makeEnsuredSchedule = (
       body: Parameters<typeof ensureTeamScheduleForPeriod>[1],
@@ -1559,7 +1577,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
-    await user.click(screen.getByRole("button", { name: "Upcoming" }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
     const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
     await user.click(cell);
@@ -1797,7 +1815,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /Fall Revival/ }));
     expect(screen.getByText("Oct 18, 2026 – Oct 24, 2026")).toBeInTheDocument();
@@ -2078,7 +2096,7 @@ describe("Teams", () => {
     expect(excludedDates).toHaveTextContent("Worship");
     expect(excludedDates).toHaveTextContent("Study");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     const scheduleBrowser = await screen.findByRole("dialog", { name: "All schedules" });
     await user.click(within(scheduleBrowser).getByRole("button", { name: /Q4 2026/ }));
@@ -3487,7 +3505,7 @@ describe("Teams", () => {
     const user = userEvent.setup();
     renderTeams();
     await waitForTeamsBootstrap();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     const historySchedule = await screen.findByRole("button", { name: /June/i });
     expect(historySchedule).toHaveClass("cursor-pointer");
@@ -4209,13 +4227,14 @@ describe("Teams", () => {
 
   it("confirms before leaving a team with unsaved changes", async () => {
     const user = userEvent.setup();
+    window.matchMedia = makeMatchMedia(true);
 
     renderTeams("/teams-and-services/groups");
     await user.click(await screen.findByRole("button", { name: /Edit Main Team/i }));
     await user.type(screen.getByLabelText(/^Name/i), " updated");
 
-    await openTeamsNavigationIfNeeded(user);
-    await user.click(sectionNavigation().getByRole("link", { name: /^Members$/i }));
+    const bottomNavigation = () => screen.getByRole("navigation", { name: "Primary navigation" });
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Services" }));
     expect(
       await screen.findByRole("dialog", { name: /Unsaved changes/i }),
     ).toBeInTheDocument();
@@ -4224,11 +4243,29 @@ describe("Teams", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: /Unsaved changes/i })).not.toBeInTheDocument();
     });
+    expect(screen.getByTestId("teams-location")).toHaveTextContent("/teams-and-services/groups");
+    expect(within(bottomNavigation()).getByRole("link", { name: "Teams" })).toHaveAttribute("aria-current", "page");
 
-    await user.click(sectionNavigation().getByRole("link", { name: /^Members$/i }));
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Services" }));
+    await screen.findByRole("dialog", { name: /Unsaved changes/i });
     await user.click(await screen.findByRole("button", { name: "Discard changes" }));
-    const createMemberButtons = await screen.findAllByRole("button", { name: "Create member" });
-    expect(createMemberButtons.some((button) => !button.hasAttribute("disabled"))).toBe(true);
+    expect(await screen.findByTestId("service-plan-results-header")).toBeInTheDocument();
+
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Teams" }));
+    await user.click(await screen.findByRole("button", { name: /Edit Main Team/i }));
+    await user.type(screen.getByLabelText(/^Name/i), " again");
+    await user.click(screen.getByRole("button", { name: /Open menu/i }));
+    const menu = screen.getByRole("dialog", { name: "Menu" });
+    await user.click(within(menu).getByRole("link", { name: "Home" }));
+    await screen.findByRole("dialog", { name: /Unsaved changes/i });
+    await user.click(screen.getByRole("button", { name: "Stay" }));
+    await user.keyboard("{Escape}");
+    expect(within(bottomNavigation()).getByRole("link", { name: "Teams" })).toHaveAttribute("aria-current", "page");
+    await user.click(screen.getByRole("button", { name: /Open menu/i }));
+    await user.click(within(screen.getByRole("dialog", { name: "Menu" })).getByRole("link", { name: "Home" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    expect(await screen.findByTestId("home-route")).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   });
 
   it("confirms before replacing an edited member", async () => {
@@ -5120,7 +5157,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForScheduleGrid();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Edit schedule/i }));
 
     expect(screen.getByRole("textbox", { name: /^Name:?$/i })).toHaveValue("July");
@@ -5159,7 +5196,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Copy schedule/i }));
 
     // The copy seeds a "create" form that must already hold the copied data.
@@ -5196,21 +5233,30 @@ describe("Teams", () => {
     ]);
   });
 
-  it.each([375, 768, 1023])("integrates Teams and Services mobile navigation at %ipx", async (width) => {
+  it.each([320, 375, 390, 768, 1023])("integrates Teams and Services mobile navigation at %ipx", async (width) => {
     window.matchMedia = makeViewportMatchMedia(width);
     mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
 
     renderTeams("/teams-and-services/services");
 
-    const toolbar = await screen.findByTestId("app-workspace-toolbar");
-    const appHeader = screen.getByRole("banner", { name: "Application header" });
+    const toolbar = await screen.findByTestId("app-toolbar");
+    const appHeader = screen.getByTestId("workspace-header-region");
     const tabs = screen.getByRole("navigation", { name: "Services pages" });
     const bottomNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(bottomNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Home",
+      "Services",
+      "Scheduling",
+      "Teams",
+    ]);
+    expect(within(bottomNavigation).getByRole("link", { name: "Services" })).toHaveAttribute("aria-current", "page");
+    expect(within(bottomNavigation).queryByRole("link", { name: "Plans" })).not.toBeInTheDocument();
+    expect(within(bottomNavigation).queryByRole("link", { name: "My Schedule" })).not.toBeInTheDocument();
     await screen.findByTestId("service-plan-filter-controls");
     await screen.findByTestId("service-plan-results-header");
 
-    expect(toolbar.className).toContain("h-[48px]");
-    expect(toolbar.className).toContain("min-h-[48px]");
+    expect(toolbar.className).toContain("h-[calc(48px+env(safe-area-inset-top))]");
+    expect(toolbar.className).toContain("min-h-[calc(48px+env(safe-area-inset-top))]");
     expect(appHeader.className).toContain("contents");
     expect(appHeader.className).not.toContain("transition-[grid-template-rows]");
     expect(tabs.className).toContain("lg:hidden");
@@ -5221,6 +5267,34 @@ describe("Teams", () => {
     expect(filterControls.className).toContain("lg:grid-cols-[minmax(12rem,14rem)_minmax(0,1fr)]");
     expect(screen.getByTestId("service-plan-results-header").className).toContain("lg:flex");
     expect(window.matchMedia("(min-width: 1024px)").matches).toBe(false);
+  });
+
+  it("moves between contextual groups and returns Home to global navigation", async () => {
+    const user = userEvent.setup();
+    mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
+    renderTeams("/teams-and-services/services");
+    await screen.findByTestId("service-plan-results-header");
+
+    const bottomNavigation = () => screen.getByRole("navigation", { name: "Primary navigation" });
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Scheduling" }));
+    expect(await screen.findByRole("heading", { name: "Schedules" })).toBeInTheDocument();
+    expect(within(bottomNavigation()).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-current", "page");
+
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Teams" }));
+    expect(await screen.findByTestId("teams-create-panel-list")).toBeInTheDocument();
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Services" }));
+    expect(await screen.findByTestId("service-plan-results-header")).toBeInTheDocument();
+
+    await user.click(within(bottomNavigation()).getByRole("link", { name: "Home" }));
+    expect(await screen.findByTestId("home-route")).toBeInTheDocument();
+    const globalNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(globalNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Home",
+        "Services",
+      "Songs",
+      "My Schedule",
+      "More",
+    ]);
   });
 
   it("loads Teams in view-only mode without schedule edit actions", async () => {
@@ -5242,9 +5316,9 @@ describe("Teams", () => {
       screen.queryByRole("button", { name: /Create schedule/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /More schedule options/i }),
+      screen.getByRole("button", { name: /More schedule actions/i }),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Create schedule" })).not.toBeInTheDocument();
   });
@@ -5277,12 +5351,44 @@ describe("Teams", () => {
     expect(sectionNavigation().queryByRole("link", { name: "Messages" })).not.toBeInTheDocument();
     expect(sectionNavigation().queryByRole("link", { name: "Services" })).not.toBeInTheDocument();
     expect(sectionNavigation().queryByRole("link", { name: "Templates" })).not.toBeInTheDocument();
+    const contextualNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(contextualNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Home",
+      "Scheduling",
+      "Teams",
+    ]);
     expect(screen.queryByRole("button", { name: /Create schedule/i })).not.toBeInTheDocument();
 
-    await screen.findByRole("button", { name: /More schedule options/i });
-    await userEvent.setup().click(screen.getByRole("button", { name: /More schedule options/i }));
+    await screen.findByRole("button", { name: /More schedule actions/i });
+    await userEvent.setup().click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.queryByRole("menuitem", { name: /Create schedule/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /Send schedule/i })).not.toBeInTheDocument();
+  });
+
+  it("shows only Home and Services for a service-only account", async () => {
+    mockGetTeamsBootstrap.mockRejectedValueOnce(
+      Object.assign(new Error("Forbidden"), { status: 403 }),
+    );
+    mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
+    renderTeams("/teams-and-services/services", {
+      role: "member",
+      permissions: { teams: "none", services: "view", teamScopes: {} },
+      canViewTeams: false,
+      canEditTeams: false,
+      canEditTeam: jest.fn(() => false),
+      canViewTeam: jest.fn(() => false),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: false,
+      canUseTeamsLiveSync: false,
+    });
+
+    await screen.findByTestId("service-plan-results-header");
+    const contextualNavigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(contextualNavigation).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Home",
+      "Services",
+    ]);
+    expect(within(contextualNavigation).getByRole("link", { name: "Services" })).toHaveAttribute("aria-current", "page");
   });
 
   it.each([
@@ -5468,7 +5574,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: "Create schedule" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     await user.click(await screen.findByRole("button", { name: /July/i }));
@@ -5478,12 +5584,12 @@ describe("Teams", () => {
     await screen.findByRole("button", { name: /Sunday Vocal/i });
     expect(screen.queryByRole("heading", { name: "Schedule messages" })).not.toBeInTheDocument();
     const identity = screen.getByRole("group", { name: "Team schedule identity" });
-    const controls = screen.getByRole("group", { name: "Team schedule controls" });
+    const controls = screen.getByRole("group", { name: "Schedule actions" });
     expect(within(identity).getByRole("heading", { name: "Team schedule" })).toBeInTheDocument();
     expect(screen.getByText("Main Team")).toBeInTheDocument();
     expect(within(identity).queryByRole("button", { name: "Members" })).not.toBeInTheDocument();
     expect(within(controls).getByRole("button", { name: "Members" })).toHaveAttribute("aria-expanded", "false");
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("No assignment messages for this schedule.")).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "Schedule messages" })).toHaveClass(
@@ -5493,7 +5599,7 @@ describe("Teams", () => {
 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByText("No assignment messages for this schedule.")).not.toBeInTheDocument());
-    expect(screen.getByRole("button", { name: /More schedule options/i })).toHaveFocus();
+    expect(screen.getByRole("button", { name: /More schedule actions/i })).toHaveFocus();
     expect(screen.getByRole("button", { name: /Sunday Vocal/i })).toBeInTheDocument();
 
     const membersToggle = within(controls).getByRole("button", { name: "Members" });
@@ -5525,7 +5631,7 @@ describe("Teams", () => {
     await waitForScheduleGrid();
 
     const identity = screen.getByRole("group", { name: "Team schedule identity" });
-    const controls = screen.getByRole("group", { name: "Team schedule controls" });
+    const controls = screen.getByRole("group", { name: "Schedule actions" });
     expect(within(identity).getByRole("heading", { name: "Team schedule" })).toBeInTheDocument();
     expect(screen.getByText("Main Team")).toBeInTheDocument();
     expect(within(identity).queryByRole("button", { name: "Members" })).not.toBeInTheDocument();
@@ -5556,7 +5662,7 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent("1 / 2");
     expect(staffingSummary).toHaveTextContent("1Position open");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "2");
-    expect(screen.getByRole("group", { name: "Team schedule controls" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Schedule actions" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     expect(screen.getByRole("menuitem", { name: "Layout" })).toBeInTheDocument();
   });
@@ -5901,7 +6007,7 @@ describe("Teams", () => {
     expect(actionRequest).not.toHaveBeenCalled();
     expect(screen.getAllByRole("combobox")[0]).toBeDisabled();
     expect(screen.getByRole("button", { name: /Range preset:/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "More schedule options" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "More schedule actions" })).toBeDisabled();
 
     await act(async () => {
       finishAssignment({ success: true, schedule: savedSchedule });
@@ -5965,11 +6071,11 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     expect(screen.getByRole("menuitem", { name: "Copy view-only link" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     const scheduleActionItems = screen.getAllByRole("menuitem").map((item) => item.textContent);
     expect(scheduleActionItems.slice(0, 2)).toEqual([
-      "Import CSV…",
-      "Export CSVAll schedules",
+      "Auto-fill",
+      "Messages",
     ]);
     expect(screen.getByRole("menuitem", { name: "Create schedule" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Schedule history" })).toBeInTheDocument();
@@ -5983,7 +6089,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Create schedule" }));
     expect(await screen.findByRole("heading", { name: "New schedule" })).toBeInTheDocument();
     expect(screen.getByLabelText(/Start date/)).toBeInTheDocument();
@@ -6071,7 +6177,7 @@ describe("Teams", () => {
     renderTeams();
     await waitForScheduleGrid();
 
-    await user.click(screen.getByRole("button", { name: /More schedule options/i }));
+    await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     expect(screen.getByRole("menuitem", { name: /Messages 2.*1 pending · 1 delivered · 1 failed/i })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("Needs a status check 1")).toBeInTheDocument();
@@ -6696,8 +6802,11 @@ describe("Teams", () => {
     const user = userEvent.setup();
     const member = { memberId: "existing-candidate", churchId: "church-1", firstName: "Jordan", lastName: "Ray", positionIds: ["position-keys", "position-vocal"], blockoutDates: [] };
     const team = { ...scheduleBootstrap.teams[0], memberIds: [...scheduleBootstrap.teams[0].memberIds, member.memberId] };
-    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, schedules: [{ ...scheduleBootstrap.schedules[0], assignments: {} }] }));
-    jest.mocked(searchTeamRosterCandidates).mockResolvedValue({ candidates: [member] });
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      members: [...scheduleBootstrap.members, member],
+      schedules: [{ ...scheduleBootstrap.schedules[0], assignments: {} }],
+    }));
     jest.mocked(addTeamRosterMemberToTeam).mockResolvedValue({ success: true, member, team });
     const profile = { member, teamProfile: { teamId: team.teamId, positionIds: ["position-keys"], desiredPositionIds: [], membership: { isTeamLead: false }, qualifications: [] } };
     jest.mocked(getTeamRosterMemberProfile).mockResolvedValue(profile);
@@ -6708,7 +6817,6 @@ describe("Teams", () => {
     await user.type(combo, "Jordan Ray");
     await user.click(screen.getByRole("button", { name: "Add new member" }));
     const useExisting = await screen.findByRole("button", { name: "Use Jordan Ray" });
-    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, teams: [team], members: [...scheduleBootstrap.members, member] }));
     await user.click(useExisting);
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledWith("church-1", "schedule-july", expect.objectContaining({ memberId: member.memberId, positionSlotKey: "position-vocal::0" })));
     expect(mockCreateTeamRosterMember).not.toHaveBeenCalled();
@@ -6716,7 +6824,6 @@ describe("Teams", () => {
     expect(updateTeamRosterMemberProfile).toHaveBeenCalledWith("church-1", "team-main", member.memberId, {
       positionIds: ["position-keys", "position-vocal"], baseProfile: { positionIds: ["position-keys"] },
     });
-    jest.mocked(searchTeamRosterCandidates).mockResolvedValue({ candidates: [] });
   });
 
 });

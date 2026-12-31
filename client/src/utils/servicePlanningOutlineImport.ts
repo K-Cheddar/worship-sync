@@ -9,6 +9,7 @@ import {
   createBibleItemFromParsedReference,
   getBibleImportDisplayName,
 } from "./servicePlanningBibleImport";
+import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "./bibleVersions";
 
 type InsertServicePlanningOutlineCandidatesArgs = {
   outlineCandidates: OutlineItemCandidate[];
@@ -20,6 +21,7 @@ type InsertServicePlanningOutlineCandidatesArgs = {
   defaultBibleMediaInfo?: MediaType;
   defaultBibleBackgroundBrightness: number;
   defaultBibleFontMode: BibleFontMode;
+  defaultBibleVersion?: string;
 };
 
 type InsertServicePlanningOutlineCandidatesResult = {
@@ -361,6 +363,7 @@ export const executeServicePlanningOutlineSyncStep = async ({
   defaultBibleMediaInfo,
   defaultBibleBackgroundBrightness,
   defaultBibleFontMode,
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
 }: ExecuteServicePlanningOutlineStepArgs): Promise<ExecuteServicePlanningOutlineStepResult> => {
   const ensured =
     step.kind === "insertSongAtEnd" ||
@@ -429,6 +432,7 @@ export const executeServicePlanningOutlineSyncStep = async ({
       mediaInfo: defaultBibleMediaInfo,
       brightness: defaultBibleBackgroundBrightness,
       fontMode: defaultBibleFontMode,
+      defaultVersion: resolveBibleVersion(defaultBibleVersion),
     });
     sourceItem = {
       _id: createdBible._id,
@@ -499,6 +503,7 @@ export const insertServicePlanningOutlineCandidates = async ({
   defaultBibleMediaInfo,
   defaultBibleBackgroundBrightness,
   defaultBibleFontMode,
+  defaultBibleVersion = DEFAULT_BIBLE_VERSION,
 }: InsertServicePlanningOutlineCandidatesArgs): Promise<InsertServicePlanningOutlineCandidatesResult> => {
   const steps = planServicePlanningOutlineSyncSteps(
     outlineCandidates,
@@ -530,6 +535,7 @@ export const insertServicePlanningOutlineCandidates = async ({
       defaultBibleMediaInfo,
       defaultBibleBackgroundBrightness,
       defaultBibleFontMode,
+      defaultBibleVersion,
     });
 
     newList = result.newList;

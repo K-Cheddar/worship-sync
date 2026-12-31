@@ -132,6 +132,8 @@ type CreateNewSongType = {
   brightness: number;
   songMetadata?: SongMetadata | null;
   shouldSendTo?: ShouldSendTo;
+  /** Stable per draft, retained across retries after an interrupted local write. */
+  songId?: string;
 };
 
 export const createNewSong = async ({
@@ -145,6 +147,7 @@ export const createNewSong = async ({
   brightness,
   songMetadata,
   shouldSendTo,
+  songId: requestedSongId,
 }: CreateNewSongType): Promise<ItemState> => {
   const arrangements: Arrangment[] = [
     {
@@ -175,7 +178,7 @@ export const createNewSong = async ({
     },
   ];
 
-  const songId = `song-${generateRandomId()}`;
+  const songId = requestedSongId || `song-${generateRandomId()}`;
 
   const newItem: ItemState = {
     name,

@@ -227,11 +227,15 @@ export const recomputeStartTimesFromAnchor = <T extends TimedItem>(
   const anchorMinutes = parseTimeToMinutes(anchorStartTime);
   if (anchorMinutes == null) return items;
   let cursor = anchorMinutes;
-  return items.map((item) => {
+  let changed = false;
+  const next = items.map((item) => {
     const startTime = formatMinutesToTime(cursor);
     cursor += getTimedItemDurationMinutes(item);
+    if (item.startTime === startTime) return item;
+    changed = true;
     return { ...item, startTime };
   });
+  return changed ? next : items;
 };
 
 /**
@@ -246,13 +250,17 @@ export const applyDurationChange = <T extends TimedItem>(
 ): T[] => {
   if (index < 0 || index >= items.length) return items;
   const nextMinutes = Math.max(0, durationMinutes);
+  const nextSeconds = Math.round(nextMinutes * 60);
+  if (getReliableDurationMs(items[index] || {}) === nextSeconds * 1000) {
+    return items;
+  }
   const updated = items.map((item, i) =>
     i === index
       ? {
           ...item,
           durationMinutes: nextMinutes,
           // Keep seconds in sync — recompute prefers durationSeconds when set.
-          durationSeconds: Math.round(nextMinutes * 60),
+          durationSeconds: nextSeconds,
         }
       : item,
   );
@@ -277,6 +285,10 @@ export const applyStartTimeChange = <T extends TimedItem>(
   if (index < 0 || index >= items.length) return items;
   const newStartMinutes = parseTimeToMinutes(startTime);
   if (newStartMinutes == null) return items;
+  const currentStartMinutes = parseTimeToMinutes(
+    String(items[index].startTime || "").trim(),
+  );
+  if (currentStartMinutes === newStartMinutes) return items;
 
   if (index === 0) {
     return recomputeStartTimesFromAnchor(items, startTime);
@@ -287,7 +299,13 @@ export const applyStartTimeChange = <T extends TimedItem>(
     ? parseTimeToMinutes(previous.startTime)
     : null;
   if (previousStartMinutes == null) return items;
-  const previousDuration = Math.max(0, newStartMinutes - previousStartMinutes);
+  const targetIsAfterMidnight =
+    currentStartMinutes != null &&
+    currentStartMinutes < previousStartMinutes &&
+    newStartMinutes < previousStartMinutes;
+  const previousDuration = targetIsAfterMidnight
+    ? newStartMinutes + 1440 - previousStartMinutes
+    : Math.max(0, newStartMinutes - previousStartMinutes);
   const updated = items.map((item, i) =>
     i === index - 1
       ? {
@@ -319,12 +337,24 @@ const writeBackFlatElements = (
   flat: ServicePlanElement[],
 ): ServicePlanSection[] => {
   const byId = new Map(flat.map((element) => [element.id, element]));
-  return sections.map((section) => ({
-    ...section,
-    elements: section.elements.map(
-      (element) => byId.get(element.id) || element,
-    ),
-  }));
+  let sectionsChanged = false;
+  const nextSections = sections.map((section) => {
+    let elementsChanged = false;
+    const elements = section.elements.flatMap((element) => {
+      const updated = byId.get(element.id);
+      if (!updated) {
+        elementsChanged = true;
+        return [];
+      }
+      if (updated === element) return [element];
+      elementsChanged = true;
+      return [updated];
+    });
+    if (!elementsChanged) return section;
+    sectionsChanged = true;
+    return { ...section, elements };
+  });
+  return sectionsChanged ? nextSections : sections;
 };
 
 export const applyElementDurationChange = (
@@ -352,6 +382,7 @@ export const applyElementDurationSecondsChange = (
   const flat = flattenElements(sections);
   const index = flat.findIndex((element) => element.id === elementId);
   if (index === -1) return sections;
+  if (getReliableDurationMs(flat[index]) === seconds * 1000) return sections;
   const withDuration = flat.map((element, i) =>
     i === index
       ? {
@@ -376,6 +407,14 @@ export const applyElementStartTimeChange = (
   const flat = flattenElements(sections);
   const index = flat.findIndex((element) => element.id === elementId);
   if (index === -1) return sections;
+  const nextStartMinutes = parseTimeToMinutes(startTime);
+  const currentStartMinutes = parseTimeToMinutes(
+    String(flat[index].startTime || "").trim(),
+  );
+  if (
+    nextStartMinutes != null &&
+    currentStartMinutes === nextStartMinutes
+  ) return sections;
   // applyStartTimeChange keeps durationMinutes and durationSeconds in step
   // itself, so there's nothing to reconcile afterwards.
   return writeBackFlatElements(
@@ -396,13 +435,7 @@ export const applyElementRemoval = (
   const nextFlat = anchor
     ? recomputeStartTimesFromAnchor(remaining, anchor)
     : remaining;
-  const byId = new Map(nextFlat.map((element) => [element.id, element]));
-  return sections.map((section) => ({
-    ...section,
-    elements: section.elements
-      .filter((element) => element.id !== elementId)
-      .map((element) => byId.get(element.id) || element),
-  }));
+  return writeBackFlatElements(sections, nextFlat);
 };
 
 /** Set (or reset) the whole plan's anchor start time, recomputing every

@@ -14,6 +14,7 @@ jest.mock("../../../api/auth", () => ({
 }));
 
 const team: TeamRecord = { churchId: "church-1", teamId: "team-worship", name: "Worship", memberIds: [] };
+const avTeam: TeamRecord = { churchId: "church-1", teamId: "team-av", name: "AV", memberIds: [] };
 const role: TeamRole = { churchId: "church-1", teamId: team.teamId, roleId: "role-lead", name: "Lead", description: "Leads the team" };
 const returnTo = {
   label: "Back to team", pathname: TEAMS_SECTION_PATHS.groups,
@@ -27,6 +28,33 @@ const LocationProbe = () => {
 beforeEach(() => {
   jest.mocked(createTeamRole).mockReset();
   jest.mocked(updateTeamRole).mockReset();
+});
+
+it("creates a role for the team specified by the management route", async () => {
+  const user = userEvent.setup();
+  jest.mocked(createTeamRole).mockResolvedValue({
+    success: true,
+    role: { churchId: "church-1", roleId: "role-camera", teamId: avTeam.teamId, name: "Camera", description: "", icon: "" },
+  } as never);
+  render(
+    <MemoryRouter initialEntries={[`${TEAMS_SECTION_PATHS.roles}?teamId=${avTeam.teamId}`]}>
+      <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
+        <ToastProvider><TeamsNavigationGuardProvider>
+          <TeamRoleManager roles={[]} teams={[team, avTeam]} canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} />
+        </TeamsNavigationGuardProvider></ToastProvider>
+      </GlobalInfoContext.Provider>
+    </MemoryRouter>,
+  );
+
+  await user.click(screen.getAllByRole("button", { name: "Create role" })[0]);
+  expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("AV");
+  await user.type(screen.getByLabelText(/^Name:?$/), "Camera");
+  await user.click(screen.getAllByRole("button", { name: "Create role" }).at(-1)!);
+
+  await waitFor(() => expect(createTeamRole).toHaveBeenCalledWith(
+    "church-1",
+    expect.objectContaining({ teamId: avTeam.teamId, name: "Camera" }),
+  ));
 });
 
 it("closes an individual role editor without leaving the Roles page", async () => {

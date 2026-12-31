@@ -33,6 +33,24 @@ jest.mock("../services/usePublicServiceFlow", () => ({
 
 const mockUsePublicServiceFlow = jest.mocked(usePublicServiceFlow);
 
+const openNotesFilters = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(screen.getByRole("button", { name: "Service options" }));
+  await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+};
+
+const selectNotesTeam = async (
+  user: ReturnType<typeof userEvent.setup>,
+  teamName: string,
+) => {
+  await openNotesFilters(user);
+  await user.click(await screen.findByRole("menuitemradio", { name: teamName }));
+};
+
+const openRoleNotesFilters = async (user: ReturnType<typeof userEvent.setup>) => {
+  await openNotesFilters(user);
+  await user.click(await screen.findByRole("menuitem", { name: "Filter by role" }));
+};
+
 describe("ServicePublic", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -211,12 +229,10 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    expect(screen.getByText("Show notes for")).toBeInTheDocument();
     expect(screen.getByText("Capture the greetings.")).toBeInTheDocument();
     expect(screen.getByText("Start in key of G.")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("combobox", { name: /Team notes/i }));
-    await user.click(await screen.findByRole("option", { name: "Media Team" }));
+    await selectNotesTeam(user, "Media Team");
 
     expect(screen.getByText("Shared notes")).toBeInTheDocument();
     expect(screen.getByText("Capture the greetings.")).toBeInTheDocument();
@@ -282,10 +298,10 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    await user.click(screen.getByRole("combobox", { name: /Team notes/i }));
-    await user.click(await screen.findByRole("option", { name: "Media Team" }));
-    await user.click(screen.getByRole("button", { name: /Filter role notes/i }));
+    await selectNotesTeam(user, "Media Team");
+    await openRoleNotesFilters(user);
     await user.click(screen.getByRole("button", { name: /Camera/ }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByText("Shared cue")).toBeInTheDocument();
     expect(screen.getByText("Capture the greeting.")).toBeInTheDocument();
@@ -350,9 +366,10 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    await user.click(screen.getByRole("button", { name: /Filter role notes/i }));
+    await openRoleNotesFilters(user);
     await user.click(screen.getByRole("button", { name: /Camera/ }));
     await user.click(screen.getByRole("button", { name: /Lyrics/ }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByText("Shared cue")).toBeInTheDocument();
     expect(screen.getByText("Stay wide.")).toBeInTheDocument();
@@ -361,7 +378,9 @@ describe("ServicePublic", () => {
     expect(localStorage.getItem("worshipsyncServicePublicNotesRole")).toBe(
       JSON.stringify(["camera", "lyrics"]),
     );
-    expect(screen.getByRole("button", { name: /Filter role notes/i })).toHaveTextContent("2 roles");
+    expect(screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by role: Camera, Lyrics",
+    })).toHaveTextContent("Notes: Camera +1");
   });
 
   it("limits all role notes and role choices to the selected team", async () => {
@@ -423,15 +442,14 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    await user.click(screen.getByRole("combobox", { name: /Team notes/i }));
-    await user.click(await screen.findByRole("option", { name: "Coordinators" }));
+    await selectNotesTeam(user, "Coordinators");
 
     expect(screen.getByText("Call the service.")).toBeInTheDocument();
     expect(screen.getByText("Give the go-live cue.")).toBeInTheDocument();
     expect(screen.queryByText("Camera ready.")).not.toBeInTheDocument();
     expect(screen.queryByText("Check the camera.")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Filter role notes/i }));
+    await openRoleNotesFilters(user);
     // Team is already chosen above, so the picker lists role names only.
     expect(screen.getByRole("button", { name: "Lead Coordinator" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Director" })).not.toBeInTheDocument();
@@ -482,8 +500,9 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    await user.click(screen.getByRole("button", { name: /Filter role notes/i }));
+    await openRoleNotesFilters(user);
     await user.click(screen.getByRole("button", { name: "Front of House Audio" }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByText("Shared cue")).toBeInTheDocument();
     expect(screen.getByText("Audio cue.")).toBeInTheDocument();
@@ -567,9 +586,8 @@ describe("ServicePublic", () => {
     });
 
     render(<ServicePublic />);
-    await user.click(screen.getByRole("combobox", { name: /Team notes/i }));
-    await user.click(await screen.findByRole("option", { name: "Media Team" }));
-    await user.click(screen.getByRole("button", { name: /Filter role notes/i }));
+    await selectNotesTeam(user, "Media Team");
+    await openRoleNotesFilters(user);
     expect(screen.getByRole("button", { name: "Sound" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Sound" }));
 
@@ -580,6 +598,7 @@ describe("ServicePublic", () => {
 
     // Multi-select keeps the picker open so operators can add another role.
     await user.click(screen.getByRole("button", { name: "All roles" }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByText("Stay wide.")).toBeInTheDocument();
     expect(screen.getByText("Orange")).toBeInTheDocument();
@@ -631,9 +650,9 @@ describe("ServicePublic", () => {
 
     render(<ServicePublic />);
 
-    expect(screen.getByRole("combobox", { name: /Team notes/i })).toHaveTextContent(
-      "Media Team",
-    );
+    expect(screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by team: Media Team",
+    })).toBeInTheDocument();
     expect(screen.getByText("Capture the greetings.")).toBeInTheDocument();
     expect(screen.queryByText("Start in key of G.")).not.toBeInTheDocument();
   });
@@ -681,7 +700,7 @@ describe("ServicePublic", () => {
 
     expect(screen.getByText("Led by")).toHaveTextContent("Jamie Rivera");
     expect(screen.getByText("2 min")).toBeInTheDocument();
-    expect(screen.queryByRole("combobox", { name: /Team notes/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Notes filters:/i })).not.toBeInTheDocument();
     expect(screen.queryByText("Operational cue")).not.toBeInTheDocument();
     expect(screen.queryByText("Private media cue")).not.toBeInTheDocument();
   });

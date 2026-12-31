@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../Button/Button";
-import { isElectron } from "../../utils/environment";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import {
   getBuildTimeVersion,
   getServerVersionInfo,
@@ -20,7 +20,7 @@ type WebUpdateCoordinatorProps = {
 const WebUpdateCoordinator = ({
   isTransparentRoute,
 }: WebUpdateCoordinatorProps) => {
-  const isWeb = !isElectron();
+  const { webUpdates } = getPlatformCapabilities();
   const buildVersion = useMemo(getBuildTimeVersion, []);
   const [minimumVersion, setMinimumVersion] = useState<string | null>(null);
   const [requiredUpdateState, setRequiredUpdateState] =
@@ -32,6 +32,7 @@ const WebUpdateCoordinator = ({
   );
 
   const applyRequiredUpdate = useCallback(async () => {
+    if (!webUpdates) return;
     setRequiredUpdateState("checking");
     try {
       const result = await checkForUpdate();
@@ -44,10 +45,10 @@ const WebUpdateCoordinator = ({
       // The blocking state below gives the operator a clear retry path.
     }
     setRequiredUpdateState("unavailable");
-  }, []);
+  }, [webUpdates]);
 
   useEffect(() => {
-    if (!isWeb) return;
+    if (!webUpdates) return;
 
     let cancelled = false;
     const checkMinimumVersion = async () => {
@@ -74,7 +75,7 @@ const WebUpdateCoordinator = ({
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", checkWhenVisible);
     };
-  }, [isWeb]);
+  }, [webUpdates]);
 
   useEffect(() => {
     if (!isUpdateRequired || !minimumVersion) return;
@@ -84,7 +85,7 @@ const WebUpdateCoordinator = ({
     void applyRequiredUpdate();
   }, [applyRequiredUpdate, isUpdateRequired, minimumVersion]);
 
-  if (!isWeb) return null;
+  if (!webUpdates) return null;
 
   if (isUpdateRequired) {
     // A stream must never gain an opaque page background. Still attempt the

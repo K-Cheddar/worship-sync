@@ -20,8 +20,10 @@ import {
 import {
   presentationSlice,
   selectResolvedOutputSlot,
+  setOutputMirrorPending,
   setOutputTransmitting,
   syncOutputSlots,
+  updateOutputsFromRemote,
   updatePresentation,
 } from "../../store/presentationSlice";
 import { preferencesSlice } from "../../store/preferencesSlice";
@@ -211,6 +213,21 @@ const slide = (name: string, mediaKey: string, background: string) => ({
   },
 });
 
+const confirmMirrorRelation = (
+  store: ReturnType<typeof createStore>,
+  outputId: string,
+  followingOutputId: string,
+) => {
+  const destination = store.getState().presentation.outputs[outputId];
+  const followingOutputName = store.getState().displayOutputs.list.find(
+    (output) => output.id === followingOutputId,
+  )?.name ?? "";
+  act(() => store.dispatch(updateOutputsFromRemote({
+    [outputId]: { type: destination.type, followingOutputId, followingOutputName },
+  })));
+  act(() => store.dispatch(setOutputMirrorPending({ outputId, pending: false })));
+};
+
 const openMirrorControls = async (
   user: ReturnType<typeof userEvent.setup>,
   outputId: string,
@@ -387,6 +404,11 @@ describe("Aux Controller preview video continuity", () => {
     pause.mockClear();
 
     await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+    expect(store.getState().presentation.pendingMirrorChanges.out_lobby).toBe("requested");
+    expect(selectResolvedOutputSlot(store.getState(), "out_lobby").info.name).toBe(
+      "Staged video",
+    );
+    confirmMirrorRelation(store, "out_lobby", "projector");
 
     expect(stagedCard).not.toHaveAttribute("hidden");
     expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
@@ -400,6 +422,10 @@ describe("Aux Controller preview video continuity", () => {
     expect(play).toHaveBeenCalledTimes(1);
     expect(load.mock.contexts).not.toContain(stagedVideo);
     await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
+    expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe(
+      "projector",
+    );
+    confirmMirrorRelation(store, "out_lobby", "");
 
     expect(stagedCard).toHaveAttribute("hidden");
     expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
@@ -450,6 +476,8 @@ describe("Aux Controller preview video continuity", () => {
     await openMirrorControls(user, "out_lobby");
     expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+    expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe("");
+    confirmMirrorRelation(store, "out_lobby", "projector");
     expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
     expect(
       screen.getByRole("button", { name: "Stop mirroring" }),
@@ -479,6 +507,7 @@ describe("Aux Controller preview video continuity", () => {
     expect(within(stagedCard).getByTestId("hls-video-player")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
+    confirmMirrorRelation(store, "out_lobby", "");
     expect(stagedCard).toHaveAttribute("hidden");
     expect(selectResolvedOutputSlot(store.getState(), "out_lobby").info.name).toBe(
       "Changed while mirroring",
@@ -642,6 +671,7 @@ describe("Aux Controller preview video continuity", () => {
 
     for (let cycle = 0; cycle < 3; cycle += 1) {
       await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+      confirmMirrorRelation(store, "out_lobby", "projector");
       expect(stagedCard).not.toHaveAttribute("hidden");
       await waitFor(() => {
         expect(
@@ -657,6 +687,7 @@ describe("Aux Controller preview video continuity", () => {
       expect(seek).not.toHaveBeenCalled();
       expect(load.mock.contexts).not.toContain(stagedVideo);
       await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
+      confirmMirrorRelation(store, "out_lobby", "");
       expect(stagedCard).toHaveAttribute("hidden");
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
         stagedVideo,

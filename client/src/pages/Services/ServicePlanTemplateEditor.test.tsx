@@ -222,6 +222,37 @@ describe("ServicePlanTemplateEditor", () => {
     expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
   });
 
+  it("starts each template editing session with its notes collapsed", async () => {
+    const templateWithNote: ServicePlanTemplateDraft = {
+      ...savedTemplate,
+      sections: [
+        {
+          ...templateSections[0],
+          elements: [
+            {
+              ...templateSections[0].elements[0],
+              notes: plainTextToRichText("Opening cue"),
+            },
+          ],
+        },
+      ],
+    };
+    const user = userEvent.setup();
+    renderEditor({ template: templateWithNote });
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: /Expand notes/i }));
+    expect(await screen.findByRole("textbox", { name: "Notes" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByRole("button", { name: /Expand notes/i })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("button", { name: /Expand notes/i })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+  });
+
   it("opens a brand-new template straight into editing", () => {
     renderEditor({ template: createServicePlanTemplateDraft() });
 

@@ -38,7 +38,7 @@ const Calendar = ({
         months: "flex flex-col gap-4",
         month: "relative flex flex-col gap-4",
         month_caption:
-          "flex h-9 max-lg:h-11 items-center justify-center px-9 max-lg:px-11",
+          "flex h-8 max-lg:h-11 items-center justify-center px-9 max-lg:px-11",
         caption_label: "text-sm max-lg:text-base font-semibold text-white",
         dropdowns: "flex items-center justify-center gap-2 max-lg:gap-3",
         dropdown_root: "relative",
@@ -46,11 +46,11 @@ const Calendar = ({
           "cursor-pointer rounded-md border border-gray-700 bg-gray-900 px-2 py-1 text-sm max-lg:px-3 max-lg:py-2 max-lg:text-base font-medium text-gray-100 outline-none hover:border-gray-600 focus-visible:ring-2 focus-visible:ring-cyan-500/40",
         nav: "absolute inset-x-0 top-0 z-10 flex items-center justify-between",
         button_previous: cn(
-          "inline-flex h-7 w-7 max-lg:h-9 max-lg:w-9 items-center justify-center rounded-md border border-gray-700",
+          "inline-flex h-8 w-8 max-lg:h-[44px] max-lg:w-[44px] items-center justify-center rounded-md border border-gray-700",
           "text-gray-300 hover:bg-gray-800 hover:text-white disabled:opacity-40",
         ),
         button_next: cn(
-          "inline-flex h-7 w-7 max-lg:h-9 max-lg:w-9 items-center justify-center rounded-md border border-gray-700",
+          "inline-flex h-8 w-8 max-lg:h-[44px] max-lg:w-[44px] items-center justify-center rounded-md border border-gray-700",
           "text-gray-300 hover:bg-gray-800 hover:text-white disabled:opacity-40",
         ),
         month_grid: "w-full border-collapse",
@@ -58,9 +58,9 @@ const Calendar = ({
         weekday:
           "w-9 max-lg:flex-1 max-lg:w-auto text-xs max-lg:text-sm font-medium text-gray-400",
         week: "flex w-full mt-1 max-lg:gap-0.5",
-        day: "h-9 w-9 max-lg:h-auto max-lg:w-auto max-lg:min-w-0 max-lg:flex-1 p-0 text-center",
+        day: "h-8 w-8 max-lg:h-auto max-lg:w-auto max-lg:min-w-0 max-lg:flex-1 p-0 text-center",
         day_button: cn(
-          "inline-flex h-9 w-9 max-lg:h-10 max-lg:w-full max-lg:min-h-10 items-center justify-center rounded-md font-normal max-lg:text-base",
+          "inline-flex h-8 w-8 max-lg:h-auto max-lg:w-full max-lg:min-h-[44px] items-center justify-center rounded-md font-normal max-lg:text-base",
           "text-gray-100 hover:bg-gray-800 aria-selected:opacity-100",
         ),
         selected: cn(
@@ -94,7 +94,7 @@ const Calendar = ({
             aria-label={ariaLabel}
             value={value}
             onChange={onChange}
-            className="cursor-pointer rounded-md border border-gray-700 bg-gray-900 px-2 py-1 text-sm max-lg:px-3 max-lg:py-2 max-lg:text-base font-medium text-gray-100 outline-none hover:border-gray-600 focus-visible:ring-2 focus-visible:ring-cyan-500/40"
+            className="h-8 min-h-[32px] cursor-pointer rounded-md border border-gray-700 bg-gray-900 px-2 py-1 text-sm max-lg:h-auto max-lg:min-h-[44px] max-lg:px-3 max-lg:py-2 max-lg:text-base font-medium text-gray-100 outline-none hover:border-gray-600 focus-visible:ring-2 focus-visible:ring-cyan-500/40"
           >
             {options?.map((option) => (
               <option key={option.value} value={option.value} disabled={option.disabled}>

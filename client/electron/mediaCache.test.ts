@@ -186,6 +186,42 @@ describe("MediaCacheManager", () => {
     expect(maximumActive).toBeLessThanOrEqual(3);
   });
 
+  it("keeps the download limit across simultaneous renderer cache requests", async () => {
+    const manager = new MediaCacheManager();
+    const releases: Array<() => void> = [];
+    let active = 0;
+    let maximumActive = 0;
+    const downloadMediaInternal = jest
+      .fn()
+      .mockImplementation((url: string) => new Promise<string | null>((resolve) => {
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        releases.push(() => {
+          active -= 1;
+          resolve(`${url}.cached`);
+        });
+      }));
+    manager["downloadMediaInternal"] = downloadMediaInternal;
+    const firstRequest = manager.ensureMediaCached(
+      Array.from({ length: 5 }, (_, index) => `https://cdn.example.com/a-${index}.mp4`),
+    );
+    const secondRequest = manager.ensureMediaCached(
+      Array.from({ length: 5 }, (_, index) => `https://cdn.example.com/b-${index}.mp4`),
+    );
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    await tick();
+    expect(downloadMediaInternal).toHaveBeenCalledTimes(3);
+    for (let index = 0; index < 10; index += 1) {
+      await tick();
+      releases.shift()?.();
+    }
+    await Promise.all([firstRequest, secondRequest]);
+
+    expect(downloadMediaInternal).toHaveBeenCalledTimes(10);
+    expect(maximumActive).toBe(3);
+  });
+
   it("returns cache metadata for the dev prepared-video picker", () => {
     const manager = new MediaCacheManager();
     const localPath = join(tempRoot, "media-cache", "clip.mp4");

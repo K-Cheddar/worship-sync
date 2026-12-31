@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <link rel="icon" href="/favicon.ico" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>WorshipSync</title>
     <link rel="manifest" href="/manifest.json" />
     <link rel="apple-touch-icon" href="/logo192.png" />
@@ -11,9 +11,8 @@
     <!-- iOS Safari ignores the manifest's display/name; these are its equivalents. -->
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <!-- Opaque, not "black-translucent": translucent draws web content *under* the
-         status bar, and the app does not yet apply env(safe-area-inset-top)
-         padding. Switch to black-translucent only alongside that layout work. -->
+    <!-- The application toolbar applies the top safe-area inset. Keep the status
+         bar opaque so its background remains distinct from application content. -->
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="WorshipSync" />
     <!-- <link rel="stylesheet" href="/initial.css" /> -->
@@ -46,7 +45,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' https: http: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; style-src 'self' 'unsafe-inline' https: http: data:; font-src 'self' data: https: http:; img-src 'self' data: blob: media-cache: worshipsync-media: https: http:; media-src 'self' blob: media-cache: worshipsync-media: https://www.worshipsync.net https://local.worshipsync.net:5000 https://*.mux.com https://*.edgemv.mux.com https://*.r2.cloudflarestorage.com; connect-src 'self' https: http: ws: wss: media-cache: worshipsync-media:; frame-src 'self' blob: https: http:; worker-src 'self' blob: https:; child-src 'self' blob: https:; object-src 'none'; base-uri 'self';"
+      content="default-src 'self' https: http: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; style-src 'self' 'unsafe-inline' https: http: data:; font-src 'self' data: https: http:; img-src 'self' data: blob: media-cache: worshipsync-media: https: http:; media-src 'self' blob: media-cache: worshipsync-media: https://www.worshipsync.net https://*.mux.com https://*.edgemv.mux.com https://*.r2.cloudflarestorage.com; connect-src 'self' https: http: ws: wss: media-cache: worshipsync-media:; frame-src 'self' blob: https: http:; worker-src 'self' blob: https:; child-src 'self' blob: https:; object-src 'none'; base-uri 'self';"
     />
   </head>
   <body

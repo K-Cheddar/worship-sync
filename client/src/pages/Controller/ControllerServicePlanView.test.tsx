@@ -201,7 +201,11 @@ describe("ControllerServicePlanView", () => {
     expect(songPill).toHaveClass("border-cyan-400/60", "bg-cyan-950/60", "text-cyan-50", "hover:border-cyan-300", "focus-visible:ring-cyan-300");
     expect(scripturePill).toHaveClass("border-violet-400/60", "bg-violet-950/60", "text-violet-50", "hover:border-violet-300", "focus-visible:ring-violet-300");
     for (const pill of [songPill, scripturePill]) {
-      expect(pill).toHaveClass("min-w-0", "max-w-full", "whitespace-normal", "py-0.5", "focus-visible:ring-2");
+      expect(pill).toHaveClass(
+        "min-w-0", "max-w-full", "whitespace-normal",
+        "min-h-[1.75rem]", "max-md:min-h-[2rem]",
+        "px-[0.5rem]", "gap-[0.25rem]", "focus-visible:ring-2",
+      );
       // eslint-disable-next-line testing-library/no-node-access -- The decorative SVG is intentionally hidden from accessible queries.
       const eye = pill.querySelector(".lucide-eye");
       expect(eye).toBeInTheDocument();
@@ -648,7 +652,7 @@ describe("ControllerServicePlanView", () => {
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(store.getState().itemList).toBe(outlineStateBefore);
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", {
       name: "View Song: Same Song (attachment 2 of 2)",
     }));
@@ -687,7 +691,7 @@ describe("ControllerServicePlanView", () => {
     expect(screen.getByRole("heading", { name: "Lyrics — Pending song" })).toBeInTheDocument();
     expect(screen.getByText("Attached pending lyrics")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     const missingElement: ServicePlanElement = {
       id: "missing-song",
       type: "song",

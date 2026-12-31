@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { assertNavigationTabIndicator } from './assertNavigationTabIndicator.mjs';
 
 // Exercise the production Account route and shell in Chromium with stable account state.
 const require = createRequire(import.meta.url);
@@ -114,18 +115,23 @@ try {
   await page.getByRole('status', { name: 'Loading people' }).waitFor();
   await page.request.get('http://127.0.0.1:3108/__e2e/release-people');
   await page.getByRole('heading', { name: 'People' }).waitFor();
+  await assertNavigationTabIndicator(page, 'Access pages', 'People');
   const mobilePrimary = page.getByRole('navigation', { name: 'Primary navigation' });
-  assert.equal(await mobilePrimary.getByRole('link').count(), 3, 'mobile bottom bar must have exactly three destinations');
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Access' }).getAttribute('aria-current'), 'page');
+  assert.equal(await mobilePrimary.getByRole('link').count(), 4, 'Administration uses Home and its three existing navigation groups');
+  for (const label of ['Home', 'Access', 'Service Tools', 'Settings']) assert.equal(await mobilePrimary.getByRole('link', { name: label, exact: true }).count(), 1);
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'Access', exact: true }).getAttribute('aria-current'), 'page');
   const pendingToolbar = page.locator('[data-app-toolbar]');
-  await mobilePrimary.getByRole('link', { name: 'Service Tools' }).click();
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Controllers' }).click();
   await page.getByRole('navigation', { name: 'Service Tools pages' }).getByRole('tab', { name: 'Controllers' }).waitFor();
   await page.getByRole('status', { name: 'Loading controllers' }).waitFor();
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Service Tools' }).getAttribute('aria-current'), 'page', 'group selection should update before the controller import resolves');
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'Service Tools', exact: true }).getAttribute('aria-current'), 'page', 'the contextual group should follow the pending account route');
   assert.equal(await page.getByRole('tab', { name: 'Controllers' }).getAttribute('aria-selected'), 'true', 'secondary selection should update before the controller import resolves');
-  await mobilePrimary.getByRole('link', { name: 'Settings' }).click();
+  await assertNavigationTabIndicator(page, 'Service Tools pages', 'Controllers');
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Branding' }).click();
   await page.getByRole('status', { name: 'Loading branding' }).waitFor();
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Settings' }).getAttribute('aria-current'), 'page', 'latest group selection should win while imports are pending');
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'Settings', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await page.getByRole('tab', { name: 'Branding' }).getAttribute('aria-selected'), 'true');
   await page.request.get('http://127.0.0.1:3108/__e2e/release-controllers');
   await page.getByRole('status', { name: 'Loading branding' }).waitFor();
@@ -152,7 +158,8 @@ try {
   assert.equal(await page.getByRole('dialog', { name: 'Menu' }).count(), 0, 'the mobile menu should close after navigation is accepted');
   await page.request.get('http://127.0.0.1:3108/__e2e/release-setup');
   await page.getByRole('heading', { name: 'Devices & security' }).waitFor();
-  await mobilePrimary.getByRole('link', { name: 'Service Tools' }).click();
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Controllers' }).click();
   await page.getByRole('heading', { name: 'Controllers' }).waitFor();
   assert.equal(await page.getByRole('status', { name: 'Loading controllers' }).count(), 0, 'a warm route should render without a lingering skeleton');
   assert.equal(await page.locator('[data-app-toolbar]').getByRole('heading').count(), 0, 'mobile toolbar should omit the redundant page title');
@@ -194,6 +201,7 @@ try {
   await page.goto('http://127.0.0.1:3108/account-navigation#/account/data-transfer');
   await page.getByRole('status', { name: 'Loading data export' }).waitFor();
   assert.equal(await page.getByRole('tab', { name: 'Data export' }).getAttribute('aria-selected'), 'true');
+  await assertNavigationTabIndicator(page, 'Settings pages', 'Data export');
   await page.request.get('http://127.0.0.1:3108/__e2e/release-data-transfer');
   const dataExportButton = page.getByRole('button', { name: 'Download all CSVs' });
   await dataExportButton.waitFor();
@@ -228,14 +236,19 @@ try {
 
   await page.goto('http://127.0.0.1:3108/account-navigation#/account/workspace?denied=1');
   await page.getByText('You need admin access to manage this church.').waitFor();
-  assert.equal(await page.getByRole('navigation', { name: 'Primary navigation' }).count(), 0, 'restricted users must not receive the new shortcuts');
+  const restrictedPrimary = page.getByRole('navigation', { name: 'Primary navigation' });
+  for (const label of ['Home', 'Song Library', 'More']) assert.equal(await restrictedPrimary.getByRole('link', { name: label, exact: true }).count(), 1, 'the shared app destinations remain available outside the restricted administration section');
+  assert.equal(await restrictedPrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await page.getByRole('navigation', { name: 'Church administration sections' }).count(), 0, 'restricted users must not receive administration links');
 
-  for (const [width, height] of [[375, 812], [390, 844], [768, 1024], [844, 600], [1024, 768], [1440, 900]]) {
+  for (const [width, height] of [[320, 568], [360, 740], [375, 812], [390, 844], [430, 932], [768, 1024], [844, 600], [1024, 768], [1440, 900]]) {
     await page.setViewportSize({ width, height });
     await page.goto(`http://127.0.0.1:3108/account-navigation?viewport=${width}x${height}#/account/data-transfer`);
     await page.getByRole('button', { name: 'Download all CSVs' }).waitFor();
     const mobile = width < 1024;
+    if (mobile) {
+      await assertNavigationTabIndicator(page, 'Settings pages', 'Data export');
+    }
     assert.equal(await page.getByRole('navigation', { name: 'Primary navigation' }).isVisible(), mobile, `bottom bar visibility at ${width}px`);
     assert.equal(await page.getByRole('navigation', { name: 'Church administration sections' }).isVisible(), !mobile, `desktop sidebar visibility at ${width}px`);
     assert.equal(await page.getByRole('navigation', { name: 'Settings pages' }).isVisible(), mobile, `route tab visibility at ${width}px`);

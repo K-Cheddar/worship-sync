@@ -124,6 +124,14 @@ describe("addSection / removeSection / renameSection", () => {
     expect(sections[0].name).toBe("Renamed");
     expect(sections[1].name).toBe("b");
   });
+
+  it("returns the original sections for a repeated or missing section rename", () => {
+    const first = section("a", { name: "Welcome" });
+    const second = section("b");
+    const sections = [first, second];
+    expect(renameSection(sections, "a", "Welcome")).toBe(sections);
+    expect(renameSection(sections, "missing", "Welcome")).toBe(sections);
+  });
 });
 
 describe("replaceMatchingPendingSongReferences", () => {
@@ -271,6 +279,25 @@ describe("addElement / removeElement / updateElement", () => {
       // operators no longer pick a type.
       type: "free",
     });
+  });
+
+  it("returns the original sections for a no-op element update", () => {
+    const withElements = addElement([section("a"), section("b")], "a");
+    const otherSection = withElements[1];
+    const elementId = withElements[0].elements[0].id;
+    const title = withElements[0].elements[0].title;
+
+    expect(updateElement(withElements, "a", elementId, { title })).toBe(withElements);
+    expect(updateElement(withElements, "missing", elementId, { title })).toBe(withElements);
+    expect(withElements[1]).toBe(otherSection);
+
+    const changed = updateElement(withElements, "a", elementId, {
+      assignedName: "Jamie",
+    });
+    expect(changed[0]).not.toBe(withElements[0]);
+    expect(changed[0].elements).not.toBe(withElements[0].elements);
+    expect(changed[0].elements[0]).not.toBe(withElements[0].elements[0]);
+    expect(changed[1]).toBe(otherSection);
   });
 
   it("derives the element kind from what gets attached to it", () => {

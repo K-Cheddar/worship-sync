@@ -1,3 +1,4 @@
+/* eslint-disable testing-library/no-node-access -- Verify the shared countdown face styles from the Redux page. */
 import { render, screen } from "@testing-library/react";
 import StreamInfo from "./StreamInfo";
 
@@ -25,21 +26,6 @@ jest.mock("../hooks/useNextServiceCountdownText", () => ({
   default: () => "1:00",
 }));
 
-jest.mock("../components/StreamInfo/StreamInfo", () => ({
-  __esModule: true,
-  default: ({
-    upcomingService,
-    timeText,
-  }: {
-    upcomingService?: { name?: string } | null;
-    timeText: string | null;
-  }) => (
-    <div data-testid="stream-info">
-      {upcomingService?.name ?? "none"} - {timeText ?? "none"}
-    </div>
-  ),
-}));
-
 describe("StreamInfo page", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -54,7 +40,7 @@ describe("StreamInfo page", () => {
     };
   });
 
-  it("renders from shared redux service times", () => {
+  it("renders and updates countdown appearance from shared redux service times", () => {
     mockState.undoable.present.serviceTimes.list = [
       {
         id: "service-1",
@@ -65,11 +51,26 @@ describe("StreamInfo page", () => {
       },
     ];
 
-    render(<StreamInfo />);
+    const view = render(<StreamInfo />);
 
-    expect(screen.getByTestId("stream-info")).toHaveTextContent(
-      "Sunday 9 AM - 1:00",
-    );
+    const initialFace = screen.getByText("Sunday 9 AM begins in").parentElement;
+    expect(initialFace?.style.color).toBe("rgb(255, 255, 255)");
+    expect(initialFace?.style.backgroundColor).toContain("rgba(0, 0, 0");
+
+    // A remote service-times sync updates the Redux list that this already-open
+    // page reads, so the countdown appearance changes without a page reload.
+    mockState.undoable.present.serviceTimes.list[0] = {
+      ...mockState.undoable.present.serviceTimes.list[0],
+      color: "#2864c8",
+      background: "transparent",
+      shouldShowName: false,
+    };
+    view.rerender(<StreamInfo />);
+
+    const updatedFace = screen.getByText("1:00").parentElement;
+    expect(updatedFace?.style.color).toBe("rgb(40, 100, 200)");
+    expect(updatedFace?.style.backgroundColor).toBe("transparent");
+    expect(screen.queryByText("Sunday 9 AM begins in")).not.toBeInTheDocument();
   });
 
   it("does not mutate expired overrides from a display surface", () => {

@@ -1,5 +1,5 @@
 import { Plus, TriangleAlert, Trash2, UserPlus, UserRound, X } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { useMemo, useState, type KeyboardEvent } from "react";
 import Button from "../../components/Button/Button";
 import HistorySuggestField from "../../components/HistorySuggestField/HistorySuggestField";
 import { ServicePlanMicrophoneChip } from "../../components/ServicePlanMicrophoneChip";
@@ -306,18 +306,46 @@ const ServicePlanAssigneeList = ({
   onEdit,
   onChange,
 }: ServicePlanAssigneeListProps) => {
+  const [openEquipmentMenu, setOpenEquipmentMenu] = useState<string | null>(null);
   // Adding a person is the most common edit on a row, so the affordance stays
   // in place rather than living only behind the Add menu. Nothing renders for
   // a viewer looking at an item nobody is assigned to.
   const canAddPerson = allowEdit && !structureOnly;
-  if (!assignees.length && !canAddPerson) return null;
 
-  const microphonesById = new Map(
-    microphones.map((microphone) => [microphone.id, microphone]),
+  const equipmentByAssignee = useMemo(() => {
+    const microphonesById = new Map(
+      microphones.map((microphone) => [microphone.id, microphone]),
+    );
+    const iems = iemEquipment.filter((item) => item.category === "iem");
+    const iemsById = new Map(iems.map((item) => [item.id, item]));
+    return new Map(assignees.map((assignee) => {
+      const takenMicrophones = takenMicrophoneIds(assignees, assignee.id);
+      const takenIems = new Set(
+        assignees.filter((candidate) => candidate.id !== assignee.id)
+          .flatMap((candidate) => candidate.iemIds || []),
+      );
+      return [assignee.id, {
+        assigneeMicrophones: (assignee.microphoneIds || [])
+          .map((id) => microphonesById.get(id))
+          .filter((microphone): microphone is ServicePlanMicrophone => Boolean(microphone)),
+        availableMicrophones: microphones.filter((microphone) =>
+          !takenMicrophones.has(microphone.id)
+          && !(assignee.microphoneIds || []).includes(microphone.id),
+        ),
+        assigneeIems: (assignee.iemIds || [])
+          .map((id) => iemsById.get(id))
+          .filter((item): item is ServiceEquipment => Boolean(item)),
+        availableIems: iems.filter((item) =>
+          !takenIems.has(item.id) && !(assignee.iemIds || []).includes(item.id),
+        ),
+      }] as const;
+    }));
+  }, [assignees, iemEquipment, microphones]);
+  const itemHasEquipment = useMemo(
+    () => assignees.some(hasServicePlanAssigneeEquipment),
+    [assignees],
   );
-  const iems = iemEquipment.filter((item) => item.category === "iem");
-  const iemsById = new Map(iems.map((item) => [item.id, item]));
-  const itemHasEquipment = assignees.some(hasServicePlanAssigneeEquipment);
+  if (!assignees.length && !canAddPerson) return null;
   const scheduleAvailabilityHint = scheduledEquipmentStatus === "loading"
     ? "Checking schedule…"
     : scheduledEquipmentStatus === "unavailable"
@@ -363,27 +391,14 @@ const ServicePlanAssigneeList = ({
         </div>
         {assignees.map((assignee, assigneeIndex) => {
           const isUnassigned = isUnassignedServicePlanAssignee(assignee);
-          const assigneeMicrophones = (assignee.microphoneIds || [])
-            .map((microphoneId) => microphonesById.get(microphoneId))
-            .filter((microphone): microphone is ServicePlanMicrophone =>
-              Boolean(microphone),
-            );
-          const taken = takenMicrophoneIds(assignees, assignee.id);
-          const availableMicrophones = microphones.filter(
-            (microphone) =>
-              !taken.has(microphone.id)
-              && !(assignee.microphoneIds || []).includes(microphone.id),
-          );
-          const takenIemIds = new Set(
-            assignees.filter((candidate) => candidate.id !== assignee.id)
-              .flatMap((candidate) => candidate.iemIds || []),
-          );
-          const assigneeIems = (assignee.iemIds || [])
-            .map((id) => iemsById.get(id))
-            .filter((item): item is ServiceEquipment => Boolean(item));
-          const availableIems = iems.filter(
-            (item) => !takenIemIds.has(item.id) && !(assignee.iemIds || []).includes(item.id),
-          );
+          const equipment = equipmentByAssignee.get(assignee.id);
+          if (!equipment) return null;
+          const {
+            assigneeMicrophones,
+            availableMicrophones,
+            assigneeIems,
+            availableIems,
+          } = equipment;
           // In a template an unnamed row is a position in the order the dated
           // plan hands microphones out in; a named one is a standing group.
           const label =
@@ -489,12 +504,9 @@ const ServicePlanAssigneeList = ({
               {assigneeMicrophones.map((microphone) => {
                 const scheduledHolders =
                   scheduledEquipmentHolders?.get(microphone.id) || [];
-                const replaceableMicrophones = microphones.filter(
-                  (candidate) =>
-                    candidate.id !== microphone.id
-                    && !taken.has(candidate.id)
-                    && !(assignee.microphoneIds || []).includes(candidate.id),
-                );
+                const replaceableMicrophones = availableMicrophones;
+                const replaceMenuKey = `replace:${assignee.id}:${microphone.id}`;
+                const replaceMenuOpen = openEquipmentMenu === replaceMenuKey;
                 const microphoneChip = (
                   <ServicePlanMicrophoneChip
                     microphone={microphone}
@@ -525,7 +537,10 @@ const ServicePlanAssigneeList = ({
                     className="inline-flex min-w-0 max-w-full items-center gap-0.5"
                   >
                     {allowEdit && replaceableMicrophones.length > 0 ? (
-                      <DropdownMenu>
+                      <DropdownMenu
+                        open={replaceMenuOpen}
+                        onOpenChange={(open) => setOpenEquipmentMenu(open ? replaceMenuKey : null)}
+                      >
                         <DropdownMenuTrigger asChild>
                           <Button
                             type="button"
@@ -543,7 +558,7 @@ const ServicePlanAssigneeList = ({
                             </DropdownMenuLabel>
                           ) : null}
                           <div className="scrollbar-portal max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height,24rem))] overflow-x-hidden overflow-y-auto overscroll-contain p-1">
-                            {replaceableMicrophones.map((candidate) => {
+                            {replaceMenuOpen ? replaceableMicrophones.map((candidate) => {
                               const candidateHolders = scheduledEquipmentHolders?.get(candidate.id) || [];
                               return (
                                 <DropdownMenuItem
@@ -573,7 +588,7 @@ const ServicePlanAssigneeList = ({
                                   )}
                                 </DropdownMenuItem>
                               );
-                            })}
+                            }) : null}
                           </div>
                         </DropdownMenuContent>
                       </DropdownMenu>
@@ -659,7 +674,10 @@ const ServicePlanAssigneeList = ({
               {allowEdit && availableMicrophones.length > 0 ? (
                 // Default modal menu + inner scroller: wheel works under Sheet
                 // RemoveScroll, and scrollbar-portal matches app chrome.
-                <DropdownMenu>
+                <DropdownMenu
+                  open={openEquipmentMenu === `add-mic:${assignee.id}`}
+                  onOpenChange={(open) => setOpenEquipmentMenu(open ? `add-mic:${assignee.id}` : null)}
+                >
                   <DropdownMenuTrigger asChild>
                     <Button
                       type="button"
@@ -684,7 +702,7 @@ const ServicePlanAssigneeList = ({
                       </DropdownMenuLabel>
                     ) : null}
                     <div className="scrollbar-portal max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height,24rem))] overflow-x-hidden overflow-y-auto overscroll-contain p-1">
-                      {availableMicrophones.map((microphone) => {
+                      {openEquipmentMenu === `add-mic:${assignee.id}` ? availableMicrophones.map((microphone) => {
                         const scheduledHolders =
                           scheduledEquipmentHolders?.get(microphone.id) || [];
                         const scheduledLabel = scheduledHolders.length
@@ -719,14 +737,17 @@ const ServicePlanAssigneeList = ({
                             )}
                           </DropdownMenuItem>
                         );
-                      })}
+                      }) : null}
                     </div>
                   </DropdownMenuContent>
                 </DropdownMenu>
               ) : null}
 
               {allowEdit && availableIems.length ? (
-                <DropdownMenu>
+                <DropdownMenu
+                  open={openEquipmentMenu === `add-iem:${assignee.id}`}
+                  onOpenChange={(open) => setOpenEquipmentMenu(open ? `add-iem:${assignee.id}` : null)}
+                >
                   <DropdownMenuTrigger asChild>
                     <Button
                       type="button"
@@ -744,7 +765,7 @@ const ServicePlanAssigneeList = ({
                         {scheduleAvailabilityHint}
                       </DropdownMenuLabel>
                     ) : null}
-                    {availableIems.map((iem) => {
+                    {openEquipmentMenu === `add-iem:${assignee.id}` ? availableIems.map((iem) => {
                       const scheduledHolders = scheduledEquipmentHolders?.get(iem.id) || [];
                       return (
                         <DropdownMenuItem
@@ -760,7 +781,7 @@ const ServicePlanAssigneeList = ({
                           </span>
                         </DropdownMenuItem>
                       );
-                    })}
+                    }) : null}
                   </DropdownMenuContent>
                 </DropdownMenu>
               ) : null}

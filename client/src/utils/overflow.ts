@@ -514,8 +514,39 @@ export const formatLyrics = (
   const selectedArrangement = item.selectedArrangement || 0;
   const selectedSlide = item.selectedSlide || 1;
   const arrangements = item.arrangements || [];
-  const slides = arrangements[selectedArrangement].slides || [];
-  const slide = slides[selectedSlide];
+  const selectedArrangementSlides = arrangements[selectedArrangement].slides || [];
+  const hasUsableSlideTemplates = (slides: ItemSlideType[]) =>
+    slides.length > 0 && slides.every((candidate) => candidate.boxes?.length > 1);
+  const inheritedSlideTemplates = arrangements.find((arrangement, index) =>
+    index !== selectedArrangement && hasUsableSlideTemplates(arrangement.slides || []),
+  )?.slides;
+  const createDefaultTemplateSlide = (type: SlideType, name: string, words: string) => {
+    const boxes = [
+      createBox({ words: "", width: 100, height: 100 }),
+      createBox({
+        words,
+        width: 100,
+        height: 100,
+        fontSize: DEFAULT_FONT_PX,
+        fontColor: "rgba(255, 255, 255, 1)",
+        transparent: true,
+        topMargin: 3,
+        sideMargin: 4,
+      }),
+    ];
+    return createNewSlide({ type, name, boxes, words: ["", words] });
+  };
+  // New arrangements have no slide layout yet. Reuse this song's existing
+  // layout as a template, or make a standard title/body/blank set for a new
+  // song whose arrangements have not been presented before.
+  const slides = hasUsableSlideTemplates(selectedArrangementSlides)
+    ? selectedArrangementSlides
+    : inheritedSlideTemplates || [
+      createDefaultTemplateSlide("Title", "Title", item.name || " "),
+      createDefaultTemplateSlide("Verse", "Verse 1", " "),
+      createDefaultTemplateSlide("Blank", "Blank", " "),
+    ];
+  const slide = slides[selectedSlide] ?? slides[1] ?? slides[0];
 
   const boxes = slides[0].boxes;
   const lastSlide = slides.length - 1;

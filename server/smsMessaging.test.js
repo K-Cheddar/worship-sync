@@ -12,6 +12,7 @@ import {
 import { buildTeamIntakeSms, measureSmsMessage } from "./smsMessage.js";
 import {
   createFakeSmsProvider,
+  createSmsProviderForConfig,
   createTwilioSmsProvider,
   SMS_PROVIDER_REQUEST_TIMEOUT_MS,
   normalizeTwilioStatus,
@@ -25,6 +26,16 @@ import {
 } from "./smsDeliveryAttempts.js";
 
 const member = (phoneNumber) => ({ memberId: "member_1", phoneNumber });
+
+test("safe development mode refuses to construct the external SMS provider", () => {
+  assert.throws(
+    () => createSmsProviderForConfig({
+      config: { twilioAccountSid: "ACsynthetic" },
+      env: { WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY: "true" },
+    }),
+    { code: "external_delivery_disabled", statusCode: 503 },
+  );
+});
 
 test("SMS eligibility requires a church-scoped opted-in consent", () => {
   assert.equal(

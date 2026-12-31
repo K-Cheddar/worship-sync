@@ -112,12 +112,18 @@ function buildMediaActionSlots(
   showMoveSelect: boolean,
   showMediaRename: boolean,
 ): MediaActionSlot[] {
-  const nonDelete = mediaActions.filter((a) => !DELETE_IDS.has(a.id));
+  const nonDelete = mediaActions.filter(
+    (a) => !DELETE_IDS.has(a.id) && !a.overflowOnly,
+  );
+  const overflowOnly = mediaActions.filter(
+    (a) => !DELETE_IDS.has(a.id) && a.overflowOnly,
+  );
   const deleteActions = mediaActions.filter((a) => DELETE_IDS.has(a.id));
   const slots: MediaActionSlot[] = [];
   for (const a of nonDelete) slots.push({ kind: "action", action: a });
   if (showMediaRename) slots.push({ kind: "renameMedia" });
   if (showMoveSelect) slots.push({ kind: "move" });
+  for (const a of overflowOnly) slots.push({ kind: "action", action: a });
   for (const a of deleteActions) slots.push({ kind: "action", action: a });
   return slots;
 }
@@ -395,7 +401,14 @@ const MediaLibraryActionBar = ({
     folderNew,
   ]);
   const [folderInlineCount, setFolderInlineCount] = useState(folderSlots.length);
-  const [mediaInlineCount, setMediaInlineCount] = useState(mediaSlots.length);
+  const firstOverflowOnlyMediaSlot = mediaSlots.findIndex(
+    (slot) => slot.kind === "action" && slot.action.overflowOnly,
+  );
+  const maxMediaInlineCount =
+    firstOverflowOnlyMediaSlot >= 0
+      ? firstOverflowOnlyMediaSlot
+      : mediaSlots.length;
+  const [mediaInlineCount, setMediaInlineCount] = useState(maxMediaInlineCount);
   /** More (⋯) menu: drill-in panels replace content (no side submenus). */
   const [overflowMenuView, setOverflowMenuView] = useState<
     "actions" | "moveFolders" | "nestedActionMenu"
@@ -541,7 +554,7 @@ const MediaLibraryActionBar = ({
     const measure = measureRef.current;
     if (!row || !measure) {
       setFolderInlineCount(folderSlots.length);
-      setMediaInlineCount(mediaSlots.length);
+      setMediaInlineCount(maxMediaInlineCount);
       return;
     }
     const folderBtns = measure.querySelectorAll<HTMLElement>(
@@ -551,7 +564,12 @@ const MediaLibraryActionBar = ({
       "[data-measure-action-btn]",
     );
     const folderWidths = [...folderBtns].map((b) => b.offsetWidth);
-    const mediaWidths = [...mediaBtns].map((b) => b.offsetWidth);
+    const mediaWidths = [...mediaBtns].map((button, index) => {
+      const slot = mediaSlots[index];
+      return slot?.kind === "action" && slot.action.overflowOnly
+        ? Number.MAX_SAFE_INTEGER
+        : button.offsetWidth;
+    });
     const wDone =
       showMultiSelectDone && doneMeasureRef.current
         ? doneMeasureRef.current.offsetWidth
@@ -559,7 +577,7 @@ const MediaLibraryActionBar = ({
     const W = row.clientWidth;
     if (W < MIN_MEASURED_ROW_WIDTH_PX) {
       setFolderInlineCount(folderSlots.length);
-      setMediaInlineCount(mediaSlots.length);
+      setMediaInlineCount(maxMediaInlineCount);
       return;
     }
     const { folderInline, mediaInline } = bestToolbarSplit(
@@ -570,7 +588,7 @@ const MediaLibraryActionBar = ({
     );
     setFolderInlineCount(folderInline);
     setMediaInlineCount(mediaInline);
-  }, [folderSlots, mediaSlots, showMultiSelectDone]);
+  }, [folderSlots, maxMediaInlineCount, mediaSlots, showMultiSelectDone]);
 
   useLayoutEffect(() => {
     recalcToolbarLayout();
@@ -902,7 +920,7 @@ const MediaLibraryActionBar = ({
         <div
           ref={toolbarRowRef}
           data-media-library-toolbar-row
-          className="relative flex min-h-8 max-md:min-h-12 min-w-0 flex-nowrap items-center gap-1"
+          className="relative flex min-h-[32px] max-md:min-h-12 min-w-0 flex-nowrap items-center gap-1"
         >
           <div
             ref={measureRef}
@@ -1145,7 +1163,7 @@ const MediaLibraryActionBar = ({
           <div
             ref={actionsFlexRef}
             data-media-library-actions-flex
-            className="flex min-h-8 max-md:min-h-12 min-w-0 flex-1 flex-nowrap items-center gap-2"
+            className="flex min-h-[32px] max-md:min-h-12 min-w-0 flex-1 flex-nowrap items-center gap-2"
           >
             {inlineMediaSlots.map((slot, i) => {
               if (slot.kind === "action") {
@@ -1273,6 +1291,10 @@ const MediaLibraryActionBar = ({
                               )}
                               title={slot.action.supportingText}
                               onSelect={(e) => {
+                                if (slot.action.closeOnSelect) {
+                                  slot.action.onClick?.();
+                                  return;
+                                }
                                 e.preventDefault();
                                 slot.action.onClick?.();
                               }}

@@ -1,6 +1,10 @@
 // Re-export WindowType from windowState for use in React code
 // The actual type is defined in electron/windowState.ts
 import type { ResourcePolicy } from "../../electron/resourceGovernor";
+import type {
+  ViewMediaInFolderReference,
+  ViewMediaInFolderResult,
+} from "./mediaReveal";
 /**
  * Key identifying a display window. The original surfaces keep "projector",
  * "monitor", and "board"; a window opened for a display output uses that
@@ -78,13 +82,31 @@ export interface Display {
 }
 
 export interface WindowState {
+  /** Saved display preference, retained while that screen is disconnected. */
   displayId?: number;
+  /** Current physical placement while the native window is open. */
+  actualDisplayId?: number;
+  status?: "loading" | "ready" | "failed";
+  error?: string;
+  /** The page finished its main-frame load; initial paint is tracked separately by status. */
+  mainFrameLoaded?: boolean;
   x?: number;
   y?: number;
   width?: number;
   height?: number;
   isFullScreen?: boolean;
+  /** Explicit per-workstation override; absent means the surface default. */
+  alwaysOnTopPreference?: boolean;
 }
+
+export type WindowPlacementResult =
+  | "placed"
+  | "display-unavailable"
+  | "window-not-open"
+  | "placement-failed"
+  | "window-load-failed"
+  | "shutting-down"
+  | "superseded";
 
 export interface WindowStatesInfo {
   /** Per-window state keyed by window key, each carrying whether it is open. */
@@ -141,11 +163,28 @@ export type DesktopVideoDownloadEvent = {
   result?: { width: number; height: number; duration: number; size: number };
 };
 
+export type ElectronFindInPageResult = {
+  sessionId: string;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+};
+
 export interface ElectronAPI {
   getAppVersion: () => Promise<string>;
   getPlatform: () => Promise<string>;
   isElectron: () => Promise<boolean>;
   isDev: () => Promise<boolean>;
+  findInPage?: (request: {
+    query: string;
+    sessionId: string;
+    forward: boolean;
+    findNext: boolean;
+  }) => Promise<boolean>;
+  stopFindInPage?: (sessionId: string) => Promise<boolean>;
+  onFindInPageResults?: (
+    callback: (result: ElectronFindInPageResult) => void,
+  ) => () => void;
   openExternalUrl: (
     url: string,
     options?: { allowArbitraryHttps?: boolean },
@@ -174,12 +213,22 @@ export interface ElectronAPI {
   moveWindowToDisplay: (
     windowType: WindowType,
     displayId: number,
-  ) => Promise<boolean>;
+  ) => Promise<WindowPlacementResult>;
+  openWindowOnDisplay: (
+    windowType: WindowType,
+    displayId: number,
+    surface?: "projector" | "monitor" | "stream",
+  ) => Promise<WindowPlacementResult>;
   setDisplayPreference: (
     windowType: WindowType,
     displayId: number,
   ) => Promise<boolean>;
+  setWindowAlwaysOnTop: (
+    windowType: WindowType,
+    enabled: boolean,
+  ) => Promise<boolean>;
   getDisplays: () => Promise<Display[]>;
+  onDisplaysChanged?: (callback: () => void) => () => void;
   /**
    * Flash a click-through "identify" glow on the given display (e.g. on menu hover).
    * `generation` is the menu-session token used to reject stale shows after close.
@@ -206,7 +255,7 @@ export interface ElectronAPI {
   onWindowStateChanged: (callback: () => void) => () => void;
   checkForUpdates: () => Promise<{
     available: boolean;
-    updateInfo?: unknown;
+    updateInfo?: { version?: string };
     error?: string;
     message?: string;
   }>;
@@ -248,6 +297,10 @@ export interface ElectronAPI {
   getMediaCacheMap: () => Promise<Record<string, string>>;
   getPreparedVideoSources?: () => Promise<PreparedVideoSourceInfo[]>;
   getLocalMediaPath: (url: string) => Promise<string | null>;
+  /** Optional so older Electron builds can omit this capability safely. */
+  showMediaInFolder?: (
+    reference: ViewMediaInFolderReference,
+  ) => Promise<ViewMediaInFolderResult>;
   cleanupUnusedMedia: (usedUrls: string[]) => Promise<void>;
   syncMediaCache: (
     mediaUrls: string[],
@@ -381,6 +434,9 @@ export interface ElectronAPI {
 }
 
 declare global {
+  /** Global alias for legacy test mocks and Window's preload bridge. */
+  type ElectronAPI = import("./electron").ElectronAPI;
+
   interface Window {
     electronAPI?: ElectronAPI;
     __ELECTRON__?: boolean;

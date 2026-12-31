@@ -13,6 +13,8 @@ type ServicePlanMicrophoneChipProps = {
    * Type always comes from `microphone.type` so every surface shows it.
    */
   details?: string[];
+  /** Keep read-only public allocation labels visible when space is limited. */
+  allowWrapping?: boolean;
   /** Trailing controls such as a remove button on editable assignee rows. */
   children?: ReactNode;
   theme?: "dark" | "light";
@@ -32,6 +34,7 @@ export const ServicePlanMicrophoneChip = ({
   className,
   iconClassName,
   details = [],
+  allowWrapping = false,
   children,
   theme = "dark",
 }: ServicePlanMicrophoneChipProps) => {
@@ -53,9 +56,10 @@ export const ServicePlanMicrophoneChip = ({
       className={cn(
         // Extra right padding when a remove control is slotted in — otherwise
         // the X sits flush against the pill edge on template/plan edit rows.
-        // The chip may be narrower than its label. Keep the full accessible
-        // name while truncating the visual label inside the available row.
-        "inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden whitespace-nowrap rounded border py-0.5 text-xs",
+        "inline-flex min-w-0 max-w-full items-center gap-1 rounded border py-0.5 text-xs",
+        allowWrapping
+          ? "flex-wrap overflow-visible whitespace-normal"
+          : "overflow-hidden whitespace-nowrap",
         children ? "pl-1.5 pr-2" : "px-1",
         !chromeStyle && (theme === "light"
           ? "border-slate-300 bg-slate-100 text-slate-900"
@@ -69,9 +73,15 @@ export const ServicePlanMicrophoneChip = ({
         color={microphone.color}
         className={cn("size-3.5 shrink-0", iconClassName)}
       />
-      <span className="min-w-0 flex-1 truncate">{microphone.name}</span>
+      <span className={cn(
+        "min-w-0 flex-1",
+        allowWrapping ? "[overflow-wrap:anywhere]" : "truncate",
+      )}>{microphone.name}</span>
       {detailLabel ? (
-        <span className="min-w-0 truncate font-normal opacity-80">· {detailLabel}</span>
+        <span className={cn(
+          "min-w-0 font-normal opacity-80",
+          allowWrapping ? "[overflow-wrap:anywhere]" : "truncate",
+        )}>· {detailLabel}</span>
       ) : null}
       {children}
     </span>

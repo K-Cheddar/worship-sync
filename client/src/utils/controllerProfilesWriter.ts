@@ -255,7 +255,10 @@ export const writeControllerOutputAssignment = async (
           return replace({
             ...raw,
             ...(outputIds.length !== latest.outputIds.length
-              ? { outputIds: outputIds.length ? outputIds : null }
+              ? {
+                  outputsConfigured: true,
+                  outputIds: outputIds.length ? outputIds : null,
+                }
               : {}),
             ...(defaultSendOutputIds.length !== latest.defaultSendOutputIds.length
               ? { defaultSendOutputIds: defaultSendOutputIds.length ? defaultSendOutputIds : null }

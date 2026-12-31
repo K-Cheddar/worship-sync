@@ -4,7 +4,30 @@ import {
   markVersionUpdateDismissed,
   getCachedChangelog,
   cacheChangelog,
+  getCouchDbAuthModeMismatch,
+  getServerVersionInfo,
 } from "./versionUtils";
+
+describe("CouchDB authentication mode compatibility", () => {
+  it("accepts matching advertised modes and explains mismatches or missing metadata", () => {
+    expect(getCouchDbAuthModeMismatch("scoped", "scoped")).toBeNull();
+    expect(getCouchDbAuthModeMismatch("legacy", "scoped")).toMatch(/client expects legacy mode, but the server uses scoped mode/);
+    expect(getCouchDbAuthModeMismatch("scoped", null)).toMatch(/does not advertise its CouchDB authentication mode/);
+  });
+
+  it("reads the auth mode advertised by the existing server version endpoint", async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "2.41.2", minSupportedWebVersion: null, couchDbAuthMode: "scoped" }),
+    }) as unknown as typeof fetch;
+    try {
+      await expect(getServerVersionInfo()).resolves.toMatchObject({ couchDbAuthMode: "scoped" });
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+});
 
 describe("isNewerVersion", () => {
   it("returns true when major version is higher", () => {

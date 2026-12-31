@@ -547,6 +547,38 @@ Let Your fire fall`;
       );
     });
 
+    it("returns the existing song on retry after the first write committed", async () => {
+      const notFound = Object.assign(new Error("missing"), { status: 404 });
+      let stored: Record<string, unknown> | null = null;
+      const db = {
+        get: jest.fn(async (id: string) => {
+          if (stored && stored._id === id) return stored;
+          throw notFound;
+        }),
+        put: jest.fn(async (doc: Record<string, unknown>) => {
+          stored = { ...doc, _rev: "1-song" };
+          return { ok: true, id: doc._id, rev: "1-song" };
+        }),
+      } as unknown as PouchDB.Database;
+      const input = {
+        name: "Retry Song",
+        formattedLyrics: [],
+        songOrder: [],
+        list: [],
+        db,
+        songId: "song-retry-operation",
+        background: "#000",
+        brightness: 100,
+      };
+
+      const first = await createNewSong(input);
+      const retry = await createNewSong(input);
+
+      expect(first._id).toBe("song-retry-operation");
+      expect(retry._id).toBe(first._id);
+      expect(db.put).toHaveBeenCalledTimes(1);
+    });
+
     it("persists song metadata on new songs when provided", async () => {
       const { formattedLyrics, songOrder } = createSections({
         unformattedLyrics: "Verse 1",

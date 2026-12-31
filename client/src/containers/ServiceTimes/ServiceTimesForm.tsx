@@ -33,9 +33,7 @@ import { ControllerInfoContext } from "../../context/controllerInfo";
 import { serverDate } from "../../utils/serverTime";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
 import { oneTimeServiceInstant } from "../../utils/teamScheduleOccurrences";
-
-const DEFAULT_COLOR = "#ffffff";
-const DEFAULT_BG = "#000000a1";
+import { resolveServiceTimeCountdownAppearance } from "./serviceTimeCountdownAppearance";
 
 type Props = {
   editingId: string | null;
@@ -53,13 +51,12 @@ const ServiceTimesForm = ({
   const { isMobile } = useContext(ControllerInfoContext) || {};
   const { timeZone } = useChurchServiceTimeZone();
   const isEditing = Boolean(editingId);
+  const initialAppearance = resolveServiceTimeCountdownAppearance(initialValues);
 
   // All form state lives here so typing doesn't re-render the parent
   const [name, setName] = useState(initialValues?.name ?? "");
-  const [color, setColor] = useState(initialValues?.color ?? DEFAULT_COLOR);
-  const [background, setBackground] = useState(
-    initialValues?.background ?? DEFAULT_BG,
-  );
+  const [color, setColor] = useState(initialAppearance.color);
+  const [background, setBackground] = useState(initialAppearance.background);
   const [recurrence, setRecurrence] = useState<RecurrenceType>(
     initialValues?.reccurence ?? "weekly",
   );
@@ -81,20 +78,17 @@ const ServiceTimesForm = ({
     (initialValues?.ordinal as MonthWeekOrdinal) ?? 1,
   );
   const [weekday, setWeekday] = useState<Weekday>(initialValues?.weekday ?? 3);
-  const [nameSize, setNameSize] = useState(initialValues?.nameFontSize ?? 12);
-  const [timeSize, setTimeSize] = useState(initialValues?.timeFontSize ?? 35);
-  const [position, setPosition] = useState<ServiceTimePosition>(
-    initialValues?.position ?? "top-right",
-  );
-  const [shouldShowName, setShouldShowName] = useState(
-    initialValues?.shouldShowName ?? true,
-  );
+  const [nameSize, setNameSize] = useState(initialAppearance.nameFontSize);
+  const [timeSize, setTimeSize] = useState(initialAppearance.timeFontSize);
+  const [position, setPosition] = useState<ServiceTimePosition>(initialAppearance.position);
+  const [shouldShowName, setShouldShowName] = useState(initialAppearance.shouldShowName);
 
   // Re-initialize when the service being edited changes (not on every initialValues reference change)
   useEffect(() => {
+    const appearance = resolveServiceTimeCountdownAppearance(initialValues);
     setName(initialValues?.name ?? "");
-    setColor(initialValues?.color ?? DEFAULT_COLOR);
-    setBackground(initialValues?.background ?? DEFAULT_BG);
+    setColor(appearance.color);
+    setBackground(appearance.background);
     setRecurrence(initialValues?.reccurence ?? "weekly");
     setTime(initialValues?.time ?? "10:00");
     setDateTimeISO(initialValues?.dateTimeISO ?? "");
@@ -104,10 +98,10 @@ const ServiceTimesForm = ({
     setEndDateISO(initialValues?.endDateISO ?? "");
     setOrdinal((initialValues?.ordinal as MonthWeekOrdinal) ?? 1);
     setWeekday(initialValues?.weekday ?? 3);
-    setNameSize(initialValues?.nameFontSize ?? 12);
-    setTimeSize(initialValues?.timeFontSize ?? 35);
-    setPosition(initialValues?.position ?? "top-right");
-    setShouldShowName(initialValues?.shouldShowName ?? true);
+    setNameSize(appearance.nameFontSize);
+    setTimeSize(appearance.timeFontSize);
+    setPosition(appearance.position);
+    setShouldShowName(appearance.shouldShowName);
     setPendingSetAllTime("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);

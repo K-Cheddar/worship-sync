@@ -59,7 +59,13 @@ const getPresenceRouteLabel = (presenceRoute?: string | null) => {
   return "Display";
 };
 
-const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" | "responsiveCompact" }) => {
+const UserSection = ({
+  variant = "default",
+  fillHeight = false,
+}: {
+  variant?: "default" | "compact" | "responsiveCompact" | "toolbarCompact";
+  fillHeight?: boolean;
+}) => {
   const {
     user,
     userEmail,
@@ -239,6 +245,17 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     return label;
   })();
 
+  const accountTriggerClassName =
+    variant === "toolbarCompact"
+      ? `${fillHeight ? "h-full" : "h-auto"} min-h-[44px]! max-lg:min-h-[44px]! max-lg:min-w-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!`
+      : variant === "compact"
+      ? fillHeight
+        ? "h-full min-h-0! max-md:min-h-[44px]! max-md:min-w-[44px]! rounded-md p-0! font-normal"
+        : "h-auto min-h-[44px]! min-w-[44px]! rounded-md p-0! font-normal"
+      : variant === "responsiveCompact"
+        ? `${fillHeight ? "h-full" : "h-auto"} min-h-[44px]! max-lg:min-h-[44px]! max-lg:px-2! max-md:px-1! max-lg:py-0! rounded-md font-normal lg:min-h-0!`
+        : "h-auto min-h-0! max-md:min-h-0! rounded-md font-normal";
+
   const accountBlock = (
     <PopoverPanel
       open={isAccountPopoverOpen}
@@ -249,44 +266,45 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
           variant="tertiary"
           gap="gap-2"
           padding="py-0.5 px-1"
-          className={variant === "compact"
-            ? "h-auto min-h-0! rounded-md p-0! font-normal"
-            : variant === "responsiveCompact"
-              ? "h-auto min-h-[44px]! max-lg:min-h-[44px]! max-lg:px-2! max-lg:py-0! rounded-md font-normal lg:min-h-0!"
-              : "h-auto min-h-0! max-md:min-h-0! rounded-md font-normal"}
+          className={accountTriggerClassName}
           aria-label={accountAriaLabel}
         >
-          {variant === "compact" ? (
-            <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-              {syncPending ? (
-                <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
-              ) : syncSettled ? (
-                <Cloud className="size-3.5 text-emerald-400" aria-label="Synced" />
-              ) : <span className="size-3.5 shrink-0" aria-hidden />}
-              <span className={`min-w-[3.5rem] text-xs ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}>
-                {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
+          {variant === "compact" || variant === "toolbarCompact" ? (
+            <div data-testid="toolbar-account-summary" className="flex min-w-0 items-center gap-2 whitespace-nowrap max-md:w-full max-md:max-w-[6.5rem] max-md:flex-col max-md:items-center max-md:gap-0.5 max-md:whitespace-normal">
+              <span data-testid="toolbar-sync-summary" className="contents max-md:inline-flex max-md:min-w-[4.5rem] max-md:items-center max-md:justify-center max-md:gap-1 max-md:whitespace-nowrap">
+                {syncPending ? (
+                  <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
+                ) : syncSettled ? (
+                  <Cloud className="size-3.5 text-emerald-400" aria-label="Synced" />
+                ) : <span className="size-3.5 shrink-0" aria-hidden />}
+                <span className={`min-w-[3.5rem] text-xs max-md:min-w-0 ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}>
+                  {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
+                </span>
               </span>
-              <span className="max-w-28 truncate text-sm font-semibold">
+              <span data-testid="toolbar-display-name" className="max-w-28 truncate text-sm font-semibold max-md:max-w-full max-md:text-center">
                 {toolbarFirstName || fullDisplayName || "—"}
               </span>
-              {!isMobile && !isDemo ? (
-                <span className="flex items-center gap-1 text-sm tabular-nums" title="Active sessions">
-                  <Icon svg={Users} size="xs" color="#22d3ee" />
-                  {activeCount}
-                </span>
-              ) : null}
-              {chat?.unreadCount ? (
-                <span className="flex items-center gap-1 text-sm tabular-nums text-cyan-300" title="Unread team chat">
-                  <Icon svg={MessageCircle} size="xs" color="#22d3ee" />
-                  {chat.unreadCount > 99 ? "99+" : chat.unreadCount}
-                </span>
-              ) : null}
+              <span className="contents max-md:flex max-md:items-center max-md:justify-center max-md:gap-2">
+                {!isMobile && !isDemo ? (
+                  <span className="flex items-center gap-1 text-sm tabular-nums" title="Active sessions">
+                    <Icon svg={Users} size="xs" color="#22d3ee" />
+                    {activeCount}
+                  </span>
+                ) : null}
+                {chat?.unreadCount ? (
+                  <span className="flex items-center gap-1 text-sm tabular-nums text-cyan-300" title="Unread team chat">
+                    <Icon svg={MessageCircle} size="xs" color="#22d3ee" />
+                    {chat.unreadCount > 99 ? "99+" : chat.unreadCount}
+                  </span>
+                ) : null}
+              </span>
             </div>
           ) : <div
-            className={`flex min-w-0 flex-col gap-1 items-start text-left ${ACCOUNT_TRIGGER_MAX_W} ${variant === "responsiveCompact" ? "max-lg:flex-row max-lg:items-center max-lg:gap-2 max-lg:max-w-none" : ""}`}
+            data-testid="toolbar-account-summary"
+            className={`flex min-w-0 flex-col gap-1 items-start text-left ${ACCOUNT_TRIGGER_MAX_W} ${variant === "responsiveCompact" ? "max-lg:flex-row max-lg:items-center max-lg:gap-2 max-lg:max-w-none max-md:w-full max-md:max-w-[6.5rem] max-md:flex-col max-md:items-center max-md:gap-0.5" : ""}`}
           >
             {(!isDemo || syncPending) ? (
-              <div className={`flex w-full min-w-0 items-center gap-1 ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:shrink-0" : ""}`}>
+              <div data-testid="toolbar-sync-summary" className={`flex w-full min-w-0 items-center gap-1 ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:shrink-0 max-md:w-full max-md:min-w-[4.5rem] max-md:justify-center" : ""}`}>
                 <div
                   className="flex min-w-0 flex-1 items-center gap-1 text-xs font-medium"
                   aria-live="polite"
@@ -349,8 +367,8 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
                 </span>
               </div>
             ) : null}
-            <div className={`flex min-w-0 w-full flex-col gap-0.5 text-center ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:flex-1 max-lg:text-left" : ""}`}>
-              <span className="w-full truncate text-sm font-semibold max-w-28">
+            <div className={`flex min-w-0 w-full flex-col gap-0.5 text-center ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:flex-1 max-lg:text-left max-md:w-full max-md:flex-none" : ""}`}>
+              <span data-testid="toolbar-display-name" className="w-full truncate text-sm font-semibold max-w-28 max-md:max-w-full max-md:text-center">
                 {toolbarFirstName || fullDisplayName || "—"}
               </span>
               {churchLine ? (
@@ -686,7 +704,13 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     </PopoverPanel>
   );
 
-  return <div className="flex min-w-0 items-center text-white">{accountBlock}</div>;
+  return (
+    <div
+      className={`flex min-w-0 items-center text-white ${fillHeight ? "h-full" : ""}`}
+    >
+      {accountBlock}
+    </div>
+  );
 };
 
 export default UserSection;

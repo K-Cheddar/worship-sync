@@ -213,6 +213,41 @@ describe("buildServicePlanOutlineItems", () => {
     } }));
   });
 
+  it("uses the captured church default for a plan-to-outline Scripture attachment with no saved version", async () => {
+    const plan: ServicePlan = { ...basePlan, sections: [{ id: "reading", name: "Reading", elements: [{
+      id: "reading", type: "bible", title: plainTextToRichText("Reading the Word"),
+      resources: [{
+        id: "john-reading",
+        type: "scripture",
+        title: "John 3:16",
+        data: { scripture: {
+          label: "John 3:16",
+          book: "John",
+          chapter: "3",
+          verseRange: "16",
+        } },
+      }],
+    }] }] };
+
+    await buildServicePlanOutlineItems({
+      plan,
+      currentList: [],
+      db: undefined,
+      songs: [],
+      defaultBibleVersion: "NLT",
+    });
+
+    expect(mockCreateBibleItem).toHaveBeenCalledWith(expect.objectContaining({
+      parsedRef: {
+        book: "John",
+        chapter: "3",
+        verseRange: "16",
+        version: "NLT",
+      },
+      defaultVersion: "nlt",
+    }));
+  });
+
   it("builds synced scriptures with the configured background, media, brightness, and font mode", async () => {
     const plan: ServicePlan = { ...basePlan, sections: [{ id: "reading", name: "Reading", elements: [{
       id: "reading", type: "bible", title: plainTextToRichText("Reading the Word"),

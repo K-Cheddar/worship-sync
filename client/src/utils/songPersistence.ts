@@ -1,6 +1,7 @@
 import type { DBItem, SongV2ArrangementDocument, SongV2Documents, SongV2RootDocument, SongV2SlideDocument } from "../types";
 import isEqual from "lodash/isEqual";
 import { applyPouchAudit } from "./pouchAudit";
+import { allDocsByKeysBatched } from "./nativeDatabaseQueries";
 import { normalizeItemSlides, normalizeSongForPersistence } from "./activeItemSlides";
 import {
   SongV2DocumentError,
@@ -150,7 +151,7 @@ const getReferencedDocuments = async <T,>(
   ids: string[],
 ): Promise<T[]> => {
   if (!ids.length) return [];
-  const result = await db.allDocs({ keys: ids, include_docs: true });
+  const result = await allDocsByKeysBatched(db, ids, { include_docs: true });
   return result.rows.flatMap((row) =>
     "doc" in row && row.doc ? [row.doc as unknown as T] : [],
   );

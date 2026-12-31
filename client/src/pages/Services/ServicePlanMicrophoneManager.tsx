@@ -543,7 +543,7 @@ const ServicePlanMicrophoneManager = ({
                     return (
                       <li
                         key={position.positionId}
-                        className="flex min-h-8 items-center gap-2 rounded-md border border-gray-800 bg-gray-900/60 px-2 py-1.5 text-sm text-gray-300"
+                        className="flex min-h-[32px] items-center gap-2 rounded-md border border-gray-800 bg-gray-900/60 px-2 py-1.5 text-sm text-gray-300"
                       >
                         {position.icon ? (
                           <PositionIconBadge

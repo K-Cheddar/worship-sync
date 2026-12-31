@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import CreditHistoryTextArea from "../CreditHistoryTextArea";
 
 describe("CreditHistoryTextArea", () => {
@@ -70,6 +71,26 @@ describe("CreditHistoryTextArea", () => {
 
     // After applying, the textarea value should be exactly "Alice"
     expect((textarea as HTMLTextAreaElement).value).toBe("Alice");
+  });
+
+  it("keeps the field editing session open when a suggestion is selected", async () => {
+    const user = userEvent.setup();
+    const onFieldBlur = jest.fn();
+    const onChange = jest.fn();
+    render(
+      <CreditHistoryTextArea
+        value="Al"
+        onChange={onChange}
+        historyLines={historyLines}
+        onFieldBlur={onFieldBlur}
+      />,
+    );
+    const textarea = screen.getByPlaceholderText("Text");
+    await user.click(textarea);
+    await user.click(screen.getByRole("option", { name: "Alice" }));
+
+    expect(onChange).toHaveBeenCalledWith("Alice");
+    expect(onFieldBlur).not.toHaveBeenCalled();
   });
 
   it("calls onRemoveHistoryLine when clicking the X on a suggestion", () => {

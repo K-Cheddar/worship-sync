@@ -132,17 +132,17 @@ const knownNameMatch = (candidate: string, knownPeople: string[]) => {
   return knownPeople.some((name) => name.toLocaleLowerCase().replace(/\s+/g, " ").trim() === normalized);
 };
 
-const extractScripture = (source: string) => {
+const extractScripture = (source: string, defaultBibleVersion?: string) => {
   for (const match of source.matchAll(scripturePattern)) {
     const matched = match[0].trim();
     const tokens = matched.split(/\s+/);
     for (let length = tokens.length; length > 0; length -= 1) {
       const text = tokens.slice(0, length).join(" ");
-      const parsed = parseBibleReference(text);
+      const parsed = parseBibleReference(text, defaultBibleVersion);
       if (parsed) return { text, parsed, index: match.index ?? 0 };
     }
   }
-  const parsed = parseBibleReference(source);
+  const parsed = parseBibleReference(source, defaultBibleVersion);
   return parsed ? { text: source.trim(), parsed, index: 0 } : undefined;
 };
 
@@ -160,12 +160,14 @@ export const classifyServicePlanningTitle = ({
   ledBy = "",
   songTitle = "",
   knownPeople = [],
+  defaultBibleVersion,
 }: {
   title: string;
   note?: string;
   ledBy?: string;
   songTitle?: string;
   knownPeople?: string[];
+  defaultBibleVersion?: string;
 }): ServicePlanningTitleClassification => {
   if (songTitle.trim()) {
     const urlParts = extractUrlParts(title, note);
@@ -185,7 +187,7 @@ export const classifyServicePlanningTitle = ({
   const parts: ServicePlanningTitlePart[] = [];
   const reasons: string[] = [];
   if (!remaining) reasons.push(SERVICE_PLANNING_EMPTY_TITLE_REASON);
-  const scripture = extractScripture(remaining);
+  const scripture = extractScripture(remaining, defaultBibleVersion);
   if (scripture) {
     parts.push({ kind: "scripture", value: scripture.text, destination: "scripture" });
     remaining = removeRange(remaining, scripture.index, scripture.text);

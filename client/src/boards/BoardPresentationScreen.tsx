@@ -39,6 +39,7 @@ const BoardPresentationScreen = ({
     loadBoard,
     loadItems,
     retryNow,
+    clearBoard,
     updateAlias,
   } = useBoardPresentationData(aliasId);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -66,6 +67,11 @@ const BoardPresentationScreen = ({
 
   useBoardEventStream(aliasId, (event) => {
     if (event.type === "connected") return;
+
+    if (event.type === "alias-deleted") {
+      clearBoard();
+      return;
+    }
 
     if (
       event.type === "board-presentation-updated" &&

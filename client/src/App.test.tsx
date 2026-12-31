@@ -5,6 +5,8 @@ import { StrictMode } from "react";
 import { configureStore } from "@reduxjs/toolkit";
 import App, { AppRoutes } from "./App";
 import * as startupDiagnostics from "./utils/startupDiagnostics";
+import { isCapacitorNative } from "./utils/environment";
+import * as platformCapabilities from "./utils/platformCapabilities";
 import { GlobalInfoContext } from "./context/globalInfo";
 import { createMockGlobalContext } from "./test/mocks";
 import {
@@ -28,6 +30,11 @@ import { creditsSlice } from "./store/creditsSlice";
 let mockBoardPending: Promise<void> | null = null;
 const mockControllerWrapperLifecycle = { mount: jest.fn(), unmount: jest.fn() };
 let mockBoardControllerPending: Promise<void> | null = null;
+const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 const mockGlobalManagerMounts = {
   chatProvider: jest.fn(),
   chatWindowHost: jest.fn(),
@@ -158,6 +165,10 @@ const createMockStore = () => {
 
 afterEach(() => {
   jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+  mockIsCapacitorNative.mockReturnValue(false);
+  mockGetPlatformCapabilities.mockReturnValue(
+    platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
+  );
   Object.values(mockGlobalManagerMounts).forEach((mount) => mount.mockClear());
 });
 
@@ -194,8 +205,24 @@ jest.mock("@cloudinary/url-gen/actions/resize", () => ({
 }));
 
 // Mock the components to avoid testing their internal logic
-jest.mock("./pages/Home", () => () => (
-  <div data-testid="home-page">Home Page</div>
+jest.mock("./pages/Home", () => {
+  const React = jest.requireActual("react");
+  const { useLocation } = jest.requireActual("react-router-dom");
+  return () => {
+    const location = useLocation();
+    const message = location.state?.platformFeatureUnavailable?.message;
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement("div", { "data-testid": "home-page" }, "Home Page"),
+      typeof message === "string"
+        ? React.createElement("p", { role: "status" }, message)
+        : null,
+    );
+  };
+});
+jest.mock("./pages/SongLibrary", () => () => (
+  <div data-testid="song-library-page">Song Library</div>
 ));
 jest.mock("./pages/AppEntry", () => () => (
   <div data-testid="app-entry-page">App Entry Page</div>
@@ -299,6 +326,38 @@ jest.mock("./ControllerContextWrapper", () => {
 });
 
 describe("App Component", () => {
+  it("opens native presentation controller deep links", async () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
+        <MemoryRouter initialEntries={["/controller/outline"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(await screen.findByTestId("controller-page")).toBeInTheDocument();
+  });
+
+  it("keeps the shared Song Library route available on native", async () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
+        <MemoryRouter initialEntries={["/song-library"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(await screen.findByTestId("song-library-page")).toBeInTheDocument();
+  });
+
   it("keeps the shared controller lifetime mounted when navigating into Board controller", async () => {
     mockControllerWrapperLifecycle.mount.mockClear();
     mockControllerWrapperLifecycle.unmount.mockClear();
@@ -562,5 +621,23 @@ describe("App Component", () => {
   test("renders app entry page by default", () => {
     renderApp();
     expect(screen.getByTestId("app-entry-page")).toBeInTheDocument();
+  });
+
+  test("keeps native navigation registries ready and defers live presentation managers", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    renderApp();
+
+    expect(screen.getByTestId("mock-display-outputs-sync")).toBeInTheDocument();
+    expect(screen.getByTestId("mock-controller-profiles-sync")).toBeInTheDocument();
+    expect(screen.queryByTestId("mock-timer-manager")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mock-rehearsal-player-host")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mock-rehearsal-playback-provider")).toBeInTheDocument();
+    expect(mockGlobalManagerMounts.displayOutputsSync).toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.controllerProfilesSync).toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.timerManager).not.toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.rehearsalPlaybackProvider).toHaveBeenCalled();
   });
 });

@@ -1,13 +1,15 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
-import { Camera, X } from "lucide-react";
+import { Camera, UserPlus, X } from "lucide-react";
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import Button from "../../../components/Button/Button";
+import { DropdownMenuItem } from "../../../components/ui/DropdownMenu";
 import Checkbox from "../../../components/Checkbox/Checkbox";
 import Input from "../../../components/Input/Input";
 import Select from "../../../components/Select/Select";
 import SearchableSelect from "../../../components/SearchableSelect";
 import TextArea from "../../../components/TextArea/TextArea";
 import DeleteModal from "../../../components/Modal/DeleteModal";
+import Modal from "../../../components/Modal/Modal";
 import RecordSmsConsentModal from "./RecordSmsConsentModal";
 import VolunteerPersonalAccessControls from "./VolunteerPersonalAccessControls";
 import BirthDateField from "../components/BirthDateField";
@@ -31,6 +33,8 @@ import {
   listChurchMembers,
   unlinkTeamRosterMember,
   updateTeamRosterMember,
+  removeTeamRosterMemberFromTeam,
+  type TeamRosterCandidate,
   type TeamMemberTeamProfile,
   type TeamRosterMemberPayload,
 } from "../../../api/auth";
@@ -44,6 +48,7 @@ import type { MenuItemType } from "../../../types";
 import generateRandomId from "../../../utils/generateRandomId";
 import CreatePanel from "../CreatePanel";
 import PortableDataActions from "../../../components/PortableDataTransfer/PortableDataActions";
+import AddTeamMembersDialog from "../components/AddTeamMembersDialog";
 import {
   MemberFilterPanel,
   MemberListFilterToolbar,
@@ -73,12 +78,14 @@ import {
   describeDeletionImpacts,
   memberMatchesListQuery,
   memberName,
+  normalizeSafeRosterMember,
   sortTeamRosterMembersAlphabetically,
 } from "../teamsUtils";
 import { getMemberListAssignments } from "../memberListAssignments";
 import { hasMemberContactInfo } from "../memberContactInfo";
 import {
   TEAMS_MEMBER_EDIT_SEARCH_PARAM,
+  TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM,
   TEAMS_TEAM_SEARCH_PARAM,
   TEAMS_SECTION_PATHS,
   buildSectionReturnTo,
@@ -179,6 +186,8 @@ type MemberManagerProps = {
   canEdit: boolean;
   canEditAllTeams?: boolean;
   canManageMemberLifecycle?: boolean;
+  candidateRosterDataReady?: boolean;
+  candidateRosterScopeKey?: string;
   canEditMember?: (member: TeamRosterMember) => boolean;
   teamProfileReadyMemberIds?: ReadonlySet<string>;
   serviceTimeZone?: string;
@@ -193,6 +202,7 @@ type MemberManagerProps = {
   onSmsConsentRecorded?: () => Promise<void> | void;
   onSmsEligibilityRefresh?: (memberId: string, phoneNumber: string, previousPhoneNumber: string) => Promise<void>;
   onScopedProfileSaved?: (memberId: string) => void | Promise<void>;
+  onRosterMutationReconcile?: (memberIds: string[]) => void | Promise<void>;
 };
 
 const MemberManager = ({
@@ -203,6 +213,8 @@ const MemberManager = ({
   canEdit,
   canEditAllTeams = true,
   canManageMemberLifecycle = true,
+  candidateRosterDataReady = true,
+  candidateRosterScopeKey = "",
   canEditMember: canEditMemberProp,
   teamProfileReadyMemberIds,
   serviceTimeZone = "",
@@ -216,6 +228,7 @@ const MemberManager = ({
   onSmsConsentRecorded,
   onSmsEligibilityRefresh,
   onScopedProfileSaved,
+  onRosterMutationReconcile,
 }: MemberManagerProps) => {
   const context = useContext(GlobalInfoContext);
   const selfMemberId = useCurrentMemberId();
@@ -299,6 +312,12 @@ const MemberManager = ({
     ? canEdit && editing.churchId === churchId && canEditMember(editing)
     : canEdit;
   const [showCreate, setShowCreate] = useState(false);
+  const [showAddMembers, setShowAddMembers] = useState(false);
+  const [removeFromTeamBusy, setRemoveFromTeamBusy] = useState(false);
+  const [removeFromTeamTarget, setRemoveFromTeamTarget] = useState<{
+    member: TeamRosterMember;
+    team: TeamRecord;
+  } | null>(null);
   const [deleting, setDeleting] = useState<TeamRosterMember | null>(null);
   const [recordingSmsConsentFor, setRecordingSmsConsentFor] = useState<TeamRosterMember | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -314,6 +333,7 @@ const MemberManager = ({
   }, []);
   const activeEditorSessionRef = useRef(0);
   const profileImageSelectionRevisionRef = useRef(0);
+  const returnToListAfterContextualCreateRef = useRef(false);
   const saveDraftSnapshotsRef = useRef(new Map<string, {
     draft: TeamRosterMemberPayload;
     pendingImage: File | null;
@@ -357,6 +377,7 @@ const MemberManager = ({
   const lastAppliedEditIdentityRef = useRef<{
     churchId: string; memberId: string; teamId: string;
   } | null>(null);
+  const lastAppliedListTeamFilterRef = useRef("");
   const pendingEditIdentityRef = useRef<typeof lastAppliedEditIdentityRef.current>(null);
   const consumedCreateLocationKeyRef = useRef<string | null>(null);
   const [scopedTeamId, setScopedTeamId] = useState("");
@@ -365,6 +386,36 @@ const MemberManager = ({
   const [editRouteError, setEditRouteError] = useState("");
   const routeEditMemberId = searchParams.get(TEAMS_MEMBER_EDIT_SEARCH_PARAM)?.trim() || "";
   const routeTeamId = searchParams.get(TEAMS_TEAM_SEARCH_PARAM)?.trim() || "";
+  const routeFilterTeamId = searchParams.get(TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM)?.trim() || "";
+
+  // The list filter has its own URL key; `teamId` remains the member editor's
+  // restricted-profile context. Resolve filters only from this church's team
+  // projection (scoped managers receive only teams they may manage).
+  useEffect(() => {
+    if (isLoading) return;
+    const knownTeam = routeFilterTeamId
+      ? data.teams.find((team) => team.teamId === routeFilterTeamId)
+      : undefined;
+    // During a church switch the previous projection can remain rendered for a
+    // short time. Wait for its replacement instead of consuming the new URL.
+    if (knownTeam && knownTeam.churchId !== churchId) return;
+    const filterIdentity = `${churchId}:${routeFilterTeamId}:${knownTeam?.archivedAt ? "archived" : knownTeam ? "active" : "missing"}`;
+    if (lastAppliedListTeamFilterRef.current === filterIdentity) return;
+    const requestedTeam = routeFilterTeamId
+      ? data.teams.find((team) => team.teamId === routeFilterTeamId && team.churchId === churchId && !team.archivedAt)
+      : undefined;
+    if (routeFilterTeamId && !requestedTeam) {
+      lastAppliedListTeamFilterRef.current = filterIdentity;
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete(TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM);
+      setSearchParams(nextParams, { replace: true, state: location.state });
+      return;
+    }
+    lastAppliedListTeamFilterRef.current = filterIdentity;
+    setListQuery("");
+    setListFilters({ ...emptyMemberListFilters(), teamIds: requestedTeam ? [requestedTeam.teamId] : [] });
+    setDraftListFilters({ ...emptyMemberListFilters(), teamIds: requestedTeam ? [requestedTeam.teamId] : [] });
+  }, [churchId, data.teams, isLoading, routeFilterTeamId, searchParams, location.state, setSearchParams]);
 
   const updateMemberEditRoute = useCallback((memberId: string, teamId: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -405,6 +456,7 @@ const MemberManager = ({
       setPendingProfileImage(null);
       setPendingProfileImagePreviewUrl("");
       setEditing(member);
+      returnToListAfterContextualCreateRef.current = false;
       setShowCreate(true);
       const teamIds = readMemberTeamIds(member, data.teams);
       setSavedMembershipBaseline({ memberId: member.memberId, teamIds });
@@ -415,8 +467,8 @@ const MemberManager = ({
 
   const selectMember = useCallback((member: TeamRosterMember) => {
     if (editing?.memberId === member.memberId) return;
-    requestDiscardAction(() => openMemberEditor(member, scopedTeamId || routeTeamId));
-  }, [editing?.memberId, openMemberEditor, requestDiscardAction, routeTeamId, scopedTeamId]);
+    requestDiscardAction(() => openMemberEditor(member, scopedTeamId || routeTeamId || routeFilterTeamId));
+  }, [editing?.memberId, openMemberEditor, requestDiscardAction, routeFilterTeamId, routeTeamId, scopedTeamId]);
 
   useEffect(() => {
     pendingEditIdentityRef.current = routeEditMemberId
@@ -426,8 +478,15 @@ const MemberManager = ({
   }, [canEdit, churchId, isLoading, routeEditMemberId, routeTeamId]);
 
   useEffect(() => {
-    const state = location.state as { teamsCreateMember?: { teamId?: string } } | null;
-    const teamId = state?.teamsCreateMember?.teamId;
+    const state = location.state as {
+      teamsCreateMember?: {
+        teamId?: string;
+        searchName?: string;
+        returnToListAfterSave?: boolean;
+      };
+    } | null;
+    const createRequest = state?.teamsCreateMember;
+    const teamId = createRequest?.teamId;
     if (!teamId || !canEdit || consumedCreateLocationKeyRef.current === location.key) return;
     if (!data.teams.some((team) => team.teamId === teamId && !team.archivedAt)) return;
     consumedCreateLocationKeyRef.current = location.key;
@@ -436,11 +495,18 @@ const MemberManager = ({
     activeEditorSessionRef.current += 1;
     profileImageSelectionRevisionRef.current += 1;
     setEditing(null);
+    returnToListAfterContextualCreateRef.current = createRequest?.returnToListAfterSave === true;
     setSavedMembershipBaseline(null);
-    setDraft(buildMemberDraft(null, [teamId]));
+    const nameParts = (createRequest?.searchName || "").trim().split(/\s+/).filter(Boolean);
+    const firstName = nameParts.shift() || "";
+    setDraft({
+      ...buildMemberDraft(null, [teamId]),
+      firstName,
+      lastName: nameParts.join(" "),
+    });
     setShowCreate(true);
-    navigate(location.pathname, { replace: true, state: { ...(state || {}), teamsCreateMember: undefined } });
-  }, [canEdit, data.teams, location.key, location.pathname, location.state, navigate, setDraft]);
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: { ...(state || {}), teamsCreateMember: undefined } });
+  }, [canEdit, data.teams, location.key, location.pathname, location.search, location.state, navigate, setDraft]);
 
   useEffect(() => {
     if (!showCreate) return;
@@ -451,11 +517,23 @@ const MemberManager = ({
     setShowFilters(false);
   }, []);
 
+  const applyListFilters = useCallback((filters: typeof listFilters) => {
+    const previousTeamIds = listFilters.teamIds;
+    setListFilters(filters);
+    setDraftListFilters(filters);
+    if (JSON.stringify(previousTeamIds) !== JSON.stringify(filters.teamIds)) setListQuery("");
+    const nextParams = new URLSearchParams(searchParams);
+    const nextTeamFilterId = filters.teamIds.length === 1 ? filters.teamIds[0] : "";
+    if (nextTeamFilterId) nextParams.set(TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM, nextTeamFilterId);
+    else nextParams.delete(TEAMS_MEMBER_LIST_TEAM_FILTER_PARAM);
+    const nextTeam = nextTeamFilterId ? data.teams.find((team) => team.teamId === nextTeamFilterId) : undefined;
+    lastAppliedListTeamFilterRef.current = `${churchId}:${nextTeamFilterId}:${nextTeam?.archivedAt ? "archived" : nextTeam ? "active" : "missing"}`;
+    setSearchParams(nextParams, { replace: true, state: location.state });
+  }, [churchId, data.teams, listFilters.teamIds, location.state, searchParams, setSearchParams]);
+
   const clearFilters = useCallback(() => {
-    const empty = emptyMemberListFilters();
-    setListFilters(empty);
-    setDraftListFilters(empty);
-  }, []);
+    applyListFilters(emptyMemberListFilters());
+  }, [applyListFilters]);
 
   const handleFiltersOpenChange = useCallback(
     (next: boolean) => {
@@ -557,6 +635,37 @@ const MemberManager = ({
       ),
     [members, listQuery, listFilters, memberAssignmentsById, teamsById],
   );
+  const contextualTeam = listFilters.teamIds.length === 1
+    ? data.teams.find((team) => team.teamId === listFilters.teamIds[0]) || null
+    : null;
+  const canManageContextualTeam = Boolean(
+    contextualTeam && contextualTeam.churchId === churchId && !contextualTeam.archivedAt && canEdit &&
+    data.teams.some((team) => team.teamId === contextualTeam.teamId),
+  );
+
+  const createMemberForContextualTeam = (searchName: string) => {
+    if (!contextualTeam || !canManageContextualTeam) return;
+    const teamId = contextualTeam.teamId;
+    requestDiscardAction(() => {
+      setShowAddMembers(false);
+      navigate(location.pathname + location.search, {
+        state: { teamsCreateMember: { teamId, searchName, returnToListAfterSave: true } },
+      });
+    });
+  };
+
+  const handleTeamRosterAdded = (
+    team: TeamRecord,
+    safeMember: TeamRosterCandidate & Pick<TeamRosterMember, "churchId">,
+  ) => {
+    onTeamSaved?.(team);
+    const currentMember = members.find((item) => item.memberId === safeMember.memberId);
+    // Roster endpoints intentionally return a safe projection. Keep the full
+    // global profile already in the directory and overlay only returned values.
+    onSaved(currentMember
+      ? { ...currentMember, ...safeMember }
+      : normalizeSafeRosterMember(safeMember));
+  };
   const isScopedTeamManager = canEdit && !canEditAllTeams;
   const managedVisibleMemberIds = useMemo(
     () => new Set(
@@ -689,6 +798,7 @@ const MemberManager = ({
     }
     activeEditorSessionRef.current += 1;
     profileImageSelectionRevisionRef.current += 1;
+    returnToListAfterContextualCreateRef.current = false;
     setEditing(null);
     setShowCreate(false);
     setScopedTeamId("");
@@ -757,6 +867,31 @@ const MemberManager = ({
       onSaved(member);
     } finally {
       setDeleteBusy(false);
+    }
+  };
+
+  const confirmRemoveFromSelectedTeam = async () => {
+    const target = removeFromTeamTarget;
+    const currentTeam = target ? data.teams.find((team) => team.teamId === target.team.teamId) : null;
+    if (!target || !currentTeam || currentTeam.churchId !== churchId || currentTeam.archivedAt || !canEdit || removeFromTeamBusy) return;
+    if (!currentTeam.memberIds?.includes(target.member.memberId)) {
+      setRemoveFromTeamTarget(null);
+      return;
+    }
+    setRemoveFromTeamBusy(true);
+    try {
+      const result = await removeTeamRosterMemberFromTeam(churchId, currentTeam.teamId, target.member.memberId);
+      onTeamSaved?.(result.team);
+      const currentMember = members.find((item) => item.memberId === target.member.memberId) || target.member;
+      const mergedMember = { ...currentMember, ...result.member };
+      onSaved(mergedMember, mergedMember.memberId);
+      setRemoveFromTeamTarget(null);
+      void onRosterMutationReconcile?.([target.member.memberId]);
+      showToast(`Removed ${memberName(currentMember)} from ${currentTeam.name}.`, "success");
+    } catch (error) {
+      showApiErrorToast(showToast, error, `Could not remove this member from ${currentTeam.name}.`);
+    } finally {
+      setRemoveFromTeamBusy(false);
     }
   };
 
@@ -1126,11 +1261,11 @@ const MemberManager = ({
       if (profileImagePublicIdToDelete) {
         void deleteCloudinaryAsset(profileImagePublicIdToDelete, "image", churchId);
       }
-      if (
+      const submittedEditorIsUnchanged =
         activeEditorSessionRef.current === editorSession &&
         draftRevisionRef.current === submittedDraftRevision &&
-        profileImageSelectionRevisionRef.current === submittedImageRevision
-      ) {
+        profileImageSelectionRevisionRef.current === submittedImageRevision;
+      if (submittedEditorIsUnchanged) {
         if (!profileImageUploadFailed) {
           setPendingProfileImage(null);
           setPendingProfileImagePreviewUrl("");
@@ -1184,6 +1319,11 @@ const MemberManager = ({
         const created = finalMember;
         if (activeEditorSessionRef.current === editorSession) {
           setEditing((current) => (current === null ? created : current));
+          if (
+            returnToListAfterContextualCreateRef.current &&
+            submittedEditorIsUnchanged &&
+            !profileImageUploadFailed
+          ) reset();
         }
       }
     } catch (error) {
@@ -1431,6 +1571,16 @@ const MemberManager = ({
       <CreatePanel
         open={showCreate}
         onOpenCreate={() => {
+          if (canManageContextualTeam && contextualTeam) {
+            requestDiscardAction(() => {
+              if (showCreate) {
+                reset();
+                updateMemberEditRoute("", "");
+              }
+              setShowAddMembers(true);
+            });
+            return;
+          }
           requestDiscardAction(() => {
             const nextParams = new URLSearchParams(searchParams);
             nextParams.delete(TEAMS_MEMBER_EDIT_SEARCH_PARAM);
@@ -1457,8 +1607,21 @@ const MemberManager = ({
           </>
         }
         description="Keep roster details and availability current."
-        createLabel="Create member"
-        listHeaderActions={canEdit ? <PortableDataActions type="members" teams={data.teams} destinationTeamId={listFilters.teamIds.length === 1 ? listFilters.teamIds[0] : undefined} onImported={onImported} /> : null}
+        createLabel={canManageContextualTeam ? "Add members" : "Create member"}
+        listHeaderActions={canEdit ? (
+          <PortableDataActions
+            type="members"
+            teams={data.teams}
+            destinationTeamId={contextualTeam?.teamId}
+            onImported={onImported}
+            menuLabel="More member actions"
+            additionalActions={canManageContextualTeam ? (
+              <DropdownMenuItem onSelect={() => createMemberForContextualTeam("")}>
+                Create new member
+              </DropdownMenuItem>
+            ) : null}
+          />
+        ) : null}
         keepCreateActionVisible
         scrollableList
         listToolbar={
@@ -1473,10 +1636,7 @@ const MemberManager = ({
                 listQuery={listQuery}
                 onListQueryChange={setListQuery}
                 filters={listFilters}
-                onFiltersChange={(filters) => {
-                  setListFilters(filters);
-                  setDraftListFilters(filters);
-                }}
+                onFiltersChange={applyListFilters}
                 filtersOpen={showFilters}
                 onFiltersOpenChange={handleFiltersOpenChange}
                 onClearFilters={clearFilters}
@@ -1503,10 +1663,7 @@ const MemberManager = ({
           <MemberFilterPanel
             data={data}
             value={draftListFilters}
-            onChange={(filters) => {
-              setDraftListFilters(filters);
-              setListFilters(filters);
-            }}
+            onChange={applyListFilters}
           />
         }
         asideFooter={
@@ -1538,11 +1695,18 @@ const MemberManager = ({
           <>
             {members.length === 0 ? <p className="text-sm text-gray-300">No members yet.</p> : null}
             {members.length > 0 && filteredMembers.length === 0 ? (
-              <p className="text-sm text-gray-300">
-                {membersInListScope.length === 0 && !listQuery && activeFilterCount === 0
-                  ? "Archived members are hidden. Open Filter to show them."
-                  : "No matches."}
-              </p>
+              canManageContextualTeam && contextualTeam ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-700 bg-gray-950/40 p-4">
+                  <p className="min-w-0 text-sm text-gray-300">No active members match {contextualTeam.name}.</p>
+                  <Button type="button" variant="secondary" svg={UserPlus} onClick={() => setShowAddMembers(true)}>Add members</Button>
+                </div>
+              ) : (
+                <p className="text-sm text-gray-300">
+                  {membersInListScope.length === 0 && !listQuery && activeFilterCount === 0
+                    ? "Archived members are hidden. Open Filter to show them."
+                    : "No matches."}
+                </p>
+              )
             ) : null}
             {memberGroups.map((group) => (
               <section key={group.key} className="space-y-1.5">
@@ -1606,14 +1770,27 @@ const MemberManager = ({
         formHeaderActions={
           showCreate && (editing || returnTo) ? (
             <TeamsReturnToolbar returnTo={returnTo} onBack={returnToOrigin} backDisabled={isSavingCurrent}>
-              {editing && !isScopedMemberEditing ? (
+              {editing ? (
                 <EntityFormDangerActions
                   archived={Boolean(editing.archivedAt)}
-                  canEdit={canEditActiveMember && canManageMemberLifecycle}
+                  canEdit={(canEditActiveMember && canManageMemberLifecycle) || Boolean(
+                    canManageContextualTeam && !editing.archivedAt && contextualTeam?.memberIds?.includes(editing.memberId),
+                  )}
                   archiveLabel="Archive member"
                   deleteLabel="Delete member"
                   menuLabel="Member actions"
                   additionalItems={[
+                    ...(canManageContextualTeam && !editing.archivedAt && contextualTeam?.memberIds?.includes(editing.memberId)
+                      ? [{ text: `Remove from ${contextualTeam.name}`, variant: "destructive" as const, onClick: () => {
+                        const member = editing;
+                        const team = contextualTeam;
+                        requestDiscardAction(() => {
+                          reset();
+                          updateMemberEditRoute("", "");
+                          setRemoveFromTeamTarget({ member, team });
+                        });
+                      } }]
+                      : []),
                     ...(isChurchAdmin &&
                       canEditActiveMember &&
                       !editing.archivedAt &&
@@ -1622,7 +1799,7 @@ const MemberManager = ({
                       isValidSmsPhone(editing.phoneNumber)
                       ? [{ text: "Record text message consent", onClick: () => setRecordingSmsConsentFor(editing) }]
                       : []),
-                    ...(canEditActiveMember ? [
+                    ...(canEditActiveMember && canManageMemberLifecycle ? [
                     {
                       text: "Copy text message consent link",
                       onClick: () => void copySmsOptInLink(),
@@ -1642,7 +1819,7 @@ const MemberManager = ({
                     ] : []),
                   ] satisfies MenuItemType[]}
                   onArchive={
-                    editing.archivedAt
+                    !canManageMemberLifecycle || editing.archivedAt
                       ? undefined
                       : async () => {
                         if (!canEditActiveMember) return;
@@ -1660,7 +1837,7 @@ const MemberManager = ({
                         }
                       }
                   }
-                  onDelete={() => setDeleting(editing)}
+                  onDelete={canManageMemberLifecycle ? () => setDeleting(editing) : undefined}
                 />
               ) : null}
             </TeamsReturnToolbar>
@@ -2254,6 +2431,37 @@ const MemberManager = ({
         impacts={deleting ? describeDeletionImpacts("member", deleting.memberId, data) : undefined}
         warningMessage="This cannot be undone. Archive instead if you only want to hide them."
       />
+      {contextualTeam && canManageContextualTeam ? (
+        <AddTeamMembersDialog
+          open={showAddMembers}
+          churchId={churchId}
+          team={contextualTeam}
+          members={canEditAllTeams ? members : data.teamRosterCandidateDirectory}
+          rosterMembersComplete={candidateRosterDataReady && data.rosterMembersComplete}
+          rosterLoading={isLoading || !candidateRosterDataReady}
+          rosterScopeKey={candidateRosterScopeKey}
+          onClose={() => setShowAddMembers(false)}
+          onAdded={handleTeamRosterAdded}
+          onBatchAdded={(memberIds) => onRosterMutationReconcile?.(memberIds)}
+          onCreateNew={createMemberForContextualTeam}
+        />
+      ) : null}
+      <Modal
+        isOpen={Boolean(removeFromTeamTarget)}
+        onClose={() => { if (!removeFromTeamBusy) setRemoveFromTeamTarget(null); }}
+        title={`Remove from ${removeFromTeamTarget?.team.name || "team"}?`}
+        busy={removeFromTeamBusy}
+      >
+        <div className="space-y-3 text-sm text-gray-200">
+          <p>This removes {removeFromTeamTarget ? memberName(removeFromTeamTarget.member) : "this member"} from {removeFromTeamTarget?.team.name || "the selected team"}. Their member record is not deleted.</p>
+          <p>Their positions, desired positions, team role, and qualifications for this team are removed where applicable. Existing schedule assignments stay in place and can be reassigned separately.</p>
+          <p>Membership and assignments for other teams are unaffected.</p>
+          <div className="flex justify-end gap-2 border-t border-gray-700/60 pt-3">
+            <Button type="button" variant="tertiary" disabled={removeFromTeamBusy} onClick={() => setRemoveFromTeamTarget(null)}>Cancel</Button>
+            <Button type="button" variant="destructive" isLoading={removeFromTeamBusy} disabled={!removeFromTeamTarget} onClick={() => void confirmRemoveFromSelectedTeam()}>Remove from team</Button>
+          </div>
+        </div>
+      </Modal>
       {recordingSmsConsentFor ? (
         <RecordSmsConsentModal
           churchId={churchId}

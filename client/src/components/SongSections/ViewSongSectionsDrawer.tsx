@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { Pencil, X } from "lucide-react";
+import { CalendarPlus, Pencil } from "lucide-react";
 import Drawer from "../Drawer";
 import Button from "../Button/Button";
 import SongArrangementSectionsPanel from "./SongArrangementSectionsPanel";
@@ -18,11 +18,30 @@ import { applyItemDocumentChange } from "../../store/allDocsSlice";
 import { broadcastItemUpdate } from "../../store/store";
 import { deleteSongAudioBeforeClearingMetadata } from "../../utils/persistSongAudioAttachment";
 import { loadSong, saveSong, songToLibraryProjection } from "../../utils/songPersistence";
+import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
+import {
+  getSongLibraryBaselineSignature,
+  getSongLibraryEditOwnerIdentity,
+  getSongLibraryEditIntentSignature,
+  createSongLibraryEditMutationGuard,
+  hasSongV2PartialEditProgress,
+  saveSongLibraryEdit,
+  type PendingSongV2EditRetry,
+} from "../../utils/songLibraryEditSave";
 import {
   ItemDetailsEditorFields,
   type ItemDetailsSavePayload,
 } from "../ItemDetailsModal/ItemDetailsModal";
 import LyricsEditor from "../../containers/ItemEditor/LyricsEditor";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  lineTabsListShellClassName,
+  lineTabsTriggerClassName,
+} from "../ui/tabs";
+import { formatItemAuditDate, getItemLibraryAuditDisplay } from "../../utils/itemLibraryPresentation";
 
 type PersistSongPatch = Omit<ItemDetailsSavePayload, "name"> & {
   name?: string;
@@ -35,6 +54,12 @@ type ViewSongSectionsDrawerProps = {
   searchHighlight?: string;
   /** Opens the shared details sheet directly in edit mode for controller entry points. */
   initialMode?: "view" | "edit";
+  /** Hides the drawer's editing actions when embedded in a selection-only workflow. */
+  allowEditing?: boolean;
+  /** Uses the focused Lyrics / Resources / Details layout for standalone browsing. */
+  standaloneLibrary?: boolean;
+  /** Adds a library song to a selected service plan, independently of song edit access. */
+  onAddToServicePlan?: (song: DBItem) => void;
   /** Override persistence when the caller owns the active editor state. */
   onSave?: (payload: ItemDetailsSavePayload) => void | Promise<void>;
   /** Override the default successful-save transition back to read-only details. */
@@ -50,6 +75,9 @@ const ViewSongSectionsDrawer = ({
   isOpen,
   searchHighlight,
   initialMode = "view",
+  allowEditing = true,
+  standaloneLibrary = false,
+  onAddToServicePlan,
   onSave,
   onSaveSuccess,
   onUploadSongAudio: onUploadSongAudioOverride,
@@ -63,15 +91,38 @@ const ViewSongSectionsDrawer = ({
   const persistenceScopeRef = useRef({ db, churchId });
   persistenceScopeRef.current = { db, churchId };
   const mountedRef = useRef(false);
+  const partialLyricsWriteRef = useRef<PendingSongV2EditRetry | null>(null);
+  const ownerBindingRef = useRef<{
+    songId: string;
+    db: PouchDB.Database;
+    churchId: string;
+    owner: NonNullable<ReturnType<typeof getActiveContentDatabaseOwner>>;
+  } | null>(null);
+  if (!isOpen) {
+    ownerBindingRef.current = null;
+  } else if ((!ownerBindingRef.current || ownerBindingRef.current.songId !== song?._id) && db && song) {
+    const owner = getActiveContentDatabaseOwner();
+    if (owner) ownerBindingRef.current = { songId: song._id, db, churchId: churchId || "", owner };
+  }
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
   const [arrangementIndex, setArrangementIndex] = useState(0);
+  const [detailsTab, setDetailsTab] = useState<"lyrics" | "resources" | "details">("lyrics");
   const [isEditing, setIsEditing] = useState(false);
   const [isEditingLyrics, setIsEditingLyrics] = useState(false);
   const previousSongIdRef = useRef<string | null>(null);
-  const canEdit = Boolean(db && (access === "full" || access === "music"));
+  const canEdit = allowEditing && Boolean(db && (access === "full" || access === "music"));
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  const authorizationStateRef = useRef({ allowed: canEdit, generation: 0 });
+  if (authorizationStateRef.current.allowed !== canEdit) {
+    authorizationStateRef.current = {
+      allowed: canEdit,
+      generation: authorizationStateRef.current.generation + 1,
+    };
+  }
 
   useEffect(() => {
     if (!song) {
@@ -89,8 +140,12 @@ const ViewSongSectionsDrawer = ({
   }, [song]);
 
   useEffect(() => {
-    setIsEditing(isOpen && initialMode === "edit");
-  }, [initialMode, isOpen, song?._id]);
+    setIsEditing(isOpen && allowEditing && initialMode === "edit");
+  }, [allowEditing, initialMode, isOpen, song?._id]);
+
+  useEffect(() => {
+    if (isOpen) setDetailsTab("lyrics");
+  }, [isOpen, song?._id]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -103,7 +158,23 @@ const ViewSongSectionsDrawer = ({
       if (!db || !song) {
         throw new Error("The song library is not available. Try again.");
       }
-
+      const ownerAtStart = getActiveContentDatabaseOwner();
+      const binding = ownerBindingRef.current;
+      if (!ownerAtStart || !binding || binding.songId !== song._id || binding.db !== db ||
+        binding.churchId !== (churchId || "") || binding.owner.scopeId !== ownerAtStart.scopeId ||
+        binding.owner.databaseKey !== ownerAtStart.databaseKey || binding.owner.churchId !== ownerAtStart.churchId ||
+        binding.owner.accountId !== ownerAtStart.accountId) {
+        throw new Error("The song library changed while this song was open. Reopen the song before saving.");
+      }
+      const authorizationGeneration = authorizationStateRef.current.generation;
+      const mutationGuard = createSongLibraryEditMutationGuard({
+        db,
+        owner: ownerAtStart,
+        isAuthorized: () => canEditRef.current && persistenceScopeRef.current.db === db &&
+          persistenceScopeRef.current.churchId === churchId,
+        authorizationGeneration,
+        getAuthorizationGeneration: () => authorizationStateRef.current.generation,
+      });
       const existing = baselineSong ?? await loadSong(db, song._id);
       const next: DBItem = { ...existing };
       if (patch.name !== undefined) next.name = patch.name;
@@ -126,9 +197,9 @@ const ViewSongSectionsDrawer = ({
         }
       }
 
-      const saved = await saveSong(db, next, existing);
+      const saved = await saveSong(db, next, existing, undefined, undefined, mutationGuard);
       if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-        persistenceScopeRef.current.churchId !== churchId) return;
+        persistenceScopeRef.current.churchId !== churchId || !mutationGuard()) return;
       dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
       broadcastItemUpdate(saved);
     },
@@ -141,15 +212,38 @@ const ViewSongSectionsDrawer = ({
       arrangements,
       selectedArrangement,
       songMetadata,
+      pendingSongV2Write,
     }: {
       baselineSong: DBItem;
       arrangements: Arrangment[];
       selectedArrangement: number;
       songMetadata?: SongMetadata;
+      pendingSongV2Write?: import("../../utils/songV2Writer").SongV2WriteResumeRecord;
     }) => {
+      if (!canEditRef.current) {
+        throw new Error("Your editing access changed. Your local draft is still available on this device.");
+      }
       if (!db || !song) {
         throw new Error("The song library is not available. Try again.");
       }
+      const ownerAtStart = getActiveContentDatabaseOwner();
+      const binding = ownerBindingRef.current;
+      if (!ownerAtStart || !binding || binding.songId !== song._id || binding.db !== db ||
+        binding.churchId !== (churchId || "") || binding.owner.scopeId !== ownerAtStart.scopeId ||
+        binding.owner.databaseKey !== ownerAtStart.databaseKey || binding.owner.churchId !== ownerAtStart.churchId ||
+        binding.owner.accountId !== ownerAtStart.accountId) {
+        throw new Error("The song library changed while this editor was open. Keep the draft and reopen the song.");
+      }
+      const authorizationGeneration = authorizationStateRef.current.generation;
+      const ownerIdentity = getSongLibraryEditOwnerIdentity(ownerAtStart);
+      const mutationGuard = createSongLibraryEditMutationGuard({
+        db,
+        owner: ownerAtStart,
+        isAuthorized: () => canEditRef.current && persistenceScopeRef.current.db === db &&
+          persistenceScopeRef.current.churchId === churchId,
+        authorizationGeneration,
+        getAuthorizationGeneration: () => authorizationStateRef.current.generation,
+      });
 
       const next: DBItem = {
         ...baselineSong,
@@ -162,11 +256,47 @@ const ViewSongSectionsDrawer = ({
         next.songMetadata = songMetadata;
       }
 
-      const saved = await saveSong(db, next, baselineSong);
+      const intentSignature = getSongLibraryEditIntentSignature({ arrangements, selectedArrangement, songMetadata });
+      const baselineSignature = getSongLibraryBaselineSignature(baselineSong);
+      if (partialLyricsWriteRef.current && partialLyricsWriteRef.current.baselineSignature !== baselineSignature) {
+        partialLyricsWriteRef.current = null;
+      }
+      let saved: DBItem;
+      try {
+        saved = await saveSongLibraryEdit({
+          db,
+          desired: next,
+          baseline: baselineSong,
+          mutationGuard,
+          ownerIdentity,
+          inMemoryRetry: partialLyricsWriteRef.current,
+          recoveryRetry: pendingSongV2Write,
+        });
+        partialLyricsWriteRef.current = null;
+      } catch (error) {
+        if (hasSongV2PartialEditProgress(error)) {
+          partialLyricsWriteRef.current = {
+            error,
+            intentSignature,
+            baselineSignature,
+            ownerIdentity,
+            database: db,
+          };
+        }
+        throw error;
+      }
+      const activeOwner = getActiveContentDatabaseOwner();
+      const sameOwner = ownerAtStart === null
+        ? activeOwner === null
+        : Boolean(activeOwner && activeOwner.scopeId === ownerAtStart.scopeId &&
+          activeOwner.databaseKey === ownerAtStart.databaseKey &&
+          activeOwner.churchId === ownerAtStart.churchId &&
+          activeOwner.accountId === ownerAtStart.accountId);
       if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-        persistenceScopeRef.current.churchId !== churchId) return;
+        persistenceScopeRef.current.churchId !== churchId || !sameOwner || !mutationGuard()) return null;
       dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
       broadcastItemUpdate(saved);
+      return saved;
     },
     [db, dispatch, song, churchId],
   );
@@ -270,39 +400,125 @@ const ViewSongSectionsDrawer = ({
     return null;
   }
 
+  const metadata = song.songMetadata;
+  const artistLabel = metadata?.artistName?.trim();
+  const versionLabel = metadata?.trackName?.trim() &&
+    metadata.trackName.trim().toLocaleLowerCase() !== song.name.trim().toLocaleLowerCase()
+    ? metadata.trackName.trim()
+    : "";
+  const subtitle = [artistLabel, versionLabel].filter(Boolean).join(" · ");
+  const audit = getItemLibraryAuditDisplay(song);
+  const metadataRows: [string, string][] = [
+    ["Artist", metadata?.artistName],
+    ["Version", metadata?.trackName],
+    ["Album", metadata?.albumName],
+    ["Key", metadata?.key],
+    ["Authors", metadata?.authors],
+    ["CCLI", metadata?.ccliSongNumber],
+    ["Copyright", metadata?.copyright],
+    ["Publisher", metadata?.publisher],
+    ["Lyrics source", metadata?.source],
+    ["Imported", metadata?.importedAt ? formatItemAuditDate(metadata.importedAt) : ""],
+    ["Last updated", song.updatedAt ? audit.updatedAt : ""],
+    ["Updated by", song.updatedBy ? audit.updatedBy : ""],
+  ].flatMap(([label, value]) => value?.trim()
+    ? [[label, value.trim()] as [string, string]]
+    : []);
+  const resourcesAvailable = Boolean(song.songAudio || song.songLinks?.length);
+  const resourcesContent = (
+    <div className="space-y-4">
+      {canEdit ? (
+        <div className="flex justify-end">
+          <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
+            Manage resources
+          </Button>
+        </div>
+      ) : null}
+      {song.songAudio ? (
+        <section aria-label="Reference audio">
+          <h3 className="mb-2 text-sm font-semibold text-white">Reference audio</h3>
+          <SongAudioPlayer audio={song.songAudio} onGetUrl={resolveSongAudioUrl} />
+        </section>
+      ) : null}
+      {song.songLinks?.length ? (
+        <section aria-label="Song links">
+          <h3 className="mb-2 text-sm font-semibold text-white">Links and attachments</h3>
+          <ul className="space-y-2">
+            {song.songLinks.map((link) => (
+              <li key={link.id}><SongLinkPreview link={link} /></li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {!resourcesAvailable ? (
+        <p className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-4 text-sm text-gray-400">
+          No resources have been added to this song yet.
+        </p>
+      ) : null}
+    </div>
+  );
+  const legacyMetadataAndResources = (
+    <section className="shrink-0 space-y-3" aria-label="Song resources">
+      {song.songMetadata ? (
+        <dl className="grid gap-x-4 gap-y-1 rounded-md border border-gray-700 bg-gray-900/60 p-3 text-sm sm:grid-cols-[auto_1fr]">
+          <dt className="text-gray-400">Artist</dt>
+          <dd className="min-w-0 truncate text-gray-100">
+            {song.songMetadata.artistName || "Not specified"}
+          </dd>
+          {song.songMetadata.albumName ? (
+            <>
+              <dt className="text-gray-400">Album</dt>
+              <dd className="min-w-0 truncate text-gray-100">{song.songMetadata.albumName}</dd>
+            </>
+          ) : null}
+          {song.songMetadata.key ? (
+            <>
+              <dt className="text-gray-400">Key</dt>
+              <dd className="min-w-0 truncate text-gray-100">{song.songMetadata.key}</dd>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
+      {song.songAudio ? (
+        <div>
+          <h3 className="mb-1 text-sm font-semibold text-white">Reference MP3</h3>
+          <SongAudioPlayer audio={song.songAudio} onGetUrl={resolveSongAudioUrl} />
+        </div>
+      ) : null}
+      {song.songLinks?.length ? (
+        <div>
+          <h3 className="mb-1 text-sm font-semibold text-white">Links</h3>
+          <ul className="space-y-2">
+            {song.songLinks.map((link) => <li key={link.id}><SongLinkPreview link={link} /></li>)}
+          </ul>
+        </div>
+      ) : null}
+    </section>
+  );
+  const lyricsPanel = (
+    <SongArrangementSectionsPanel
+      song={song}
+      mode="view"
+      scrollMode="page"
+      arrangementIndex={arrangementIndex}
+      onArrangementIndexChange={setArrangementIndex}
+      searchHighlight={searchHighlight}
+      arrangementSelectId="library-view-song-arrangement"
+    />
+  );
+
   return (
     <>
       <Drawer
         isOpen={isOpen && !isEditingLyrics}
         onClose={onClose}
-        title={`Song details — ${song.name}`}
+        title={standaloneLibrary ? "Song details" : `Song details — ${song.name}`}
         size="lg"
         position="right"
         contentClassName="scrollbar-variable min-h-0 flex-1 overflow-y-auto"
         contentPadding="p-0"
       >
         <div className="flex flex-col gap-4 p-4">
-          {canEdit && !isEditing ? (
-            <div className="flex shrink-0 justify-end gap-2">
-              <Button
-                type="button"
-                variant="secondary"
-                svg={Pencil}
-                onClick={() => setIsEditingLyrics(true)}
-              >
-                Edit lyrics
-              </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                svg={Pencil}
-                onClick={() => setIsEditing(true)}
-              >
-                Edit details
-              </Button>
-            </div>
-          ) : null}
-
           {isEditing ? (
             <section className="shrink-0 rounded-md border border-gray-700 bg-gray-900/60 p-3">
               <ItemDetailsEditorFields
@@ -320,82 +536,100 @@ const ViewSongSectionsDrawer = ({
                 onSaveSuccess={onSaveSuccess ?? (() => setIsEditing(false))}
               />
             </section>
+          ) : standaloneLibrary ? (
+            <>
+              <header className="shrink-0 space-y-2">
+                <div className="space-y-0.5">
+                  <h2 className="break-words text-xl font-semibold text-white">{song.name}</h2>
+                  {subtitle ? <p className="break-words text-sm text-gray-400">{subtitle}</p> : null}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {onAddToServicePlan ? (
+                    <Button
+                      type="button"
+                      variant="primary"
+                      svg={CalendarPlus}
+                      onClick={() => onAddToServicePlan(song)}
+                    >
+                      Add to service plan
+                    </Button>
+                  ) : null}
+                  {canEdit ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      svg={Pencil}
+                      onClick={() => setIsEditingLyrics(true)}
+                    >
+                      Edit lyrics
+                    </Button>
+                  ) : null}
+                </div>
+              </header>
+              <Tabs
+                value={detailsTab}
+                onValueChange={(value) => setDetailsTab(value as typeof detailsTab)}
+                className="min-h-0"
+              >
+                <TabsList variant="line" aria-label="Song detail sections" className={`${lineTabsListShellClassName} sticky top-0 z-10 bg-gray-800`}>
+                  <TabsTrigger value="lyrics" className={lineTabsTriggerClassName}>Lyrics</TabsTrigger>
+                  <TabsTrigger value="resources" className={lineTabsTriggerClassName}>Resources</TabsTrigger>
+                  <TabsTrigger value="details" className={lineTabsTriggerClassName}>Details</TabsTrigger>
+                </TabsList>
+                <TabsContent value="lyrics" className="mt-4">
+                  {lyricsPanel}
+                </TabsContent>
+                <TabsContent value="resources" className="mt-4">
+                  {resourcesContent}
+                </TabsContent>
+                <TabsContent value="details" className="mt-4 space-y-4">
+                  {canEdit ? (
+                    <div className="flex justify-end">
+                      <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
+                        Edit details
+                      </Button>
+                    </div>
+                  ) : null}
+                  {metadataRows.length ? (
+                    <dl className="grid gap-x-4 gap-y-2 rounded-md border border-gray-700 bg-gray-900/60 p-3 text-sm sm:grid-cols-[minmax(7rem,auto)_1fr]">
+                      {metadataRows.map(([label, value]) => (
+                        <div key={label} className="contents">
+                          <dt className="text-gray-400">{label}</dt>
+                          <dd className="min-w-0 whitespace-pre-wrap break-words text-gray-100">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  ) : (
+                    <p className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-4 text-sm text-gray-400">
+                      No additional song details are available.
+                    </p>
+                  )}
+                </TabsContent>
+              </Tabs>
+            </>
           ) : (
-            <section className="shrink-0 space-y-3" aria-label="Song resources">
-              {song.songMetadata ? (
-                <dl className="grid gap-x-4 gap-y-1 rounded-md border border-gray-700 bg-gray-900/60 p-3 text-sm sm:grid-cols-[auto_1fr]">
-                  <dt className="text-gray-400">Artist</dt>
-                  <dd className="min-w-0 truncate text-gray-100">
-                    {song.songMetadata.artistName || "Not specified"}
-                  </dd>
-                  {song.songMetadata.albumName ? (
-                    <>
-                      <dt className="text-gray-400">Album</dt>
-                      <dd className="min-w-0 truncate text-gray-100">
-                        {song.songMetadata.albumName}
-                      </dd>
-                    </>
-                  ) : null}
-                  {song.songMetadata.key ? (
-                    <>
-                      <dt className="text-gray-400">Key</dt>
-                      <dd className="min-w-0 truncate text-gray-100">
-                        {song.songMetadata.key}
-                      </dd>
-                    </>
-                  ) : null}
-                </dl>
-              ) : null}
-
-              {song.songAudio ? (
-                <div>
-                  <h3 className="mb-1 text-sm font-semibold text-white">
-                    Reference MP3
-                  </h3>
-                  <SongAudioPlayer
-                    audio={song.songAudio}
-                    onGetUrl={resolveSongAudioUrl}
-                  />
+            <>
+              {canEdit ? (
+                <div className="flex shrink-0 justify-end gap-2">
+                  <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditingLyrics(true)}>
+                    Edit lyrics
+                  </Button>
+                  <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
+                    Edit details
+                  </Button>
                 </div>
               ) : null}
-
-              {song.songLinks?.length ? (
-                <div>
-                  <h3 className="mb-1 text-sm font-semibold text-white">Links</h3>
-                  <ul className="space-y-2">
-                    {song.songLinks.map((link) => (
-                      <li key={link.id}>
-                        <SongLinkPreview link={link} />
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-            </section>
+              {legacyMetadataAndResources}
+              <h3 className="shrink-0 text-sm font-semibold text-white">Lyrics and arrangements</h3>
+              {lyricsPanel}
+            </>
           )}
-
-          <h3 className="shrink-0 text-sm font-semibold text-white">
-            Lyrics and arrangements
-          </h3>
-          <SongArrangementSectionsPanel
-            song={song}
-            mode="view"
-            scrollMode="page"
-            arrangementIndex={arrangementIndex}
-            onArrangementIndexChange={setArrangementIndex}
-            searchHighlight={searchHighlight}
-            arrangementSelectId="library-view-song-arrangement"
-          />
-          <div className="flex shrink-0 justify-end border-t border-gray-700 pt-4">
-            <Button variant="secondary" onClick={onClose} svg={X}>
-              Close
-            </Button>
-          </div>
         </div>
       </Drawer>
       <LyricsEditor
         song={song}
         isOpen={isEditingLyrics}
+        canEdit={canEdit}
         onClose={() => setIsEditingLyrics(false)}
         onSaveLyrics={persistSongLyrics}
       />

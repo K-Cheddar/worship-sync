@@ -26,10 +26,10 @@ const ScheduleStaffingSummary = ({
     <div
       role="status"
       aria-label="Schedule staffing summary"
-      className="grid min-w-0 grid-cols-2 items-center gap-x-4 gap-y-2 sm:flex sm:flex-wrap sm:gap-x-5 sm:gap-y-2"
+      className="grid min-w-0 grid-cols-3 items-start gap-x-2 gap-y-2 sm:flex sm:flex-wrap sm:items-center sm:gap-x-5 sm:gap-y-2"
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <CalendarDays className="size-4 shrink-0 text-cyan-300" aria-hidden="true" />
+      <div className="flex min-w-0 flex-col items-center gap-1 text-center sm:flex-row sm:gap-2 sm:text-left">
+        <CalendarDays className="hidden size-4 shrink-0 text-cyan-300 sm:block" aria-hidden="true" />
         <div className="min-w-0">
           <div className="text-lg font-semibold leading-tight text-gray-100">{serviceCount}</div>
           <div className="text-xs leading-tight text-gray-400">
@@ -40,7 +40,7 @@ const ScheduleStaffingSummary = ({
 
       {hasStaffingRequirements ? (
         <>
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-col items-center gap-1 text-center sm:flex-row sm:gap-2 sm:text-left">
             <Users className={`size-4 shrink-0 ${staffingIsComplete ? "text-emerald-300" : "text-gray-400"}`} aria-hidden="true" />
             <div className="min-w-0">
               <div className={`text-lg font-semibold leading-tight tabular-nums ${staffingIsComplete ? "text-emerald-300" : "text-gray-100"}`}>
@@ -52,7 +52,7 @@ const ScheduleStaffingSummary = ({
             </div>
           </div>
 
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-col items-center gap-1 text-center sm:flex-row sm:gap-2 sm:text-left">
             {staffingStarted ? (positionsOpen > 0 ? (
               <CircleAlert data-testid="open-position-icon" className="size-4 shrink-0 text-amber-300" aria-hidden="true" />
             ) : (
@@ -69,13 +69,13 @@ const ScheduleStaffingSummary = ({
           </div>
         </>
       ) : (
-        <p className="col-span-1 min-w-0 text-xs text-gray-400 sm:col-span-1">
+        <p className="col-span-2 min-w-0 text-center text-xs text-gray-400 sm:col-span-1 sm:text-left">
           No positions required
         </p>
       )}
 
       {progress !== null ? (
-        <div className="col-span-2 min-w-0 sm:col-span-1 sm:w-24">
+        <div className="col-span-3 min-w-0 sm:col-span-1 sm:w-24">
           <div
             role="progressbar"
             aria-label="Staffing completion"

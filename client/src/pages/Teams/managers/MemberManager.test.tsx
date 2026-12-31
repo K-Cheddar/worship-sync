@@ -20,6 +20,7 @@ const mockCreateTeamRosterMember = jest.fn();
 const mockUpdateTeamRosterMember = jest.fn();
 const mockGetTeamRosterMemberProfile = jest.fn();
 const mockUpdateTeamRosterMemberProfile = jest.fn();
+const mockRemoveTeamRosterMemberFromTeam = jest.fn();
 const mockGetMemberServiceAvailability = jest.fn();
 const mockUpdateMemberServiceAvailability = jest.fn();
 
@@ -49,6 +50,7 @@ jest.mock("../../../api/auth", () => ({
     mockInviteTeamRosterMember(...args),
   updateTeamRosterMember: (...args: unknown[]) =>
     mockUpdateTeamRosterMember(...args),
+  removeTeamRosterMemberFromTeam: (...args: unknown[]) => mockRemoveTeamRosterMemberFromTeam(...args),
   updateTeamRosterMemberProfile: (...args: unknown[]) => mockUpdateTeamRosterMemberProfile(...args),
   getTeamRosterMemberServiceAvailability: (...args: unknown[]) => mockGetMemberServiceAvailability(...args),
   updateTeamRosterMemberServiceAvailability: (...args: unknown[]) => mockUpdateMemberServiceAvailability(...args),
@@ -93,6 +95,8 @@ const leadRole = {
 
 const buildData = (overrides: Partial<TeamsData> = {}): TeamsData => ({
   members: [],
+  teamRosterCandidateDirectory: [],
+  rosterMembersComplete: true,
   positions: [vocalPosition],
   teams: [worshipTeam],
   teamRoles: [leadRole],
@@ -140,6 +144,7 @@ const renderManager = ({
   onSmsConsentRecorded = jest.fn(),
   onSmsEligibilityRefresh,
   onScopedProfileSaved = jest.fn(),
+  onRosterMutationReconcile,
   isLoading = false,
   churchId = "church-1",
   serviceTimeZone = "",
@@ -163,6 +168,7 @@ const renderManager = ({
   onSmsConsentRecorded?: jest.Mock;
   onSmsEligibilityRefresh?: (memberId: string, phoneNumber: string, previousPhoneNumber: string) => Promise<void>;
   onScopedProfileSaved?: jest.Mock;
+  onRosterMutationReconcile?: jest.Mock;
   isLoading?: boolean;
   churchId?: string;
   serviceTimeZone?: string;
@@ -202,6 +208,7 @@ const renderManager = ({
               onSmsConsentRecorded={onSmsConsentRecorded}
               onSmsEligibilityRefresh={onSmsEligibilityRefresh}
               onScopedProfileSaved={onScopedProfileSaved}
+              onRosterMutationReconcile={onRosterMutationReconcile}
               />
             </TeamsNavigationGuardProvider>
           </CurrentMemberIdentityProvider>
@@ -289,6 +296,7 @@ const memberReturnTo = {
 let originalMatchMedia: typeof window.matchMedia;
 
 beforeEach(() => {
+  mockRemoveTeamRosterMemberFromTeam.mockReset();
   mockCreateTeamRosterMember.mockReset();
   mockUpdateTeamRosterMember.mockReset();
   mockGetMemberServiceAvailability.mockReset();
@@ -1028,23 +1036,92 @@ describe("MemberManager member preferences", () => {
       member: { ...worshipMember, memberId: "member-created", firstName: "Sky", lastName: "Lane" },
     });
     renderManager({
-      data: buildData(),
+      data: joinedData(),
       canEditAllTeams: false,
       initialEntry: {
         pathname: TEAMS_SECTION_PATHS.members,
-        state: { teamsCreateMember: { teamId: worshipTeam.teamId } },
+        search: "?filterTeamId=team-worship&view=active",
+        state: { teamsCreateMember: {
+          teamId: worshipTeam.teamId,
+          searchName: "Tommy Garcia",
+          returnToListAfterSave: true,
+        } },
       },
     });
     expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+    expect(screen.getByLabelText(/^First name/i)).toHaveValue("Tommy");
+    expect(screen.getByLabelText(/^Last name/i)).toHaveValue("Garcia");
     expect(worshipTeamCheckbox()).toBeChecked();
     expect(within(teamsField()).queryByRole("checkbox", { name: /Media/ })).not.toBeInTheDocument();
-    await fillName(user);
     await user.click(within(teamsField()).getByRole("button", { name: "Clear all" }));
     expect(saveButton()).toBeDisabled();
     await user.click(worshipTeamCheckbox());
     expect(saveButton()).toBeEnabled();
     await user.click(saveButton());
     await waitFor(() => expect(mockCreateTeamRosterMember).toHaveBeenCalledWith("church-1", expect.objectContaining({ teamIds: [worshipTeam.teamId] })));
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByTestId("teams-create-panel-row")).toHaveStyle({
+      gridTemplateColumns: "minmax(0, 1fr) minmax(0, 0fr) minmax(0, 0fr)",
+    });
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+  });
+
+  it("keeps newer contextual-create edits and adopts the created member", async () => {
+    const user = userEvent.setup();
+    let resolveCreate: (value: { success: true; member: TeamRosterMember; membershipTeamIds: string[]; teams: TeamRecord[] }) => void = () => undefined;
+    mockCreateTeamRosterMember.mockImplementation(
+      () => new Promise((resolve) => { resolveCreate = resolve; }),
+    );
+    mockUpdateTeamRosterMember.mockResolvedValue({
+      success: true,
+      member: { ...worshipMember, memberId: "member-created", firstName: "Tommy", lastName: "Chen" },
+      membershipTeamIds: [worshipTeam.teamId],
+      teams: [{ ...worshipTeam, memberIds: ["member-created"] }],
+    });
+    renderManager({
+      data: joinedData(),
+      initialEntry: {
+        pathname: TEAMS_SECTION_PATHS.members,
+        search: "?filterTeamId=team-worship&view=active",
+        state: { teamsCreateMember: {
+          teamId: worshipTeam.teamId,
+          searchName: "Tommy Garcia",
+          returnToListAfterSave: true,
+        } },
+      },
+    });
+
+    expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    await user.click(saveButton());
+    await waitFor(() => expect(mockCreateTeamRosterMember).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Creating…" })).toBeInTheDocument();
+
+    const lastName = screen.getByLabelText(/^Last name/i);
+    expect(lastName).toBeEnabled();
+    await user.clear(lastName);
+    await user.type(lastName, "Chen");
+    expect(lastName).toHaveValue("Chen");
+    await act(async () => resolveCreate({
+      success: true,
+      member: { ...worshipMember, memberId: "member-created", firstName: "Tommy", lastName: "Garcia" },
+      membershipTeamIds: [worshipTeam.teamId],
+      teams: [{ ...worshipTeam, memberIds: ["member-created"] }],
+    }));
+
+    expect(screen.getByRole("heading", { name: "Edit member" })).toBeInTheDocument();
+    expect(lastName).toHaveValue("Chen");
+    expect(saveButton()).toHaveAccessibleName("Save member");
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+
+    await user.click(saveButton());
+    await waitFor(() => expect(mockUpdateTeamRosterMember).toHaveBeenCalledTimes(1));
+    expect(mockCreateTeamRosterMember).toHaveBeenCalledTimes(1);
+    expect(mockUpdateTeamRosterMember).toHaveBeenCalledWith(
+      "church-1",
+      "member-created",
+      expect.objectContaining({ lastName: "Chen" }),
+    );
   });
 
   it("shows create, pending, and saved states after a successful member save", async () => {
@@ -1238,15 +1315,11 @@ describe("MemberManager member preferences", () => {
     await user.click(screen.getByRole("button", { name: "Close filters" }));
     await user.type(screen.getByLabelText(/First name/), " updated");
     await user.click(createButton);
-    expect(
-      screen.getByRole("dialog", { name: "Unsaved changes" }),
-    ).toBeVisible();
-
+    expect(screen.getByRole("dialog", { name: "Unsaved changes" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(
-      screen.getByRole("region", { name: "Create member" }),
-    ).not.toHaveAttribute("inert");
-    expect(screen.getByLabelText(/First name/)).toHaveValue("");
+    expect(screen.getByRole("dialog", { name: "Add members to Worship" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+    await user.click(screen.getByRole("button", { name: "Close modal" }));
   }, 15_000);
 
   it("guards member changes after selecting a profile image and clears the preview", async () => {
@@ -1350,6 +1423,89 @@ describe("MemberManager member preferences", () => {
 });
 
 describe("MemberManager return navigation", () => {
+  it("returns from filtered Add Members creation to the same list on cancel", async () => {
+    const user = userEvent.setup();
+    renderManager({
+      data: joinedData(),
+      initialEntry: {
+        pathname: TEAMS_SECTION_PATHS.members,
+        search: "?filterTeamId=team-worship&view=active",
+      },
+    });
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "Add members" })[0]);
+    expect(await screen.findByRole("dialog", { name: "Add members to Worship" })).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Search active members" }), "Tommy Garcia");
+    await user.click(screen.getByRole("button", { name: "Create new member" }));
+
+    expect(await screen.findByRole("heading", { name: "Create member" })).toBeInTheDocument();
+    expect(worshipTeamCheckbox()).toBeChecked();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+    await user.click(form().getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+
+    expect(screen.getByTestId("teams-create-panel-row")).toHaveStyle({
+      gridTemplateColumns: "minmax(0, 1fr) minmax(0, 0fr) minmax(0, 0fr)",
+    });
+    expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
+  });
+
+  it("keeps a validated team list filter through opening and closing an individual editor", async () => {
+    const user = userEvent.setup();
+    const second = { ...worshipMember, memberId: "member-2", firstName: "Avery", lastName: "Lee" };
+    renderManager({
+      data: joinedData({
+        members: [worshipMember, second],
+        teams: [
+          { ...worshipTeam, memberIds: [worshipMember.memberId] },
+          { ...mediaTeam, memberIds: [second.memberId] },
+        ],
+      }),
+      initialEntry: { pathname: TEAMS_SECTION_PATHS.members, search: "?filterTeamId=team-worship" },
+    });
+    expect(await screen.findByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+    expect(screen.getByText("Rae Kim")).toBeInTheDocument();
+    expect(screen.queryByText("Avery Lee")).not.toBeInTheDocument();
+    await openMember(user, /Rae Kim/);
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&editMember=member-1&teamId=team-worship");
+    await user.click(form().getByRole("button", { name: "Close" }));
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+    expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
+  });
+
+  it("removes only the selected team membership and preserves the member profile", async () => {
+    const user = userEvent.setup();
+    const fullMember = { ...worshipMember, email: "rae@example.test", notes: "profile stays" };
+    const onSaved = jest.fn();
+    const onTeamSaved = jest.fn();
+    const onRosterMutationReconcile = jest.fn();
+    mockRemoveTeamRosterMemberFromTeam.mockResolvedValue({
+      team: { ...worshipTeam, memberIds: [] },
+      member: { memberId: fullMember.memberId, churchId: fullMember.churchId, firstName: fullMember.firstName, lastName: fullMember.lastName },
+      preservedAssignmentCount: 1,
+    });
+    renderManager({
+      data: joinedData({ members: [fullMember], teams: [{ ...worshipTeam, memberIds: [fullMember.memberId] }] }),
+      initialEntry: { pathname: TEAMS_SECTION_PATHS.members, search: "?filterTeamId=team-worship" },
+      onSaved,
+      onTeamSaved,
+      onRosterMutationReconcile,
+    });
+    await openMember(user, /Rae Kim/);
+    await user.click(screen.getByRole("button", { name: "Member actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "Remove from Worship" }));
+    const dialog = screen.getByRole("dialog", { name: "Remove from Worship?" });
+    expect(within(dialog).getByText(/schedule assignments stay in place/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/member record is not deleted/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Remove from team" }));
+    await waitFor(() => expect(mockRemoveTeamRosterMemberFromTeam).toHaveBeenCalledWith("church-1", "team-worship", "member-1"));
+    expect(onTeamSaved).toHaveBeenCalledWith(expect.objectContaining({ memberIds: [] }));
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ email: "rae@example.test", notes: "profile stays" }), "member-1");
+    expect(onRosterMutationReconcile).toHaveBeenCalledWith(["member-1"]);
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship");
+  });
+
   it("closes locally, preserves the list and origin, and returns explicitly after opening another member", async () => {
     const user = userEvent.setup();
     const returnTo = { ...buildGroupsReturnTo(worshipTeam.teamId), label: "Back to Worship" };
@@ -1358,20 +1514,17 @@ describe("MemberManager return navigation", () => {
       teams: [{ ...worshipTeam, memberIds: [worshipMember.memberId, second.memberId] }],
     }), initialEntry: {
       pathname: TEAMS_SECTION_PATHS.members,
-      search: "?editMember=member-1&teamId=team-worship&view=active",
+      search: "?editMember=member-1&teamId=team-worship&filterTeamId=team-worship&view=active",
       state: { teamsReturnTo: returnTo },
     } });
     await user.type(screen.getByPlaceholderText(/Search members/), "Rae");
-    await user.click(screen.getByRole("button", { name: "Filter members" }));
-    await user.click(within(screen.getByRole("region", { name: "Filter members" })).getByRole("checkbox", { name: "Worship" }));
-    await user.click(screen.getByRole("button", { name: "Close filters" }));
     // The scrollport has no interactive role; inspect its retained DOM identity.
     // eslint-disable-next-line testing-library/no-node-access
     const list = screen.getByTestId("teams-create-panel-list").querySelector(".overflow-y-auto")!;
     list.scrollTop = 140;
     await user.click(form().getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("region", { name: "Edit member" })).not.toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?view=active");
+    expect(screen.getByTestId("location")).toHaveAttribute("data-search", "?filterTeamId=team-worship&view=active");
     expect(screen.getByTestId("location")).toHaveTextContent(TEAMS_SECTION_PATHS.members);
     expect(screen.getByPlaceholderText(/Search members/)).toHaveValue("Rae");
     expect(screen.getByRole("button", { name: "Filter members, 1 selected" })).toBeInTheDocument();
@@ -2391,7 +2544,7 @@ describe("MemberManager roster contact information", () => {
     try {
       renderManager({ data: rosterWithAndWithoutContactInfo(), userId: "user-1" });
       await user.click(screen.getByRole("button", { name: /Has Email/ }));
-      await user.click(screen.getByRole("button", { name: /Member actions/i }));
+      await user.click(screen.getByRole("button", { name: "Member actions" }));
 
       await user.click(
         screen.getByRole("menuitem", { name: /Open text message consent page/i }),
@@ -2402,7 +2555,7 @@ describe("MemberManager roster contact information", () => {
         "noopener,noreferrer",
       );
 
-      await user.click(screen.getByRole("button", { name: /Member actions/i }));
+      await user.click(screen.getByRole("button", { name: "Member actions" }));
       await user.click(
         screen.getByRole("menuitem", { name: /Copy text message consent link/i }),
       );

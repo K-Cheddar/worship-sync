@@ -136,6 +136,69 @@ describe("UserSection", () => {
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
   });
 
+  it.each(["compact", "responsiveCompact"] as const)(
+    "stacks sync above long display names for the %s controller mode",
+    (variant) => {
+      const longDisplayName =
+        "AlexandriaWithANameThatIsMuchLongerThanTheAvailableToolbarSpace";
+      mockedUseChat.mockReturnValue({ unreadCount: 4 } as never);
+      const globalInfo = createMockGlobalInfo({
+        user: longDisplayName,
+        churchName: "Fixture Church",
+        sessionKind: "human",
+      });
+      const controllerInfo = createMockControllerContext({
+        isMobile: true,
+        connectionStatus: { status: "retrying", retryCount: 1 },
+      });
+
+      render(
+        <GlobalInfoContext.Provider value={globalInfo as never}>
+          <ControllerInfoContext.Provider value={controllerInfo as never}>
+            <UserSection variant={variant} />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>,
+      );
+
+      const summary = screen.getByTestId("toolbar-account-summary");
+      const syncSummary = screen.getByTestId("toolbar-sync-summary");
+      const displayName = screen.getByTestId("toolbar-display-name");
+      expect(summary).toHaveClass("max-md:flex-col", "max-md:items-center");
+      expect(syncSummary).toHaveClass("max-md:min-w-[4.5rem]");
+      expect(displayName).toHaveClass("max-md:max-w-full", "max-md:text-center");
+      expect(screen.getByRole("button", { name: /Account:/i })).toHaveTextContent(
+        "Syncing...",
+      );
+      expect(screen.getByRole("button", { name: /Account:/i })).toHaveTextContent(
+        "4",
+      );
+    },
+  );
+
+  it("keeps the application toolbar account summary horizontal and touch accessible", () => {
+    const globalInfo = createMockGlobalInfo({
+      user: "Alex Operator",
+      userEmail: "alex@example.com",
+      churchName: "Fixture Church",
+      sessionKind: "human",
+    });
+    const controllerInfo = createMockControllerContext();
+
+    render(
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="toolbarCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const accountButton = screen.getByRole("button", { name: /Account: Alex Operator/i });
+    expect(accountButton).toHaveClass("max-lg:min-h-[44px]!", "max-lg:min-w-[44px]!", "lg:min-h-0!");
+    expect(accountButton).toHaveTextContent("Synced");
+    expect(accountButton).toHaveTextContent("Alex");
+    expect(accountButton).toHaveClass("font-normal");
+  });
+
   it("shows Syncing while content replication is active without a pending autosave", () => {
     const databaseName = "toolbar-replication-status";
     const activity = trackContentReplication(databaseName);
@@ -152,6 +215,27 @@ describe("UserSection", () => {
     act(() => activity.setBusy(false));
     expect(screen.getByText("Synced")).toBeInTheDocument();
     activity.release();
+  });
+
+  it("fills toolbar height with the responsive account summary and preserves its phone target", () => {
+    const globalInfo = createMockGlobalInfo({
+      user: "Alex Operator",
+      churchName: "Fixture Church",
+      sessionKind: "human",
+    });
+    const controllerInfo = createMockControllerContext();
+    render(
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" fillHeight />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const accountButton = screen.getByRole("button", { name: /Account: Alex Operator/i });
+    expect(accountButton).toHaveClass("h-full", "min-h-[44px]!", "max-lg:min-h-[44px]!");
+    expect(accountButton).toHaveTextContent("Synced");
+    expect(accountButton).toHaveTextContent("Alex");
   });
 
   it("does not report Synced after a connection failure and shows retry recovery as Syncing", () => {

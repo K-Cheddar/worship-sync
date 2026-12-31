@@ -280,6 +280,69 @@ test("admin and global Teams editor preserve the full bootstrap and add a safe m
   }
 });
 
+test("scoped Team editors receive only a minimal active roster candidate directory", () => {
+  const data = {
+    ...fullData(),
+    truncated: false,
+    rosterMembersComplete: true,
+    members: [
+      makeMember("directory-active", {
+        positionIds: [], desiredPositionIds: [], teamMemberships: {}, qualifications: [],
+      }),
+      makeMember("directory-archived", {
+        archivedAt: "2026-01-01", positionIds: [], desiredPositionIds: [],
+        teamMemberships: {}, qualifications: [],
+      }),
+    ],
+  };
+  const scoped = projectTeamsBootstrapForAccess({
+    data,
+    access: {
+      viewAll: false,
+      viewTeamIds: new Set(["worship"]),
+      editTeamIds: new Set(["worship"]),
+    },
+  });
+
+  assert.equal(scoped.rosterMembersComplete, true);
+  assert.deepEqual(scoped.teamRosterCandidateDirectory, [{
+    memberId: "directory-active",
+    title: "Dr.",
+    firstName: "directory-active",
+    lastName: "Volunteer",
+    profileImageUrl: "https://example.test/profile.png",
+  }]);
+  assert.equal(scoped.teamRosterCandidateDirectory[0].email, undefined);
+  assert.equal(scoped.teamRosterCandidateDirectory[0].teamMemberships, undefined);
+
+  const readOnly = projectTeamsBootstrapForAccess({
+    data,
+    access: { viewAll: true, viewTeamIds: new Set(), editTeamIds: new Set() },
+  });
+  assert.equal(readOnly.teamRosterCandidateDirectory, undefined);
+
+  const globalEditor = projectTeamsBootstrapForAccess({
+    data,
+    access: { editAll: true, viewAll: true, viewTeamIds: new Set(), editTeamIds: new Set() },
+  });
+  assert.equal(globalEditor.teamRosterCandidateDirectory, undefined);
+  assert.equal(globalEditor.members.length, data.members.length);
+  assert.equal(globalEditor.members[0].phoneNumber, data.members[0].phoneNumber);
+});
+
+test("scoped candidate directory carries an explicit incomplete-roster signal", () => {
+  const projected = projectTeamsBootstrapForAccess({
+    data: { ...fullData(), rosterMembersComplete: false, truncated: true },
+    access: {
+      viewAll: false,
+      viewTeamIds: new Set(["worship"]),
+      editTeamIds: new Set(["worship"]),
+    },
+  });
+  assert.equal(projected.rosterMembersComplete, false);
+  assert.ok(Array.isArray(projected.teamRosterCandidateDirectory));
+});
+
 test("self identity requires one unique, consistent, active canonical link", () => {
   const members = [
     { id: "member-1", memberId: "member-1", churchId, userId: "caller" },

@@ -676,6 +676,7 @@ const ServicePlanTemplateEditor = ({
       <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:gap-3 sm:p-3">
         <ServicePlanSectionList
           sections={sections}
+          attachmentScopeKey={`${churchId}:template:${template.templateId || NEW_TEMPLATE_RESET_KEY}`}
           canEdit={canEdit}
           isEditing={isEditing}
           onSectionsChange={updateDraftSections}

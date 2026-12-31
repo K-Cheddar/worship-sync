@@ -1,6 +1,15 @@
 /** Tailwind `lg` breakpoint — keep in sync with controller side panels. */
 export const CONTROLLER_LG_BREAKPOINT_PX = 1024;
 
+export type ControllerPanelSide = "left" | "right";
+
+/** One controller side panel is visible at a time on narrow layouts. */
+export const toggleControllerPanel = (
+  activePanel: ControllerPanelSide | null,
+  requestedPanel: ControllerPanelSide,
+): ControllerPanelSide | null =>
+  activePanel === requestedPanel ? null : requestedPanel;
+
 /** Right panel width when open on viewports below `lg` (see Controller.tsx). */
 export const CONTROLLER_RIGHT_PANEL_WIDTH_MOBILE_PERCENT = 65;
 

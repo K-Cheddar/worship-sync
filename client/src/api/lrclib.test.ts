@@ -7,6 +7,9 @@ import {
 
 jest.mock("../utils/environment", () => ({
   getApiBasePath: jest.fn(() => "https://api.example.com/"),
+  getApiUrl: jest.fn((path: string) =>
+    `https://api.example.com/${path.replace(/^\/+/, "")}`,
+  ),
 }));
 
 describe("lrclib api", () => {

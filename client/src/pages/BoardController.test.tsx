@@ -15,6 +15,8 @@ import { useAboutChangelogMenu } from "../hooks/useAboutChangelogMenu";
 import type { RootState } from "../store/store";
 import { PAGE_APPEARANCES } from "./pageAppearances";
 import { getLucideIconInnerMarkup } from "../test/lucideIconTestUtils";
+import { isCapacitorNative } from "../utils/environment";
+import * as platformCapabilities from "../utils/platformCapabilities";
 
 jest.mock("../hooks", () => {
   const actual = jest.requireActual("../hooks") as typeof import("../hooks");
@@ -65,6 +67,18 @@ jest.mock("../hooks/useAboutChangelogMenu", () => ({
 }));
 
 jest.mock("../boards/api", () => ({
+  BoardCleanupError: class BoardCleanupError extends Error {
+    outcome: string;
+    status?: number;
+    details?: unknown;
+    constructor(message: string, outcome: string, status?: number, details?: unknown) {
+      super(message);
+      this.name = "BoardCleanupError";
+      this.outcome = outcome;
+      this.status = status;
+      this.details = details;
+    }
+  },
   createBoardAlias: jest.fn(),
   createBoardPost: jest.fn(),
   disconnectRestream: jest.fn(),
@@ -83,6 +97,7 @@ jest.mock("../boards/api", () => ({
 }));
 
 const mockedBoardApi = jest.requireMock("../boards/api") as {
+  BoardCleanupError: new (message: string, outcome: string, status?: number, details?: unknown) => Error;
   createBoardAlias: jest.Mock;
   deleteBoardAlias: jest.Mock;
   hardResetBoardAlias: jest.Mock;
@@ -108,6 +123,10 @@ const mockUpdateBoardPresentationFontScale =
   mockedBoardApi.updateBoardPresentationFontScale;
 const mockUpdateBoardPostHidden = mockedBoardApi.updateBoardPostHidden;
 const mockUpdateBoardPostHighlighted = mockedBoardApi.updateBoardPostHighlighted;
+const createBoardCleanupError = (
+  message: string,
+  details: Record<string, unknown> = { outcome: "pending", retryable: true },
+) => new mockedBoardApi.BoardCleanupError(message, "pending", 207, details);
 const mockUseBoardSync = jest.mocked(useBoardSync);
 const mockUseRestreamSession = jest.mocked(useRestreamSession);
 const mockUseYouTubeConnectionStatus = jest.mocked(useYouTubeConnectionStatus);
@@ -115,6 +134,10 @@ const mockUseAboutChangelogMenu = jest.mocked(useAboutChangelogMenu);
 const mockUseElectronWindows = jest.mocked(useElectronWindows);
 const mockUseMediaQuery = jest.mocked(useMediaQuery);
 let mockBoardDb: any;
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 
 /** Board tools live in the right column on desktop (lg+); the mock uses desktop layout. */
 const findBoardToolsPanel = () =>
@@ -335,6 +358,10 @@ describe("BoardControllerContent", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
+    );
     mockUseMediaQuery.mockImplementation(() => true);
     localStorage.clear();
     mockBoardDb = createMockBoardDb();
@@ -394,8 +421,12 @@ describe("BoardControllerContent", () => {
         currentBoardId: "board-new",
       },
     } as any);
-    mockDeleteBoardAlias.mockResolvedValue({ deletedAliasId: "sunday" } as any);
-    mockSoftResetBoardAlias.mockResolvedValue({ deletedCount: 1 });
+    mockDeleteBoardAlias.mockResolvedValue({
+      outcome: "complete", status: 200, data: { deletedAliasId: "sunday" },
+    } as any);
+    mockSoftResetBoardAlias.mockResolvedValue({
+      outcome: "complete", status: 200, data: { success: true, deletedCount: 1 },
+    } as any);
     mockUpdateBoardAliasTitle.mockResolvedValue({
       alias: { aliasId: "sunday", title: "Renamed Board" },
     } as any);
@@ -479,6 +510,11 @@ describe("BoardControllerContent", () => {
           }),
         ).toBeInTheDocument();
       });
+      expect(mockUpdateBoardPostHighlighted).toHaveBeenCalledWith(
+        expect.stringMatching(/^post:/),
+        true,
+        "sunday",
+      );
 
       await user.click(
         within(earlierQuestionArticle as HTMLElement).getByRole("button", {
@@ -492,6 +528,11 @@ describe("BoardControllerContent", () => {
           }),
         ).toBeInTheDocument();
       });
+      expect(mockUpdateBoardPostHidden).toHaveBeenCalledWith(
+        expect.stringMatching(/^post:/),
+        true,
+        "sunday",
+      );
 
       await openBoardToolsSheetIfMobile(user);
       await user.click(
@@ -508,7 +549,7 @@ describe("BoardControllerContent", () => {
       await user.click(
         await screen.findByRole("button", { name: /Clear all posts/i }),
       );
-      expect(mockSoftResetBoardAlias).toHaveBeenCalledWith("sunday");
+      expect(mockSoftResetBoardAlias).toHaveBeenCalledWith("sunday", "board-current");
 
       await user.keyboard("{Escape}");
 
@@ -620,6 +661,19 @@ describe("BoardControllerContent", () => {
     openSpy.mockRestore();
   });
 
+  it("keeps board moderation available but hides display launching on native", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByRole("heading", { name: "Sunday Board" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Open menu/i }));
+    expect(screen.queryByRole("menuitem", { name: /Open Board/i })).not.toBeInTheDocument();
+  });
+
   it("selecting a discussion board closes the mobile manage boards sheet", async () => {
     const user = userEvent.setup();
     mockUseMediaQuery.mockImplementation(() => false);
@@ -661,7 +715,7 @@ describe("BoardControllerContent", () => {
     expect(screen.getByText("sunday")).toBeInTheDocument();
   });
 
-  it("deletes a discussion board from the list", async () => {
+  it("keeps a partially deleted board listed and finishes cleanup on retry", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -669,10 +723,76 @@ describe("BoardControllerContent", () => {
     const dialog = await screen.findByRole("dialog", {
       name: /Delete discussion board/i,
     });
+    mockDeleteBoardAlias
+      .mockRejectedValueOnce(createBoardCleanupError(
+        "Some posts or sessions remain. Try deleting the board again.",
+        { outcome: "pending", retryable: true, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      ))
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setAliasDoc(null);
+        mockBoardDb.__setPosts("board-current", []);
+        return { outcome: "complete", status: 200, data: { deletedAliasId: "sunday" } };
+      });
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    expect(mockDeleteBoardAlias).toHaveBeenCalledWith("sunday", "board-current");
+    expect(await within(dialog).findByText(/Some posts or sessions remain/i)).toBeInTheDocument();
+    expect(await screen.findAllByText("Sunday Board")).toHaveLength(2);
+    expect(screen.getByText("Visible question")).toBeInTheDocument();
+
     await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
 
-    expect(mockDeleteBoardAlias).toHaveBeenCalledWith("sunday");
+    expect(mockDeleteBoardAlias).toHaveBeenCalledTimes(2);
     await screen.findByText(/No discussion boards yet/i);
+  });
+
+  it("keeps a retry action when the board is gone but its public link is still reserved", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /Delete Sunday Board/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete discussion board/i });
+    mockDeleteBoardAlias
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setAliasDoc(null);
+        mockBoardDb.__setPosts("board-current", []);
+        throw createBoardCleanupError(
+          "The board is gone, but its public link still needs cleanup.",
+          { outcome: "pending", retryable: true, registryReleasePending: true },
+        );
+      })
+      .mockResolvedValueOnce({ outcome: "complete", status: 200, data: { deletedAliasId: "sunday", alreadyDeleted: true } });
+
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    expect(await screen.findByRole("dialog", { name: /Finish link cleanup/i })).toBeInTheDocument();
+    expect(screen.getByText(/link name can't be reused until cleanup finishes/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Delete Sunday Board/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Continue cleanup/i }));
+    expect(await screen.findByText("The board link is ready to reuse.")).toBeInTheDocument();
+    expect(mockDeleteBoardAlias).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps remaining posts visible after a partial clear and confirms a verified retry", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await findBoardToolsPanel();
+    mockSoftResetBoardAlias
+      .mockRejectedValueOnce(createBoardCleanupError(
+        "Some posts remain. Try clearing them again.",
+        { outcome: "pending", retryable: true, failedCount: 1, failedDocumentIds: ["post:board-current:2"] },
+      ))
+      .mockImplementationOnce(async () => {
+        mockBoardDb.__setPosts("board-current", []);
+        return { outcome: "complete", status: 200, data: { success: true, deletedCount: 2 } };
+      });
+
+    const clearButton = await screen.findByRole("button", { name: /Clear all posts/i });
+    await user.click(clearButton);
+    expect(await screen.findByText(/Some posts remain\. Try clearing them again/i)).toBeInTheDocument();
+    expect(screen.getByText("Visible question")).toBeInTheDocument();
+
+    await user.click(clearButton);
+    expect(await screen.findByText("All posts removed.")).toBeInTheDocument();
+    expect(screen.queryByText("Visible question")).not.toBeInTheDocument();
   });
 
   it("keeps following the new current session after start new session", async () => {
@@ -754,6 +874,84 @@ describe("BoardControllerContent", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("keeps an archived selection when a start-new-session refresh finishes after the selection changes", async () => {
+    let resolvePull!: () => void;
+    const deferredPull = new Promise<void>((resolve) => { resolvePull = resolve; });
+    const pullFromRemote = jest.fn(() => deferredPull);
+    mockUseBoardSync.mockReturnValue({
+      db: mockBoardDb,
+      status: "connected",
+      pullFromRemote,
+      subscribeToChanges: (listener: (change?: unknown) => void) => {
+        const changes = mockBoardDb.changes();
+        changes.on("change", listener);
+        return () => changes.cancel();
+      },
+    } as any);
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText(/Earlier question/i)).toBeInTheDocument();
+    await openBoardToolsSheetIfMobile(user);
+    await user.click(screen.getByRole("button", { name: /Start new session/i }));
+    await waitFor(() => expect(pullFromRemote).toHaveBeenCalled());
+
+    await user.click(screen.getByLabelText(/Show posts from/i));
+    await user.click(screen.getByRole("option", { name: /Earlier session:/i }));
+    expect(await screen.findByText(/Archived session question/i)).toBeInTheDocument();
+
+    mockBoardDb.__setBoardDoc("board-new", {
+      _id: "board:board-new",
+      _rev: "1-new",
+      type: "board",
+      docType: "board",
+      id: "board-new",
+      aliasId: "sunday",
+      database: "test",
+      createdAt: 50,
+      archived: false,
+    });
+    mockBoardDb.__setPosts("board-new", [{
+      _id: "post:board-new:1",
+      _rev: "1-new-post",
+      type: "post",
+      docType: "board-post",
+      id: "1",
+      aliasId: "sunday",
+      boardId: "board-new",
+      database: "test",
+      author: "Taylor",
+      text: "Brand new session post",
+      timestamp: 55,
+      hidden: false,
+      highlighted: false,
+    }]);
+    const nextAlias = {
+      _id: "alias:sunday",
+      _rev: "2-a",
+      type: "alias",
+      docType: "board-alias",
+      aliasId: "sunday",
+      title: "Sunday Board",
+      database: "test",
+      currentBoardId: "board-new",
+      history: ["board-current", "board-old"],
+      presentationFontScale: 1.1,
+      createdAt: 1,
+      updatedAt: 3,
+    };
+    mockBoardDb.__setAliasDoc(nextAlias);
+    await act(async () => {
+      mockBoardDb.__emitChange({ id: "alias:sunday", doc: nextAlias });
+    });
+    await act(async () => { resolvePull(); });
+
+    expect(await screen.findByText(/Archived session question/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Brand new session post/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("New session started.")).not.toBeInTheDocument();
+    expect(await screen.findByText(/A new session started, but the board view changed/i)).toBeInTheDocument();
+  });
+
   it("does not let an older view load overwrite a newer alias change", async () => {
     renderPage();
     await screen.findByText(/Earlier question/i);
@@ -823,6 +1021,61 @@ describe("BoardControllerContent", () => {
 
     expect(screen.getByText(/Fresh board load/i)).toBeInTheDocument();
     expect(screen.queryByText(/Earlier question/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps a newer board session when a cleanup refresh returns late", async () => {
+    let resolvePull!: () => void;
+    const deferredPull = new Promise<void>((resolve) => { resolvePull = resolve; });
+    mockUseBoardSync.mockReturnValue({
+      db: mockBoardDb,
+      status: "connected",
+      pullFromRemote: jest.fn(() => deferredPull),
+      subscribeToChanges: (listener: (change?: unknown) => void) => {
+        const changes = mockBoardDb.changes();
+        changes.on("change", listener);
+        return () => changes.cancel();
+      },
+    } as any);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText(/Visible question/i);
+    await user.click(screen.getByRole("button", { name: /Delete Sunday Board/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete discussion board/i });
+    mockDeleteBoardAlias.mockRejectedValueOnce(new Error("Network timed out"));
+    await user.click(within(dialog).getByRole("button", { name: /Delete board/i }));
+    await waitFor(() => expect(mockUseBoardSync.mock.results.at(-1)?.value.pullFromRemote).toHaveBeenCalled());
+
+    const nextAlias = {
+      _id: "alias:sunday",
+      _rev: "2-a",
+      type: "alias",
+      docType: "board-alias",
+      aliasId: "sunday",
+      title: "Sunday Board",
+      database: "test",
+      currentBoardId: "board-new",
+      history: ["board-current", "board-old"],
+      presentationFontScale: 1.1,
+      createdAt: 1,
+      updatedAt: 3,
+    };
+    mockBoardDb.__setBoardDoc("board-new", {
+      _id: "board:board-new", _rev: "1-new", type: "board", docType: "board",
+      id: "board-new", aliasId: "sunday", database: "test", createdAt: 50, archived: false,
+    });
+    mockBoardDb.__setPosts("board-new", [{
+      _id: "post:board-new:1", _rev: "1-new-post", type: "post", docType: "board-post",
+      id: "1", aliasId: "sunday", boardId: "board-new", database: "test", author: "Taylor",
+      text: "Fresh session question", timestamp: 55, hidden: false, highlighted: false,
+    }]);
+    mockBoardDb.__setAliasDoc(nextAlias);
+    await act(async () => mockBoardDb.__emitChange({ id: "alias:sunday", doc: nextAlias }));
+    expect(await screen.findByText(/Fresh session question/i)).toBeInTheDocument();
+    await act(async () => { resolvePull(); });
+
+    expect(screen.getByText(/Fresh session question/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Earlier question/i)).not.toBeInTheDocument();
+    expect(await screen.findByText(/Could not confirm the board cleanup/i)).toBeInTheDocument();
   });
 
   it("offers a Restream-only reset when only Restream is stale", async () => {

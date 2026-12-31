@@ -4,9 +4,14 @@ import bibleReducer, {
   setChapters,
   setChapter,
   setVersion,
+  beginVersionScope,
+  applyChurchDefaultVersion,
   setStartVerse,
   setEndVerse,
   setLoadingChapter,
+  chapterLoaded,
+  getBibleChapterSelectionKey,
+  selectBibleChapterReady,
   setSearchValue,
   openBibleAtLocation,
   type OpenBibleAtLocationPayload,
@@ -57,6 +62,87 @@ describe("bibleSlice", () => {
       expect(store.getState().bible.version).toBe("nkjv");
       store.dispatch(setVersion("esv"));
       expect(store.getState().bible.version).toBe("esv");
+    });
+
+    it("invalidates loaded verses when the version or selected chapter changes", () => {
+      const store = createStore();
+      const initial = store.getState().bible;
+      const originalVerses = [{ name: "1", index: 0, text: "Original" }];
+      store.dispatch(chapterLoaded({
+        requestId: initial.chapterRequestId,
+        key: getBibleChapterSelectionKey(initial),
+        verses: originalVerses,
+      }));
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(true);
+
+      store.dispatch(setVersion("esv"));
+      expect(store.getState().bible.verses).toEqual([]);
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(false);
+      store.dispatch(setChapter(1));
+      const requestIdForChapterOne = store.getState().bible.chapterRequestId;
+      store.dispatch(setChapter(2));
+      const requestIdForChapterTwo = store.getState().bible.chapterRequestId;
+      const currentState = store.getState().bible;
+      const currentVerses = [{ name: "3", index: 0, text: "Current chapter" }];
+      store.dispatch(chapterLoaded({
+        requestId: requestIdForChapterTwo,
+        key: getBibleChapterSelectionKey(currentState),
+        verses: currentVerses,
+      }));
+      store.dispatch(chapterLoaded({
+        requestId: requestIdForChapterOne,
+        key: "esv:0:1",
+        verses: [{ name: "1", index: 0, text: "Late chapter" }],
+      }));
+
+      expect(store.getState().bible.verses).toEqual(currentVerses);
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(true);
+    });
+
+    it("drops an old chapter as soon as a delayed church default changes its version", () => {
+      const store = createStore();
+      store.dispatch(beginVersionScope("church-a-session-1"));
+      const current = store.getState().bible;
+      store.dispatch(chapterLoaded({
+        requestId: current.chapterRequestId,
+        key: getBibleChapterSelectionKey(current),
+        verses: [{ name: "1", index: 0, text: "NKJV text" }],
+      }));
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(true);
+
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-a-session-1",
+        version: "NLT",
+      }));
+
+      expect(store.getState().bible.version).toBe("nlt");
+      expect(store.getState().bible.verses).toEqual([]);
+      expect(selectBibleChapterReady(store.getState().bible)).toBe(false);
+    });
+
+    it("applies the church default for a fresh scope without overriding an operator choice", () => {
+      const store = createStore();
+      store.dispatch(beginVersionScope("church-a-session-1"));
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-a-session-1",
+        version: "NLT",
+      }));
+      expect(store.getState().bible.version).toBe("nlt");
+
+      store.dispatch(setVersion("esv"));
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-a-session-1",
+        version: "niv",
+      }));
+      expect(store.getState().bible.version).toBe("esv");
+
+      store.dispatch(beginVersionScope("church-b-session-1"));
+      expect(store.getState().bible.version).toBe("nkjv");
+      store.dispatch(applyChurchDefaultVersion({
+        scopeKey: "church-b-session-1",
+        version: "niv",
+      }));
+      expect(store.getState().bible.version).toBe("niv");
     });
 
     it("setStartVerse and setEndVerse update verse indices", () => {

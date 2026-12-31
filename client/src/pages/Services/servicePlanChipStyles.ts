@@ -4,11 +4,17 @@
  * same colors without importing the row back.
  */
 
-/** Compact attachment chips — fixed rem on small screens (fluid `h-8` shrinks).
- * `leading-none` keeps label + remove icon optically centered in the fixed height;
- * line-height struts from `leading-5`/`leading-6` sat content high in the pill. */
+/** Compact editor chips retain a fixed height and truncate long attachment names. */
 export const SERVICE_PLAN_ATTACHMENT_CHIP_CLASS =
-  "box-border flex h-7 max-h-7 min-h-0 items-center gap-0.5 rounded border px-1.5 py-0 text-xs max-md:text-sm font-normal leading-none max-md:h-[2rem] max-md:max-h-[2rem]";
+  "box-border flex h-[1.75rem] max-h-[1.75rem] min-h-0 items-center gap-[0.25rem] rounded border px-[0.5rem] py-0 text-xs max-md:text-sm font-normal leading-none max-md:h-[2rem] max-md:max-h-[2rem]";
+
+/** Read-only resource chips can grow when a title wraps; all surfaces share these dimensions. */
+export const SERVICE_PLAN_RESOURCE_CHIP_CLASS =
+  "box-border inline-flex min-w-0 max-w-full min-h-[1.75rem] max-md:min-h-[2rem] items-center gap-[0.25rem] whitespace-normal rounded-full border px-[0.5rem] py-[0.25rem] text-left text-xs max-md:text-sm leading-[1rem] max-md:leading-[1.25rem]";
+
+/** Explicit sizes keep SVG icons from inheriting the fluid spacing scale. */
+export const SERVICE_PLAN_RESOURCE_ICON_CLASS =
+  "size-[14px] shrink-0 max-md:size-[16px]";
 
 export const SERVICE_PLAN_SONG_ICON_CLASS = "text-cyan-400";
 export const SERVICE_PLAN_SONG_CHIP_CLASS = "border-cyan-500/50 text-cyan-50";
@@ -25,9 +31,9 @@ export const SERVICE_PLAN_UNLINKED_SONG_ICON_CLASS = "text-amber-300";
 export const SERVICE_PLAN_SCRIPTURE_CHIP_CLASS =
   "border-violet-500/50 text-violet-50";
 
-/** Controller-only resource pills retain their compact, wrapping layout. */
+/** Controller resource pills keep their surface colors while sharing chip sizing. */
 export const getControllerServicePlanResourcePillClass = (type: string): string => {
-  const layout = "inline-flex min-w-0 max-w-full items-center gap-1 whitespace-normal rounded-full border px-2 py-0.5 text-left text-xs leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950";
+  const layout = `${SERVICE_PLAN_RESOURCE_CHIP_CLASS} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950`;
   if (type === "song") {
     return `${layout} border-cyan-400/60 bg-cyan-950/60 text-cyan-50 hover:border-cyan-300 hover:bg-cyan-900/60 focus-visible:ring-cyan-300`;
   }

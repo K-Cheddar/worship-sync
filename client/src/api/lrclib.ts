@@ -1,4 +1,4 @@
-import { getApiBasePath } from "../utils/environment";
+import { getApiUrl } from "../utils/environment";
 import {
   getImportableLyricsFromTrack,
   NormalizedLrclibTrack,
@@ -55,9 +55,9 @@ const fetchLrclibEndpoint = async (
   query: LrclibImportQuery,
 ): Promise<Response> => {
   return fetch(
-    `${getApiBasePath()}api/lrclib/${endpoint}?${buildSearchParams(query).toString()}${
+    getApiUrl(`api/lrclib/${endpoint}?${buildSearchParams(query).toString()}${
       endpoint === "search" && hasLocalGeniusSearch() ? "&localGenius=true" : ""
-    }`,
+    }`),
   );
 };
 

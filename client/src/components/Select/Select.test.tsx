@@ -38,6 +38,25 @@ describe("Select", () => {
     await user.keyboard("b{Enter}");
     expect(onChange).toHaveBeenCalledWith("two");
   });
+
+  it("keeps explicitly compact triggers at 32px on narrow screens", () => {
+    render(
+      <Select
+        aria-label="Bible version"
+        density="compact"
+        value="nkjv"
+        onChange={jest.fn()}
+        options={[{ value: "nkjv", label: "NKJV" }]}
+      />,
+    );
+
+    expect(screen.getByRole("combobox", { name: "Bible version" })).toHaveClass(
+      "h-[32px]",
+      "min-h-[32px]",
+      "max-md:min-h-[32px]",
+      "py-0",
+    );
+  });
   it("renders grouped options under a heading that labels them", async () => {
     const user = userEvent.setup();
     renderSelect([

@@ -112,6 +112,8 @@ const editorAttributes = ({
   "aria-label": label || "",
   "aria-multiline": String(!singleLine),
   "aria-disabled": String(disabled),
+  spellcheck: "true",
+  autocorrect: "on",
   class: cn(
     EDITABLE_CLASS_NAME,
     disabled && "cursor-text select-text opacity-60",

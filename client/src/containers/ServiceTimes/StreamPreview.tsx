@@ -3,6 +3,7 @@ import { ServiceTimePosition } from "../../types";
 import ServiceTimeCountdownFace, {
   serviceTimeEditPreviewFaceLayoutProps,
 } from "./ServiceTimeCountdownFace";
+import { resolveServiceTimeCountdownAppearance } from "./serviceTimeCountdownAppearance";
 
 type Props = {
   name: string;
@@ -23,11 +24,19 @@ const StreamPreview = ({
   nameSize,
   timeSize,
   shouldShowName,
-  position = "top-right",
+  position,
   maxColumnHeightPx = null,
 }: Props) => {
+  const appearance = resolveServiceTimeCountdownAppearance({
+    color,
+    background,
+    position,
+    nameFontSize: nameSize,
+    timeFontSize: timeSize,
+    shouldShowName,
+  });
   const positionClasses = useMemo(() => {
-    switch (position) {
+    switch (appearance.position) {
       case "top-left":
         return "top-[1%] left-[1%]";
       case "bottom-left":
@@ -40,7 +49,7 @@ const StreamPreview = ({
       default:
         return "top-[1%] right-[1%]";
     }
-  }, [position]);
+  }, [appearance.position]);
 
   const hasHeightCap = maxColumnHeightPx != null;
   // Derive the frame's max-width from the form's measured height so the aspect-ratio
@@ -62,11 +71,7 @@ const StreamPreview = ({
           {...serviceTimeEditPreviewFaceLayoutProps}
           service={{
             name: name || "Service Name",
-            color,
-            background,
-            nameFontSize: nameSize,
-            timeFontSize: timeSize,
-            shouldShowName,
+            ...appearance,
           }}
           timeText="12:34"
           extraSurfaceStyle={{ maxWidth: "90%" }}

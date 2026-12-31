@@ -75,6 +75,32 @@ it("deduplicates repeat history flushes from the same saved row", async () => {
   expect((await db.info()).update_seq).toBe(before);
 });
 
+it("trims and deduplicates completed multiline credit values", async () => {
+  const db = database();
+  let history: Record<string, string[]> = {};
+  const getState = () => ({
+    undoable: { present: { credits: { creditsHistory: history, list: [] } } },
+  }) as unknown as RootState;
+  const dispatch = ((action: { payload: Record<string, string[]> }) => {
+    history = action.payload;
+  }) as AppDispatch;
+
+  await flushCreditsHistoryFromSavedRow(
+    dispatch,
+    getState,
+    db,
+    "outline-a",
+    savedRow("outline-a", {
+      heading: "  Band  ",
+      text: " Alice \n\nBob\n Alice \n  ",
+    }),
+  );
+
+  expect(history).toEqual({ Band: ["Alice", "Bob"] });
+  expect((await db.get<{ lines: string[] }>(getCreditHistoryDocId("Band"))).lines)
+    .toEqual(["Alice", "Bob"]);
+});
+
 it("skips hidden, wrong-outline, and retired-session rows", async () => {
   const db = database();
   let history: Record<string, string[]> = {};

@@ -12,7 +12,12 @@ import type {
   ServicePlanSongReference,
 } from "../../types/servicePlan";
 import type { PublicServiceFlow } from "../../services/serviceFlowTypes";
-import { parseBibleReference } from "../../integrations/servicePlanning/parseBibleReference";
+import {
+  parseBibleReference,
+  parseBibleReferenceExplicitVersion,
+} from "../../integrations/servicePlanning/parseBibleReference";
+import { getBibleImportDisplayName } from "../../utils/servicePlanningBibleImport";
+import { DEFAULT_BIBLE_VERSION, resolveBibleVersion } from "../../utils/bibleVersions";
 
 export const WORSHIPSYNC_PLAN_FORMAT = "worshipsync-service-plan";
 export const WORSHIPSYNC_PLAN_VERSION = 1;
@@ -147,7 +152,11 @@ export const exportWorshipSyncPlan = (sections: ServicePlanSection[], churchId?:
 
 export const importWorshipSyncPlan = (
   raw: unknown,
-  options: { targetChurchId?: string; songs?: Array<{ _id: string; name: string }> } = {},
+  options: {
+    targetChurchId?: string;
+    songs?: Array<{ _id: string; name: string }>;
+    defaultBibleVersion?: string;
+  } = {},
 ): ServicePlanSection[] => {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("This file is not a WorshipSync service plan.");
   const file = raw as Record<string, unknown>;
@@ -164,16 +173,47 @@ export const importWorshipSyncPlan = (
   )) {
     throw new Error("This WorshipSync plan file has invalid sections.");
   }
-  return cleanSections(sections, {
+  const cleanedSections = cleanSections(sections, {
     sourceChurchId: typeof file.churchId === "string" ? file.churchId : undefined,
     targetChurchId: options.targetChurchId,
     songs: options.songs || [],
   });
+  const defaultBibleVersion = resolveBibleVersion(
+    options.defaultBibleVersion || DEFAULT_BIBLE_VERSION,
+  ).toUpperCase();
+  return cleanedSections.map((section) => ({
+    ...section,
+    elements: section.elements.map((element) => ({
+      ...element,
+      ...(element.scriptureRefs?.length
+        ? {
+            scriptureRefs: element.scriptureRefs.map((reference) => {
+              const explicitReference = parseBibleReferenceExplicitVersion(reference.label);
+              const parsedReference = explicitReference || parseBibleReference(
+                reference.label || `${reference.book} ${reference.chapter}`,
+                defaultBibleVersion,
+              );
+              const version = resolveBibleVersion(
+                reference.version || parsedReference?.version || defaultBibleVersion,
+              ).toUpperCase();
+              return {
+                ...reference,
+                version,
+                label: reference.label?.trim() || (parsedReference
+                  ? getBibleImportDisplayName(parsedReference, version)
+                  : `${reference.book} ${reference.chapter}`),
+              };
+            }),
+          }
+        : {}),
+    })),
+  }));
 };
 
 export const publicServiceFlowToSections = (
   service: PublicServiceFlow,
   songs: Array<{ _id: string; name: string }> = [],
+  defaultBibleVersion: string = DEFAULT_BIBLE_VERSION,
 ): ServicePlanSection[] => {
   const sections: ServicePlanSection[] = service.sections.map((section) => ({
     id: generateRandomId(),
@@ -188,9 +228,19 @@ export const publicServiceFlowToSections = (
       });
       const unresolvedScriptures: string[] = [];
       const scriptureRefs = (item.scriptureRefs || []).flatMap((label) => {
-        const parsed = parseBibleReference(label);
+        const explicit = parseBibleReferenceExplicitVersion(label);
+        const parsed = explicit || parseBibleReference(label, defaultBibleVersion);
         if (!parsed) unresolvedScriptures.push(label);
-        return parsed ? [{ ...parsed, id: generateRandomId(), label }] : [];
+        if (!parsed) return [];
+        const version = resolveBibleVersion(
+          parsed.version || defaultBibleVersion,
+        ).toUpperCase();
+        return [{
+          ...parsed,
+          version,
+          id: generateRandomId(),
+          label: explicit ? label : getBibleImportDisplayName(parsed, version),
+        }];
       });
       const resources: ServicePlanContentResource[] = (item.resources || []).map((resource) => ({
         id: generateRandomId(), type: resource.type, title: resource.title,

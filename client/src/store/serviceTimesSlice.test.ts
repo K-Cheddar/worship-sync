@@ -71,6 +71,30 @@ describe("serviceTimesSlice", () => {
       expect(list.find((service) => service.id === "s2")?.name).toBe("Other");
     });
 
+    it("keeps the latest countdown appearance when a metadata-only update is applied", () => {
+      const store = createStore({
+        serviceTimes: {
+          list: [createServiceTime({
+            id: "s1",
+            name: "Sunday",
+            color: "#2864c8",
+            background: "transparent",
+            shouldShowName: false,
+          })],
+          isInitialized: true,
+        },
+      });
+
+      store.dispatch(updateService({ id: "s1", changes: { name: "Sunday Updated" } }));
+
+      expect(store.getState().serviceTimes.list[0]).toMatchObject({
+        name: "Sunday Updated",
+        color: "#2864c8",
+        background: "transparent",
+        shouldShowName: false,
+      });
+    });
+
     it("persists a service archive state until the service is restored", () => {
       const store = createStore({
         serviceTimes: {

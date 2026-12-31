@@ -52,7 +52,7 @@ const page = (operations: MyScheduleOperations, mode: Mode = "personal", churchI
   jest.mocked(auth.getMyTeamAssignments).mockImplementation(() => operations.load() as ReturnType<typeof auth.getMyTeamAssignments>);
   jest.mocked(auth.updateMyBlockoutDates).mockImplementation((_church, ranges, stamp) => operations.saveBlockouts(ranges, stamp) as ReturnType<typeof auth.updateMyBlockoutDates>);
   jest.mocked(auth.acceptMyUnansweredAssignments).mockImplementation(() => operations.acceptUnanswered());
-  jest.mocked(auth.acceptPendingMyAssignments).mockImplementation((_church, cursor) => operations.acceptUnanswered(cursor || undefined));
+  jest.mocked(auth.acceptPendingMyAssignments).mockImplementation((_church, cursor, range) => operations.acceptUnanswered(cursor || undefined, range));
   return <Provider store={store}><MemoryRouter><GlobalInfoContext.Provider value={{ churchId, userId: "member", role: "member" } as ContextType<typeof GlobalInfoContext>}>
     <MySchedule access={mode === "personal" ? { churchId, memberId: "member", operations } : undefined} />
   </GlobalInfoContext.Provider></MemoryRouter></Provider>;
@@ -113,12 +113,16 @@ it.each(["human", "personal"] as const)("counts ongoing %s time off using the ch
   jest.useFakeTimers({ now: new Date("2099-01-02T01:00:00Z") });
   try {
     const f = fixture();
-    f.operations.load.mockResolvedValue({ ...snapshot({ ...f.getSaved(), blockoutDates: [
+    const authoritative = { ...snapshot({ ...f.getSaved(), blockoutDates: [
       { startDate: "2098-12-01", endDate: "2098-12-31" },
       { startDate: "2098-12-31", endDate: "2099-01-01" },
       { startDate: "2099-01-03", endDate: "2099-01-03" },
-    ] }), serviceTimeZone: "America/Los_Angeles" });
+    ] }), serviceTimeZone: "America/Los_Angeles" };
+    const initialLoad = deferred<Awaited<ReturnType<MyScheduleOperations["load"]>>>();
+    f.operations.load.mockReturnValueOnce(initialLoad.promise);
     render(page(f.operations, mode));
+    expect(screen.queryByRole("button", { name: /^Time off/i })).not.toBeInTheDocument();
+    await act(async () => { initialLoad.resolve(authoritative); });
     expect(await screen.findByRole("button", { name: /^Time off/i })).toHaveTextContent("2 upcoming");
   } finally {
     jest.useRealTimers();
@@ -272,7 +276,7 @@ it("keeps a dirty draft through disconnect/reconnect and still submits its origi
     f.setSaved(member("revision-b", "Administrator dates", "2099-12-02"));
     clock.mockReturnValue(1_060_000);
     await act(async () => { window.dispatchEvent(new Event("online")); });
-    expect(f.operations.load).toHaveBeenCalledTimes(1);
+    expect(f.operations.load).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("textbox", { name: /Notes/i })).toHaveValue("Volunteer draft");
     await user.click(screen.getByRole("button", { name: "Save time off" }));
     await screen.findByText(/Your saved information changed elsewhere/);
@@ -420,12 +424,12 @@ it.each(["human", "personal"] as const)("%s bulk follows bounded pages and retri
   render(page(f.operations, mode));
   await user.click(await screen.findByRole("button", { name: /Accept remaining assignments/ }));
   expect(await screen.findByText(/Accepted 26 assignments.*Retry to finish the rest/)).toBeInTheDocument();
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(1, undefined);
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(2, "schedule-25");
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(1, undefined, expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(2, "schedule-25", expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
   await waitFor(() => expect(screen.getByRole("button", { name: /Accept remaining assignments/ })).toBeEnabled());
   await user.click(screen.getByRole("button", { name: /Accept remaining assignments/ }));
   expect(await screen.findByText("Accepted 1 assignment.")).toBeInTheDocument();
-  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(3, undefined);
+  expect(f.operations.acceptUnanswered).toHaveBeenNthCalledWith(3, undefined, expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
 });
 
 it("personal authority change stops page traversal after committed partial success", async () => {

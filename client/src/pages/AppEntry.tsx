@@ -3,12 +3,12 @@ import { Link, Navigate, useLocation } from "react-router-dom";
 import {
   ArrowLeft,
   Building2,
-  CalendarClock,
   KeyRound,
   Layers,
   MessagesSquare,
+  Music2,
+  ScrollText,
   Presentation,
-  UserRound,
   type LucideIcon,
 } from "lucide-react";
 import WorshipSyncWordmark from "../assets/WorshipSyncWordmark.png";
@@ -21,6 +21,7 @@ import { getAuthRedirectToFromState } from "../utils/authRedirectPath";
 import { getStoredServerSessionHint } from "../utils/authStorage";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
 import { getAllowedRouteOrDefault } from "../utils/sessionRouteAccess";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 
 type EntryStep = "landing" | "link";
 
@@ -34,25 +35,32 @@ const productHighlights: ProductHighlight[] = [
   {
     title: "Live presentation",
     description:
-      "Run slides and media to projector, monitor, and stream from one controller.",
+      "Run slides and media from one controller and send them to projectors, monitors, and streams.",
     icon: Presentation,
   },
   {
+    title: "Song library",
+    description: "Browse songs, then create and edit according to your access.",
+    icon: Music2,
+  },
+  {
     title: "Overlays and timers",
-    description:
-      "Send lower thirds, service timers, and credits without leaving the flow.",
+    description: "Send lower thirds, service timers, and credits while you present.",
     icon: Layers,
   },
   {
-    title: "Teams and scheduling",
-    description:
-      "Plan services, assign roles, and keep volunteers current each week.",
-    icon: CalendarClock,
+    title: "Service plans and scheduling",
+    description: "Prepare services, assign roles, and keep schedules current.",
+    icon: ScrollText,
+  },
+  {
+    title: "Teams and resources",
+    description: "Coordinate with your team and manage shared church resources.",
+    icon: Building2,
   },
   {
     title: "Boards and chat",
-    description:
-      "Moderate attendee questions and coordinate with your team between Services.",
+    description: "Moderate audience posts and stay in touch with your team.",
     icon: MessagesSquare,
   },
 ];
@@ -60,6 +68,10 @@ const productHighlights: ProductHighlight[] = [
 const AppEntry = () => {
   const location = useLocation();
   const context = useContext(GlobalInfoContext);
+  const capabilities = getPlatformCapabilities();
+  const canCreateChurch = isCreateChurchUiEnabled();
+  const hasLinkAction = capabilities.displayOutputs;
+  const setupActionCount = Number(hasLinkAction) + Number(canCreateChurch);
   const [entryStep, setEntryStep] = useState<EntryStep>("landing");
   const [isRetryingAuthConnection, setIsRetryingAuthConnection] =
     useState(false);
@@ -199,7 +211,7 @@ const AppEntry = () => {
 
   return (
     <AuthScreenMain extraMenuItems={installMenuItems}>
-      <div className="flex w-full max-w-3xl flex-col rounded-2xl border border-gray-500 bg-gray-800 p-6 sm:p-8">
+      <div className="flex w-full max-w-3xl flex-col rounded-2xl border border-gray-500 bg-gray-800 p-5 sm:p-8">
         {entryStep === "link" ? (
           <section aria-labelledby="entry-link-heading">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -271,24 +283,11 @@ const AppEntry = () => {
           </section>
         ) : (
           <>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                component="link"
-                to="/login"
-                variant="cta"
-                padding="px-4 py-2"
-                state={nextState}
-                disabled={isServerBackedModeDisabled}
-              >
-                Sign in
-              </Button>
-            </div>
-
             <div className="mt-6 flex flex-col items-center text-center">
               <div
                 role="img"
                 aria-label="WorshipSync"
-                className="mx-auto flex w-[220px] max-w-[42%] flex-col items-center gap-2 sm:max-w-[36%]"
+                className="mx-auto flex w-48 max-w-[72%] flex-col items-center gap-2 sm:w-[220px] sm:max-w-[36%]"
               >
                 <img
                   src={`${import.meta.env.BASE_URL}logo192.png`}
@@ -307,21 +306,42 @@ const AppEntry = () => {
                   loading="eager"
                 />
               </div>
-              <h1 className="mt-5 text-2xl font-semibold sm:text-3xl">
+              <h1 className="mt-4 text-2xl font-semibold sm:mt-5 sm:text-3xl">
                 {isStoredServerSessionBlocked
                   ? "Reconnect to continue"
                   : "Keep every part of worship in sync"}
               </h1>
-              <p className="mt-2 max-w-2xl text-sm text-gray-200 sm:text-base">
+              <p className="mt-2 max-w-2xl text-sm leading-relaxed text-gray-200 sm:text-base">
                 {isStoredServerSessionBlocked
                   ? "This device has a saved sign-in or link."
-                  : "Presentation, scheduling, chat, and discussion boards—so the room, the stream, and the team stay connected."}
+                  : "Prepare songs and services, run presentations, and keep your team connected."}
               </p>
+              <div className="mt-5 flex w-full max-w-sm flex-col gap-2 sm:max-w-md sm:flex-row sm:justify-center">
+                <Button
+                  component="link"
+                  to="/login"
+                  variant="cta"
+                  className="min-h-12 justify-center sm:min-w-36"
+                  state={nextState}
+                  disabled={isServerBackedModeDisabled}
+                >
+                  Sign in
+                </Button>
+                <Button
+                  component="button"
+                  type="button"
+                  variant="tertiary"
+                  className="min-h-12 justify-center border border-gray-500 sm:min-w-44"
+                  onClick={() => context?.enterGuestMode(guestDestination)}
+                >
+                  Explore the demo
+                </Button>
+              </div>
             </div>
 
             <section
               aria-labelledby="entry-product-heading"
-              className="mt-8 border-t border-gray-600/80 pt-6"
+              className="mt-6 hidden border-t border-gray-600/80 pt-6 sm:mt-8 sm:block"
             >
               <h2
                 id="entry-product-heading"
@@ -366,38 +386,29 @@ const AppEntry = () => {
               >
                 More ways to get started
               </h2>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Button
-                  component="button"
-                  type="button"
-                  variant="secondary"
-                  svg={KeyRound}
-                  iconSize="sm"
-                  gap="gap-2"
-                  className="w-full justify-center"
-                  disabled={isServerBackedModeDisabled}
-                  onClick={() => {
-                    setEntryStep("link");
-                  }}
+              {setupActionCount > 0 ? (
+                <div
+                  data-testid="setup-actions"
+                  className={`mt-3 grid grid-cols-1 gap-3 ${setupActionCount > 1 ? "sm:grid-cols-2" : "sm:grid-cols-1"}`}
                 >
-                  Link with code
-                </Button>
-                <Button
-                  component="button"
-                  type="button"
-                  variant="secondary"
-                  svg={UserRound}
-                  iconSize="sm"
-                  gap="gap-2"
-                  className="w-full justify-center"
-                  onClick={() => {
-                    context?.enterGuestMode(guestDestination);
-                  }}
-                >
-                  Test as guest
-                </Button>
-                {isCreateChurchUiEnabled() ? (
-                  <div className="sm:col-span-2">
+                  {hasLinkAction ? (
+                    <Button
+                      component="button"
+                      type="button"
+                      variant="secondary"
+                      svg={KeyRound}
+                      iconSize="sm"
+                      gap="gap-2"
+                      className="w-full justify-center"
+                      disabled={isServerBackedModeDisabled}
+                      onClick={() => {
+                        setEntryStep("link");
+                      }}
+                    >
+                      Link with code
+                    </Button>
+                  ) : null}
+                  {canCreateChurch ? (
                     <Button
                       component="link"
                       to="/login?createChurch=1"
@@ -411,9 +422,9 @@ const AppEntry = () => {
                     >
                       Create church
                     </Button>
-                  </div>
-                ) : null}
-              </div>
+                  ) : null}
+                </div>
+              ) : null}
               {connectionNotice ? (
                 <div className="mt-3">{connectionNotice}</div>
               ) : null}

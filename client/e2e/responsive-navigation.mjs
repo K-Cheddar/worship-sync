@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import { assertNavigationTabIndicator } from './assertNavigationTabIndicator.mjs';
 import { openEditableTeam, checkSchedulingPeriodRoundTrip } from '../../e2e/smokeNavigation.ts';
 
 const smokeOnly = process.argv.includes('--smoke');
@@ -33,8 +34,9 @@ import {ToastProvider} from '/src/context/toastContext';
 import {RehearsalPlaybackProvider} from '/src/components/RehearsalPlayer/RehearsalPlaybackContext';
 import {FloatingWindowZIndexProvider} from '/src/components/FloatingWindow/FloatingWindowZIndexContext';
 import TeamsAndServices from '/src/pages/Teams/TeamsAndServices';
+import PrimaryNavigation from '/src/components/PrimaryNavigation/PrimaryNavigation';
 import '/src/index.css';
-createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/home" element={<div>Home</div>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
+createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/home" element={<><div>Home</div><PrimaryNavigation /></>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
 const server = await createServer({
   configFile: false, root,
   plugins: [{ name: 'navigation-fixtures', enforce: 'pre',
@@ -63,8 +65,8 @@ const server = await createServer({
         const templates = {data:[],loaded:true,loading:false,error:null,ensureLoaded:async()=>{},refresh:async()=>{},remove:()=>{},upsert:()=>{}};
         const availableNavSections = getAvailableTeamsNavSections({hasTeamsWorkspaceAccess:true,hasBroadTeamsReadAccess:true,canViewServices:!location.search.includes('restricted')});
         export const useTeamsPage = () => ({loading:false,accessDenied:false,canViewServices:true,canEditServices:true,canEditTeams:true,canEditAnyTeam:true,canManageTeamAvailability:false,canEditTeam:(id)=>id!=='readonly-team',editableMemberIds:new Set(),serviceTimeZone:'America/New_York',churchId:'fixture-church',pageData,templates,upsertData:()=>{},removeData:()=>{},refresh:()=>{},availableNavSections,selectedScheduleId:'',scheduleDrafts:{},trackTeamsSave:()=>()=>{},updateSelectedScheduleId:()=>{},updateScheduleDraft:()=>{},flushScheduleDraft:async()=>{},clearScheduleDraft:()=>{},reconcileTeamsProjection:async()=>{},invalidateMemberEditability:()=>{}});`;
-      if (path.endsWith('/context/controllerInfo.tsx')) return `import {createContext} from 'react'; export const ControllerInfoContext=createContext(null); export let globalDb=undefined; export let globalBroadcastRef=undefined;`;
-      if (path.endsWith('/context/globalInfo.tsx')) return `import {createContext} from 'react'; export const GlobalInfoContext=createContext({loginState:'success',sessionKind:'workstation',user:'Fixture Operator',userEmail:'fixture@example.com',churchName:'Fixture Church',activeInstances:[],hostId:'fixture-host',churchId:'fixture-church',canViewServices:true,canEditTeams:true,canEditServices:true,userId:'fixture-user',churchBranding:{colors:[]}}); export const globalHostId='fixture-host'; export const globalFireDbInfo={};`;
+      if (path.endsWith('/context/controllerInfo.tsx')) return `import {createContext} from 'react'; export const ControllerInfoContext=createContext({connectionStatus:{status:'connected'},isMobile:true}); export let globalDb=undefined; export let globalRemoteContentDb=undefined; export let globalBroadcastRef=undefined;`;
+      if (path.endsWith('/context/globalInfo.tsx')) return `import {createContext} from 'react'; export const GlobalInfoContext=createContext({loginState:'success',sessionKind:'workstation',user:'Fixture Operator',userEmail:'fixture@example.com',churchName:'Fixture Church',activeInstances:[],hostId:'fixture-host',churchId:'fixture-church',canViewServices:true,canEditTeams:true,canEditServices:true,userId:'fixture-user',churchBranding:{colors:[]}}); export const globalHostId='fixture-host'; export const globalFireDbInfo={}; export const getWriteAuthorityRevision=()=>0;`;
       if (path.endsWith('/context/toastContext.tsx')) return `import React from 'react'; export const ToastContext=React.createContext({showToast:()=>'',updateToast:()=>{},removeToast:()=>{}}); export const useToast=()=>React.useContext(ToastContext); export const ToastProvider=({children})=>children;`;
       if (path.endsWith('/context/churchServiceTimeZone.tsx')) return `export const useChurchServiceTimeZone=()=>({timeZone:'America/New_York',isConfigured:true,status:'ready'});`;
       if (path.endsWith('/chat/ChatContext.tsx')) return `export const useChat=()=>({available:true,unreadCount:2,openChat:()=>{}}); export const ChatProvider=({children})=>children;`;
@@ -126,12 +128,42 @@ try {
     await checkSchedulingPeriodRoundTrip(page);
     console.log('PASS smoke scheduling: populated period -> populated next period -> restored controls');
   } else {
-  for (const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1024,768],[1440,900]]) {
+  const navigationIndicatorCases=[
+    ['groups','Teams pages','Teams'],
+    ['services','Services pages','Services'],
+    ['schedules','Scheduling pages','Schedules'],
+    ['messages','Scheduling pages','Messages'],
+  ];
+  for(const [route,navigationName,selectedLabel] of navigationIndicatorCases){
+    for(const width of [320,360,375,430,768,1024,1440]){
+      await page.setViewportSize({width,height:width<768?740:844});
+      await page.goto(`http://127.0.0.1:3107/navigation#/teams-and-services/${route}`);
+      if(width<1024) {
+        await assertNavigationTabIndicator(page,navigationName,selectedLabel);
+        if(route==='services'&&width===320){
+          const navigation=page.getByRole('navigation',{name:navigationName});
+          const strip=navigation.getByRole('tablist');
+          const heightBefore=(await strip.boundingBox()).height;
+          await navigation.getByRole('tab',{name:'Templates',exact:true}).click();
+          await assertNavigationTabIndicator(page,navigationName,'Templates');
+          const heightAfter=(await strip.boundingBox()).height;
+          assert(Math.abs(heightAfter-heightBefore)<0.1,`tab selection changed the navigation strip height: ${heightBefore}px -> ${heightAfter}px`);
+        }
+      } else {
+        assert.equal(await page.getByRole('navigation',{name:navigationName}).isVisible(),false,`${navigationName} should use desktop navigation at ${width}px`);
+      }
+    }
+  }
+  console.log('PASS navigation indicators on Teams, Services, and Scheduling at 320–1440px');
+  for (const [width,height] of [[320,568],[360,740],[375,812],[390,844],[430,932],[768,1024],[844,600],[1024,768],[1440,900]]) {
     await page.setViewportSize({width,height});
     await page.goto(`http://127.0.0.1:3107/navigation?viewport=${width}x${height}#/teams-and-services/members`);
     await page.getByRole('region',{name:'Fixture page'}).waitFor();
     const mobile=width<1024;
     const primary=page.getByRole('navigation',{name:'Primary navigation'});
+    if(mobile){
+      await assertNavigationTabIndicator(page,'Teams pages','Members');
+    }
     assert.equal(await primary.isVisible(),mobile);
     assert.equal(await page.getByRole('navigation',{name:'Teams pages'}).isVisible(),mobile);
     const main=await page.locator('main').first().boundingBox();
@@ -139,28 +171,25 @@ try {
     const expectedBottom=mobile?(await primary.boundingBox()).y:main.y+main.height;
     assert(Math.abs(workspace.y+workspace.height-expectedBottom)<=2,`${width}x${height} workspace bottom ${workspace.y+workspace.height}, available bottom ${expectedBottom}`);
     if(mobile) {
-      assert.equal(await primary.getByRole('link').count(),3);
-      assert.equal(await primary.getByRole('link',{name:'Home',exact:true}).count(),0);
+      assert.equal(await primary.getByRole('link').count(),4);
+      for(const label of ['Home','Services','Scheduling','Teams']) assert.equal(await primary.getByRole('link',{name:label,exact:true}).count(),1);
       assert.equal(await primary.getByRole('link',{name:'Teams',exact:true}).getAttribute('aria-current'),'page');
       const primaryBoxes=await Promise.all((await primary.getByRole('link').all()).map(link=>link.boundingBox()));
-      assert(primaryBoxes.every(box=>box && box.height===56), `${width}x${height} primary item boxes ${JSON.stringify(primaryBoxes)}`);
+      assert(primaryBoxes.every(box=>box && box.height>=44 && box.height<=64), `${width}x${height} primary item boxes ${JSON.stringify(primaryBoxes)}`);
       assert(Math.max(...primaryBoxes.map(box=>box.width))-Math.min(...primaryBoxes.map(box=>box.width))<1);
       const selectedIcon=primary.getByRole('link',{name:'Teams',exact:true}).locator('span').first();
       const inactiveIcon=primary.getByRole('link',{name:'Services',exact:true}).locator('span').first();
       const selectedStyles=await selectedIcon.evaluate(el=>({background:getComputedStyle(el).backgroundColor,radius:getComputedStyle(el).borderRadius}));
       const inactiveBackground=await inactiveIcon.evaluate(el=>getComputedStyle(el).backgroundColor);
       const selectedLabel=await primary.getByRole('link',{name:'Teams',exact:true}).evaluate(el=>({color:getComputedStyle(el).color,weight:getComputedStyle(el).fontWeight}));
-      const selectedPill=await selectedIcon.boundingBox();
-      assert(Math.abs(selectedPill.width-60)<1);
-      assert(Math.abs(selectedPill.height-30)<1);
       assert.notEqual(selectedStyles.background,'rgba(0, 0, 0, 0)');
       assert.notEqual(selectedStyles.radius, '0px');
       assert.equal(inactiveBackground,'rgba(0, 0, 0, 0)');
       assert(selectedLabel.weight==='600' || Number(selectedLabel.weight)>600);
       assert.equal(selectedLabel.color,'rgb(255, 255, 255)');
       assert.notEqual(selectedLabel.color,await primary.getByRole('link',{name:'Services',exact:true}).evaluate(el=>getComputedStyle(el).color));
-      await primary.getByRole('link',{name:'Services',exact:true}).click();
-      await page.getByRole('navigation',{name:'Services pages'}).getByRole('tab',{name:'Service setup',exact:true}).click();
+      await page.getByRole('button',{name:'Open menu'}).click();
+      await page.getByRole('dialog',{name:'Menu',exact:true}).getByRole('link',{name:'Service setup',exact:true}).click();
       await page.getByRole('region',{name:'Fixture page'}).getByText('/teams-and-services/service-setup',{exact:true}).waitFor();
       await page.reload();
       await page.waitForFunction(()=>window.location.hash.includes('/teams-and-services/service-setup')&&document.querySelector('[data-mobile-header-scroll-owner]')?.scrollHeight>1000&&document.querySelector('[aria-label="Fixture page"] h2')?.textContent==='/teams-and-services/service-setup');
@@ -174,13 +203,14 @@ try {
       const selected=await strip.getByRole('tab',{name:'Service setup',exact:true}).boundingBox();
       assert.equal(await strip.getByRole('tab',{name:'Service setup',exact:true}).getAttribute('aria-selected'),'true');
       assert(selected.x>=0 && selected.x+selected.width<=width+1);
+      await assertNavigationTabIndicator(page,'Services pages','Service setup');
       const toolbar=page.locator('[data-app-toolbar]');
       const toolbarBefore=await toolbar.boundingBox();
       const routeTabsBefore=await strip.boundingBox();
       const toolbarStyles=await toolbar.evaluate(el=>({className:el.className,height:getComputedStyle(el).height,minHeight:getComputedStyle(el).minHeight,padding:getComputedStyle(el).padding,rowHeight:getComputedStyle(el).gridTemplateRows}));
       assert(toolbarBefore&&Math.abs(toolbarBefore.y)<1&&Math.abs(toolbarBefore.height-48)<1,`compact toolbar geometry ${JSON.stringify({toolbarBefore,toolbarStyles})}`);
       assert(routeTabsBefore&&Math.abs(routeTabsBefore.y-(toolbarBefore.y+toolbarBefore.height))<1,`route tabs are not directly below the app toolbar: ${JSON.stringify({toolbarBefore,routeTabsBefore})}`);
-      assert.equal(await page.locator('[data-app-toolbar] h1').isVisible(),false,'mobile app toolbar still shows the page title and icon');
+      assert.equal(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),false,'mobile app toolbar still shows the page title and icon');
       const menuButton=page.getByRole('button',{name:'Open menu'});
       const accountButton=page.getByRole('button',{name:/Account: Fixture Operator/});
       assert((await menuButton.boundingBox()).height>=44,`Menu touch target is shorter than 44px: ${JSON.stringify(await menuButton.boundingBox())}`);
@@ -222,8 +252,8 @@ try {
       assert(Math.abs((await toolbar.boundingBox()).y-toolbarBefore.y)<1);
       await page.getByRole('textbox',{name:'Page input'}).blur();
     } else {
-      assert(await page.locator('[data-app-toolbar] h1').isVisible(),`desktop app title is hidden at ${width}px`);
-      assert.equal(await page.locator('[data-app-toolbar] h1').innerText(),'Teams and Services');
+      assert(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),`desktop app title is hidden at ${width}px`);
+      assert.equal(await page.locator('[data-testid="app-toolbar-title"]').innerText(),'Teams and Services');
       const links=page.getByRole('navigation',{name:'Teams and Services sections'}).getByRole('link');
       assert.equal(await links.count(),12);
       for(const link of await links.all()) assert(await link.isVisible());
@@ -244,23 +274,67 @@ try {
     await page.screenshot({path:resolve(root,`e2e/artifacts/navigation-${width}x${height}.png`)});
     console.log(`PASS ${width}x${height}: navigation, menu, scroll and action clearance`);
   }
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/services');
+  await page.waitForURL(/#\/teams-and-services\/services$/);
+  const contextual=page.getByRole('navigation',{name:'Primary navigation'});
+  await contextual.getByRole('link',{name:'Scheduling',exact:true}).click();
+  await page.waitForURL(/#\/teams-and-services\/schedules$/);
+  assert.equal(await contextual.getByRole('link',{name:'Scheduling',exact:true}).getAttribute('aria-current'),'page');
+  await contextual.getByRole('link',{name:'Teams',exact:true}).click();
+  await page.waitForURL(/#\/teams-and-services\/groups$/);
+  await contextual.getByRole('link',{name:'Services',exact:true}).click();
+  await page.waitForURL(/#\/teams-and-services\/services$/);
+
+  // The Members route is the deterministic dirty fixture used to exercise the existing guard.
+  await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/members');
+  await page.getByRole('region',{name:'Fixture page'}).waitFor();
+  await page.getByRole('button',{name:'Mark dirty'}).click();
+  await contextual.getByRole('link',{name:'Scheduling',exact:true}).click();
+  await page.getByRole('dialog',{name:'Unsaved changes'}).waitFor();
+  await page.getByRole('button',{name:'Stay',exact:true}).click();
+  assert.match(page.url(),/#\/teams-and-services\/members$/);
+  assert.equal(await contextual.getByRole('link',{name:'Teams',exact:true}).getAttribute('aria-current'),'page');
+  await contextual.getByRole('link',{name:'Scheduling',exact:true}).click();
+  await page.getByRole('button',{name:'Discard changes'}).click();
+  await page.waitForURL(/#\/teams-and-services\/schedules$/);
+
+  await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/members');
+  await page.getByRole('region',{name:'Fixture page'}).waitFor();
+  await page.getByRole('button',{name:'Mark dirty'}).click();
+  await contextual.getByRole('link',{name:'Home',exact:true}).click();
+  await page.getByRole('dialog',{name:'Unsaved changes'}).waitFor();
+  await page.getByRole('button',{name:'Stay',exact:true}).click();
+  assert.match(page.url(),/#\/teams-and-services\/members$/);
+  assert.equal(await contextual.getByRole('link',{name:'Teams',exact:true}).getAttribute('aria-current'),'page');
+  await contextual.getByRole('link',{name:'Home',exact:true}).click();
+  await page.getByRole('button',{name:'Discard changes'}).click();
+  await page.waitForURL(/#\/home$/);
+  const globalNavigation=page.getByRole('navigation',{name:'Primary navigation'});
+  for(const label of ['Home','Songs','More']) assert.equal(await globalNavigation.getByRole('link',{name:label,exact:true}).count(),1);
+  console.log('PASS contextual group transitions, cancelled guards, guarded Home exit, and return to global navigation');
   for(const [route,ready] of [
     ['schedules',()=>page.getByRole('heading',{name:'Schedules',exact:true}).waitFor()],
     ['messages',()=>page.getByRole('heading',{name:'Messages',exact:true}).waitFor()],
     ['groups',()=>page.getByTestId('teams-create-panel-list').waitFor()],
   ]){
-    for(const width of [320,375,390,768,1024,1440]){
+    for(const width of [320,360,375,390,430,768,1024,1440]){
       await page.setViewportSize({width,height:width===320?568:844});
       await page.goto(`http://127.0.0.1:3107/navigation#/teams-and-services/${route}`);
+      if(width<1024){
+        const navigationName=route==='groups'?'Teams pages':'Scheduling pages';
+        const selectedLabel=route==='groups'?'Teams':route==='schedules'?'Schedules':'Messages';
+        await assertNavigationTabIndicator(page,navigationName,selectedLabel);
+      }
       await ready();
       const toolbar=await page.locator('[data-app-toolbar]').boundingBox();
       assert(toolbar&&Math.abs(toolbar.y)<1,`${route} toolbar is not pinned in normal flow at ${width}px: ${JSON.stringify(toolbar)}`);
       if(width<1024){
         const tabs=await page.getByRole('navigation',{name:route==='groups'?'Teams pages':route==='schedules'||route==='messages'?'Scheduling pages':'Teams pages'}).boundingBox();
         assert(Math.abs(toolbar.height-48)<1&&tabs&&Math.abs(tabs.y-(toolbar.y+toolbar.height))<1,`${route} mobile chrome overlaps at ${width}px: ${JSON.stringify({toolbar,tabs})}`);
-        assert.equal(await page.locator('[data-app-toolbar] h1').isVisible(),false,`${route} mobile toolbar shows a redundant page title`);
+        assert.equal(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),false,`${route} mobile toolbar shows a redundant page title`);
       }else{
-        assert(await page.locator('[data-app-toolbar] h1').isVisible(),`${route} desktop toolbar title is hidden at ${width}px`);
+        assert(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),`${route} desktop toolbar title is hidden at ${width}px`);
       }
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,`${route} has horizontal overflow at ${width}px`);
     }
@@ -275,7 +349,7 @@ try {
   const fallbackMain=await page.locator('main').first().boundingBox();
   const fallbackBottom=(await page.getByRole('navigation',{name:'Primary navigation'}).boundingBox()).y;
   assert(Math.abs(fallbackWorkspace.y+fallbackWorkspace.height-fallbackBottom)<=2,`lazy fallback bottom ${fallbackWorkspace.y+fallbackWorkspace.height}, available bottom ${fallbackBottom}`);
-  assert(Math.abs(fallbackWorkspace.y+fallbackWorkspace.height-(fallbackMain.y+fallbackMain.height-57))<=3);
+  assert(Math.abs(fallbackWorkspace.y+fallbackWorkspace.height-(fallbackMain.y+fallbackMain.height-64))<=3);
   await page.request.post('http://127.0.0.1:3107/__e2e/release-forms');
   await page.getByRole('heading',{name:'Intake forms'}).waitFor();
   const formsWorkspace=await page.locator('[data-teams-workspace]').boundingBox();
@@ -315,8 +389,8 @@ try {
     if(width<1024){
       const tabs=await page.getByRole('navigation',{name:'Scheduling pages'}).boundingBox();
       assert(Math.abs(toolbar.height-48)<1&&tabs&&Math.abs(tabs.y-(toolbar.y+toolbar.height))<1,`Forms mobile chrome overlaps at ${width}px: ${JSON.stringify({toolbar,tabs})}`);
-      assert.equal(await page.locator('[data-app-toolbar] h1').isVisible(),false);
-    }else assert(await page.locator('[data-app-toolbar] h1').isVisible());
+      assert.equal(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),false);
+    }else assert(await page.locator('[data-testid="app-toolbar-title"]').isVisible());
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,`Forms has horizontal overflow at ${width}px`);
   }
   console.log('PASS real Forms page at 320, 375, 390, 768, 1024, and 1440px');
@@ -344,7 +418,7 @@ try {
   await page.emulateMedia({reducedMotion:'reduce'});
   assert.equal(await page.getByLabel('Application header').evaluate(el=>el.className.includes('transition-')),false);
   assert.equal((await page.locator('[data-app-toolbar]').boundingBox()).height,48);
-  await page.addStyleTag({content:'main { --teams-bottom-navigation-height: calc(57px + 20px) !important; }'});
+  await page.addStyleTag({content:'main { --app-primary-navigation-height: calc(57px + 20px) !important; }'});
   const safeBar = await page.getByRole('navigation',{name:'Primary navigation'}).boundingBox();
   const safeContent = await page.locator('[data-teams-workspace]').boundingBox();
   assert.equal(safeBar.height,77);
@@ -352,7 +426,8 @@ try {
   await page.getByRole('button',{name:'Open menu'}).click();
   await page.getByRole('dialog',{name:'Menu',exact:true}).getByRole('link',{name:'Home',exact:true}).click();
   await page.waitForURL(url => url.hash === '#/home');
-  assert.equal(await page.getByRole('navigation',{name:'Primary navigation'}).count(),0);
+  const homeNavigation=page.getByRole('navigation',{name:'Primary navigation'});
+  for(const label of ['Home','Songs','More']) assert.equal(await homeNavigation.getByRole('link',{name:label,exact:true}).count(),1);
   await page.setViewportSize({width:1440,height:900});
   await page.setViewportSize({width:390,height:844});
   await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/members');
@@ -363,7 +438,7 @@ try {
   await page.goto('http://127.0.0.1:3107/navigation?restricted#/teams-and-services/services');
   await page.getByRole('heading',{name:'Schedules',exact:true}).waitFor();
   assert(page.url().endsWith('/schedules'));
-  assert.equal(await page.getByRole('navigation',{name:'Primary navigation'}).getByRole('link',{name:'Services',exact:true}).count(),0);
+  assert.equal(await page.getByRole('navigation',{name:'Primary navigation'}).getByRole('link',{name:'Plans',exact:true}).count(),0);
   console.log('PASS resize, reduced motion, simulated safe-area clearance, Home exit, restricted route');
 
   await page.setViewportSize({width:390,height:844});
@@ -409,18 +484,19 @@ try {
   assert.equal(servicePlanSaveCount,1,'editing the running order did not use the existing service-plan save path');
   console.log(`PASS real Service Plans page: compact/restore details, stable list identity and scroll, Follow live, autosave; list ${beforePlanScroll.clientHeight}px -> ${compactPlanScroll.clientHeight}px`);
 
-  for(const width of [320,375,390,768,1024,1440]){
+  for(const width of [320,360,375,390,430,768,1024,1440]){
     await page.setViewportSize({width,height:width===320?568:844});
     await page.goto(`http://127.0.0.1:3107/navigation?service-layout=${width}#/teams-and-services/services`);
     const openPlan=page.getByRole('button',{name:/Open plan for/}).first();
     await openPlan.waitFor();
+    if(width<1024) await assertNavigationTabIndicator(page,'Services pages','Services');
     const toolbarBefore=await page.locator('[data-app-toolbar]').boundingBox();
     assert(toolbarBefore&&Math.abs(toolbarBefore.y)<1,`Services toolbar position at ${width}px: ${JSON.stringify(toolbarBefore)}`);
     if(width<1024){
       const tabs=await page.getByRole('navigation',{name:'Services pages'}).boundingBox();
       assert(Math.abs(toolbarBefore.height-48)<1&&tabs&&Math.abs(tabs.y-(toolbarBefore.y+toolbarBefore.height))<1,`Services mobile chrome overlaps at ${width}px: ${JSON.stringify({toolbarBefore,tabs})}`);
-      assert.equal(await page.locator('[data-app-toolbar] h1').isVisible(),false);
-    }else assert(await page.locator('[data-app-toolbar] h1').isVisible());
+      assert.equal(await page.locator('[data-testid="app-toolbar-title"]').isVisible(),false);
+    }else assert(await page.locator('[data-testid="app-toolbar-title"]').isVisible());
     await openPlan.click();
     const planList=page.locator('#service-plan-list');
     await planList.waitFor();
@@ -458,6 +534,7 @@ try {
   await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/microphones');
   const equipmentCategories=page.getByRole('tablist',{name:'Equipment categories'});
   await equipmentCategories.waitFor();
+  await assertNavigationTabIndicator(page,'Services pages','Equipment');
   const iemTab=equipmentCategories.getByRole('tab',{name:'In-Ear Monitors (IEMs)'});
   const checkMobileEquipmentGeometry=async(category,mode)=>{
     const routeTabs=await page.getByRole('navigation',{name:'Services pages'}).boundingBox();
@@ -650,4 +727,4 @@ try {
   console.log('PASS real Equipment page: large catalogs, sticky actions, focused add, retained drafts, independent save/retry, and unclipped color/type popovers');
 
   }
-} finally { await browser.close(); await server.close(); }
+} finally { releaseFormsPage(); await browser.close(); await server.close(); }

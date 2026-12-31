@@ -38,7 +38,7 @@ describe("ServiceOccurrenceCard", () => {
 
     const openButton = screen.getByRole("button", { name: /Open plan/i });
     const article = screen.getByRole("article");
-    expect(openButton).toHaveClass("items-center", "gap-2", "pt-3", "w-full");
+    expect(openButton).toHaveClass("items-center", "gap-2", "pt-5", "w-full");
     expect(screen.getByText("Up next")).toHaveClass("bg-orange-950", "text-orange-200");
     expect(article).toHaveClass(
       "border-orange-400",
@@ -139,7 +139,7 @@ describe("ServiceOccurrenceCard", () => {
     renderCard({ isToday: true });
 
     const article = screen.getByRole("article");
-    expect(screen.getByRole("button", { name: /Open Sabbath Service/i })).toHaveClass("pt-3");
+    expect(screen.getByRole("button", { name: /Open Sabbath Service/i })).toHaveClass("pt-5");
     expect(article).toHaveClass("border-sky-400");
     expect(article).not.toHaveClass("has-[>button:hover]:border-orange-400/35");
   });

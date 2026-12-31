@@ -1,8 +1,11 @@
 const packagedElectron = { value: false };
+const capacitorNative = { value: false };
 
 jest.mock("../../utils/environment", () => ({
   getApiBasePath: () => "http://localhost:5000/",
+  getApiUrl: (path: string) => `http://localhost:5000/${path.replace(/^\/+/, "")}`,
   isPackagedElectronRenderer: () => packagedElectron.value,
+  usesHumanBearerAuthentication: () => packagedElectron.value || capacitorNative.value,
 }));
 
 const csrfStore = { token: "" };
@@ -30,6 +33,7 @@ import {
   abandonPreparedAvailabilityBatch,
   apiFetch,
   authenticatedApiFetch,
+  authenticatedApiFetchWithRecovery,
   dispatchAvailabilityNotificationBatch,
   createHumanSession,
   getAuthBootstrap,
@@ -53,6 +57,7 @@ describe("api/auth", () => {
   beforeEach(() => {
     csrfStore.token = "";
     packagedElectron.value = false;
+    capacitorNative.value = false;
     humanApiTokenStore.value = "";
     workstationTokenStore.value = "";
     setAuthenticatedSessionExpected(false);
@@ -99,6 +104,58 @@ describe("api/auth", () => {
         }),
       }),
     );
+  });
+
+  it("sends Authorization Bearer for Capacitor authenticated API requests", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "capacitor-human-token";
+    await getAuthBootstrap({});
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://localhost:5000/api/auth/me",
+      expect.objectContaining({
+        credentials: "include",
+        headers: expect.objectContaining({
+          Authorization: "Bearer capacitor-human-token",
+        }),
+      }),
+    );
+  });
+
+  it("retries direct Capacitor API requests after the registered session recovery", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "expired-token";
+    setAuthenticatedSessionExpected(true, "human:u-1:church-1:main:device-1");
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({ status: 401, ok: false })
+      .mockResolvedValueOnce({ status: 200, ok: true }) as jest.Mock;
+    const unsubscribe = registerAuthRecoveryHandler(async () => {
+      humanApiTokenStore.value = "renewed-token";
+      return true;
+    });
+
+    try {
+      const response = await authenticatedApiFetchWithRecovery("api/getDbSession");
+      expect(response.status).toBe(200);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        "http://localhost:5000/api/getDbSession",
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer expired-token" }),
+        }),
+      );
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        2,
+        "http://localhost:5000/api/getDbSession",
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer renewed-token" }),
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("keeps browser SSE requests cookie-authenticated", async () => {
@@ -516,6 +573,110 @@ describe("api/auth", () => {
     expect(recoveryHandler).toHaveBeenCalledTimes(1);
     expect(authErrorHandler).not.toHaveBeenCalled();
     expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry an Account A mutation after recovery changes the session owner", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "account-a-token";
+    setAuthenticatedSessionExpected(true, "human:u-a:church-1:device-1");
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+    }) as jest.Mock;
+    const recoveryHandler = jest.fn(async () => {
+      humanApiTokenStore.value = "account-b-token";
+      setAuthenticatedSessionExpected(true, "human:u-b:church-1:device-1");
+      return true;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    try {
+      await expect(removeChurchMember("church-1", "user-7")).rejects.toThrow(
+        "Authentication required",
+      );
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[0][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer account-a-token" }));
+  });
+
+  it("does not revive an earlier request after signing out and back into the same account", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "account-a-token";
+    const owner = "human:u-a:church-1:device-1";
+    setAuthenticatedSessionExpected(true, owner);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+    }) as jest.Mock;
+    let finishRecovery!: (value: boolean) => void;
+    let markRecoveryStarted!: () => void;
+    const recoveryResult = new Promise<boolean>((resolve) => { finishRecovery = resolve; });
+    const recoveryStarted = new Promise<void>((resolve) => { markRecoveryStarted = resolve; });
+    const recoveryHandler = jest.fn(() => {
+      markRecoveryStarted();
+      return recoveryResult;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    const request = removeChurchMember("church-1", "user-7");
+    await recoveryStarted;
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
+    setAuthenticatedSessionExpected(false);
+    setAuthenticatedSessionExpected(true, owner);
+    humanApiTokenStore.value = "new-session-token";
+    finishRecovery(true);
+
+    try {
+      await expect(request).rejects.toThrow("Authentication required");
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[0][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer account-a-token" }));
+  });
+
+  it("allows a recovered request to retry while the account owner stays the same", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "expired-token";
+    setAuthenticatedSessionExpected(true, "human:u-a:church-1:device-1");
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: () => Promise.resolve({ errorMessage: "Authentication required" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ success: true }),
+      });
+    const recoveryHandler = jest.fn(async () => {
+      humanApiTokenStore.value = "renewed-token";
+      return true;
+    });
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+
+    try {
+      await removeChurchMember("church-1", "user-7");
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(
+      ((global.fetch as jest.Mock).mock.calls[1][1] as RequestInit).headers,
+    ).toEqual(expect.objectContaining({ Authorization: "Bearer renewed-token" }));
   });
 
   it("recreates a lost server session from Firebase and retries without a global toast", async () => {

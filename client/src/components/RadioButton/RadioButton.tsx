@@ -45,7 +45,7 @@ const RadioButton = ({
   const labelBlock = (
     <label
       className={cn(
-        "min-w-0 leading-snug transition-colors duration-150 ease-out",
+        "flex min-h-[32px] min-w-0 items-center leading-snug transition-colors duration-150 ease-out max-md:min-h-[44px]",
         helperText ? "font-semibold" : "flex-1 font-semibold",
         !disabled &&
           "cursor-pointer group-hover/radio-row:text-white",

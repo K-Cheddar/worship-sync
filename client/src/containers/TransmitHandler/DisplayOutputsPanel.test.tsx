@@ -29,6 +29,7 @@ const writeExplicitMirrorSetting = jest.fn().mockResolvedValue(true);
 const cleanMirrorReferences = jest.fn().mockResolvedValue(true);
 const writeAssignment = jest.fn();
 const writeMirrorSelection = jest.fn();
+const mockClearRemoteOutputState = jest.fn().mockResolvedValue(true);
 const showToast = jest.fn();
 
 jest.mock("../../utils/displayOutputsWriter", () => ({
@@ -47,7 +48,7 @@ jest.mock("../../utils/controllerProfilesWriter", () => ({
 }));
 
 jest.mock("../../store/store", () => ({
-  clearRemoteOutputState: jest.fn().mockResolvedValue(undefined),
+  clearRemoteOutputState: (...args: unknown[]) => mockClearRemoteOutputState(...args),
 }));
 
 jest.mock("../../context/toastContext", () => ({
@@ -128,6 +129,7 @@ beforeEach(() => {
   writeDisplayOutputs.mockClear().mockResolvedValue(true);
   writeExplicitMirrorSetting.mockClear().mockResolvedValue(true);
   cleanMirrorReferences.mockClear().mockResolvedValue(true);
+  mockClearRemoteOutputState.mockClear().mockResolvedValue(true);
   writeAssignment.mockReset();
   writeAssignment.mockImplementation(async (
     _db: unknown,
@@ -136,11 +138,20 @@ beforeEach(() => {
     outputId: string,
     assigned: boolean,
     outputs: DisplayOutput[],
-  ) => ({
-    ...profile,
-    outputIds: toggleControllerOutput(profile, outputs, outputId, assigned),
-    outputsConfigured: true,
-  }));
+  ) => {
+    const outputStillExists = outputs.some((output) => output.id === outputId);
+    const outputIds = outputStillExists
+      ? toggleControllerOutput(profile, outputs, outputId, assigned)
+      : profile.outputIds.filter((id) => id !== outputId);
+    return {
+      ...profile,
+      outputIds,
+      outputsConfigured: !outputStillExists || profile.outputsConfigured || assigned,
+      defaultSendOutputIds: profile.defaultSendOutputIds.filter((id) =>
+        outputIds.includes(id),
+      ),
+    };
+  });
   writeMirrorSelection.mockReset().mockImplementation(async (
     _db: unknown,
     _churchId: unknown,
@@ -151,12 +162,70 @@ beforeEach(() => {
   showToast.mockClear();
 });
 
+afterEach(() => {
+  delete window.electronAPI;
+});
+
 describe("DisplayOutputsPanel", () => {
   it("lists the push outputs an operator can send content to", () => {
     renderPanel(createStore());
     expect(screen.getByDisplayValue("Main")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stage")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stream")).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "Keep this display above other windows and the system taskbar while fullscreen.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the local always-on-top policy only in Electron and applies changes immediately", async () => {
+    const user = userEvent.setup();
+    const setWindowAlwaysOnTop = jest.fn().mockResolvedValue(true);
+    Object.defineProperty(window, "electronAPI", {
+      configurable: true,
+      value: {
+        getDisplays: jest.fn().mockResolvedValue([
+          {
+            id: 1,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+            scaleFactor: 1,
+            rotation: 0,
+            internal: true,
+          },
+        ]),
+        getWindowStates: jest.fn().mockResolvedValue({
+          displays: {
+            projector: { isOpen: false, alwaysOnTopPreference: false },
+            monitor: { isOpen: false, alwaysOnTopPreference: true },
+            stream: { isOpen: false, alwaysOnTopPreference: false },
+          },
+        }),
+        onWindowStateChanged: jest.fn(() => () => undefined),
+        onDisplaysChanged: jest.fn(() => () => undefined),
+        setWindowAlwaysOnTop,
+      },
+    });
+
+    renderPanel(createStore());
+    const toggles = await screen.findAllByRole("switch", {
+      name: "Always on top:",
+    });
+    expect(toggles).toHaveLength(3);
+    expect(toggles[0]).toHaveAttribute("aria-checked", "false");
+    expect(toggles[1]).toHaveAttribute("aria-checked", "true");
+    expect(toggles[2]).toHaveAttribute("aria-checked", "false");
+
+    await user.click(toggles[2]);
+    await waitFor(() =>
+      expect(setWindowAlwaysOnTop).toHaveBeenCalledWith("stream", true),
+    );
+    expect(
+      screen.getAllByText(
+        "Keep this display above other windows and the system taskbar while fullscreen.",
+      ),
+    ).toHaveLength(3);
   });
 
   it("keeps display configuration writes unavailable to view-only operators", () => {
@@ -528,6 +597,173 @@ describe("DisplayOutputsPanel", () => {
         store.getState().displayOutputs.list.some((output) => output.id === "out_lobby"),
       ).toBe(false),
     );
+  });
+
+  it("cleans shared, disabled, and default-send assignments when a display is deleted", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    store.dispatch(setControllerProfileOutputs({
+      id: "presentation",
+      outputIds: ["projector", "monitor", "stream", "out_unassigned"],
+    }));
+    store.dispatch(setControllerProfileOutputs({
+      id: "ctrl_visual",
+      outputIds: ["out_unassigned"],
+    }));
+    store.dispatch(setControllerProfilesForChurch({
+      churchId: "church",
+      data: [
+        ...store.getState().controllerProfiles.list.map((profile) =>
+          profile.id === "ctrl_visual"
+            ? { ...profile, defaultSendOutputIds: ["out_unassigned"] }
+            : profile,
+        ),
+        {
+          id: "ctrl_disabled",
+          type: "aux-presentation",
+          name: "Disabled Controller",
+          order: 4,
+          enabled: false,
+          outputIds: ["out_unassigned", "monitor"],
+          outputsConfigured: true,
+          defaultSendOutputIds: ["out_unassigned", "monitor"],
+          outlineScope: "ctrl_disabled",
+        },
+      ],
+    }));
+    renderPanel(store, null, "full", "registry");
+
+    await user.click(screen.getByRole("button", { name: "More options for Unassigned" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete church-wide" }));
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Delete display church-wide" }))
+        .getByRole("button", { name: "Delete display" }),
+    );
+
+    await waitFor(() => expect(store.getState().displayOutputs.list.some(
+      (output) => output.id === "out_unassigned",
+    )).toBe(false));
+    const cleanedProfiles = store.getState().controllerProfiles.list;
+    expect(cleanedProfiles.find((profile) => profile.id === "presentation")?.outputIds)
+      .not.toContain("out_unassigned");
+    expect(cleanedProfiles.find((profile) => profile.id === "ctrl_visual"))
+      .toMatchObject({ outputIds: [], outputsConfigured: true, defaultSendOutputIds: [] });
+    expect(cleanedProfiles.find((profile) => profile.id === "ctrl_disabled"))
+      .toMatchObject({
+        enabled: false,
+        outputIds: ["monitor"],
+        outputsConfigured: true,
+        defaultSendOutputIds: ["monitor"],
+      });
+    expect(writeAssignment).toHaveBeenCalledTimes(3);
+    expect(writeAssignment.mock.calls.map((call) => call[2].id)).toEqual(
+      expect.arrayContaining(["presentation", "ctrl_visual", "ctrl_disabled"]),
+    );
+  });
+
+  it("keeps the deletion retry available when remote presentation cleanup fails", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    mockClearRemoteOutputState
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    renderPanel(store, null, "full", "registry");
+
+    await user.click(screen.getByRole("button", { name: "More options for Unassigned" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete church-wide" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete display church-wide" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining("live presentation state could not be cleared"),
+      "error",
+    ));
+    expect(screen.getByRole("dialog", { name: "Delete display church-wide" })).toBeInTheDocument();
+    expect(store.getState().displayOutputs.list.some((output) => output.id === "out_unassigned"))
+      .toBe(false);
+
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete display church-wide" }))
+      .not.toBeInTheDocument());
+    expect(writeDisplayOutputs).toHaveBeenCalledTimes(2);
+    for (const [, , next, previous] of writeDisplayOutputs.mock.calls) {
+      expect(next).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+      );
+      expect(previous).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+      );
+    }
+    expect(mockClearRemoteOutputState).toHaveBeenCalledTimes(2);
+    expect(cleanMirrorReferences).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries an unconfirmed registry deletion before clearing live presentation state", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    writeDisplayOutputs
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    renderPanel(store, null, "full", "registry");
+
+    await user.click(screen.getByRole("button", { name: "More options for Unassigned" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete church-wide" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete display church-wide" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining("Couldn't remove that display"),
+      "error",
+    ));
+    expect(store.getState().displayOutputs.list.some((output) => output.id === "out_unassigned"))
+      .toBe(false);
+    expect(mockClearRemoteOutputState).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete display church-wide" }))
+      .not.toBeInTheDocument());
+
+    expect(writeDisplayOutputs).toHaveBeenCalledTimes(2);
+    const [, , retryNext, retryPrevious] = writeDisplayOutputs.mock.calls[1];
+    expect(retryNext).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+    );
+    expect(retryPrevious).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "out_unassigned" })]),
+    );
+    expect(mockClearRemoteOutputState).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a pending delete confirmation when the active church session changes", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    const view = renderPanel(store, null, "full", "registry");
+
+    await user.click(screen.getByRole("button", { name: "More options for Unassigned" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete church-wide" }));
+    expect(screen.getByRole("dialog", { name: "Delete display church-wide" })).toBeInTheDocument();
+
+    view.rerender(
+      <GlobalInfoContext.Provider value={{
+        firebaseDb: {},
+        churchId: "church-b",
+        access: "full",
+        userId: "user-b",
+        sharedDataReady: true,
+      } as never}>
+        <MemoryRouter>
+          <Provider store={store}>
+            <DisplayOutputsPanel scope="registry" />
+          </Provider>
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    await waitFor(() => expect(
+      screen.queryByRole("dialog", { name: "Delete display church-wide" }),
+    ).not.toBeInTheDocument());
+    expect(writeDisplayOutputs).not.toHaveBeenCalled();
+    expect(mockClearRemoteOutputState).not.toHaveBeenCalled();
   });
 
   it("tells the operator what to do when the registry cannot be saved", async () => {

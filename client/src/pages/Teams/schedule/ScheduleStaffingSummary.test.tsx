@@ -11,7 +11,7 @@ describe("ScheduleStaffingSummary", () => {
     expect(summary).toHaveTextContent("1Position open");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuenow", "56");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "57");
-    expect(summary).toHaveClass("grid-cols-2", "min-w-0", "sm:flex", "sm:flex-wrap");
+    expect(summary).toHaveClass("grid-cols-3", "min-w-0", "sm:flex", "sm:flex-wrap");
   });
 
   it("shows a completed state when every required position is filled", () => {

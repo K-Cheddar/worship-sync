@@ -141,8 +141,8 @@ const isDestinationRegistered = async (
 };
 
 export type ActiveMirrorRelationResult =
-  | { status: "committed"; operationId: string; revision: number }
-  | { status: "rejected"; operationId: string }
+  | { status: "committed"; operationId: string; revision: number; outputs: Record<string, unknown> }
+  | { status: "rejected"; operationId: string; outputs?: Record<string, unknown> }
   | { status: "unconfirmed"; operationId: string; revision?: number };
 
 export type RemoteMirrorRelation = {
@@ -152,6 +152,14 @@ export type RemoteMirrorRelation = {
   revision: number;
   operationId: string;
   output: Record<string, unknown>;
+};
+
+export type MirrorOutputStagedState = {
+  info: unknown;
+  prevInfo: unknown;
+  boardAliasId?: string;
+  itemContentBlocked?: boolean;
+  itemContentBlockedTime?: number;
 };
 
 /** Read the current relationship token after a content publication failure. */
@@ -206,13 +214,8 @@ export const writeActiveDisplayMirrorRelation = async (
   expectedFollowingOutputId: string,
   controllerId?: string,
   sourceName?: string,
-  stagedState?: {
-    info: unknown;
-    prevInfo: unknown;
-    boardAliasId?: string;
-    itemContentBlocked?: boolean;
-    itemContentBlockedTime?: number;
-  },
+  stagedState?: MirrorOutputStagedState | (() => MirrorOutputStagedState | undefined),
+  isOperationCurrent?: () => boolean,
 ): Promise<ActiveMirrorRelationResult> => {
   const operationId = newOperationId();
   const path = getChurchDataPath(churchId, "presentation", "outputs");
@@ -238,10 +241,18 @@ export const writeActiveDisplayMirrorRelation = async (
       deadline,
       establishedSourceId,
     );
-    if (!allowedBeforeWrite) return { status: "rejected", operationId };
+    if (!allowedBeforeWrite || (isOperationCurrent && !isOperationCurrent())) {
+      return { status: "rejected", operationId };
+    }
 
     const transaction = runTransaction(ref(db, path), (current) => {
-      if (Date.now() >= deadline) return;
+      // Firebase can re-run this updater after a competing write. The staged
+      // callback may read Redux, so revalidate its original owner on every
+      // attempt before consulting it.
+      if (
+        Date.now() >= deadline ||
+        (isOperationCurrent && !isOperationCurrent())
+      ) return;
       const root = isRecord(current) ? current : {};
       const previous = isRecord(root[destinationId])
         ? root[destinationId]
@@ -281,16 +292,88 @@ export const writeActiveDisplayMirrorRelation = async (
         followingRevision: currentRevision + 1,
         followingOperationId: operationId,
       };
-      if (sourceId && stagedState && previous.stagedInfo == null) {
-        nextDestination.stagedInfo = toFirebaseValue(stagedState.info);
-        nextDestination.stagedPrevInfo = toFirebaseValue(stagedState.prevInfo);
-        if (stagedState.boardAliasId !== undefined) {
-          nextDestination.stagedBoardAliasId = stagedState.boardAliasId;
+      const currentStagedState = typeof stagedState === "function"
+        ? stagedState()
+        : stagedState;
+      if (sourceId) {
+        const hasPersistedStagedInfo = previous.stagedInfo != null;
+        let latestIndependentInfo: unknown;
+        if (currentFollowingId) {
+          latestIndependentInfo = currentStagedState?.info;
+        } else if (hasPersistedStagedInfo) {
+          latestIndependentInfo = previous.stagedInfo;
+        } else if (isRecord(previous.info)) {
+          latestIndependentInfo = {
+            ...previous.info,
+            ...(previous.participantOverlayInfo !== undefined
+              ? { participantOverlayInfo: previous.participantOverlayInfo }
+              : {}),
+            ...(previous.stbOverlayInfo !== undefined
+              ? { stbOverlayInfo: previous.stbOverlayInfo }
+              : {}),
+            ...(previous.qrCodeOverlayInfo !== undefined
+              ? { qrCodeOverlayInfo: previous.qrCodeOverlayInfo }
+              : {}),
+            ...(previous.imageOverlayInfo !== undefined
+              ? { imageOverlayInfo: previous.imageOverlayInfo }
+              : {}),
+            ...(previous.bibleDisplayInfo !== undefined
+              ? { bibleDisplayInfo: previous.bibleDisplayInfo }
+              : {}),
+            ...(previous.formattedTextDisplayInfo !== undefined
+              ? { formattedTextDisplayInfo: previous.formattedTextDisplayInfo }
+              : {}),
+            ...(previous.boardPostStreamInfo !== undefined
+              ? { boardPostStreamInfo: previous.boardPostStreamInfo }
+              : {}),
+          };
+        } else {
+          latestIndependentInfo = currentStagedState?.info;
         }
-        if (stagedState.itemContentBlocked !== undefined) {
-          nextDestination.stagedItemContentBlocked = stagedState.itemContentBlocked;
-          nextDestination.stagedItemContentBlockedTime =
-            stagedState.itemContentBlockedTime ?? 0;
+        if (latestIndependentInfo !== undefined) {
+          nextDestination.stagedInfo = toFirebaseValue(latestIndependentInfo);
+        }
+        const latestIndependentPrevInfo = currentFollowingId
+          ? currentStagedState?.prevInfo
+          : hasPersistedStagedInfo
+            ? previous.stagedPrevInfo ?? currentStagedState?.prevInfo
+            : previous.stagedPrevInfo ?? previous.prevInfo ?? currentStagedState?.prevInfo;
+        if (latestIndependentPrevInfo !== undefined) {
+          nextDestination.stagedPrevInfo = toFirebaseValue(latestIndependentPrevInfo);
+        }
+        let latestBoardAlias = currentStagedState?.boardAliasId;
+        if (!currentFollowingId) {
+          if (hasPersistedStagedInfo) {
+            if (typeof previous.stagedBoardAliasId === "string") {
+              latestBoardAlias = previous.stagedBoardAliasId;
+            }
+          } else if (typeof previous.boardAliasId === "string") {
+            latestBoardAlias = previous.boardAliasId;
+          }
+        }
+        if (latestBoardAlias !== undefined) {
+          nextDestination.stagedBoardAliasId = latestBoardAlias;
+        }
+        let latestItemContentBlocked = currentStagedState?.itemContentBlocked;
+        let latestItemContentBlockedTime = currentStagedState?.itemContentBlockedTime;
+        if (!currentFollowingId) {
+          if (hasPersistedStagedInfo) {
+            if (typeof previous.stagedItemContentBlocked === "boolean") {
+              latestItemContentBlocked = previous.stagedItemContentBlocked;
+            }
+            if (typeof previous.stagedItemContentBlockedTime === "number") {
+              latestItemContentBlockedTime = previous.stagedItemContentBlockedTime;
+            }
+          } else if (typeof previous.itemContentBlocked === "boolean") {
+            latestItemContentBlocked = previous.itemContentBlocked;
+            if (typeof previous.itemContentBlockedTime === "number") {
+              latestItemContentBlockedTime = previous.itemContentBlockedTime;
+            }
+          }
+        }
+        if (latestItemContentBlocked !== undefined) {
+          nextDestination.stagedItemContentBlocked = latestItemContentBlocked;
+          nextDestination.stagedItemContentBlockedTime = latestItemContentBlockedTime ?? 0;
         }
       }
       if (!destination && !sourceId) {
@@ -302,7 +385,7 @@ export const writeActiveDisplayMirrorRelation = async (
         };
       }
       return { ...root, [destinationId]: nextDestination };
-    });
+    }, { applyLocally: false });
 
     let result: Awaited<typeof transaction>;
     try {
@@ -320,7 +403,7 @@ export const writeActiveDisplayMirrorRelation = async (
           : undefined;
         if (destination?.followingOperationId === operationId) {
           const revision = revisionOf(destination.followingRevision);
-          return await verifyCommittedRelation(revision);
+          return await verifyCommittedRelation(revision, remote);
         }
         if (
           firstRevision !== undefined &&
@@ -328,7 +411,11 @@ export const writeActiveDisplayMirrorRelation = async (
           (typeof destination?.followingOutputId === "string"
             ? destination.followingOutputId
             : "") === expectedFollowingOutputId
-        ) return { status: "rejected", operationId };
+        ) return {
+          status: "rejected",
+          operationId,
+          ...(isRecord(remote) ? { outputs: remote } : {}),
+        };
       } catch {
         // The remote result remains unknown until the scoped listener recovers.
       }
@@ -344,9 +431,13 @@ export const writeActiveDisplayMirrorRelation = async (
         ? destination.followingOutputId
         : "";
       if (actualFollowingId === sourceId) {
-        return verifyCommittedRelation(revisionOf(destination?.followingRevision));
+        return verifyCommittedRelation(revisionOf(destination?.followingRevision), current);
       }
-      return { status: "rejected", operationId };
+      return {
+        status: "rejected",
+        operationId,
+        ...(isRecord(current) ? { outputs: current } : {}),
+      };
     }
     const committed = result.snapshot.val();
     const committedDestination = isRecord(committed) && isRecord(committed[destinationId])
@@ -357,15 +448,22 @@ export const writeActiveDisplayMirrorRelation = async (
         ? committedDestination.followingOutputId
         : "";
       if (actualFollowingId === sourceId) {
-        return verifyCommittedRelation(revisionOf(committedDestination?.followingRevision));
+        return verifyCommittedRelation(
+          revisionOf(committedDestination?.followingRevision),
+          committed,
+        );
       }
       return { status: "unconfirmed", operationId };
     }
-    return verifyCommittedRelation(revisionOf(committedDestination.followingRevision));
+    return verifyCommittedRelation(
+      revisionOf(committedDestination.followingRevision),
+      committed,
+    );
   };
 
   const verifyCommittedRelation = async (
     revision: number,
+    outputs: unknown,
   ): Promise<ActiveMirrorRelationResult> => {
     let allowedAfterWrite: boolean;
     try {
@@ -381,7 +479,38 @@ export const writeActiveDisplayMirrorRelation = async (
     } catch {
       return { status: "unconfirmed", operationId, revision };
     }
-    if (allowedAfterWrite) return { status: "committed", operationId, revision };
+    if (allowedAfterWrite) {
+      try {
+        const latestSnapshot = await withDeadline(get(ref(db, path)), deadline);
+        const latestOutputs = latestSnapshot.val();
+        const latestDestination = isRecord(latestOutputs) &&
+          isRecord(latestOutputs[destinationId])
+          ? latestOutputs[destinationId]
+          : undefined;
+        const latestFollowingOutputId = typeof latestDestination?.followingOutputId === "string"
+          ? latestDestination.followingOutputId
+          : "";
+        if (latestFollowingOutputId !== sourceId) {
+          return {
+            status: "rejected",
+            operationId,
+            ...(isRecord(latestOutputs) ? { outputs: latestOutputs } : {}),
+          };
+        }
+        return {
+          status: "committed",
+          operationId,
+          revision,
+          outputs: isRecord(latestOutputs)
+            ? latestOutputs
+            : isRecord(outputs)
+              ? outputs
+              : {},
+        };
+      } catch {
+        return { status: "unconfirmed", operationId, revision };
+      }
+    }
 
     const compensationDeadline = Date.now() + MIRROR_OPERATION_TIMEOUT_MS;
     const destinationStillRegistered = await isDestinationRegistered(
@@ -412,10 +541,17 @@ export const writeActiveDisplayMirrorRelation = async (
             followingOperationId: `${operationId}:reconciled`,
           };
           return { ...root, [destinationId]: nextDestination };
-        }),
+        }, { applyLocally: false }),
         compensationDeadline,
       );
-      if (compensation.committed) return { status: "rejected", operationId };
+      if (compensation.committed) {
+        const reconciled = compensation.snapshot.val();
+        return {
+          status: "rejected",
+          operationId,
+          ...(isRecord(reconciled) ? { outputs: reconciled } : {}),
+        };
+      }
     } catch {
       // Keep the durable commit visible as uncertain; a later configuration
       // snapshot runs the same hold/reconciliation path in the store.
@@ -502,7 +638,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
             followingHoldOperationId: operationId,
           },
         };
-      }),
+      }, { applyLocally: false }),
       deadline,
     );
     if (!result.committed) {
@@ -571,7 +707,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
             followingHoldOperationId: `${operationId}:reconciled`,
           },
         };
-      }),
+      }, { applyLocally: false }),
       compensationDeadline,
     );
     return false;
@@ -645,7 +781,7 @@ export const clearRemoteOutputAndHoldFollowers = async (
         }
         delete next[outputId];
         return next;
-      }),
+      }, { applyLocally: false }),
       deadline,
     );
     return result.committed;

@@ -11,6 +11,7 @@ import {
   setOutputTransmitting,
   syncOutputSlots,
   updatePresentation,
+  updateOutputsFromRemote,
 } from "../../store/presentationSlice";
 import {
   displayOutputsSlice,
@@ -685,6 +686,16 @@ describe("mirror controls on an auxiliary controller", () => {
           outputsConfigured: true,
           outlineScope: AUX_ID,
         },
+        {
+          id: "overlay",
+          type: "overlay",
+          name: "Overlay",
+          order: 3,
+          enabled: true,
+          outputIds: ["stream", "out_lobby"],
+          outputsConfigured: true,
+          outlineScope: "overlay",
+        },
       ]),
     );
     store.dispatch(
@@ -747,11 +758,74 @@ describe("mirror controls on an auxiliary controller", () => {
     return store;
   };
 
+  const createOverlayTwoStreamStore = () => {
+    const store = createAuxStore();
+    const additionalStream = {
+      id: "out_stream2",
+      type: "stream",
+      name: "Second Stream",
+      order: 5,
+    } as const;
+    store.dispatch(setDisplayOutputsFromRemote({
+      ...REGISTRY,
+      out_stream2: additionalStream,
+    }));
+    store.dispatch(setControllerProfilesFromRemote(
+      store.getState().controllerProfiles.list.map((profile) =>
+        profile.id === "overlay"
+          ? { ...profile, outputIds: ["stream", "out_stream2", "out_lobby"] }
+          : profile,
+      ),
+    ));
+    store.dispatch(syncOutputSlots([
+      { id: "projector", type: "projector" },
+      { id: "out_lobby", type: "projector" },
+      { id: "monitor", type: "monitor" },
+      { id: "stream", type: "stream" },
+      { id: "out_stream2", type: "stream" },
+    ]));
+    return store;
+  };
+
+  const confirmMirrorRelation = (
+    store: ReturnType<typeof createAuxStore> | ReturnType<typeof createStore>,
+    outputId: string,
+    followingOutputId: string,
+  ) => {
+    const destination = store.getState().presentation.outputs[outputId];
+    const sourceName = store.getState().displayOutputs.list.find(
+      (output) => output.id === followingOutputId,
+    )?.name;
+    act(() => store.dispatch(updateOutputsFromRemote({
+      [outputId]: {
+        type: destination.type,
+        followingOutputId,
+        followingOutputName: sourceName ?? "",
+      },
+    })));
+    act(() => store.dispatch(setOutputMirrorPending({
+      outputId,
+      pending: false,
+    })));
+  };
+
   const renderAuxHandler = (store: ReturnType<typeof createAuxStore>) =>
     render(
       <Provider store={store}>
         <ActiveControllerProvider profileId={AUX_ID}>
           <TransmitHandler />
+        </ActiveControllerProvider>
+      </Provider>,
+    );
+
+  const renderOverlayHandler = (store: ReturnType<typeof createAuxStore>) =>
+    render(
+      <Provider store={store}>
+        <ActiveControllerProvider profileId="overlay">
+          <TransmitHandler
+            visibleScreens={["stream"]}
+            variant="overlayStreamFocus"
+          />
         </ActiveControllerProvider>
       </Provider>,
     );
@@ -828,6 +902,37 @@ describe("mirror controls on an auxiliary controller", () => {
     }
   });
 
+  it("limits Overlay Controller Clear All to its visible Streams even when it owns a hidden projector", async () => {
+    const user = userEvent.setup();
+    const store = createOverlayTwoStreamStore();
+    for (const id of ["projector", "monitor", "stream", "out_stream2", "out_lobby"]) {
+      store.dispatch(setOutputTransmitting({ outputId: id, value: true }));
+    }
+    store.dispatch(
+      updatePresentation({
+        type: "song",
+        name: "Shared slide",
+        slide: {
+          id: "slide-overlay-scope",
+          name: "Shared slide",
+          type: "Verse",
+          boxes: [{ words: "Welcome", width: 100, height: 100 }],
+        },
+        outputIds: ["projector", "monitor", "stream", "out_stream2", "out_lobby"],
+      } as never),
+    );
+    renderOverlayHandler(store);
+
+    await user.click(screen.getByRole("button", { name: "Clear All" }));
+
+    for (const id of ["stream", "out_stream2"]) {
+      expect(store.getState().presentation.outputs[id].info.name).toBe("");
+    }
+    for (const id of ["projector", "monitor", "out_lobby"]) {
+      expect(store.getState().presentation.outputs[id].info.name).toBe("Shared slide");
+    }
+  });
+
   it("loads an external mirror source preview when its destination expands", async () => {
     const user = userEvent.setup();
     const store = createAuxStore();
@@ -842,6 +947,43 @@ describe("mirror controls on an auxiliary controller", () => {
     expect(screen.getAllByTestId("mirror-preview-frame")).toHaveLength(2);
     expect(screen.queryByTestId("preview-Main")).not.toBeInTheDocument();
     expect(screen.queryByTestId("preview-Projector")).not.toBeInTheDocument();
+  });
+
+  it("explains graph-blocked starts and keeps Stop Mirroring enabled for an existing relation", async () => {
+    const user = userEvent.setup();
+    const store = createAuxStore();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church",
+      data: {
+        out_lobby: {
+          configured: true,
+          sourceIds: ["projector"],
+          preferredSourceId: "projector",
+        },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "monitor" },
+    }));
+    renderAuxHandler(store);
+
+    const preview = within(screen.getByTestId("preview-Lobby"));
+    await openMirrorControls(user, "out_lobby");
+    const mirrorButton = preview.getByRole("button", { name: "Mirror Main" });
+    expect(mirrorButton).toBeDisabled();
+    expect(preview.getByRole("status")).toHaveTextContent(
+      "Stop mirroring Main before using it as a source.",
+    );
+
+    act(() => store.dispatch(presentationSlice.actions.restoreOutputFollowing({
+      outputId: "out_lobby",
+      followingOutputId: "projector",
+      followingOutputName: "Main",
+    })));
+    const stopButton = preview.getByRole("button", { name: "Stop mirroring" });
+    expect(stopButton).toBeEnabled();
+    expect(preview.getAllByRole("button", { name: /^(Mirror Main|Stop mirroring)$/ }))
+      .toHaveLength(1);
   });
 
   it("gives every expanded destination its own preview when multiple destinations share a source", async () => {
@@ -872,6 +1014,7 @@ describe("mirror controls on an auxiliary controller", () => {
     await openMirrorControls(user, "out_annex");
 
     await user.click(lobby.getByRole("button", { name: "Mirror Main" }));
+    confirmMirrorRelation(store, "out_lobby", "projector");
     await user.click(lobby.getByRole("button", { name: "Expand mirror display preview" }));
     expect(screen.getByTestId("staged-preview-out_lobby")).not.toHaveAttribute("hidden");
     expect(screen.getByTestId("mirror-source-preview-out_lobby")).toHaveAttribute("hidden");
@@ -883,13 +1026,15 @@ describe("mirror controls on an auxiliary controller", () => {
 
   it("does not reserve mirror status or preview space when collapsed or when mirroring starts", async () => {
     const user = userEvent.setup();
-    renderAuxHandler(createAuxStore());
+    const store = createAuxStore();
+    renderAuxHandler(store);
     const lobby = within(screen.getByTestId("preview-Lobby"));
 
     expect(lobby.queryByTestId("mirror-status-out_lobby")).not.toBeInTheDocument();
     expect(lobby.queryByTestId("mirror-secondary-preview-out_lobby")).not.toBeInTheDocument();
     await openMirrorControls(user, "out_lobby");
     await user.click(lobby.getByRole("button", { name: "Mirror Main" }));
+    confirmMirrorRelation(store, "out_lobby", "projector");
     expect(lobby.getByRole("button", { name: "Stop mirroring" })).toHaveAttribute("aria-pressed", "true");
     expect(lobby.getByRole("button", { name: "Expand mirror display preview" })).toHaveAttribute("aria-expanded", "false");
     expect(lobby.queryByTestId("mirror-secondary-preview-out_lobby")).not.toBeInTheDocument();
@@ -938,6 +1083,7 @@ describe("mirror controls on an auxiliary controller", () => {
     expect(screen.getByTestId("preview-Mirror source: Hall Projector")).toBeInTheDocument();
     const button = lobby.getByRole("button", { name: "Mirror Hall Projector" });
     await user.click(button);
+    confirmMirrorRelation(store, "out_lobby", "projector_hall");
     expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe("projector_hall");
     expect(screen.getByTestId("preview-Lobby")).toHaveAttribute("data-info-name", "Hall slide");
   });
@@ -964,6 +1110,7 @@ describe("mirror controls on an auxiliary controller", () => {
     const mirrorButton = preview.getByRole("button", { name: "Mirror Main" });
 
     await user.click(mirrorButton);
+    confirmMirrorRelation(store, "out_lobby", "projector");
 
     const stopButton = preview.getByRole("button", { name: "Stop mirroring" });
     expect(preview.getAllByRole("button", { name: /^(Mirror Main|Stop mirroring)$/ })).toHaveLength(1);
@@ -992,6 +1139,7 @@ describe("mirror controls on an auxiliary controller", () => {
       name: "Stop mirroring",
     });
     await user.click(reopenedStopButton);
+    confirmMirrorRelation(store, "out_lobby", "");
 
     expect(
       preview.getByRole("button", { name: "Mirror Main" }),
@@ -1025,6 +1173,7 @@ describe("mirror controls on an auxiliary controller", () => {
     expect(screen.getByTestId("mirror-source-preview-out_lobby")).not.toHaveAttribute("hidden");
     expect(screen.getByTestId("staged-preview-out_lobby")).toHaveAttribute("hidden");
     await user.click(preview.getByRole("button", { name: "Mirror Main" }));
+    confirmMirrorRelation(store, "out_lobby", "projector");
     expect(auxPreview).toHaveAttribute("data-info-name", "Source slide");
     expect(screen.getByTestId("mirror-source-preview-out_lobby")).toHaveAttribute("hidden");
     expect(screen.getByTestId("staged-preview-out_lobby")).not.toHaveAttribute("hidden");
@@ -1044,6 +1193,7 @@ describe("mirror controls on an auxiliary controller", () => {
     expect(stagedPreview).toHaveAttribute("data-info-name", "Lobby slide");
     expect(stagedPreview).toHaveAttribute("data-video-position", "7");
     await user.click(preview.getByRole("button", { name: "Stop mirroring" }));
+    confirmMirrorRelation(store, "out_lobby", "");
     expect(auxPreview).toHaveAttribute("data-info-name", "Lobby slide");
     expect(screen.getByTestId("mirror-source-preview-out_lobby")).not.toHaveAttribute("hidden");
     expect(screen.getByTestId("staged-preview-out_lobby")).toHaveAttribute("hidden");
@@ -1058,12 +1208,14 @@ describe("mirror controls on an auxiliary controller", () => {
     const preview = within(screen.getByTestId("preview-Lobby"));
     await openMirrorControls(user, "out_lobby");
     await user.click(preview.getByRole("button", { name: "Mirror Main" }));
+    confirmMirrorRelation(store, "out_lobby", "projector");
     act(() => store.dispatch(setDisplayOutputsFromRemote({
       ...REGISTRY,
       projector: { ...REGISTRY.projector, enabled: false },
     })));
     expect(preview.getByText("The source is unavailable. Stop mirroring to return to staged content.")).toBeInTheDocument();
     await user.click(preview.getByRole("button", { name: "Stop mirroring" }));
+    confirmMirrorRelation(store, "out_lobby", "");
     expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe("");
   });
 
@@ -1126,6 +1278,7 @@ describe("mirror controls on an auxiliary controller", () => {
     await openMirrorControls(user, "out_lobby");
     await user.click(within(card).getByRole("button", { name: "Expand mirror display preview" }));
     await user.click(within(card).getByRole("button", { name: "Mirror Stage" }));
+    confirmMirrorRelation(store, "out_lobby", "monitor");
 
     expect(card).toHaveAttribute("data-info-name", "Stage source");
     expect(card).toHaveAttribute("data-display-type", "monitor");

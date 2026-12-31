@@ -461,8 +461,16 @@ const ByDatePosition = ({
   );
 };
 
-const ByDateLayout = ({ model, p }: { model: ScheduleExportModel; p: Palette }) => (
-  <div className="grid grid-cols-[repeat(auto-fit,minmax(18rem,1fr))] items-start gap-4">
+const ByDateLayout = ({
+  model,
+  p,
+  hideOccurrenceHeading = false,
+}: {
+  model: ScheduleExportModel;
+  p: Palette;
+  hideOccurrenceHeading?: boolean;
+}) => (
+  <div className={hideOccurrenceHeading ? "space-y-0" : "grid grid-cols-[repeat(auto-fit,minmax(18rem,1fr))] items-start gap-4"}>
     {model.groups.map((group, groupIndex) =>
       group.rows.map((row, rowIndex) => {
         const entries = model.columnLabels
@@ -476,19 +484,24 @@ const ByDateLayout = ({ model, p }: { model: ScheduleExportModel; p: Palette }) 
         return (
           <div
             key={`${groupIndex}-${rowIndex}`}
-            className={cn("h-fit overflow-hidden rounded-xl border", p.byDateCard)}
+            className={cn(
+              !hideOccurrenceHeading && "h-fit overflow-hidden rounded-xl border",
+              !hideOccurrenceHeading && p.byDateCard,
+            )}
           >
-            <div className={cn("border-b px-3 py-2.5", p.byDateHeader, p.byDateDivider)}>
-              <p className={cn("flex items-center gap-2 text-sm font-bold", p.serviceText)}>
-                <span>{row.rowLabel}</span>
-                {group.timingLabel ? (
-                  <span className={cn("text-xs font-medium", p.serviceTiming)}>
-                    {group.timingLabel}
-                  </span>
-                ) : null}
-              </p>
-              <p className={cn("mt-1 truncate text-xs", p.serviceTiming)}>{group.serviceName}</p>
-            </div>
+            {hideOccurrenceHeading ? null : (
+              <div className={cn("border-b px-3 py-2.5", p.byDateHeader, p.byDateDivider)}>
+                <p className={cn("flex items-center gap-2 text-sm font-bold", p.serviceText)}>
+                  <span>{row.rowLabel}</span>
+                  {group.timingLabel ? (
+                    <span className={cn("text-xs font-medium", p.serviceTiming)}>
+                      {group.timingLabel}
+                    </span>
+                  ) : null}
+                </p>
+                <p className={cn("mt-1 truncate text-xs", p.serviceTiming)}>{group.serviceName}</p>
+              </div>
+            )}
             <dl className={cn("divide-y text-sm", p.byDateDivide)}>
               {entries.map((entry) => (
                 <ByDatePosition
@@ -511,10 +524,13 @@ const ScheduleExportTable = ({
   model,
   theme = "light",
   layout = "grid",
+  hideOccurrenceHeading = false,
 }: {
   model: ScheduleExportModel;
   theme?: ScheduleExportTableTheme;
   layout?: ScheduleExportLayout;
+  /** The surrounding view already names the selected service and its date. */
+  hideOccurrenceHeading?: boolean;
 }) => {
   const p = palette(theme === "board-attendee");
   const [focusedCell, setFocusedCell] = useState<ScheduleFocusedCell | null>(null);
@@ -589,7 +605,15 @@ const ScheduleExportTable = ({
   if (layout === "transpose") {
     return <TransposeLayout model={model} p={p} focus={focusProps} />;
   }
-  if (layout === "byDate") return <ByDateLayout model={model} p={p} />;
+  if (layout === "byDate") {
+    return (
+      <ByDateLayout
+        model={model}
+        p={p}
+        hideOccurrenceHeading={hideOccurrenceHeading}
+      />
+    );
+  }
   return <GridLayout model={model} p={p} focus={focusProps} />;
 };
 

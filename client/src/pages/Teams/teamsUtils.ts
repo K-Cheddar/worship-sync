@@ -14,6 +14,7 @@ import {
   type TeamQualificationArea,
   type TeamQualificationLevel,
   type TeamRole,
+  type TeamRosterCandidate,
   type TeamRosterMember,
   type TeamSchedule,
   type TeamScheduleCellAssignment,
@@ -32,6 +33,7 @@ import { formatPlainDate, parsePlainDate } from "../../utils/plainDate";
 import { calendarDateInTimeZone, getOccurrenceDate, oneTimeServiceInstant } from "../../utils/teamScheduleOccurrences";
 import { buildShareablePublicPathUrl } from "../../utils/environment";
 import { emptyData } from "./teamsConstants";
+import { DEFAULT_SERVICE_TIME_COUNTDOWN_APPEARANCE } from "../../containers/ServiceTimes/serviceTimeCountdownAppearance";
 import {
   DEFAULT_SERVING_FREQUENCY,
   resolveMemberMinorStatus,
@@ -149,6 +151,8 @@ export const orderPositionsByTeamList = (
 
 export const normalizeTeamsData = (data?: Partial<TeamsData>): TeamsData => ({
   members: (data?.members || []).map(normalizeRosterMember),
+  teamRosterCandidateDirectory: data?.teamRosterCandidateDirectory || [],
+  rosterMembersComplete: data?.rosterMembersComplete === true,
   positions: sortPositionsByOrder(data?.positions || []),
   teams: sortTeamsByName(data?.teams || []),
   teamRoles: sortTeamRolesByName(data?.teamRoles || []),
@@ -464,6 +468,7 @@ export const applyTeamEntityDeletionLocally = (
     ...data,
     [key]: (data[key] as Record<string, unknown>[]).filter((entry) => {
       const idFieldByKey: Partial<Record<TeamsDataKey, string>> = {
+        teamRosterCandidateDirectory: "memberId",
         teamRoles: "roleId",
         qualificationAreas: "areaId",
         qualificationLevels: "levelId",
@@ -480,6 +485,8 @@ export const applyTeamEntityDeletionLocally = (
 
 export const buildTeamsDataFromBootstrap = (response: {
   members?: TeamRosterMember[];
+  teamRosterCandidateDirectory?: TeamRosterCandidate[];
+  rosterMembersComplete?: boolean;
   positions?: TeamPosition[];
   teams?: TeamRecord[];
   teamRoles?: TeamRole[];
@@ -495,6 +502,8 @@ export const buildTeamsDataFromBootstrap = (response: {
 }) =>
   normalizeTeamsData({
     members: response.members,
+    teamRosterCandidateDirectory: response.teamRosterCandidateDirectory,
+    rosterMembersComplete: response.rosterMembersComplete,
     positions: response.positions,
     teams: response.teams,
     teamRoles: response.teamRoles,
@@ -646,8 +655,8 @@ export const canEditRosterMember = ({
 };
 
 export const compareTeamRosterMembersByName = (
-  a: TeamRosterMember,
-  b: TeamRosterMember,
+  a: Pick<TeamRosterMember, "firstName" | "lastName">,
+  b: Pick<TeamRosterMember, "firstName" | "lastName">,
 ) =>
   `${a.firstName} ${a.lastName}`
     .trim()
@@ -711,8 +720,8 @@ export const compareTeamRosterMembersByScheduleDisplay = (
     { sensitivity: "base" },
   );
 
-export const sortTeamRosterMembersAlphabetically = (
-  members: TeamRosterMember[],
+export const sortTeamRosterMembersAlphabetically = <T extends Pick<TeamRosterMember, "firstName" | "lastName">>(
+  members: T[],
 ) => [...members].sort(compareTeamRosterMembersByName);
 
 export const sortTeamRosterMembersByScheduleDisplay = (
@@ -1106,6 +1115,19 @@ export const entityStatus = (archivedAt?: string | null) =>
 export const isActive = (item: { archivedAt?: string | null }) =>
   !item.archivedAt;
 
+/** Choose a safe initial team for creating a team-owned record. */
+export const resolveTeamCreationSelection = (
+  scopedTeamId: string,
+  filteredTeamIds: string[],
+  editableTeamIds: string[],
+) => {
+  if (scopedTeamId && editableTeamIds.includes(scopedTeamId)) return scopedTeamId;
+  if (filteredTeamIds.length === 1 && editableTeamIds.includes(filteredTeamIds[0])) {
+    return filteredTeamIds[0];
+  }
+  return editableTeamIds.length === 1 ? editableTeamIds[0] : "";
+};
+
 /** True when today is after the service's inclusive end date. */
 export const isServicePastEnd = (
   service: { endDateISO?: string },
@@ -1421,12 +1443,16 @@ export const buildServiceTimeUpdate = (
     id: existing?.id || generateRandomId(),
     name: String(draft.name || "").trim(),
     timerType: "countdown",
-    color: existing?.color,
-    background: existing?.background,
-    position: existing?.position,
-    nameFontSize: existing?.nameFontSize,
-    timeFontSize: existing?.timeFontSize,
-    shouldShowName: existing?.shouldShowName,
+    ...(existing
+      ? {
+          color: existing.color,
+          background: existing.background,
+          position: existing.position,
+          nameFontSize: existing.nameFontSize,
+          timeFontSize: existing.timeFontSize,
+          shouldShowName: existing.shouldShowName,
+        }
+      : DEFAULT_SERVICE_TIME_COUNTDOWN_APPEARANCE),
     positionRequirements:
       draft.positionRequirements ?? existing?.positionRequirements,
     defaultPlanTemplateId: draft.defaultPlanTemplateId || undefined,

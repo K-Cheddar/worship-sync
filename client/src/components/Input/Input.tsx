@@ -19,6 +19,7 @@ export type InputLabelStyle = "default" | "compactLight";
 
 export type InputProps = Omit<HTMLProps<HTMLInputElement>, "onChange" | "value"> & {
   className?: string;
+  density?: "default" | "compact";
   type?: string;
   value: string | number;
   label?: string;
@@ -103,6 +104,7 @@ function numberInputDisplayValue(value: string | number): string {
 
 const Input = ({
   className,
+  density = "default",
   type = "text",
   id,
   value,
@@ -294,6 +296,8 @@ const Input = ({
           hideSpinButtons &&
           "appearance-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none [-moz-appearance:textfield]",
           inputClassName,
+          density === "compact" &&
+            "h-[32px] min-h-[32px] max-md:min-h-[32px] py-0 text-sm",
           // After inputClassName so px-* from callers cannot collapse clear-button room.
           // Important: callers may include px-* utilities whose generated
           // CSS order can otherwise override the clear-button padding.

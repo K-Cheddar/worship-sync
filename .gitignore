@@ -35,6 +35,17 @@ yarn-error.log*
 /bibles
 .pem
 *.pem
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Android Studio and local release build artifacts
+**/.idea/
+**/android/app/build/
+client/dist-android/
+**/android/local.properties
+**/android/*.keystore.tmp
 
 # Electron build outputs
 client/release/

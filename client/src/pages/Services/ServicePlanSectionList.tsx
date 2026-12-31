@@ -420,6 +420,7 @@ const SortableSectionCard = ({
                   element={element}
                   canEdit={canEdit}
                   isEditing={isEditing}
+                  isSectionExpanded={isExpanded}
                   isSelected={selectedElementId === element.id}
                   {...getElementHandlers(element.id)}
                   assignedToHistoryValues={assignedToHistoryValues}
@@ -474,6 +475,8 @@ const MemoizedSortableSectionCard = memo(SortableSectionCard, (previous, next) =
 
 type ServicePlanSectionListProps = ServicePlanLiveRowState & {
   sections: ServicePlanSection[];
+  /** Stable parent plan/template identity for async song attachment guards. */
+  attachmentScopeKey?: string;
   canEdit: boolean;
   isEditing: boolean;
   /**
@@ -544,6 +547,7 @@ type ServicePlanSectionListProps = ServicePlanLiveRowState & {
  */
 const ServicePlanSectionList = ({
   sections,
+  attachmentScopeKey,
   canEdit,
   isEditing,
   onSectionsChange,
@@ -796,9 +800,11 @@ const ServicePlanSectionList = ({
       },
       onPhaseChange: (phase: NonNullable<ServicePlanSection["phase"]>) => {
         const current = currentSectionStateRef.current;
+        const section = current.sections.find((candidate) => candidate.id === sectionId);
+        if (!section || section.phase === phase) return;
         current.onSectionsChange(
-          current.sections.map((section) =>
-            section.id === sectionId ? { ...section, phase } : section,
+          current.sections.map((candidate) =>
+            candidate.id === sectionId ? { ...candidate, phase } : candidate,
           ),
           `section:${sectionId}:phase`,
         );
@@ -847,17 +853,15 @@ const ServicePlanSectionList = ({
       },
       onElementDurationChange: (elementId: string, durationSeconds: number) => {
         const current = currentSectionStateRef.current;
-        current.onSectionsChange(
-          applyElementDurationSecondsChange(current.sections, elementId, durationSeconds),
-          `element:${elementId}:duration`,
-        );
+        const next = applyElementDurationSecondsChange(current.sections, elementId, durationSeconds);
+        if (next === current.sections) return;
+        current.onSectionsChange(next, `element:${elementId}:duration`);
       },
       onElementStartTimeChange: (elementId: string, time: string) => {
         const current = currentSectionStateRef.current;
-        current.onSectionsChange(
-          applyElementStartTimeChange(current.sections, elementId, time),
-          `element:${elementId}:startTime`,
-        );
+        const next = applyElementStartTimeChange(current.sections, elementId, time);
+        if (next === current.sections) return;
+        current.onSectionsChange(next, `element:${elementId}:startTime`);
       },
     };
     sectionHandlersByIdRef.current.set(sectionId, handlers);
@@ -1050,6 +1054,7 @@ const ServicePlanSectionList = ({
       ) : contentPanelElement ? (
         <ServicePlanContentPanel
           element={contentPanelElement}
+          attachmentScopeKey={attachmentScopeKey}
           allowEdit={canEdit && isEditing}
           onUpdate={(changes) => onSectionsChange(updateElement(sections, sections.find((section) => section.elements.some((element) => element.id === contentPanelElement.id))?.id || "", contentPanelElement.id, changes))}
           onScriptureAttachModeChange={setIsScriptureAttachMode}

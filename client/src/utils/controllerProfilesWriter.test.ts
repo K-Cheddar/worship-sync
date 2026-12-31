@@ -320,6 +320,51 @@ describe("persisting controller profiles", () => {
     });
   });
 
+  it("keeps an explicitly empty assignment after deleting the last output from a disabled legacy profile", async () => {
+    const profile = {
+      ...getDefaultControllerProfiles()[0],
+      id: "ctrl_disabled",
+      type: "aux-presentation" as const,
+      name: "Disabled Controller",
+      enabled: false,
+      outputIds: ["out_removed"],
+      outputsConfigured: false,
+      defaultSendOutputIds: ["out_removed"],
+    };
+    let persisted: unknown = profile;
+    runTransactionMock.mockImplementation(async (
+      _target: unknown,
+      updater: (current: unknown) => unknown,
+    ) => {
+      const next = updater(persisted);
+      if (next !== undefined) persisted = next;
+      return { committed: next !== undefined, snapshot: { val: () => persisted } };
+    });
+
+    const saved = await writeControllerOutputAssignment(
+      db,
+      "church-1",
+      profile,
+      "out_removed",
+      false,
+      [],
+    );
+
+    expect(saved).toMatchObject({
+      id: "ctrl_disabled",
+      enabled: false,
+      outputIds: [],
+      outputsConfigured: true,
+      defaultSendOutputIds: [],
+    });
+    expect(persisted).toMatchObject({
+      enabled: false,
+      outputIds: null,
+      outputsConfigured: true,
+      defaultSendOutputIds: null,
+    });
+  });
+
   it("applies concurrent default selections to the latest profile and preserves unrelated fields", async () => {
     const profile = {
       ...getDefaultControllerProfiles()[0],
