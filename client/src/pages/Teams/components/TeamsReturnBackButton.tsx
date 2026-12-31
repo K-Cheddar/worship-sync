@@ -19,7 +19,7 @@ const TeamsReturnBackButton = ({ returnTo, onClick, disabled, iconOnlyOnMobile =
     className={`shrink-0 text-xs ${iconOnlyOnMobile ? "schedule-toolbar-icon-target" : ""}`}
     onClick={onClick}
     disabled={disabled}
-    aria-label={iconOnlyOnMobile ? `Back to ${returnTo.label}` : undefined}
+    aria-label={iconOnlyOnMobile ? returnTo.label : undefined}
   >
     {iconOnlyOnMobile ? <span className="hidden md:inline">{returnTo.label}</span> : returnTo.label}
   </Button>

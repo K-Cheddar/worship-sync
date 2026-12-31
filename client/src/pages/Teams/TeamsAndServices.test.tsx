@@ -1214,7 +1214,7 @@ describe("Teams", () => {
       canEditTeam: (teamId: string) => teamId === "team-main",
       canViewTeam: (teamId: string) => teamId === "team-main",
     } },
-  ])("keeps Member Close local and explicitly restores the team through the real routes for $access", async ({ editorName, context }) => {
+  ])("keeps Member Close local and explicitly restores the team through the consolidated member workflow for $access", async ({ editorName, context }) => {
     const user = userEvent.setup();
     mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse(scheduleBootstrap));
     jest.mocked(getTeamRosterMemberProfile).mockImplementation(async (_churchId, _teamId, memberId) => ({
@@ -1224,12 +1224,13 @@ describe("Teams", () => {
     } as never));
     renderTeams("/teams-and-services/groups", context);
     await user.click(await screen.findByRole("button", { name: "Edit Main Team" }));
-    await user.click(screen.getByRole("button", { name: "Manage Avery Stone" }));
+    await user.click(screen.getByRole("link", { name: "Manage members" }));
+    await user.click(await screen.findByRole("button", { name: /Avery Stone/ }));
     const editor = await screen.findByRole("region", { name: editorName });
     await user.click(within(editor).getByRole("button", { name: /^(Close|Cancel)$/ }));
     expect(screen.getByTestId("teams-location")).toHaveTextContent('"pathname":"/teams-and-services/members"');
     expect(screen.getAllByRole("button", { name: "Back to Main Team" })).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Edit Morgan Lee" }));
+    await user.click(screen.getByRole("button", { name: /Morgan Lee/ }));
     await screen.findByRole("region", { name: editorName === "Edit member" ? "Edit member" : "Morgan Lee" });
     await user.click(screen.getByRole("button", { name: "Back to Main Team" }));
     expect(await screen.findByRole("heading", { name: "Edit team" })).toBeInTheDocument();

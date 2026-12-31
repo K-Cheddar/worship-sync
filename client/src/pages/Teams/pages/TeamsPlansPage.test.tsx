@@ -767,6 +767,9 @@ describe("TeamsPlansPage", () => {
   it("navigates to the previous and next plan for the same service from the header", async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date("2026-07-20T12:00:00"));
+    // Plan navigation remains in the editing header on desktop; the mobile
+    // editor intentionally hides those controls while editing.
+    window.matchMedia = makeMatchMedia(true);
     const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
     mockGetServicePlan.mockImplementation(async (_churchId, planKey) => ({
       success: true,

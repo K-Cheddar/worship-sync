@@ -80,6 +80,8 @@ jest.mock("../../utils/authStorage", () => ({
 }));
 
 jest.mock("../../utils/deviceInfo", () => ({
+  getAuthClientPlatform: jest.fn(() => null),
+  getAuthClientType: jest.fn(() => "web"),
   getTrustedDeviceLabel: jest.fn(() => "Chrome on Windows"),
 }));
 
