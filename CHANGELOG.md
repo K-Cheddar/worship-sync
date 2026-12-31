@@ -1,3 +1,18 @@
+# [2.60.0](https://github.com/K-Cheddar/worship-sync/compare/v2.59.2...v2.60.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **android:** parse current APK signer output ([78b15b2](https://github.com/K-Cheddar/worship-sync/commit/78b15b262583a4af7e025c5da112932430beb3ad))
+* **android:** reject ambiguous scheme signer records ([19ea206](https://github.com/K-Cheddar/worship-sync/commit/19ea206b96db1e01280ecb2cd2e2bf6199ed2740))
+* Correct teams domains ([bc17b4a](https://github.com/K-Cheddar/worship-sync/commit/bc17b4a89a8a355dbea158b12e2bea703247b104))
+
+
+### Features
+
+* **home:** show descriptions in customization ([808453e](https://github.com/K-Cheddar/worship-sync/commit/808453e92eeba907c5ee26d3c80c7e23a2caf4c2))
+* Separate teams and services navigation ([6b2eedc](https://github.com/K-Cheddar/worship-sync/commit/6b2eedcbe58ae8b3f28bd302e1fdecd85b5754db))
+
 ## [2.59.2](https://github.com/K-Cheddar/worship-sync/compare/v2.59.1...v2.59.2) (2026-12-31)
 
 
