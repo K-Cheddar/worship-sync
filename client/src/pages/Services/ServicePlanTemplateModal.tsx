@@ -175,8 +175,9 @@ const ServicePlanTemplateModal = ({
               onCheckedChange={setScopeToService}
             />
             <p className="text-xs text-gray-400">
-              Checked templates sort first for this service. Uncheck to use with
-              any service. Saves structure, timings, notes and microphones — not
+              Checked templates sort first for this service. All templates remain
+              available to every service.
+              Saves structure, timings, notes and microphones — not
               songs, scripture or assignments.
             </p>
             {ordered.length > 0 ? (

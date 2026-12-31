@@ -10654,7 +10654,7 @@ test("service plan templates: create, update in place, list, scope, and delete",
   assert.equal(created.payload.template.sections[0].elements.length, 1);
   assert.equal(Object.hasOwn(created.payload.template.sections[1], "phase"), false);
 
-  // A template with no serviceId is offered for every service.
+  // A service association changes preference only, not church-wide availability.
   await callHandler(authHandlers.saveServicePlanTemplate, {
     context,
     body: { name: "Any service", sections: [] },
@@ -10803,7 +10803,7 @@ test("service plan templates: create, update in place, list, scope, and delete",
   assert.equal(afterDelete.payload.templates.length, 1);
 });
 
-test("bulk template application creates fresh plans, skips existing plans, and preserves scheduled roles", async (t) => {
+test("bulk template application reuses another service's template and preserves scheduled roles", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("service_plan_bulk_apply");
   seedChurchServiceTimesForServerTests({
@@ -10816,6 +10816,13 @@ test("bulk template application creates fresh plans, skips existing plans, and p
         dayOfWeek: 6,
         time: "10:00",
       },
+      {
+        id: "bulk-template-owner",
+        name: "Template owner service",
+        reccurence: "weekly",
+        dayOfWeek: 6,
+        time: "12:00",
+      },
     ],
   });
   const templateResponse = await callHandler(
@@ -10824,6 +10831,7 @@ test("bulk template application creates fresh plans, skips existing plans, and p
       context,
       body: {
         name: "Standard Sabbath",
+        serviceId: "bulk-template-owner",
         sections: [
           {
             id: "template-section",
@@ -10886,12 +10894,12 @@ test("bulk template application creates fresh plans, skips existing plans, and p
   assert.deepEqual(elements[1].scheduledPositionIds, ["worship-lead"]);
 });
 
-test("bulk service-default mode skips occurrences without a default template", async (t) => {
+test("bulk service defaults apply another service's template and skip missing defaults", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("service_plan_bulk_defaults");
   const template = await callHandler(authHandlers.saveServicePlanTemplate, {
     context,
-    body: { name: "Default", sections: [] },
+    body: { name: "Default", serviceId: "template-owner", sections: [] },
   });
   seedChurchServiceTimesForServerTests({
     churchId: context.churchId,
@@ -10910,6 +10918,13 @@ test("bulk service-default mode skips occurrences without a default template", a
         reccurence: "weekly",
         dayOfWeek: 0,
         time: "10:00",
+      },
+      {
+        id: "template-owner",
+        name: "Template owner",
+        reccurence: "weekly",
+        dayOfWeek: 3,
+        time: "18:00",
       },
     ],
   });
@@ -10948,12 +10963,12 @@ test("bulk service-default mode skips occurrences without a default template", a
   ]);
 });
 
-test("bulk template application preserves combined-service plan keys", async (t) => {
+test("combined bulk application reuses a template associated with another service", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("service_plan_bulk_combined");
   const template = await callHandler(authHandlers.saveServicePlanTemplate, {
     context,
-    body: { name: "Combined service", sections: [] },
+    body: { name: "Combined service", serviceId: "template-owner", sections: [] },
   });
   seedChurchServiceTimesForServerTests({
     churchId: context.churchId,
@@ -10973,6 +10988,13 @@ test("bulk template application preserves combined-service plan keys", async (t)
         reccurence: "weekly",
         dayOfWeek: 0,
         time: "11:00",
+      },
+      {
+        id: "template-owner",
+        name: "Template owner",
+        reccurence: "weekly",
+        dayOfWeek: 3,
+        time: "18:00",
       },
     ],
   });

@@ -23171,7 +23171,7 @@ export const createTeamsAuthHandlers = ({
     },
 
     // Service plan templates: reusable order-of-service skeletons a plan can be
-    // built from. Church-scoped, optionally narrowed to one service.
+    // built from. Church-scoped, with an optional preferred service for sorting.
     async listServicePlanTemplates(req, res) {
       try {
         const churchId = req.params.churchId;
