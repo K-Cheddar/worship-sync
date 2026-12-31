@@ -63,7 +63,7 @@ test("parses legacy, V2, and V3.0 signing certificate output with LF and CRLF", 
 });
 
 test("does not treat source-stamp, public-key, or signing-lineage digests as the APK signer", () => {
-  const output = `${signerOutputs[1].output}\nSource Stamp Signer certificate SHA-256 digest: ${otherFingerprint}\nSigning certificate lineage SHA-256 digest: ${otherFingerprint}`;
+  const output = `${signerOutputs[1].output}\nSource Stamp Signer certificate SHA-256 digest: ${otherFingerprint}\nSigning certificate lineage SHA-256 digest: ${otherFingerprint}\nV3.0 Signer signing certificate lineage SHA-256 digest: ${otherFingerprint}`;
   assert.equal(parseApkSigningCertificate(output), fingerprint.toLowerCase());
   assert.throws(
     () => parseApkSigningCertificate(`Signer #1 public key SHA-256 digest: ${publicKeyFingerprint}\nSource Stamp Signer certificate SHA-256 digest: ${otherFingerprint}\nSigning certificate lineage SHA-256 digest: ${fingerprint}`),
@@ -87,6 +87,19 @@ test("requires one well-formed signer record and rejects ambiguous or unsupporte
     () => verifyApkSigningCertificate(`V2 Signer: certificate SHA-256 digest: ${fingerprint}\nV2 Signer: certificate SHA-256 digest: ${fingerprint}`, "", "test"),
     /multiple signer records/,
   );
+  for (const ambiguousRecord of [
+    `V2 Signer (SDK 24+): certificate SHA-256 digest: ${otherFingerprint}`,
+    `V3.0 Signer #1: certificate SHA-256 digest: ${otherFingerprint}`,
+  ]) {
+    assert.throws(
+      () => verifyApkSigningCertificate(`${signerOutputs[1].line}\n${ambiguousRecord}`, "", "test"),
+      /multiple signer records/,
+    );
+    assert.throws(
+      () => verifyApkSigningCertificate(ambiguousRecord, "", "test"),
+      /unsupported signer record/,
+    );
+  }
   assert.throws(
     () => verifyApkSigningCertificate(`${signerOutputs[0].line}\n${signerOutputs[1].line}`, "", "test"),
     /multiple signer records/,
@@ -149,7 +162,7 @@ test("selects the configured Android Build Tools version exactly and fails if it
     }
 
     assert.equal(findAndroidBuildTools({ sdkRoot: temporaryDirectory, version: "35.0.0" }).version, "35.0.0");
-    assert.equal(findAndroidBuildTools({ sdkRoot: temporaryDirectory }).version, "37.0.0");
+    assert.equal(findAndroidBuildTools({ sdkRoot: temporaryDirectory, version: "" }).version, "37.0.0");
     assert.throws(
       () => findAndroidBuildTools({ sdkRoot: temporaryDirectory, version: "36.0.0" }),
       /Configured Android Build Tools 36\.0\.0 is unavailable/,

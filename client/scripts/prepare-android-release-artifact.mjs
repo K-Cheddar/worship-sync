@@ -61,6 +61,11 @@ export function parseApkSigningCertificate(output) {
       const record = { format: "scheme", scheme: schemeSpecific[1], fingerprint: schemeSpecific[2] };
       if (record.scheme === "2" || record.scheme === "3.0") records.push(record);
       else unsupportedRecords.push(record);
+      continue;
+    }
+
+    if (/^V[\d.]+ Signer\b.*\bcertificate SHA-256 digest\b/.test(line) && !/\b(?:signing )?certificate lineage\b/i.test(line)) {
+      unsupportedRecords.push({ format: "scheme", fingerprint: null });
     }
   }
 
