@@ -259,6 +259,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
 
     steps:
       - name: Checkout semantic-release tag
@@ -288,6 +290,10 @@ jobs:
 
       - name: Install client dependencies
         run: npm ci
+        working-directory: client
+
+      - name: Run Android release packaging regression tests
+        run: npm run test:android:release
         working-directory: client
 
       - name: Verify maintained native PouchDB patches

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -46,15 +46,48 @@ export const normalizeSha256Fingerprint = (value) => {
   return /^[a-f\d]{64}$/.test(normalized) ? normalized : null;
 };
 
+export function parseApkSigningCertificate(output) {
+  const records = [];
+  const unsupportedRecords = [];
+  for (const line of String(output ?? "").split(/\r?\n/)) {
+    const legacy = line.match(/^Signer #(\d+) certificate SHA-256 digest:[ \t]*(.*?)[ \t]*$/);
+    if (legacy) {
+      records.push({ format: "legacy", signerNumber: legacy[1], fingerprint: legacy[2] });
+      continue;
+    }
+
+    const schemeSpecific = line.match(/^V([\d.]+) Signer: certificate SHA-256 digest:[ \t]*(.*?)[ \t]*$/);
+    if (schemeSpecific) {
+      const record = { format: "scheme", scheme: schemeSpecific[1], fingerprint: schemeSpecific[2] };
+      if (record.scheme === "2" || record.scheme === "3.0") records.push(record);
+      else unsupportedRecords.push(record);
+      continue;
+    }
+
+    if (/^V[\d.]+ Signer\b.*\bcertificate SHA-256 digest\b/.test(line) && !/\b(?:signing )?certificate lineage\b/i.test(line)) {
+      unsupportedRecords.push({ format: "scheme", fingerprint: null });
+    }
+  }
+
+  if (records.length + unsupportedRecords.length === 0) {
+    throw new Error("APK signing certificate parsing found no signer records (missing).");
+  }
+  if (records.length + unsupportedRecords.length > 1) {
+    throw new Error("APK signing certificate parsing found multiple signer records.");
+  }
+  if (unsupportedRecords.length || (records[0].format === "legacy" && records[0].signerNumber !== "1")) {
+    throw new Error("APK signing certificate parsing found an unsupported signer record.");
+  }
+
+  const fingerprint = normalizeSha256Fingerprint(records[0].fingerprint);
+  if (!fingerprint) {
+    throw new Error("APK signing certificate parsing found a malformed signer fingerprint.");
+  }
+  return fingerprint;
+}
+
 export function verifyApkSigningCertificate(output, expectedFingerprint, channel) {
-  const signers = [...output.matchAll(/Signer #\d+ certificate SHA-256 digest:\s*([^\r\n]+)/gi)];
-  if (signers.length !== 1) {
-    throw new Error("APK must have exactly one verifiable signing certificate.");
-  }
-  const actualFingerprint = normalizeSha256Fingerprint(signers[0][1]);
-  if (!actualFingerprint) {
-    throw new Error("APK signing certificate fingerprint is malformed.");
-  }
+  const actualFingerprint = parseApkSigningCertificate(output);
 
   const expectedValue = String(expectedFingerprint ?? "").trim();
   if (channel === "official" && !expectedValue) {
@@ -80,29 +113,46 @@ const run = (command, args, options = {}) => {
   return result.stdout;
 };
 
-const findAndroidBuildTools = () => {
-  const sdkRoot = process.env.ANDROID_SDK_ROOT || process.env.ANDROID_HOME;
+export function findAndroidBuildTools({
+  sdkRoot = process.env.ANDROID_SDK_ROOT || process.env.ANDROID_HOME,
+  version = process.env.ANDROID_BUILD_TOOLS_VERSION,
+} = {}) {
   if (!sdkRoot) throw new Error("Set ANDROID_SDK_ROOT or ANDROID_HOME to the Android SDK installation.");
   const buildToolsDirectory = path.join(sdkRoot, "build-tools");
+  if (!existsSync(buildToolsDirectory)) {
+    throw new Error(`Android SDK build-tools directory was not found: ${buildToolsDirectory}.`);
+  }
   const versions = readdirSync(buildToolsDirectory, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+  if (!versions.length) throw new Error("No Android SDK build-tools installation was found.");
+  if (version && !/^\d+(?:\.\d+)+$/.test(version)) {
+    throw new Error("ANDROID_BUILD_TOOLS_VERSION must be a dotted numeric version (for example, 35.0.0).");
+  }
+  if (version && !versions.includes(version)) {
+    throw new Error(`Configured Android Build Tools ${version} is unavailable in ${buildToolsDirectory}; install that exact version.`);
+  }
+  const selectedVersion = version || versions[0];
+  const selectedDirectory = path.join(buildToolsDirectory, selectedVersion);
   const executable = (name) => path.join(
-    buildToolsDirectory,
-    versions[0] ?? "",
+    selectedDirectory,
     process.platform !== "win32" ? name : name === "apksigner" ? "apksigner.bat" : `${name}.exe`,
   );
   const apksigner = process.platform === "win32"
     ? (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", "java.exe") : "java")
     : executable("apksigner");
   const apksignerPrefixArgs = process.platform === "win32"
-    ? ["-jar", path.join(buildToolsDirectory, versions[0] ?? "", "lib", "apksigner.jar")]
+    ? ["-jar", path.join(selectedDirectory, "lib", "apksigner.jar")]
     : [];
   const aapt = executable("aapt");
-  if (!versions.length) throw new Error("No Android SDK build-tools installation was found.");
-  return { aapt, apksigner, apksignerPrefixArgs };
-};
+  if (!existsSync(aapt) || (process.platform === "win32"
+    ? !existsSync(apksignerPrefixArgs[1])
+    : !existsSync(apksigner))) {
+    throw new Error(`Configured Android Build Tools ${selectedVersion} is incomplete; required aapt and apksigner files were not found.`);
+  }
+  return { aapt, apksigner, apksignerPrefixArgs, version: selectedVersion };
+}
 
 export function createAndroidReleaseMetadata({
   apk,
@@ -111,16 +161,17 @@ export function createAndroidReleaseMetadata({
   buildTools,
   expectedSigningCertificateSha256,
   couchDbAuthMode,
+  runCommand = run,
 }) {
   const normalizedVersion = parseReleaseVersion(versionName).versionName;
   if (couchDbAuthMode !== "legacy" && couchDbAuthMode !== "scoped") {
     throw new Error("Set VITE_COUCHDB_AUTH_MODE explicitly to the verified backend mode before packaging.");
   }
   const names = androidReleaseAssetNames(normalizedVersion, channel);
-  const badging = run(buildTools.aapt, ["dump", "badging", apk]);
+  const badging = runCommand(buildTools.aapt, ["dump", "badging", apk]);
   const actual = parseApkBadging(badging);
   verifyApkMetadata(actual, normalizedVersion);
-  const signerOutput = run(buildTools.apksigner, [
+  const signerOutput = runCommand(buildTools.apksigner, [
     ...(buildTools.apksignerPrefixArgs ?? []),
     "verify",
     "--print-certs",
@@ -154,6 +205,32 @@ export function createAndroidReleaseMetadata({
   };
 }
 
+export function prepareAndroidReleaseArtifact({
+  apk,
+  versionName,
+  channel = "official",
+  buildTools,
+  expectedSigningCertificateSha256,
+  couchDbAuthMode,
+  outputDirectory,
+  runCommand = run,
+}) {
+  const { actual, sha256, metadata, names } = createAndroidReleaseMetadata({
+    apk,
+    versionName,
+    channel,
+    buildTools,
+    expectedSigningCertificateSha256,
+    couchDbAuthMode,
+    runCommand,
+  });
+  mkdirSync(outputDirectory, { recursive: true });
+  copyFileSync(apk, path.join(outputDirectory, names.apk));
+  writeFileSync(path.join(outputDirectory, names.metadata), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+  writeFileSync(path.join(outputDirectory, names.checksum), `${sha256}  ${names.apk}\n`, "utf8");
+  return { actual, sha256, metadata, names };
+}
+
 function main(args) {
   const options = {};
   for (let index = 0; index < args.length; index += 1) {
@@ -169,24 +246,21 @@ function main(args) {
   options.channel ??= "official";
   if (options.channel !== "official" && options.channel !== "test") throw new Error("Android artifact channel must be official or test.");
   const outputDirectory = path.resolve(options.outputDirectory ?? "dist-android");
-  const { aapt, apksigner, apksignerPrefixArgs } = findAndroidBuildTools();
+  const buildTools = findAndroidBuildTools();
+  const { aapt, apksigner, apksignerPrefixArgs } = buildTools;
+  console.log(`Android Build Tools: ${buildTools.version}`);
   const expectedSigningCertificateSha256 = options.channel === "official"
     ? process.env.ANDROID_RELEASE_CERT_SHA256
     : process.env.ANDROID_TEST_CERT_SHA256;
-  const { actual, sha256, metadata, names } = createAndroidReleaseMetadata({
+  const { actual, sha256, names } = prepareAndroidReleaseArtifact({
     apk: path.resolve(options.apk),
     versionName: options.versionName,
     channel: options.channel,
     buildTools: { aapt, apksigner, apksignerPrefixArgs },
     expectedSigningCertificateSha256,
     couchDbAuthMode: process.env.VITE_COUCHDB_AUTH_MODE,
+    outputDirectory,
   });
-
-  mkdirSync(outputDirectory, { recursive: true });
-  const outputApk = path.join(outputDirectory, names.apk);
-  copyFileSync(path.resolve(options.apk), outputApk);
-  writeFileSync(path.join(outputDirectory, names.metadata), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
-  writeFileSync(path.join(outputDirectory, names.checksum), `${sha256}  ${names.apk}\n`, "utf8");
   console.log(`Verified signed APK: ${names.apk}`);
   console.log(`Application ID: ${actual.applicationId}`);
   console.log(`Version: ${actual.versionName} (${actual.versionCode})`);

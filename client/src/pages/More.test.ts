@@ -26,6 +26,22 @@ describe("More navigation", () => {
     expect(destinations).toContain("/teams-and-services/services");
   });
 
+  it("shows shared Teams, Services, and Scheduling labels at their direct sections", () => {
+    const sections = getMoreSections(signedInAdmin, web);
+    const entries = sections.flatMap((section) => section.links);
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "Teams", to: "/teams-and-services/groups" }),
+      expect.objectContaining({ label: "Services", to: "/teams-and-services/services" }),
+      expect.objectContaining({ label: "Scheduling", to: "/teams-and-services/schedules" }),
+    ]));
+    expect(entries.filter(({ label }) => ["Teams", "Services", "Scheduling"].includes(label))).toHaveLength(3);
+    expect(entries).toContainEqual(expect.objectContaining({ label: "My Teams", to: "/teams-and-services/groups" }));
+    expect(entries).toContainEqual(expect.objectContaining({ label: "My Schedule", to: "/my-schedule" }));
+    expect(new Set(entries
+      .filter(({ label }) => ["Teams", "Services", "Scheduling", "My Teams", "My Schedule"].includes(label))
+      .map(({ to }) => to)).size).toBe(4);
+  });
+
   it("shows enabled customized controller profiles in registry order and hides disabled profiles", () => {
     const [presentation, overlay] = getDefaultControllerProfiles();
     const profiles = [
@@ -132,6 +148,11 @@ describe("More navigation", () => {
     }, web);
     expect(links(serviceOnly)).toContain("/current-service/view");
     expect(links(serviceOnly)).not.toContain("/current-service");
+    const serviceOnlyLinks = serviceOnly.flatMap((section) => section.links);
+    expect(serviceOnlyLinks.some(({ label }) => label === "Services")).toBe(true);
+    expect(serviceOnlyLinks.some(({ label }) => label === "Teams")).toBe(false);
+    expect(serviceOnlyLinks.some(({ label }) => label === "Scheduling")).toBe(false);
+    expect(serviceOnlyLinks.some(({ label }) => label === "My Teams")).toBe(true);
   });
 
   it("does not expose church management to guests or workstations", () => {

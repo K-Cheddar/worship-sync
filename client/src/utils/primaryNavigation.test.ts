@@ -53,6 +53,37 @@ describe("primary navigation destinations", () => {
     expect(getActivePrimaryDestination("/home", custom)).toBe("home");
   });
 
+  it("keeps shared section labels, direct paths, and active routes for the three management destinations", () => {
+    const access = {
+      loginState: "success",
+      sessionKind: "human",
+      role: "admin",
+      access: "full",
+      controllerAccess: "full",
+      permissions: { teams: "edit", services: "edit" },
+      canViewTeams: true,
+      canViewServices: true,
+    } as const;
+    const destinations = getPrimaryNavigationDestinations(access, web, undefined, [
+      "teams-and-services",
+      "service-plans",
+      "manage-schedules",
+    ]);
+    expect(destinations.slice(1, -1).map(({ label, accessibleLabel, path }) => ({ label, accessibleLabel, path }))).toEqual([
+      { label: "Teams", accessibleLabel: "Teams", path: "/teams-and-services/groups" },
+      { label: "Services", accessibleLabel: "Services", path: "/teams-and-services/services" },
+      { label: "Scheduling", accessibleLabel: "Scheduling", path: "/teams-and-services/schedules" },
+    ]);
+    expect(getActivePrimaryDestination("/teams-and-services/groups", destinations)).toBe("teams-and-services");
+    expect(getActivePrimaryDestination("/teams-and-services/templates", destinations)).toBe("service-plans");
+    expect(getActivePrimaryDestination("/teams-and-services/messages", destinations)).toBe("manage-schedules");
+    const teamsAndPersonal = getPrimaryNavigationDestinations(access, web, undefined, [
+      "teams-and-services",
+      "my-teams",
+    ]);
+    expect(getActivePrimaryDestination("/teams-and-services/groups", teamsAndPersonal)).toBe("my-teams");
+  });
+
   it("does not let a saved but ineligible destination grant access", () => {
     const restricted = getPrimaryNavigationDestinations({
       loginState: "success",
@@ -69,6 +100,9 @@ describe("primary navigation destinations", () => {
   it("maps nested routes to the expected active destination and excludes focused surfaces", () => {
     expect(getActivePrimaryDestination("/teams-and-services/plans")).toBe("service-plans");
     expect(getActivePrimaryDestination("/teams-and-services/plans/templates")).toBe("service-plans");
+    expect(getActivePrimaryDestination("/teams-and-services/groups")).toBe("my-teams");
+    expect(getActivePrimaryDestination("/teams-and-services/positions")).toBe("teams-and-services");
+    expect(getActivePrimaryDestination("/teams-and-services/forms/availability")).toBe("manage-schedules");
     expect(getActivePrimaryDestination("/my-schedule/blockouts")).toBe("my-schedule");
     expect(isPrimaryNavigationRoute("/song-library")).toBe(true);
     expect(isPrimaryNavigationRoute("/song-library/create")).toBe(false);

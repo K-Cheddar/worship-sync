@@ -16,6 +16,10 @@ import {
   createMockGlobalContext,
 } from "../../test/mocks";
 import { usePwaInstallPrompt } from "../../hooks/usePwaInstallPrompt";
+import {
+  PendingRouteNavigationProvider,
+  PendingRouteReady,
+} from "../../hooks/usePendingRouteNavigation";
 import { getAppOs } from "../../utils/platform";
 import { isCapacitorNative } from "../../utils/environment";
 import * as authApi from "../../api/auth";
@@ -179,6 +183,11 @@ const HomeLocationProbe = () => {
   return <output data-testid="home-location-state">{JSON.stringify(location.state)}</output>;
 };
 
+const HomePathProbe = () => {
+  const location = useLocation();
+  return <output data-testid="home-location-path">{location.pathname}</output>;
+};
+
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -202,6 +211,20 @@ const homeWithGlobalContext = (globalInfo: unknown) => (
 
 const renderHomeWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
   render(homeWithGlobalContext(createMockGlobalContext(overrides)));
+
+const homeWithTeamsNavigationContext = (globalInfo: unknown) => (
+  <MemoryRouter initialEntries={["/home"]}>
+    <PendingRouteNavigationProvider>
+      <GlobalInfoContext.Provider value={globalInfo as any}>
+        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+          <Home />
+          <HomePathProbe />
+          <PendingRouteReady routePath="/teams-and-services/groups" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
+    </PendingRouteNavigationProvider>
+  </MemoryRouter>
+);
 
 const moreWithGlobalContext = (globalInfo: unknown) => (
   <MemoryRouter initialEntries={["/more"]}>
@@ -274,7 +297,7 @@ describe("Home", () => {
 
   it("keeps Home focused on the dashboard and exposes the shared All tools route on desktop", () => {
     setHomeViewport(1440);
-    renderHomeWithGlobalOverrides();
+    render(homeWithTeamsNavigationContext(createMockGlobalContext()));
 
     expect(screen.getByTestId("home-quick-access")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Management" })).not.toBeInTheDocument();
@@ -920,7 +943,7 @@ describe("Home", () => {
     expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
 
     expect(screen.getAllByRole("link", { name: /^Song Library/ })[0]).toHaveAttribute("href", "/song-library");
-    expect(screen.getAllByRole("link", { name: /^Service Plans/ })[0]).toHaveAttribute("href", "/teams-and-services/services");
+    expect(screen.getAllByRole("link", { name: /^Services/ })[0]).toHaveAttribute("href", "/teams-and-services/services");
     expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
     expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
     expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
@@ -992,7 +1015,7 @@ describe("Home", () => {
     expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Management" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Song Library/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Services/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole("link", { name: /My schedule/i })[0]).toHaveAttribute("href", "/my-schedule");
@@ -1033,14 +1056,14 @@ describe("Home", () => {
     expect(screen.queryByRole("heading", { name: "Church administration" })).not.toBeInTheDocument();
   });
 
-  it("shows Teams and Services for an authorized non-admin and hides it when access is denied", () => {
+  it("shows the Teams destination only with broad team access", () => {
     const { unmount } = renderHomeWithGlobalOverrides({
       role: "member",
       canViewTeams: true,
     });
     expect(
-      screen.getAllByRole("link", { name: /^Teams and Services\b/ })[0],
-    ).toHaveAttribute("href", "/teams-and-services");
+      screen.getAllByRole("link", { name: /^Teams\b/ })[0],
+    ).toHaveAttribute("href", "/teams-and-services/groups");
     unmount();
 
     renderHomeWithGlobalOverrides({
@@ -1050,14 +1073,44 @@ describe("Home", () => {
       permissions: { teams: "none", services: "none", teamScopes: {} },
     });
     expect(
-      screen.queryByRole("link", { name: /^Teams and Services\b/ }),
+      screen.queryByRole("link", { name: /^Teams\b/ }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps saved management shortcuts and direct links across Home and Customize Home", async () => {
+    const managementIds = ["teams-and-services", "service-plans", "manage-schedules"];
+    writeHomePreferences(homePreferenceIdentity, managementIds, managementIds);
+    const user = userEvent.setup();
+    render(homeWithTeamsNavigationContext(createMockGlobalContext()));
+    const quickAccess = screen.getByTestId("home-quick-access");
+
+    expect(within(quickAccess).getByRole("link", { name: /^Teams\b/ })).toHaveAttribute("href", "/teams-and-services/groups");
+    expect(within(quickAccess).getByRole("link", { name: /^Services\b/ })).toHaveAttribute("href", "/teams-and-services/services");
+    expect(within(quickAccess).getByRole("link", { name: /^Scheduling\b/ })).toHaveAttribute("href", "/teams-and-services/schedules");
+
+    await user.click(within(quickAccess).getByRole("link", { name: /^Teams\b/ }));
+    await waitFor(() => {
+      expect(screen.getByTestId("home-location-path")).toHaveTextContent("/teams-and-services/groups");
+    });
+
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    const dialog = screen.getByRole("dialog", { name: "Customize Home" });
+    const selectedShortcuts = within(dialog).getByRole("region", { name: "Selected shortcuts" });
+    expect(within(selectedShortcuts).getByRole("button", { name: "Remove Teams" })).toBeInTheDocument();
+    expect(within(selectedShortcuts).getByRole("button", { name: "Remove Services" })).toBeInTheDocument();
+    expect(within(selectedShortcuts).getByRole("button", { name: "Remove Scheduling" })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("tab", { name: "Mobile navigation" }));
+    const selectedDestinations = within(dialog).getByRole("region", { name: "Selected destinations" });
+    expect(within(selectedDestinations).getByRole("button", { name: "Remove Teams" })).toBeInTheDocument();
+    expect(within(selectedDestinations).getByRole("button", { name: "Remove Services" })).toBeInTheDocument();
+    expect(within(selectedDestinations).getByRole("button", { name: "Remove Scheduling" })).toBeInTheDocument();
   });
 
   it("renders fixed launcher appearances from the shared map", () => {
     const cases: Array<readonly [keyof typeof PAGE_APPEARANCES, string]> = [
       ["churchAdministration", "Administration"],
-      ["teamsAndServices", "Teams and Services"],
+      ["teamsAndServices", "Teams"],
       ["resources", "Resources"],
       ["mySchedule", "My schedule"],
       ["serviceWorkspace", "Current Service Workspace"],
@@ -1642,6 +1695,40 @@ describe("Home", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
+  it("shows catalog descriptions in both customization tabs while keeping selected rows compact", async () => {
+    setHomeViewport(375);
+    localStorage.setItem("worshipsync.home-descriptions.v1", "false");
+    const configuredControllerDescription = "Configured controller description for this church.";
+    const profiles = getDefaultControllerProfiles().map((profile) => profile.id === "presentation"
+      ? { ...profile, name: "Sunday Slides", description: configuredControllerDescription }
+      : profile);
+    const user = userEvent.setup();
+    render(homeWithGlobalContext(createMockGlobalContext()), { profiles });
+
+    await user.click(screen.getByRole("button", { name: "Customize" }));
+    const dialog = screen.getByRole("dialog", { name: "Customize Home" });
+    const availableTools = within(dialog).getByRole("region", { name: "Available tools" });
+    const selectedShortcuts = within(dialog).getByRole("region", { name: "Selected shortcuts" });
+
+    expect(within(availableTools).getByText("Prepare and manage the service plan.", { exact: true })).toBeInTheDocument();
+    expect(within(availableTools).getByText(configuredControllerDescription, { exact: true })).toBeInTheDocument();
+    await user.click(within(availableTools).getByRole("button", { name: "Add Sunday Slides" }));
+    expect(within(selectedShortcuts).getByRole("button", { name: "Remove Sunday Slides" })).toBeInTheDocument();
+    expect(within(selectedShortcuts).queryByText("Prepare and manage the service plan.", { exact: true })).not.toBeInTheDocument();
+    expect(within(selectedShortcuts).queryByText(configuredControllerDescription, { exact: true })).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("tab", { name: "Mobile navigation" }));
+    const availableNavigation = within(dialog).getByRole("region", { name: "Available tools" });
+    const selectedDestinations = within(dialog).getByRole("region", { name: "Selected destinations" });
+    expect(within(availableNavigation).getByText("Services", { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).getByText("Manage services and prepare service plans.", { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).getByText(configuredControllerDescription, { exact: true })).toBeInTheDocument();
+    expect(within(availableNavigation).queryByText(/Shown as “Services”/)).not.toBeInTheDocument();
+    expect(within(selectedDestinations).getByRole("button", { name: "Remove Services" })).toBeInTheDocument();
+    expect(within(selectedDestinations).queryByText("Manage services and prepare service plans.", { exact: true })).not.toBeInTheDocument();
+    expect(within(selectedDestinations).queryByText(configuredControllerDescription, { exact: true })).not.toBeInTheDocument();
+  });
+
   it.each(["none", "view", "music", "full"] as const)(
     "gives a %s Controller human without normal Teams access a My teams entry",
     (access) => {
@@ -1678,7 +1765,7 @@ describe("Home", () => {
         "/teams-and-services/groups",
       );
       expect(
-        screen.queryByRole("link", { name: /^Teams and Services\b/i }),
+        screen.queryByRole("link", { name: /^Teams\b/i }),
       ).not.toBeInTheDocument();
       expect(
         screen.queryByText("View your team rosters, positions, and schedules."),
@@ -1717,7 +1804,7 @@ describe("Home", () => {
     expect(screen.queryByRole("link", { name: /Presentation/ })).not.toBeInTheDocument();
   });
 
-  it("keeps the existing Teams entry without a duplicate My teams card", () => {
+  it("keeps the existing Teams shortcut without a duplicate My Teams card", () => {
     render(
       <MemoryRouter initialEntries={["/home"]}>
         <GlobalInfoContext.Provider
@@ -1732,9 +1819,9 @@ describe("Home", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getAllByRole("link", { name: /^Teams and Services\b/i })[0]).toHaveAttribute(
+    expect(screen.getAllByRole("link", { name: /^Teams\b/i })[0]).toHaveAttribute(
       "href",
-      "/teams-and-services",
+      "/teams-and-services/groups",
     );
     expect(screen.queryByRole("link", { name: /My teams/ })).not.toBeInTheDocument();
   });

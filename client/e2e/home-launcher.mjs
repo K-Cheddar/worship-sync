@@ -160,7 +160,7 @@ try {
   assert.deepEqual((await defaultShortcuts.allTextContents()).map((label) => label.trim()), [
     "Resources",
     "Administration",
-    "Teams and Services",
+    "Teams",
     "Current Service Workspace",
     "Current Service Viewer",
     "My Schedule",
@@ -260,7 +260,26 @@ try {
   await page.getByRole("button", { name: "Customize" }).click();
   const shortcutDialog = page.getByRole("dialog", { name: "Customize Home" });
   const selectedShortcutRows = shortcutDialog.locator("section[aria-labelledby='home-shortcuts-selected-heading'] li");
-  for (const width of [320, 375, 390, 768, 1024, 1440, 1920]) {
+  const measureAvailableRows = () => shortcutDialog.locator("section[aria-labelledby='home-shortcuts-available-heading'] li").evaluateAll((rows) => rows.map((row) => {
+    const content = row.querySelector(".min-w-0.flex-1");
+    const description = content?.children[1];
+    const action = row.querySelector("button");
+    const contentBounds = content?.getBoundingClientRect();
+    const descriptionBounds = description?.getBoundingClientRect();
+    const actionBounds = action?.getBoundingClientRect();
+    const rowBounds = row.getBoundingClientRect();
+    return {
+      hasDescription: Boolean(description?.textContent?.trim()),
+      contentRight: contentBounds?.right ?? 0,
+      descriptionHeight: descriptionBounds?.height ?? 0,
+      descriptionBottom: descriptionBounds?.bottom ?? 0,
+      actionLeft: actionBounds?.left ?? 0,
+      rowBottom: rowBounds.bottom,
+      contentWidth: content?.clientWidth ?? 0,
+      contentScrollWidth: content?.scrollWidth ?? 0,
+    };
+  }));
+  for (const width of [320, 375, 390, 440, 768, 1024, 1440, 1920]) {
     await page.setViewportSize({ width, height: 844 });
     await shortcutDialog.getByRole("tab", { name: "Mobile navigation" }).click();
     const preview = shortcutDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] > div");
@@ -273,12 +292,22 @@ try {
     }));
     assert.ok(dialogMetrics.left >= 0 && dialogMetrics.right <= dialogMetrics.viewportWidth, `dialog should stay inside the viewport at ${width}px`);
     assert.ok(dialogMetrics.previewWidth > 0, `preview should remain visible at ${width}px`);
+    const navigationRows = await measureAvailableRows();
+    assert.ok(navigationRows.length > 0 && navigationRows.every((row) => row.hasDescription), `mobile navigation tools should show descriptions at ${width}px`);
+    assert.ok(navigationRows.every((row) => row.contentRight <= row.actionLeft + 1), `mobile navigation descriptions should not overlap action buttons at ${width}px`);
+    assert.ok(navigationRows.every((row) => row.descriptionBottom <= row.rowBottom && row.contentScrollWidth <= row.contentWidth + 1), `mobile navigation rows should wrap descriptions and grow naturally at ${width}px`);
+    if (width === 375) assert.ok(navigationRows.some((row) => row.descriptionHeight > 20), "mobile navigation should naturally wrap longer descriptions at 375px");
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-navigation.png`), animations: "disabled" });
     if (screenshotDirectory && [390, 1440].includes(width)) {
       const suffix = width === 390 ? "mobile" : "desktop";
       await page.screenshot({ path: join(screenshotDirectory, `home-customize-${suffix}-navigation.png`), animations: "disabled" });
     }
     await shortcutDialog.getByRole("tab", { name: "Quick access" }).click();
+    const quickRows = await measureAvailableRows();
+    assert.ok(quickRows.length > 0 && quickRows.every((row) => row.hasDescription), `Quick access tools should show descriptions at ${width}px`);
+    assert.ok(quickRows.every((row) => row.contentRight <= row.actionLeft + 1), `Quick access descriptions should not overlap action buttons at ${width}px`);
+    assert.ok(quickRows.every((row) => row.descriptionBottom <= row.rowBottom && row.contentScrollWidth <= row.contentWidth + 1), `Quick access rows should wrap descriptions and grow naturally at ${width}px`);
+    if (width === 375) assert.ok(quickRows.some((row) => row.descriptionHeight > 20), "Quick access should naturally wrap longer descriptions at 375px");
     if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, `home-customize-${width}x844-quick.png`), animations: "disabled" });
     if (screenshotDirectory && [390, 1440].includes(width)) {
       const suffix = width === 390 ? "mobile" : "desktop";
@@ -318,10 +347,9 @@ try {
   await navigationDialog.getByRole("tab", { name: "Mobile navigation" }).click();
   const navigationPreviewLabels = () => navigationDialog.locator("[aria-labelledby='home-mobile-navigation-preview-heading'] [data-primary-navigation-label]").allTextContents();
   const selectedDestinations = navigationDialog.getByRole("region", { name: "Selected destinations" });
-  assert.ok(await navigationDialog.getByText('Shown as “Services”').count() >= 1, "full destination names should show their actual mobile label");
   assert.ok(await navigationDialog.getByText('Shown as “Songs”').count() >= 1, "shortened labels should be shown below destination names");
   assert.equal(await navigationDialog.getByText('Shown as “My Schedule”').count(), 0, "identical full and mobile labels should omit the secondary line");
-  await selectedDestinations.getByRole("button", { name: "Remove Service Plans" }).click();
+  await selectedDestinations.getByRole("button", { name: "Remove Services" }).click();
   assert.deepEqual(await navigationPreviewLabels(), ["Home", "Songs", "My Schedule", "More"], "removing a destination should immediately update the preview");
   await selectedDestinations.getByRole("button", { name: "Remove My Schedule" }).click();
   await navigationDialog.getByRole("button", { name: "Add Text Master" }).click();
@@ -422,7 +450,7 @@ try {
   await page.getByRole("heading", { name: "Personal and service tools" }).waitFor();
   assert.ok(await page.getByRole("link", { name: /Current Service Viewer/ }).count() === 1);
   assert.ok(await page.getByRole("link", { name: /Current Service Workspace/ }).count() === 1);
-  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams and Services", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
+  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams", "Services", "Scheduling", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
     assert.equal(await page.getByRole("link", { name: new RegExp(label, "i") }).count(), 1, `More should expose ${label} for the admin fixture`);
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");

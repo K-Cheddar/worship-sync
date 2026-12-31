@@ -39,6 +39,108 @@ describe("Home shortcut catalog", () => {
     expect(getRecommendedHomeShortcutIds(context, catalog)).toEqual(PERSONAL_HOME_DEFAULTS);
   });
 
+  it("uses the existing shortcut IDs for distinct Teams, Services, and Scheduling destinations", () => {
+    const context: NavigationAccessContext = {
+      loginState: "success",
+      sessionKind: "human",
+      role: "admin",
+      access: "full",
+      controllerAccess: "full",
+      canViewTeams: true,
+      canViewServices: true,
+      permissions: { teams: "edit", services: "edit" },
+    };
+    const catalog = catalogFor(context);
+    const destinations = catalog.filter((entry) =>
+      ["teams-and-services", "service-plans", "manage-schedules"].includes(entry.id),
+    );
+
+    expect(destinations).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "teams-and-services",
+        title: "Teams",
+        to: "/teams-and-services/groups",
+        description: "Manage teams, members, positions and responsibilities.",
+      }),
+      expect.objectContaining({
+        id: "service-plans",
+        title: "Services",
+        to: "/teams-and-services/services",
+        description: "Manage services and prepare service plans.",
+      }),
+      expect.objectContaining({
+        id: "manage-schedules",
+        title: "Scheduling",
+        to: "/teams-and-services/schedules",
+        description: "Manage volunteer schedules, forms and messages.",
+      }),
+    ]));
+    expect(destinations.every((entry) => entry.includeInQuickAccess && entry.includeInMore && entry.includeInPrimaryNavigation)).toBe(true);
+    expect(new Set(catalog.map((entry) => entry.id)).size).toBe(catalog.length);
+    expect(catalog.some((entry) => entry.id === "my-teams" && entry.to === "/teams-and-services/groups")).toBe(true);
+    expect(catalog.some((entry) => entry.id === "my-schedule" && entry.to === "/my-schedule")).toBe(true);
+  });
+
+  it("evaluates Teams, Services, and Scheduling access independently", () => {
+    const baseContext: NavigationAccessContext = {
+      loginState: "success",
+      sessionKind: "human",
+      role: "member",
+      access: "full",
+      controllerAccess: "full",
+    };
+    const teamsOnly = catalogFor({
+      ...baseContext,
+      canViewTeams: true,
+      canViewServices: false,
+      permissions: { teams: "view", services: "none" },
+    });
+    expect(teamsOnly.some((entry) => entry.id === "teams-and-services")).toBe(true);
+    expect(teamsOnly.some((entry) => entry.id === "service-plans")).toBe(false);
+    expect(teamsOnly.some((entry) => entry.id === "manage-schedules")).toBe(false);
+
+    const servicesOnly = catalogFor({
+      ...baseContext,
+      canViewTeams: false,
+      canViewServices: true,
+      permissions: { teams: "none", services: "view" },
+    });
+    expect(servicesOnly.some((entry) => entry.id === "teams-and-services")).toBe(false);
+    expect(servicesOnly.some((entry) => entry.id === "service-plans")).toBe(true);
+    expect(servicesOnly.some((entry) => entry.id === "manage-schedules")).toBe(false);
+    expect(servicesOnly.some((entry) => entry.id === "my-teams")).toBe(true);
+
+    const teamManager = catalogFor({
+      ...baseContext,
+      canViewTeams: true,
+      canViewServices: false,
+      permissions: { teams: "edit", services: "none" },
+    });
+    expect(teamManager.some((entry) => entry.id === "teams-and-services")).toBe(true);
+    expect(teamManager.some((entry) => entry.id === "manage-schedules")).toBe(true);
+    expect(teamManager.some((entry) => entry.id === "service-plans")).toBe(false);
+
+    const withoutTeamManagement = getHomeShortcutCatalog({
+      ...baseContext,
+      canViewTeams: true,
+      canViewServices: true,
+      permissions: { teams: "edit", services: "view" },
+    }, { ...web, teamManagement: false });
+    expect(withoutTeamManagement.some((entry) => entry.id === "teams-and-services")).toBe(false);
+    expect(withoutTeamManagement.some((entry) => entry.id === "manage-schedules")).toBe(false);
+    expect(withoutTeamManagement.some((entry) => entry.id === "service-plans")).toBe(true);
+
+    const withoutServicePlans = getHomeShortcutCatalog({
+      ...baseContext,
+      canViewTeams: true,
+      canViewServices: true,
+      permissions: { teams: "edit", services: "view" },
+    }, { ...web, servicePlans: false });
+    expect(withoutServicePlans.some((entry) => entry.id === "teams-and-services")).toBe(true);
+    expect(withoutServicePlans.some((entry) => entry.id === "manage-schedules")).toBe(true);
+    expect(withoutServicePlans.some((entry) => entry.id === "service-plans")).toBe(false);
+  });
+
   it("filters the requested defaults by service-planner and presentation permissions", () => {
     const servicePlanner: NavigationAccessContext = {
       loginState: "success",

@@ -39,22 +39,27 @@ import {
 } from "../hooks/usePendingRouteNavigation";
 import { lazyRoute } from "../utils/lazyRoute";
 
-const AccountPeoplePage = lazyRoute(() => import("./Account/pages/AccountPeoplePage"));
-const AccountSetupPage = lazyRoute(() => import("./Account/pages/AccountSetupPage"));
+const AccountPeoplePage = lazyRoute(() => import("./Account/pages/AccountPeoplePage"), "account:people");
+const AccountSetupPage = lazyRoute(() => import("./Account/pages/AccountSetupPage"), "account:setup");
 const AccountControllersPage = lazyRoute(
   () => import("./Account/pages/AccountControllersPage"),
+  "account:controllers",
 );
 const AccountBrandingPage = lazyRoute(
   () => import("./Account/pages/AccountBrandingPage"),
+  "account:branding",
 );
 const AccountIntegrationsPage = lazyRoute(
   () => import("./Account/pages/AccountIntegrationsPage"),
+  "account:integrations",
 );
 const AccountWorkspacePage = lazyRoute(
   () => import("./Account/pages/AccountWorkspacePage"),
+  "account:workspace",
 );
 const AccountDataTransferPage = lazyRoute(
   () => import("./Account/pages/AccountDataTransferPage"),
+  "account:data-transfer",
 );
 
 const AccountSectionErrorFallback = ({ routePath }: { routePath: string }) => (
