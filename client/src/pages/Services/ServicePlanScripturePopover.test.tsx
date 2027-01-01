@@ -19,21 +19,36 @@ jest.mock("../../api/auth", () => ({
 const mockGetChurchDefaultBibleVersion = jest.mocked(getChurchDefaultBibleVersion);
 const mockUpdateChurchDefaultBibleVersion = jest.mocked(updateChurchDefaultBibleVersion);
 
-const renderAsChurchAdmin = (element: ReactElement) =>
+const renderWithPermissions = (
+  element: ReactElement,
+  permissions: Record<string, unknown>,
+) =>
   render(
     <GlobalInfoContext.Provider value={{
       churchId: "church-1",
       loginState: "success",
       sessionKind: "human",
       userId: "admin-1",
-      role: "admin",
+      role: "member",
+      controllerAccess: "none",
+      access: "none",
+      canEditServices: false,
       device: null,
+      ...permissions,
     } as never}>
       <ChurchBibleVersionProvider>
         <ToastProvider>{element}</ToastProvider>
       </ChurchBibleVersionProvider>
     </GlobalInfoContext.Provider>,
   );
+
+const renderAsChurchAdmin = (element: ReactElement) =>
+  renderWithPermissions(element, {
+    role: "admin",
+    controllerAccess: "full",
+    access: "full",
+    canEditServices: true,
+  });
 
 describe("ServicePlanScripturePopover", () => {
   beforeEach(() => {
@@ -144,6 +159,37 @@ describe("ServicePlanScripturePopover", () => {
 
     expect(screen.getByRole("button", { name: /Add scripture/i })).toBeInTheDocument();
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("shows church default settings only for church edit permissions", async () => {
+    const user = userEvent.setup();
+    const permissionCases = [
+      { role: "admin", controllerAccess: "full", allowed: true },
+      { controllerAccess: "music", allowed: true },
+      { controllerAccess: "full", allowed: true },
+      { canEditServices: true, allowed: true },
+      { sessionKind: "workstation", role: null, controllerAccess: "music", allowed: true },
+      { sessionKind: "workstation", role: null, controllerAccess: "full", allowed: true },
+      { sessionKind: "workstation", role: null, canEditServices: true, allowed: true },
+      { controllerAccess: "view", allowed: false },
+      { permissions: { services: "view" }, allowed: false },
+      { controllerAccess: "none", allowed: false },
+      { sessionKind: "display", role: "admin", controllerAccess: "full", canEditServices: true, allowed: false },
+      { controllerAccess: "full", loginState: "guest", allowed: false },
+    ];
+    for (const permissionCase of permissionCases) {
+      const { allowed, ...permissions } = permissionCase;
+      const { unmount } = renderWithPermissions(
+        <ServicePlanScripturePopover onSelect={jest.fn()} />,
+        permissions,
+      );
+      await user.click(screen.getByRole("button", { name: /Add scripture/i }));
+      const settings = screen.queryByRole("button", {
+        name: "Set default Bible version",
+      });
+      expect(Boolean(settings)).toBe(allowed);
+      unmount();
+    }
   });
 
   it("uses the church default and keeps the draft while its default dialog opens and closes", async () => {

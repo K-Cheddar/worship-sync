@@ -98,17 +98,17 @@ describe("useAppInstallChrome", () => {
     await waitFor(() => expect(result.current.installMenuItems[0]?.subItems).toHaveLength(2));
     const actions = result.current.installMenuItems[0].subItems ?? [];
     expect(actions.map((action) => action.text)).toEqual([
-      "Install web app",
       "Download Android app",
+      "Install web app",
     ]);
     actions[0].onClick?.();
-    expect(installPwa).toHaveBeenCalledTimes(1);
-    actions[1].onClick?.();
     expect(openSpy).toHaveBeenCalledWith(
       "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
       "_blank",
       "noopener,noreferrer",
     );
+    actions[1].onClick?.();
+    expect(installPwa).toHaveBeenCalledTimes(1);
     openSpy.mockRestore();
   });
 
@@ -127,6 +127,27 @@ describe("useAppInstallChrome", () => {
 
     const { result } = renderHook(() => useAppInstallChrome());
     await waitFor(() => expect(githubRelease.fetchLatestAndroidRelease).toHaveBeenCalledTimes(1));
+    expect(result.current.installMenuItems[0].subItems).toBeUndefined();
+    result.current.installMenuItems[0].onClick?.();
+    expect(installPwa).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps iOS browser installation on the existing web app path", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
+    jest.spyOn(platform, "getAppOs").mockReturnValue("ios");
+    const fetchAndroidRelease = jest.spyOn(githubRelease, "fetchLatestAndroidRelease");
+    const installPwa = jest.fn().mockResolvedValue(undefined);
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: true,
+      installPwa,
+      isStandalone: false,
+    });
+
+    const { result } = renderHook(() => useAppInstallChrome());
+
+    expect(fetchAndroidRelease).not.toHaveBeenCalled();
     expect(result.current.installMenuItems[0].subItems).toBeUndefined();
     result.current.installMenuItems[0].onClick?.();
     expect(installPwa).toHaveBeenCalledTimes(1);

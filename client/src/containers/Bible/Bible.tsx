@@ -74,7 +74,7 @@ import {
   PopoverTrigger,
 } from "../../components/ui/Popover";
 import cn from "classnames";
-import { isViewOnlyAccess } from "../../utils/accessTiers";
+import { canEditChurchDefaultBibleVersion, isViewOnlyAccess } from "../../utils/accessTiers";
 import { useControllerBasePath } from "../../context/activeController";
 import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
@@ -192,8 +192,21 @@ const Bible = () => {
     isMobile = false,
   } = useContext(ControllerInfoContext) || {};
   const bibleProgressValue = bibleDbProgress ?? null;
-  const { access, loginState, role } = useContext(GlobalInfoContext) || {};
-  const canEditChurchDefaultBibleVersion = role === "admin";
+  const {
+    access,
+    controllerAccess,
+    canEditServices,
+    loginState,
+    role,
+    sessionKind,
+  } = useContext(GlobalInfoContext) || {};
+  const canEditChurchBibleDefault = canEditChurchDefaultBibleVersion({
+    loginState,
+    sessionKind,
+    role,
+    controllerAccess: controllerAccess ?? access,
+    canEditServices,
+  });
   const canAddBibleToOutline = !isViewOnlyAccess(access);
   const isOfflineGuest = loginState === "guest";
 
@@ -1040,19 +1053,25 @@ const Bible = () => {
             </p>
           </div>
         )}
-        <div className="flex w-full min-w-0 flex-col items-stretch gap-2">
-          <div className="flex w-full min-w-0 shrink-0 items-center gap-1 lg:w-auto">
+        <div
+          data-testid="bible-toolbar"
+          className="flex w-full min-w-0 flex-wrap items-center gap-2"
+        >
+          <div
+            data-testid="bible-version-controls"
+            className="flex min-w-0 grow basis-[10rem] items-center gap-1"
+          >
             <Select
               value={version}
               onChange={(val) => dispatch(setVersion(val))}
               label="Version"
               density="compact"
-              className="min-w-0 flex-1 justify-center lg:flex-none"
-              selectClassName="w-full min-w-0 lg:w-72"
+              className="min-w-0 flex-1 justify-center"
+              selectClassName="w-full min-w-0"
               hideLabel
               options={bibleVersions}
             />
-            {canEditChurchDefaultBibleVersion ? (
+            {canEditChurchBibleDefault ? (
               <Button
                 type="button"
                 variant="tertiary"
@@ -1066,7 +1085,10 @@ const Bible = () => {
               />
             ) : null}
           </div>
-          <div className="flex min-w-0 flex-1 gap-2 items-center">
+          <div
+            data-testid="bible-search-controls"
+            className="flex min-w-0 grow basis-[12.5rem] items-center gap-2"
+          >
             <SearchInput
               value={search}
               onChange={(val) => handleSearch(val as string)}
@@ -1132,7 +1154,7 @@ const Bible = () => {
               </PopoverContent>
             </Popover>
           </div>
-          <ButtonGroup className="mt-0 mb-1 w-full lg:hidden">
+          <ButtonGroup className="mt-0 mb-1 w-full basis-full lg:hidden">
             <ButtonGroupItem
               controlSize="compact"
               onClick={() => setShowVersesDisplaySection(false)}
@@ -1205,7 +1227,7 @@ const Bible = () => {
           </>
         )}
       </div>
-      {canEditChurchDefaultBibleVersion ? (
+      {canEditChurchBibleDefault ? (
         <DefaultBibleVersionDialog
           open={defaultVersionDialogOpen}
           onOpenChange={setDefaultVersionDialogOpen}

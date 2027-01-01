@@ -63,7 +63,7 @@ const PageFindBar = ({
     <div
       role="search"
       aria-label="Find on page"
-      className="fixed right-2 top-[calc(env(safe-area-inset-top)+0.5rem)] z-[70] flex w-[min(25rem,calc(100vw-1rem))] items-center gap-1 rounded-lg border border-gray-600 bg-gray-900 p-1.5 text-gray-100 shadow-xl md:right-4 md:top-4"
+      className="fixed right-[calc(0.5rem+var(--app-safe-area-right))] top-[calc(0.5rem+var(--app-safe-area-top))] z-[70] flex w-[min(25rem,calc(100vw-var(--app-safe-area-left)-var(--app-safe-area-right)-1rem))] items-center gap-1 rounded-lg border border-gray-600 bg-gray-900 p-1.5 text-gray-100 shadow-xl md:right-[calc(1rem+var(--app-safe-area-right))] md:top-[calc(1rem+var(--app-safe-area-top))]"
     >
       <Search className="ml-1 size-4 shrink-0 text-gray-400" aria-hidden />
       <input

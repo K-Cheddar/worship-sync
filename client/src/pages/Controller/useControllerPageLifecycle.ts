@@ -80,7 +80,6 @@ import { ServiceTime } from "../../types";
 import { onValue, ref } from "firebase/database";
 import { getChurchDataPath } from "../../utils/firebasePaths";
 import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
-import { useSyncOnReconnect } from "../../hooks";
 import { CONTROLLER_PAGE_READY, RootState } from "../../store/store";
 import {
   setServicePlanningOutlinePlanBinding,
@@ -155,7 +154,7 @@ export const useControllerPageLifecycle = () => {
   const activeControllerId = useActiveControllerId();
   const activeControllerProfile = useActiveControllerProfile();
   const { showToast } = useToast();
-  const { db, cloud, updater, setIsPhone, pullFromRemote, bootstrapReady = true } =
+  const { db, cloud, updater, setIsPhone, bootstrapReady = true } =
     useContext(ControllerInfoContext) || {};
   const contentDatabaseSessionToken = useSyncExternalStore(
     subscribeToContentActivity,
@@ -736,8 +735,6 @@ export const useControllerPageLifecycle = () => {
       unsubscribeStore();
     };
   }, [db, contentDatabaseSessionToken, dispatch, store, updater]);
-
-  useSyncOnReconnect(pullFromRemote);
 
   const layoutRef = useCallback(
     (node: HTMLDivElement | null) => {

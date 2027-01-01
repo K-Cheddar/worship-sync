@@ -8,6 +8,7 @@ import { assertNavigationTabIndicator } from './assertNavigationTabIndicator.mjs
 import { openEditableTeam, checkSchedulingPeriodRoundTrip } from '../../e2e/smokeNavigation.ts';
 
 const smokeOnly = process.argv.includes('--smoke');
+const safeAreaOnly = process.argv.includes('--safe-area-only');
 
 // Run from client/: PLAYWRIGHT_MODULE_PATH may point to an existing Playwright installation.
 // Real workspace, routes, guard, controls, styles and navigation; deterministic page/data fixtures.
@@ -35,8 +36,80 @@ import {RehearsalPlaybackProvider} from '/src/components/RehearsalPlayer/Rehears
 import {FloatingWindowZIndexProvider} from '/src/components/FloatingWindow/FloatingWindowZIndexContext';
 import TeamsAndServices from '/src/pages/Teams/TeamsAndServices';
 import PrimaryNavigation from '/src/components/PrimaryNavigation/PrimaryNavigation';
+import ControllerPageShell from '/src/components/ControllerPageShell/ControllerPageShell';
+import ControllerPanelNavigation from '/src/components/ControllerPanelNavigation/ControllerPanelNavigation';
+import Modal from '/src/components/Modal/Modal';
 import '/src/index.css';
-createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/home" element={<><div>Home</div><PrimaryNavigation /></>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
+function SafeAreaController(){const [modalOpen,setModalOpen]=React.useState(false);return <ControllerPageShell dbProgress={100} mobilePanelNavigation={<ControllerPanelNavigation activePanel={null} items={[{side:'left',label:'Outline',panelId:'outline'}]} onToggle={()=>{}}/>}><div className="flex min-h-0 flex-1 flex-col"><button onClick={()=>setModalOpen(true)}>Open safe area modal</button><div id="outline">Controller content</div></div>{modalOpen?<Modal isOpen onClose={()=>setModalOpen(false)} title="Safe area dialog" size="full"><button>Modal action</button></Modal>:null}</ControllerPageShell>}
+createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/safe-area-controller" element={<SafeAreaController />}/><Route path="/home" element={<><div>Home</div><PrimaryNavigation /></>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
+const runSafeAreaRegression = async (page) => {
+  const simulatedInsets={top:24,right:18,bottom:30,left:16};
+  const applySimulatedInsets=()=>page.evaluate(values=>{
+    for(const [side,value] of Object.entries(values)) document.documentElement.style.setProperty(`--safe-area-inset-${side}`,`${value}px`);
+  },simulatedInsets);
+  for(const [width,height] of [[390,844],[844,390]]){
+    await page.setViewportSize({width,height});
+    await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/groups');
+    await page.getByTestId('teams-create-panel-list').waitFor();
+    await applySimulatedInsets();
+    const appInsets=await page.evaluate(()=>{
+      const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+      const toolbar=rect('[data-app-toolbar]');
+      const workspace=rect('[data-teams-workspace]');
+      const menu=rect('[data-app-toolbar] button[aria-label="Open menu"]');
+      const account=rect('[data-app-toolbar] button[aria-label^="Account:"]');
+      const navigation=rect('nav[aria-label="Primary navigation"]');
+      const navigationControl=rect('nav[aria-label="Primary navigation"] a:last-child');
+      return {toolbar:toolbar?.toJSON(),workspace:workspace?.toJSON(),menu:menu?.toJSON(),account:account?.toJSON(),navigation:navigation?.toJSON(),navigationControl:navigationControl?.toJSON()};
+    });
+    assert(appInsets.toolbar&&Math.abs(appInsets.toolbar.y)<1&&Math.abs(appInsets.toolbar.height-(48+simulatedInsets.top))<1,`app toolbar background did not span the top inset: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.workspace&&appInsets.workspace.x>=simulatedInsets.left-1&&appInsets.workspace.right<=width-simulatedInsets.right+1,`workspace content missed horizontal insets at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.menu&&appInsets.menu.x>=simulatedInsets.left-1&&appInsets.menu.y>=simulatedInsets.top-1&&appInsets.account&&appInsets.account.right<=width-simulatedInsets.right+1&&appInsets.account.y>=simulatedInsets.top-1,`toolbar controls entered a top or side inset at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.navigation&&Math.abs(appInsets.navigation.height-(64+simulatedInsets.bottom))<1&&appInsets.navigationControl&&appInsets.navigationControl.bottom<=height-simulatedInsets.bottom+1,`primary navigation missed bottom inset at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+  }
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/groups');
+  await page.getByTestId('teams-create-panel-list').waitFor();
+  await page.evaluate(()=>{for(const side of ['top','right','bottom','left'])document.documentElement.style.removeProperty(`--safe-area-inset-${side}`);});
+  const browserFallback=await page.evaluate(()=>({
+    top:getComputedStyle(document.documentElement).getPropertyValue('--app-safe-area-top').trim(),
+    toolbar:document.querySelector('[data-app-toolbar]')?.getBoundingClientRect().toJSON(),
+    workspace:document.querySelector('[data-teams-workspace]')?.getBoundingClientRect().toJSON(),
+    nav:document.querySelector('nav[aria-label="Primary navigation"]')?getComputedStyle(document.querySelector('nav[aria-label="Primary navigation"]')).display:'none',
+  }));
+  assert.equal(browserFallback.top,'0px');
+  assert(browserFallback.toolbar&&Math.abs(browserFallback.toolbar.y)<1&&Math.abs(browserFallback.toolbar.height-48)<1,`desktop toolbar changed with browser safe-area fallbacks: ${JSON.stringify(browserFallback)}`);
+  assert(browserFallback.workspace&&Math.abs(browserFallback.workspace.x)<1&&Math.abs(browserFallback.workspace.right-1440)<1,`desktop workspace width changed with browser safe-area fallbacks: ${JSON.stringify(browserFallback)}`);
+  assert.equal(browserFallback.nav,'none');
+  for(const [width,height] of [[390,844],[844,390]]){
+    await page.setViewportSize({width,height});
+    await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
+    await page.getByRole('button',{name:'Open safe area modal'}).waitFor();
+    await applySimulatedInsets();
+    const controllerInsets=await page.evaluate(()=>{
+      const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+      return {toolbar:rect('[data-testid="safe-area-controller-toolbar"]')?.toJSON(),main:rect('#controller-main')?.toJSON(),navigation:rect('[data-controller-panel-navigation]')?.toJSON(),panelControl:rect('[data-controller-panel-navigation] button')?.toJSON()};
+    });
+    assert(controllerInsets.toolbar&&controllerInsets.toolbar.y>=simulatedInsets.top-1,`controller toolbar entered top inset at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+    assert(controllerInsets.main&&controllerInsets.main.x>=simulatedInsets.left-1&&controllerInsets.main.right<=width-simulatedInsets.right+1,`controller main missed side insets at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+    assert(controllerInsets.navigation&&controllerInsets.navigation.bottom<=height-simulatedInsets.bottom+1&&controllerInsets.panelControl?.bottom<=controllerInsets.navigation.bottom+1,`controller panel controls entered bottom inset at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+  }
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
+  await page.getByRole('button',{name:'Open safe area modal'}).waitFor();
+  await applySimulatedInsets();
+  await page.getByRole('button',{name:'Open safe area modal'}).click();
+  await page.getByRole('dialog',{name:'Safe area dialog'}).waitFor();
+  const modalInsets=await page.evaluate(()=>{
+    const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+    const surface=document.querySelector('[data-testid="modal-surface"]');
+    const style=surface?getComputedStyle(surface):null;
+    return {action:rect('[role="dialog"] button:not([aria-label])')?.toJSON(),paddingTop:style?.paddingTop,paddingRight:style?.paddingRight,paddingBottom:style?.paddingBottom,paddingLeft:style?.paddingLeft};
+  });
+  assert.deepEqual([modalInsets.paddingTop,modalInsets.paddingRight,modalInsets.paddingBottom,modalInsets.paddingLeft],['24px','18px','30px','16px']);
+  assert(modalInsets.action&&modalInsets.action.x>=simulatedInsets.left-1&&modalInsets.action.right<=390-simulatedInsets.right+1&&modalInsets.action.y>=simulatedInsets.top-1&&modalInsets.action.bottom<=844-simulatedInsets.bottom+1,`full-screen modal action entered an unsafe inset: ${JSON.stringify(modalInsets)}`);
+  console.log('PASS simulated four-edge insets in portrait and landscape app shells, controller navigation, and full-screen modal');
+};
 const server = await createServer({
   configFile: false, root,
   plugins: [{ name: 'navigation-fixtures', enforce: 'pre',
@@ -46,6 +119,7 @@ const server = await createServer({
       if (id === '\0responsive-nav-cookie-fixture') return 'export const parse=()=>({}); export const serialize=()=>""; export const parseCookie=parse; export const stringifyCookie=serialize; export const stringifySetCookie=serialize; export const parseSetCookie=()=>[]; export default {parse,serialize};';
       if (id === '\0responsive-nav-set-cookie-fixture') return 'export const splitCookiesString=(value)=>[value]; export default {splitCookiesString};';
       const path = id.replaceAll('\\', '/');
+      if (path.endsWith('/containers/Toolbar/Toolbar.tsx')) return `export default function Toolbar(){return <div data-testid="safe-area-controller-toolbar" style={{height:44,flex:'none'}}>Controller toolbar</div>;}`;
       if (path.endsWith('/Teams/pages/TeamsFormsPage.tsx')) {
         await formsPageGate;
         return;
@@ -65,7 +139,7 @@ const server = await createServer({
         const templates = {data:[],loaded:true,loading:false,error:null,ensureLoaded:async()=>{},refresh:async()=>{},remove:()=>{},upsert:()=>{}};
         const availableNavSections = getAvailableTeamsNavSections({hasTeamsWorkspaceAccess:true,hasBroadTeamsReadAccess:true,canViewServices:!location.search.includes('restricted')});
         export const useTeamsPage = () => ({loading:false,accessDenied:false,canViewServices:true,canEditServices:true,canEditTeams:true,canEditAnyTeam:true,canManageTeamAvailability:false,canEditTeam:(id)=>id!=='readonly-team',editableMemberIds:new Set(),serviceTimeZone:'America/New_York',churchId:'fixture-church',pageData,templates,upsertData:()=>{},removeData:()=>{},refresh:()=>{},availableNavSections,selectedScheduleId:'',scheduleDrafts:{},trackTeamsSave:()=>()=>{},updateSelectedScheduleId:()=>{},updateScheduleDraft:()=>{},flushScheduleDraft:async()=>{},clearScheduleDraft:()=>{},reconcileTeamsProjection:async()=>{},invalidateMemberEditability:()=>{}});`;
-      if (path.endsWith('/context/controllerInfo.tsx')) return `import {createContext} from 'react'; export const ControllerInfoContext=createContext({connectionStatus:{status:'connected'},isMobile:true}); export let globalDb=undefined; export let globalRemoteContentDb=undefined; export let globalBroadcastRef=undefined;`;
+      if (path.endsWith('/context/controllerInfo.tsx')) return `import {createContext} from 'react'; export const ControllerInfoContext=createContext({db:{name:'fixture-content-db'},connectionStatus:{status:'connected'},isMobile:true}); export let globalDb=undefined; export let globalRemoteContentDb=undefined; export let globalBroadcastRef=undefined;`;
       if (path.endsWith('/context/globalInfo.tsx')) return `import {createContext} from 'react'; export const GlobalInfoContext=createContext({loginState:'success',sessionKind:'workstation',user:'Fixture Operator',userEmail:'fixture@example.com',churchName:'Fixture Church',activeInstances:[],hostId:'fixture-host',churchId:'fixture-church',canViewServices:true,canEditTeams:true,canEditServices:true,userId:'fixture-user',churchBranding:{colors:[]}}); export const globalHostId='fixture-host'; export const globalFireDbInfo={}; export const getWriteAuthorityRevision=()=>0;`;
       if (path.endsWith('/context/toastContext.tsx')) return `import React from 'react'; export const ToastContext=React.createContext({showToast:()=>'',updateToast:()=>{},removeToast:()=>{}}); export const useToast=()=>React.useContext(ToastContext); export const ToastProvider=({children})=>children;`;
       if (path.endsWith('/context/churchServiceTimeZone.tsx')) return `export const useChurchServiceTimeZone=()=>({timeZone:'America/New_York',isConfigured:true,status:'ready'});`;
@@ -101,7 +175,9 @@ try {
   await page.route('**/service-plan-assignment-history',async route=>route.fulfill({json:{success:true,values:[]}}));
   await page.route('**/service-plan-microphones',async route=>route.fulfill({json:{success:true,microphones:[],audiences:[]}}));
   await page.route('**/service-equipment',async route=>route.fulfill({json:{success:true,equipment:[]}}));
-  if (smokeOnly) {
+  if (safeAreaOnly) {
+    await runSafeAreaRegression(page);
+  } else if (smokeOnly) {
     await page.route('**/team-schedules/*', async route => {
       const body=route.request().postDataJSON() || {};
       await route.fulfill({json:{success:true,created:true,schedule:{...body,churchId:'fixture-church',scheduleId:'generated-smoke',source:'generated-period',assignments:{}}}});
@@ -215,7 +291,7 @@ try {
       const accountButton=page.getByRole('button',{name:/Account: Fixture Operator/});
       assert((await menuButton.boundingBox()).height>=44,`Menu touch target is shorter than 44px: ${JSON.stringify(await menuButton.boundingBox())}`);
       assert((await accountButton.boundingBox()).height>=44,`Account touch target is shorter than 44px: ${JSON.stringify(await accountButton.boundingBox())}`);
-      assert(await accountButton.getByText('Synced',{exact:true}).isVisible(),'compact toolbar sync status is missing');
+      assert(await accountButton.getByText('Syncing...',{exact:true}).isVisible(),'compact toolbar should show pending replication until the current live connection catches up');
       assert.match(await accountButton.getAttribute('aria-label'),/2 unread team chat messages/,'compact toolbar notification count is missing');
       if(width===320){
         await accountButton.click();
@@ -311,7 +387,7 @@ try {
   await page.getByRole('button',{name:'Discard changes'}).click();
   await page.waitForURL(/#\/home$/);
   const globalNavigation=page.getByRole('navigation',{name:'Primary navigation'});
-  for(const label of ['Home','Songs','More']) assert.equal(await globalNavigation.getByRole('link',{name:label,exact:true}).count(),1);
+  for(const label of ['Home','Song Library','More']) assert.equal(await globalNavigation.getByRole('link',{name:label,exact:true}).count(),1);
   console.log('PASS contextual group transitions, cancelled guards, guarded Home exit, and return to global navigation');
   for(const [route,ready] of [
     ['schedules',()=>page.getByRole('heading',{name:'Schedules',exact:true}).waitFor()],
@@ -418,16 +494,71 @@ try {
   await page.emulateMedia({reducedMotion:'reduce'});
   assert.equal(await page.getByLabel('Application header').evaluate(el=>el.className.includes('transition-')),false);
   assert.equal((await page.locator('[data-app-toolbar]').boundingBox()).height,48);
-  await page.addStyleTag({content:'main { --app-primary-navigation-height: calc(57px + 20px) !important; }'});
+  const navigationHeightOverride = await page.addStyleTag({content:'main { --app-primary-navigation-height: calc(57px + 20px) !important; }'});
   const safeBar = await page.getByRole('navigation',{name:'Primary navigation'}).boundingBox();
   const safeContent = await page.locator('[data-teams-workspace]').boundingBox();
   assert.equal(safeBar.height,77);
   assert(safeContent.y+safeContent.height <= safeBar.y+1);
+  await navigationHeightOverride.evaluate(element => element.remove());
   await page.getByRole('button',{name:'Open menu'}).click();
   await page.getByRole('dialog',{name:'Menu',exact:true}).getByRole('link',{name:'Home',exact:true}).click();
   await page.waitForURL(url => url.hash === '#/home');
   const homeNavigation=page.getByRole('navigation',{name:'Primary navigation'});
-  for(const label of ['Home','Songs','More']) assert.equal(await homeNavigation.getByRole('link',{name:label,exact:true}).count(),1);
+  for(const label of ['Home','Song Library','More']) assert.equal(await homeNavigation.getByRole('link',{name:label,exact:true}).count(),1);
+
+  const simulatedInsets={top:24,right:18,bottom:30,left:16};
+  const applySimulatedInsets=()=>page.evaluate(values=>{
+    for(const [side,value] of Object.entries(values)) document.documentElement.style.setProperty(`--safe-area-inset-${side}`,`${value}px`);
+  },simulatedInsets);
+  for(const [width,height] of [[390,844],[844,390]]){
+    await page.setViewportSize({width,height});
+    await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/groups');
+    await page.getByTestId('teams-create-panel-list').waitFor();
+    await applySimulatedInsets();
+    const appInsets=await page.evaluate(()=>{
+      const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+      const toolbar=rect('[data-app-toolbar]');
+      const workspace=rect('[data-teams-workspace]');
+      const menu=rect('[data-app-toolbar] button[aria-label="Open menu"]');
+      const account=rect('[data-app-toolbar] button[aria-label^="Account:"]');
+      const navigation=rect('nav[aria-label="Primary navigation"]');
+      const navigationControl=rect('nav[aria-label="Primary navigation"] a:last-child');
+      return {toolbar:toolbar?.toJSON(),workspace:workspace?.toJSON(),menu:menu?.toJSON(),account:account?.toJSON(),navigation:navigation?.toJSON(),navigationControl:navigationControl?.toJSON()};
+    });
+    assert(appInsets.toolbar&&Math.abs(appInsets.toolbar.y)<1&&Math.abs(appInsets.toolbar.height-(48+simulatedInsets.top))<1,`app toolbar background did not span the top inset: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.workspace&&appInsets.workspace.x>=simulatedInsets.left-1&&appInsets.workspace.right<=width-simulatedInsets.right+1,`workspace content missed horizontal insets at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.menu&&appInsets.menu.x>=simulatedInsets.left-1&&appInsets.menu.y>=simulatedInsets.top-1&&appInsets.account&&appInsets.account.right<=width-simulatedInsets.right+1&&appInsets.account.y>=simulatedInsets.top-1,`toolbar controls entered a top or side inset at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+    assert(appInsets.navigation&&Math.abs(appInsets.navigation.height-(64+simulatedInsets.bottom))<1&&appInsets.navigationControl&&appInsets.navigationControl.bottom<=height-simulatedInsets.bottom+1,`primary navigation missed bottom inset at ${width}x${height}: ${JSON.stringify(appInsets)}`);
+  }
+  for(const [width,height] of [[390,844],[844,390]]){
+    await page.setViewportSize({width,height});
+    await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
+    await page.getByRole('button',{name:'Open safe area modal'}).waitFor();
+    await applySimulatedInsets();
+    const controllerInsets=await page.evaluate(()=>{
+      const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+      return {toolbar:rect('[data-testid="safe-area-controller-toolbar"]')?.toJSON(),main:rect('#controller-main')?.toJSON(),navigation:rect('[data-controller-panel-navigation]')?.toJSON(),panelControl:rect('[data-controller-panel-navigation] button')?.toJSON()};
+    });
+    assert(controllerInsets.toolbar&&controllerInsets.toolbar.y>=simulatedInsets.top-1,`controller toolbar entered top inset at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+    assert(controllerInsets.main&&controllerInsets.main.x>=simulatedInsets.left-1&&controllerInsets.main.right<=width-simulatedInsets.right+1,`controller main missed side insets at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+    assert(controllerInsets.navigation&&controllerInsets.navigation.bottom<=height-simulatedInsets.bottom+1&&controllerInsets.panelControl?.bottom<=controllerInsets.navigation.bottom+1,`controller panel controls entered bottom inset at ${width}x${height}: ${JSON.stringify(controllerInsets)}`);
+  }
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
+  await page.getByRole('button',{name:'Open safe area modal'}).waitFor();
+  await applySimulatedInsets();
+  await page.getByRole('button',{name:'Open safe area modal'}).click();
+  await page.getByRole('dialog',{name:'Safe area dialog'}).waitFor();
+  const modalInsets=await page.evaluate(()=>{
+    const rect=(selector)=>document.querySelector(selector)?.getBoundingClientRect();
+    const surface=document.querySelector('[data-testid="modal-surface"]');
+    const style=surface?getComputedStyle(surface):null;
+    return {action:rect('[role="dialog"] button:not([aria-label])')?.toJSON(),paddingTop:style?.paddingTop,paddingRight:style?.paddingRight,paddingBottom:style?.paddingBottom,paddingLeft:style?.paddingLeft};
+  });
+  assert.deepEqual([modalInsets.paddingTop,modalInsets.paddingRight,modalInsets.paddingBottom,modalInsets.paddingLeft],['24px','18px','30px','16px']);
+  assert(modalInsets.action&&modalInsets.action.x>=simulatedInsets.left-1&&modalInsets.action.right<=390-simulatedInsets.right+1&&modalInsets.action.y>=simulatedInsets.top-1&&modalInsets.action.bottom<=844-simulatedInsets.bottom+1,`full-screen modal action entered an unsafe inset: ${JSON.stringify(modalInsets)}`);
+  console.log('PASS simulated four-edge insets in portrait and landscape app shells, controller navigation, and full-screen modal');
+
   await page.setViewportSize({width:1440,height:900});
   await page.setViewportSize({width:390,height:844});
   await page.goto('http://127.0.0.1:3107/navigation#/teams-and-services/members');

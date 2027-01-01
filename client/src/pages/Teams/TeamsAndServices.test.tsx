@@ -815,8 +815,8 @@ describe("Teams", () => {
       PAGE_APPEARANCES.teamsAndServices.iconColorClass,
     );
     expect(screen.getByTestId("app-toolbar")).toHaveClass(
-      "h-[calc(48px+env(safe-area-inset-top))]",
-      "min-h-[calc(48px+env(safe-area-inset-top))]",
+      "h-[calc(48px+var(--app-safe-area-top))]",
+      "min-h-[calc(48px+var(--app-safe-area-top))]",
     );
   });
 
@@ -5255,8 +5255,8 @@ describe("Teams", () => {
     await screen.findByTestId("service-plan-filter-controls");
     await screen.findByTestId("service-plan-results-header");
 
-    expect(toolbar.className).toContain("h-[calc(48px+env(safe-area-inset-top))]");
-    expect(toolbar.className).toContain("min-h-[calc(48px+env(safe-area-inset-top))]");
+    expect(toolbar.className).toContain("h-[calc(48px+var(--app-safe-area-top))]");
+    expect(toolbar.className).toContain("min-h-[calc(48px+var(--app-safe-area-top))]");
     expect(appHeader.className).toContain("contents");
     expect(appHeader.className).not.toContain("transition-[grid-template-rows]");
     expect(tabs.className).toContain("lg:hidden");

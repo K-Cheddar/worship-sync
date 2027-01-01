@@ -41,6 +41,7 @@ describe("PrimaryNavigation", () => {
     renderAt("/teams-and-services/plans");
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(nav).toHaveClass("lg:hidden");
+    expect(nav).toHaveClass("pb-[var(--app-safe-area-bottom)]");
     expect(screen.getByRole("link", { name: "Services" })).toHaveAttribute("aria-current", "page");
     expect(screen.getAllByRole("link")).toHaveLength(5);
     for (const link of screen.getAllByRole("link")) expect(link).toHaveClass("min-h-11");

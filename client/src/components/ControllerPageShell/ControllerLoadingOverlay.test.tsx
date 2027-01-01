@@ -5,6 +5,12 @@ import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
 import { SLOW_STARTUP_MESSAGE_DELAY_MS } from "../../constants";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import type { ControllerStartupInfo } from "../../context/controllerInfo";
+import { GlobalInfoContext } from "../../context/globalInfo";
+
+const setElectronApi = (api: Partial<typeof window.electronAPI> | undefined) => {
+  if (api) window.electronAPI = api as typeof window.electronAPI;
+  else delete window.electronAPI;
+};
 
 const makeStartupInfo = (
   overrides: Partial<ControllerStartupInfo> = {},
@@ -26,6 +32,7 @@ describe("ControllerLoadingOverlay", () => {
   });
 
   afterEach(() => {
+    setElectronApi(undefined);
     jest.useRealTimers();
   });
 
@@ -308,9 +315,340 @@ describe("ControllerLoadingOverlay", () => {
     );
 
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "WorshipSync couldn't sync your changes. Check your connection, then reload to try again.",
+      "WorshipSync couldn't sync your changes. Check your connection, then try again.",
     );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.queryByText(/saved content on this device is available/i)).toBeNull();
+  });
+
+  it("checks the existing Electron updater after terminal database authentication failure", async () => {
+    const checkForUpdates = jest.fn().mockResolvedValue({
+      available: true,
+      updateInfo: { version: "2.60.0" },
+    });
+    const installUpdate = jest.fn().mockResolvedValue({ ok: true });
+    const logout = jest.fn().mockResolvedValue(undefined);
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates,
+      installUpdate,
+    });
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={42}
+          startupInfo={makeStartupInfo({
+            stage: "failed",
+            failure: {
+              kind: "authentication",
+              message: "WorshipSync couldn't verify its database session.",
+            },
+          })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    expect(checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
+    const updateButton = screen.getByRole("button", { name: "Update now" });
+    fireEvent.click(updateButton);
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps authentication recovery available after an Electron update download error", async () => {
+    let reportUpdateError: ((error: { message: string }) => void) | undefined;
+    const checkForUpdates = jest.fn().mockResolvedValue({ available: true });
+    const logout = jest.fn().mockResolvedValue(undefined);
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates,
+      onUpdateError: jest.fn((callback) => {
+        reportUpdateError = callback;
+        return jest.fn();
+      }),
+    });
+
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={42}
+          startupInfo={makeStartupInfo({
+            stage: "failed",
+            failure: { kind: "authentication", message: "Session expired." },
+          })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Update now" })).toBeInTheDocument();
+    act(() => reportUpdateError?.({ message: "download failed" }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The Electron update failed. Sign in again or reconnect to continue.",
+    );
+    expect(screen.queryByRole("button", { name: "Update now" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled();
+  });
+
+  it("disables recovery while installation starts and restores it when installUpdate returns ok false", async () => {
+    let finishInstall: ((result: { ok: true } | { ok: false; error?: string }) => void) | undefined;
+    const installUpdate = jest.fn(() => new Promise<{ ok: true } | { ok: false; error?: string }>((resolve) => {
+      finishInstall = resolve;
+    }));
+    const logout = jest.fn().mockResolvedValue(undefined);
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates: jest.fn().mockResolvedValue({ available: true }),
+      installUpdate,
+    });
+
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={42}
+          startupInfo={makeStartupInfo({
+            stage: "failed",
+            failure: { kind: "authentication", message: "Session expired." },
+          })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Starting update…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeDisabled();
+
+    await act(async () => { finishInstall?.({ ok: false, error: "Install unavailable" }); });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "WorshipSync couldn't start the update. Sign in again or reconnect to continue.",
+    );
+    expect(screen.getByRole("button", { name: "Update now" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled();
+    expect(screen.queryByText(/from About/i)).not.toBeInTheDocument();
+  });
+
+  it("restores authentication recovery when installUpdate rejects", async () => {
+    const logout = jest.fn().mockResolvedValue(undefined);
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates: jest.fn().mockResolvedValue({ available: true }),
+      installUpdate: jest.fn().mockRejectedValue(new Error("Install failed")),
+    });
+
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled());
+
+    expect(screen.getByTestId("database-connection-banner")).toHaveTextContent(
+      "WorshipSync couldn't start the update. Sign in again or reconnect to continue.",
+    );
+    expect(screen.getByRole("button", { name: "Update now" })).toBeEnabled();
+    expect(screen.queryByText(/from About/i)).not.toBeInTheDocument();
+  });
+
+  it("offers sign-in for terminal authentication failure when no Electron update is available", async () => {
+    const checkForUpdates = jest.fn().mockResolvedValue({ available: false });
+    const logout = jest.fn().mockResolvedValue(undefined);
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates,
+    });
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={42}
+          startupInfo={makeStartupInfo({
+            stage: "failed",
+            failure: { kind: "authentication", message: "Session expired." },
+          })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled());
+    expect(logout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { dbProgress: 42, surface: "startup overlay" },
+    { dbProgress: 100, surface: "connection banner" },
+  ])("guards repeated Sign in again clicks and restores the action after logout fails in the $surface", async ({ dbProgress }) => {
+    let rejectLogout: ((reason?: unknown) => void) | undefined;
+    const checkForUpdates = jest.fn(() => new Promise<{ available: boolean }>(() => {}));
+    const logout = jest.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectLogout = reject;
+    }));
+    setElectronApi({
+      isElectron: jest.fn().mockResolvedValue(true),
+      checkForUpdates,
+    });
+    render(
+      <GlobalInfoContext.Provider value={{ logout } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={dbProgress}
+          startupInfo={dbProgress === 100
+            ? makeStartupInfo({ stage: "completed" })
+            : makeStartupInfo({
+                stage: "failed",
+                failure: { kind: "authentication", message: "Session expired." },
+              })}
+          connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+        />
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(checkForUpdates).toHaveBeenCalledTimes(1);
+    const signInButton = screen.getByRole("button", { name: "Sign in again" });
+    fireEvent.click(signInButton);
+    fireEvent.click(signInButton);
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Signing out…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Signing out…" })).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => {
+      rejectLogout?.(new Error("Sign out failed"));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("WorshipSync couldn't open sign in. Try again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeEnabled();
+    expect(logout).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconnects a paired workstation after auth failure without signing out or clearing its pairing", async () => {
+    const logout = jest.fn().mockResolvedValue(undefined);
+    const recoverContentReplication = jest.fn().mockResolvedValue(undefined);
+    render(
+      <GlobalInfoContext.Provider value={{ logout, sessionKind: "workstation" } as never}>
+        <ControllerInfoContext.Provider value={{ recoverContentReplication } as never}>
+          <ControllerLoadingOverlay
+            dbProgress={42}
+            startupInfo={makeStartupInfo({
+              stage: "failed",
+              failure: { kind: "authentication", message: "Session expired." },
+            })}
+            connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+          />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled());
+
+    expect(recoverContentReplication).toHaveBeenCalledTimes(1);
+    expect(logout).not.toHaveBeenCalled();
+  });
+
+  it("offers retry for terminal connection failures and removes the banner after recovery", async () => {
+    const recoverContentReplication = jest.fn().mockResolvedValue(undefined);
+    const status = { status: "failed" as const, failureReason: "server-connection" as const, retryCount: 3 };
+    const makeTree = (connectionStatus: typeof status | { status: "connected"; retryCount: number }) => (
+      <ControllerInfoContext.Provider value={{ recoverContentReplication } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({
+            stage: connectionStatus.status === "failed" ? "failed" : "completed",
+            failure: connectionStatus.status === "failed"
+              ? { kind: "server-connection", message: "The server is unavailable." }
+              : null,
+          })}
+          connectionStatus={connectionStatus}
+        />
+      </ControllerInfoContext.Provider>
+    );
+    const view = render(makeTree(status));
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(recoverContentReplication).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+
+    view.rerender(makeTree({ status: "connected", retryCount: 0 }));
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+  });
+
+  it("clears a terminal authentication banner when the database session recovers", () => {
+    const startupInfo = makeStartupInfo({
+      stage: "failed",
+      failure: { kind: "authentication", message: "Session expired." },
+    });
+    const { rerender } = render(
+      <ControllerLoadingOverlay
+        dbProgress={100}
+        startupInfo={startupInfo}
+        connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+      />,
+    );
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+
+    rerender(
+      <ControllerLoadingOverlay
+        dbProgress={100}
+        startupInfo={startupInfo}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      />,
+    );
+
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+  });
+
+  it("dismisses the failure message without changing the failed sync state", () => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={100}
+        startupInfo={makeStartupInfo({ stage: "completed" })}
+        connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 2 }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sync restored")).not.toBeInTheDocument();
+  });
+
+  it("shows an escalated authentication failure after a connection banner was dismissed", () => {
+    const makeTree = (failureReason: "server-connection" | "authentication", message: string) => (
+      <GlobalInfoContext.Provider value={{ logout: jest.fn() } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", failureReason, retryCount: 2, message }}
+        />
+      </GlobalInfoContext.Provider>
+    );
+    const view = render(makeTree("server-connection", "The server is unavailable."));
+
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+
+    view.rerender(makeTree("authentication", "Sign in again before sync can continue."));
+
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
   });
 
   it("shows no recovery notice for a healthy installation after an app update", () => {

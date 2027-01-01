@@ -1762,7 +1762,7 @@ export const BoardControllerContent = () => {
   return (
     <main
       id="controller-main"
-      className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white"
+      className="safe-area-controller-content flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white"
       style={
         {
           "--scrollbar-width": scrollbarWidth,

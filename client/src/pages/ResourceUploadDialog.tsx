@@ -183,7 +183,7 @@ const ResourceUploadDialog = ({ churchId, onResourcesUploaded, triggerLabel = "U
   return (
     <>
       {!isOpen && isMinimized && !isMinimizedToButton ? createPortal(
-        <div className="pointer-events-auto fixed bottom-1 right-4 z-10 min-w-[320px] max-w-[400px] rounded-lg border border-gray-600 bg-gray-800 p-4 shadow-2xl">
+        <div className="pointer-events-auto fixed bottom-[calc(0.25rem+var(--app-safe-area-bottom))] right-[calc(1rem+var(--app-safe-area-right))] z-10 min-w-[min(320px,calc(100vw-var(--app-safe-area-left)-var(--app-safe-area-right)-2rem))] max-w-[min(400px,calc(100vw-var(--app-safe-area-left)-var(--app-safe-area-right)-2rem))] rounded-lg border border-gray-600 bg-gray-800 p-4 shadow-2xl">
           <div className="flex items-center justify-between gap-2">
             <ResourceTransferProgress transferId={transferId || "resource-upload"} variant="compact" />
             <div className="flex shrink-0 gap-1">

@@ -2184,7 +2184,7 @@ test("church service timezone is stored separately from Chat browser hints", asy
   assert.equal(invalid.statusCode, 400);
 });
 
-test("church default Bible version falls back, normalizes and is admin-only", async (t) => {
+test("church default Bible version follows Controller and Services edit permissions, including paired workstations", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("church_default_bible_version");
   await setDoc(COLLECTIONS.churches, context.churchId, {
@@ -2215,21 +2215,184 @@ test("church default Bible version falls back, normalizes and is admin-only", as
   assert.equal(savedChurch.serviceTimeZone, "America/New_York");
   assert.equal(savedChurch.otherSetting, "preserved");
 
+  const authorizedEditors = [
+    {
+      name: "Controller Music",
+      version: "esv",
+      options: {
+        role: "member",
+        controllerAccess: "music",
+        permissions: { teams: "none", services: "none" },
+      },
+    },
+    {
+      name: "Controller Full",
+      version: "asv",
+      options: {
+        role: "member",
+        controllerAccess: "full",
+        permissions: { teams: "none", services: "none" },
+      },
+    },
+    {
+      name: "Services edit",
+      version: "nkjv",
+      options: {
+        role: "member",
+        controllerAccess: "none",
+        permissions: { teams: "none", services: "edit" },
+      },
+    },
+  ];
+  for (const editor of authorizedEditors) {
+    const editorContext = await createHumanContext(
+      `church_default_bible_version_${editor.name.replaceAll(" ", "_")}`,
+      { churchId: context.churchId, ...editor.options },
+    );
+    const result = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+      context: editorContext,
+      body: { defaultBibleVersion: editor.version },
+    });
+    assert.equal(result.statusCode, 200, `${editor.name} can change the church default`);
+    assert.equal(result.payload.defaultBibleVersion, editor.version);
+  }
+
+  for (const editor of [
+    { appAccess: "music", serviceWorkspaceAccess: false, version: "asv" },
+    { appAccess: "full", serviceWorkspaceAccess: false, version: "nlt" },
+    { appAccess: "view", serviceWorkspaceAccess: true, version: "esv" },
+  ]) {
+    const pairing = await callHandler(authHandlers.createWorkstationPairing, {
+      context,
+      body: {
+        label: `Bible default ${editor.appAccess} ${editor.serviceWorkspaceAccess ? "Services" : "Controller"}`,
+        platformType: "web",
+        appAccess: editor.appAccess,
+        serviceWorkspaceAccess: editor.serviceWorkspaceAccess,
+      },
+    });
+    assert.equal(pairing.statusCode, 200);
+    const redeemed = createRes();
+    await authHandlers.redeemWorkstationPairing(
+      createReq({
+        session: createSession(),
+        body: { token: pairing.payload.pairing.token, platformType: "web" },
+      }),
+      redeemed,
+    );
+    const workstation = {
+      churchId: context.churchId,
+      headers: { "x-workstation-token": redeemed.payload.credential },
+      session: createSession(),
+    };
+    const result = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+      context: workstation,
+      body: { defaultBibleVersion: editor.version },
+    });
+    assert.equal(result.statusCode, 200, `${editor.appAccess} paired workstation can edit the church default`);
+    assert.equal(result.payload.defaultBibleVersion, editor.version);
+  }
+
+  const viewOnlyPairing = await callHandler(authHandlers.createWorkstationPairing, {
+    context,
+    body: { label: "Bible default view-only workstation", platformType: "web", appAccess: "view" },
+  });
+  assert.equal(viewOnlyPairing.statusCode, 200);
+  const viewOnlyRedeemed = createRes();
+  await authHandlers.redeemWorkstationPairing(
+    createReq({
+      session: createSession(),
+      body: { token: viewOnlyPairing.payload.pairing.token, platformType: "web" },
+    }),
+    viewOnlyRedeemed,
+  );
+  const viewOnly = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: {
+      churchId: context.churchId,
+      headers: { "x-workstation-token": viewOnlyRedeemed.payload.credential },
+      session: createSession(),
+    },
+    body: { defaultBibleVersion: "nkjv" },
+  });
+  assert.equal(viewOnly.statusCode, 403);
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "nkjv",
+  }, { merge: true });
+
   const invalid = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
     context,
     body: { defaultBibleVersion: "not-a-translation" },
   });
   assert.equal(invalid.statusCode, 400);
-  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
 
-  const member = await createHumanContext("church_default_bible_version_member", {
-    role: "member",
-  });
-  const unauthorized = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
-    context: member,
+  const unauthorizedEditors = [
+    {
+      name: "controller view",
+      options: {
+        role: "member",
+        controllerAccess: "view",
+        permissions: { teams: "none", services: "none" },
+      },
+    },
+    {
+      name: "controller none and services view",
+      options: {
+        role: "member",
+        controllerAccess: "none",
+        permissions: { teams: "none", services: "view" },
+      },
+    },
+    {
+      name: "no edit permission",
+      options: {
+        role: "member",
+        controllerAccess: "none",
+        permissions: { teams: "none", services: "none" },
+      },
+    },
+  ];
+  for (const editor of unauthorizedEditors) {
+    const editorContext = await createHumanContext(
+      `church_default_bible_version_${editor.name.replaceAll(" ", "_")}`,
+      { churchId: context.churchId, ...editor.options },
+    );
+    await setDoc(COLLECTIONS.churches, context.churchId, {
+      defaultBibleVersion: "nkjv",
+    }, { merge: true });
+    const unauthorized = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+      context: editorContext,
+      body: { defaultBibleVersion: "esv" },
+    });
+    assert.equal(unauthorized.statusCode, 403, `${editor.name} remains blocked`);
+    assert.equal(
+      (await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion,
+      "nkjv",
+      `${editor.name} cannot change the saved default`,
+    );
+  }
+
+  const guestAttempt = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: {
+      churchId: context.churchId,
+      headers: {},
+      session: createSession(),
+    },
     body: { defaultBibleVersion: "esv" },
   });
-  assert.equal(unauthorized.statusCode, 403);
+  assert.ok([401, 403].includes(guestAttempt.statusCode));
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
+
+  const invalidCsrfContext = {
+    ...context,
+    headers: { ...context.headers, "x-csrf-token": "invalid-token" },
+  };
+  const invalidCsrf = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: invalidCsrfContext,
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(invalidCsrf.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
 
   const otherChurchAdmin = await createAdminContext("church_default_bible_version_other_church");
   const crossChurch = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
@@ -2238,7 +2401,52 @@ test("church default Bible version falls back, normalizes and is admin-only", as
     body: { defaultBibleVersion: "esv" },
   });
   assert.equal(crossChurch.statusCode, 403);
-  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nlt");
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
+
+  const otherChurchControllerEditor = await createHumanContext(
+    "church_default_bible_version_other_church_music",
+    {
+      role: "member",
+      controllerAccess: "music",
+      permissions: { teams: "none", services: "none" },
+    },
+  );
+  const crossChurchControllerAccess = await callHandler(
+    authHandlers.updateChurchDefaultBibleVersion,
+    {
+      context: otherChurchControllerEditor,
+      params: { churchId: context.churchId },
+      body: { defaultBibleVersion: "esv" },
+    },
+  );
+  assert.equal(crossChurchControllerAccess.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
+
+  const otherChurch = await createAdminContext("church_default_bible_version_other_workstation");
+  const otherChurchPairing = await callHandler(authHandlers.createWorkstationPairing, {
+    context: otherChurch,
+    body: { label: "Other church Controller", platformType: "web", appAccess: "full" },
+  });
+  assert.equal(otherChurchPairing.statusCode, 200);
+  const otherChurchWorkstation = createRes();
+  await authHandlers.redeemWorkstationPairing(
+    createReq({
+      session: createSession(),
+      body: { token: otherChurchPairing.payload.pairing.token, platformType: "web" },
+    }),
+    otherChurchWorkstation,
+  );
+  const crossChurchWorkstation = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: {
+      churchId: otherChurch.churchId,
+      headers: { "x-workstation-token": otherChurchWorkstation.payload.credential },
+      session: createSession(),
+    },
+    params: { churchId: context.churchId },
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(crossChurchWorkstation.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
 });
 
 test("church service timezone returns a stable revision and emits only on a changed setting", async (t) => {

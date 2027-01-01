@@ -62,10 +62,10 @@ const AppToolbar = ({
       data-app-toolbar
       data-testid="app-toolbar"
       className={cn(
-        "relative grid h-[calc(48px+env(safe-area-inset-top))] min-h-[calc(48px+env(safe-area-inset-top))] w-full shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-gray-700 px-2 pt-[env(safe-area-inset-top)] pb-0 text-base",
+        "relative grid h-[calc(48px+var(--app-safe-area-top))] min-h-[calc(48px+var(--app-safe-area-top))] w-full shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-gray-700 pt-[var(--app-safe-area-top)] pb-0 text-base app-toolbar-safe-padding",
         compactOnMobile
-          ? "sm:grid-cols-[minmax(0,1fr)_auto] sm:px-2 sm:text-base lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-4 lg:px-6 lg:text-lg"
-          : "sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-4 sm:px-4 sm:text-lg lg:px-6",
+          ? "sm:grid-cols-[minmax(0,1fr)_auto] sm:text-base lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-4 lg:text-lg"
+          : "app-toolbar-safe-padding-regular sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-4 sm:text-lg",
       )}
     >
       <div className="flex min-w-0 items-center gap-1 justify-self-start sm:gap-3">

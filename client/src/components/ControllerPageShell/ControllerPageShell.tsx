@@ -81,8 +81,9 @@ const ControllerPageShell = ({
   return (
     <ThumbnailPreviewModeProvider>
       <div
+        data-testid="controller-page-shell-root"
         onClick={onRootClick}
-        className="dark bg-homepage-canvas flex h-dvh w-dvw list-none flex-col overflow-hidden text-white"
+        className="safe-area-controller-content dark bg-homepage-canvas flex h-dvh w-dvw list-none flex-col overflow-hidden text-white"
         style={
           {
             "--scrollbar-width": scrollbarWidth,

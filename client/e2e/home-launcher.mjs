@@ -451,7 +451,7 @@ try {
   assert.ok(await page.getByRole("link", { name: /Current Service Viewer/ }).count() === 1);
   assert.ok(await page.getByRole("link", { name: /Current Service Workspace/ }).count() === 1);
   for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams", "Services", "Scheduling", "Resources", "Administration", "Support", "Privacy policy", "Terms of service"]) {
-    assert.equal(await page.getByRole("link", { name: new RegExp(label, "i") }).count(), 1, `More should expose ${label} for the admin fixture`);
+    assert.equal(await page.getByRole("link", { name: label, exact: true }).count(), 1, `More should expose ${label} for the admin fixture`);
   }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844.png"), animations: "disabled" });

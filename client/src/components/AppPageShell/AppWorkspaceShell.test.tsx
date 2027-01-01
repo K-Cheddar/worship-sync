@@ -113,8 +113,8 @@ it("supports a compact toolbar without hiding the page title from desktop", () =
 
   const toolbar = screen.getByTestId("app-toolbar");
   expect(toolbar).toHaveClass(
-    "h-[calc(48px+env(safe-area-inset-top))]",
-    "min-h-[calc(48px+env(safe-area-inset-top))]",
+    "h-[calc(48px+var(--app-safe-area-top))]",
+    "min-h-[calc(48px+var(--app-safe-area-top))]",
     "lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]",
   );
   expect(screen.getByTestId("app-toolbar-title")).toHaveClass("hidden", "lg:flex");

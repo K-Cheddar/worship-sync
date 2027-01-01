@@ -7,6 +7,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import { resolveCapacitorBuildOutputDirectory } from "./scripts/capacitor-build-staging.mjs";
 import { resolveAndroidDevelopmentEnvironment } from "./scripts/android-development-api.mjs";
+import { requireAndroidReleaseCertificateSha256 } from "./scripts/android-release-certificate.mjs";
 
 const configDir = fileURLToPath(new URL(".", import.meta.url));
 
@@ -16,6 +17,12 @@ export default defineConfig(({ mode }) => {
   const isHerokuBuild = mode === "heroku";
   const isCapacitorBuild = mode === "capacitor" || mode === "capacitor-development";
   const isCapacitorDevelopmentBuild = mode === "capacitor-development";
+  if (isHerokuBuild) {
+    const herokuEnvironment = loadEnv(mode, configDir, "VITE_");
+    process.env.VITE_ANDROID_RELEASE_CERT_SHA256 = requireAndroidReleaseCertificateSha256(
+      process.env.VITE_ANDROID_RELEASE_CERT_SHA256 ?? herokuEnvironment.VITE_ANDROID_RELEASE_CERT_SHA256,
+    );
+  }
   if (isProductionCapacitorBuild) {
     // A local .env.local may set NODE_ENV for web development. Do not let that
     // turn a release APK build into a development bundle or leak its web API URL.

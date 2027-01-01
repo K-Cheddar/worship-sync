@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import UserSection from "./UserSection";
+import ControllerLoadingOverlay from "../../../components/ControllerPageShell/ControllerLoadingOverlay";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import { useChat } from "../../../chat/ChatContext";
@@ -8,7 +9,10 @@ import {
   createMockControllerContext,
   createMockGlobalInfo,
 } from "../../../test/mocks";
-import { trackContentReplication } from "../../../utils/contentReplicationActivity";
+import {
+  beginContentDatabaseSession,
+  trackContentReplication,
+} from "../../../utils/contentReplicationActivity";
 
 jest.mock("../../../chat/ChatContext", () => ({
   useChat: jest.fn(() => null),
@@ -113,13 +117,16 @@ describe("UserSection", () => {
   });
 
   it("uses a compact responsive account summary with a 44px touch target", () => {
+    const databaseName = "toolbar-compact-synced";
+    const contentSession = beginContentDatabaseSession(databaseName);
+    contentSession.markLiveReplicationComplete();
     const globalInfo = createMockGlobalInfo({
       user: "Alex Operator",
       userEmail: "alex@example.com",
       churchName: "Fixture Church",
       sessionKind: "human",
     });
-    const controllerInfo = createMockControllerContext();
+    const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
 
     render(
       <GlobalInfoContext.Provider value={globalInfo as never}>
@@ -134,6 +141,7 @@ describe("UserSection", () => {
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
+    contentSession.release();
   });
 
   it.each(["compact", "responsiveCompact"] as const)(
@@ -176,13 +184,16 @@ describe("UserSection", () => {
   );
 
   it("keeps the application toolbar account summary horizontal and touch accessible", () => {
+    const databaseName = "toolbar-application-synced";
+    const contentSession = beginContentDatabaseSession(databaseName);
+    contentSession.markLiveReplicationComplete();
     const globalInfo = createMockGlobalInfo({
       user: "Alex Operator",
       userEmail: "alex@example.com",
       churchName: "Fixture Church",
       sessionKind: "human",
     });
-    const controllerInfo = createMockControllerContext();
+    const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
 
     render(
       <GlobalInfoContext.Provider value={globalInfo as never}>
@@ -197,11 +208,14 @@ describe("UserSection", () => {
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
     expect(accountButton).toHaveClass("font-normal");
+    contentSession.release();
   });
 
   it("shows Syncing while content replication is active without a pending autosave", () => {
     const databaseName = "toolbar-replication-status";
     const activity = trackContentReplication(databaseName);
+    const contentSession = beginContentDatabaseSession(databaseName);
+    contentSession.markLiveReplicationComplete();
     const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
     render(
       <GlobalInfoContext.Provider value={createMockGlobalInfo() as never}>
@@ -215,15 +229,19 @@ describe("UserSection", () => {
     act(() => activity.setBusy(false));
     expect(screen.getByText("Synced")).toBeInTheDocument();
     activity.release();
+    contentSession.release();
   });
 
   it("fills toolbar height with the responsive account summary and preserves its phone target", () => {
+    const databaseName = "toolbar-responsive-synced";
+    const contentSession = beginContentDatabaseSession(databaseName);
+    contentSession.markLiveReplicationComplete();
     const globalInfo = createMockGlobalInfo({
       user: "Alex Operator",
       churchName: "Fixture Church",
       sessionKind: "human",
     });
-    const controllerInfo = createMockControllerContext();
+    const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
     render(
       <GlobalInfoContext.Provider value={globalInfo as never}>
         <ControllerInfoContext.Provider value={controllerInfo as never}>
@@ -236,6 +254,28 @@ describe("UserSection", () => {
     expect(accountButton).toHaveClass("h-full", "min-h-[44px]!", "max-lg:min-h-[44px]!");
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
+    contentSession.release();
+  });
+
+  it("keeps Syncing when activity is idle but live replication has not caught up", () => {
+    const databaseName = "toolbar-stalled-replication";
+    const contentSession = beginContentDatabaseSession(databaseName);
+    const controllerInfo = createMockControllerContext({
+      db: { name: databaseName } as never,
+      connectionStatus: { status: "connected", retryCount: 0 },
+    });
+
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalInfo() as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+    contentSession.release();
   });
 
   it("does not report Synced after a connection failure and shows retry recovery as Syncing", () => {
@@ -257,9 +297,35 @@ describe("UserSection", () => {
     const view = render(renderSection(failedContext));
     expect(screen.queryByText("Synced")).not.toBeInTheDocument();
     expect(screen.queryByText("Syncing...")).not.toBeInTheDocument();
+    expect(screen.getByText("Sync paused")).toBeInTheDocument();
 
     view.rerender(renderSection(retryingContext));
     expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sync paused")).not.toBeInTheDocument();
+  });
+
+  it("keeps the paused sync indicator after dismissing a connection banner", () => {
+    const controllerInfo = createMockControllerContext({
+      connectionStatus: { status: "failed", failureReason: "server-connection", retryCount: 2 },
+    });
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalInfo() as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <ControllerLoadingOverlay
+            dbProgress={100}
+            connectionStatus={controllerInfo.connectionStatus}
+          />
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
+
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+    expect(screen.getByText("Sync paused")).toBeInTheDocument();
     expect(screen.queryByText("Synced")).not.toBeInTheDocument();
   });
 

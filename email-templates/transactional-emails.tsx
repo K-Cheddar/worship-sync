@@ -98,7 +98,7 @@ export function SignInCodeEmail({
 }: SignInCodeEmailProps) {
   return (
     <WorshipSyncEmailLayout
-      previewText="Use this code to sign in to WorshipSync."
+      previewText={`${code} is your WorshipSync verification code.`}
       title="Your verification code"
     >
       <Text style={bodyText}>Your WorshipSync verification code is:</Text>

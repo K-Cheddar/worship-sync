@@ -31,7 +31,7 @@ const AuthScreenMain = ({
 }: AuthScreenMainProps) => (
   <main
     className={[
-      "flex h-dvh min-h-0 w-full flex-col overflow-y-auto overscroll-y-contain bg-homepage-canvas px-4 py-8 text-white",
+      "safe-area-auth-screen flex h-dvh min-h-0 w-full flex-col overflow-y-auto overscroll-y-contain bg-homepage-canvas text-white",
       className,
     ]
       .filter(Boolean)

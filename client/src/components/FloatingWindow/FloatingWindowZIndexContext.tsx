@@ -57,7 +57,7 @@ const FloatingWindowDock = () => {
   return (
     <div
       data-testid="floating-window-dock"
-      className="pointer-events-none fixed inset-x-0 bottom-12 z-[10000] flex justify-center px-2"
+      className="pointer-events-none fixed inset-x-0 bottom-[calc(3rem+var(--app-safe-area-bottom))] z-[10000] flex justify-center pl-[max(0.5rem,var(--app-safe-area-left))] pr-[max(0.5rem,var(--app-safe-area-right))]"
       style={{ zIndex: FLOATING_WINDOW_DOCK_Z }}
     >
       <div

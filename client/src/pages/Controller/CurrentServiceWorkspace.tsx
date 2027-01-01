@@ -290,7 +290,7 @@ const WorkspacePage = ({
 }: ServiceHeadingProps & {
   children: ReactNode;
 }) => (
-  <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas px-3 pb-3 text-white lg:px-4 lg:pb-4">
+  <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white">
     <AppToolbar
       title={<ServiceHeading
         service={service}
@@ -299,8 +299,10 @@ const WorkspacePage = ({
         timingPlan={timingPlan}
       />}
     />
-    <ChurchServiceTimeZoneNotice area="current service" />
-    {children}
+    <div className="safe-area-current-service-body flex min-h-0 flex-1 flex-col">
+      <ChurchServiceTimeZoneNotice area="current service" />
+      {children}
+    </div>
   </main>
 );
 

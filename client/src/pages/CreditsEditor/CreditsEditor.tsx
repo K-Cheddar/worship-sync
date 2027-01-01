@@ -60,7 +60,6 @@ import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
 import Undo from "../../containers/Toolbar/ToolbarElements/Undo";
 import { setItemListIsLoading } from "../../store/itemListSlice";
 import { initiateOverlayList } from "../../store/overlaysSlice";
-import { useSyncOnReconnect } from "../../hooks";
 import { getChurchDataPath } from "../../utils/firebasePaths";
 import { CREDITS_EDITOR_PAGE_READY, type RootState } from "../../store/store";
 import CreditHistoryDrawer from "../../containers/Credits/CreditHistoryDrawer";
@@ -124,7 +123,6 @@ const CreditsEditor = ({
     connectionStatus,
     startupInfo,
     subscribeToStartupActivity,
-    pullFromRemote,
   } = useContext(ControllerInfoContext) ?? {};
   const [isEditorMobile, setIsEditorMobile] = useState(false);
 
@@ -334,8 +332,6 @@ const CreditsEditor = ({
       dispatch({ type: CREDITS_EDITOR_PAGE_READY });
     }
   }, [creditsInitialized, dispatch]);
-
-  useSyncOnReconnect(pullFromRemote);
 
   useEffect(() => {
     if (!firebaseDb || !churchId) return;

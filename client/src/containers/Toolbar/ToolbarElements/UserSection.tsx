@@ -3,6 +3,7 @@ import { useContext, useState, useEffect, useMemo, useCallback, useSyncExternalS
 import { onAuthStateChanged } from "firebase/auth";
 import {
   Cloud,
+  CloudOff,
   Users,
   Save,
   LogOut,
@@ -34,7 +35,11 @@ import { resolveChurchToolbarLogoUrl } from "../../../utils/churchBranding";
 import type { Instance } from "../../../types";
 import { useSelector } from "../../../hooks";
 import { selectAnyAutosavePending } from "../../../store/autosaveIndicatorSlice";
-import { isContentReplicationIdle, subscribeToContentActivity } from "../../../utils/contentReplicationActivity";
+import {
+  hasSuccessfulLiveContentReplication,
+  isContentReplicationIdle,
+  subscribeToContentActivity,
+} from "../../../utils/contentReplicationActivity";
 import ChatLauncher from "../../../chat/ChatLauncher";
 import { useChat } from "../../../chat/ChatContext";
 
@@ -121,9 +126,29 @@ const UserSection = ({
     useCallback(() => Boolean(databaseName && !isContentReplicationIdle(databaseName)), [databaseName]),
     () => false,
   );
-  const syncPending = anyAutosavePending || isContentReplicationBusy ||
-    connectionStatus?.status === "retrying";
-  const syncSettled = !syncPending && connectionStatus?.status === "connected";
+  const hasCurrentLiveReplication = useSyncExternalStore(
+    subscribeToContentActivity,
+    useCallback(() => Boolean(databaseName && hasSuccessfulLiveContentReplication(databaseName)), [databaseName]),
+    () => false,
+  );
+  const syncFailed = connectionStatus?.status === "failed";
+  const syncPending = !syncFailed && (anyAutosavePending || isContentReplicationBusy ||
+    (connectionStatus?.status === "connected" && !isDemo && Boolean(databaseName) && !hasCurrentLiveReplication) ||
+    connectionStatus?.status === "retrying");
+  const syncSettled = !syncFailed && !syncPending && hasCurrentLiveReplication &&
+    connectionStatus?.status === "connected";
+  let syncSummary = "";
+  let syncSummaryClass = "";
+  if (syncFailed) {
+    syncSummary = "Sync paused";
+    syncSummaryClass = "text-amber-300";
+  } else if (syncPending) {
+    syncSummary = "Syncing...";
+    syncSummaryClass = "text-gray-400";
+  } else if (syncSettled) {
+    syncSummary = "Synced";
+    syncSummaryClass = "text-emerald-400";
+  }
 
   useEffect(() => {
     if (sessionKind !== "human") {
@@ -274,11 +299,13 @@ const UserSection = ({
               <span data-testid="toolbar-sync-summary" className="contents max-md:inline-flex max-md:min-w-[4.5rem] max-md:items-center max-md:justify-center max-md:gap-1 max-md:whitespace-nowrap">
                 {syncPending ? (
                   <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
+                ) : syncFailed ? (
+                  <CloudOff className="size-3.5 shrink-0 text-amber-300" aria-label="Sync paused" />
                 ) : syncSettled ? (
                   <Cloud className="size-3.5 text-emerald-400" aria-label="Synced" />
                 ) : <span className="size-3.5 shrink-0" aria-hidden />}
-                <span className={`min-w-[3.5rem] text-xs max-md:min-w-0 ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}>
-                  {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
+                <span className={`min-w-[3.5rem] text-xs max-md:min-w-0 ${syncSummaryClass}`}>
+                  {syncSummary}
                 </span>
               </span>
               <span data-testid="toolbar-display-name" className="max-w-28 truncate text-sm font-semibold max-md:max-w-full max-md:text-center">
@@ -303,7 +330,7 @@ const UserSection = ({
             data-testid="toolbar-account-summary"
             className={`flex min-w-0 flex-col gap-1 items-start text-left ${ACCOUNT_TRIGGER_MAX_W} ${variant === "responsiveCompact" ? "max-lg:flex-row max-lg:items-center max-lg:gap-2 max-lg:max-w-none max-md:w-full max-md:max-w-[6.5rem] max-md:flex-col max-md:items-center max-md:gap-0.5" : ""}`}
           >
-            {(!isDemo || syncPending) ? (
+            {(!isDemo || syncPending || syncFailed) ? (
               <div data-testid="toolbar-sync-summary" className={`flex w-full min-w-0 items-center gap-1 ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:shrink-0 max-md:w-full max-md:min-w-[4.5rem] max-md:justify-center" : ""}`}>
                 <div
                   className="flex min-w-0 flex-1 items-center gap-1 text-xs font-medium"
@@ -316,14 +343,16 @@ const UserSection = ({
                   >
                     {syncPending ? (
                       <Spinner size="xs" className="shrink-0 text-gray-400" />
+                    ) : syncFailed ? (
+                      <CloudOff className="size-3.5 shrink-0 text-amber-300" />
                     ) : syncSettled ? (
                       <Cloud className="size-3.5 shrink-0 text-emerald-400" />
                     ) : null}
                   </span>
                   <span
-                    className={`min-w-15 leading-none ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}
+                    className={`min-w-15 leading-none ${syncSummaryClass}`}
                   >
-                    {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
+                    {syncSummary}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">

@@ -30,6 +30,19 @@ export const hasFullControllerAccess = (access?: ControllerAccess | null): boole
 export const canEditSongContent = (access?: ControllerAccess | null): boolean =>
   access === "full" || access === "music";
 
+export const canEditChurchDefaultBibleVersion = (session: {
+  loginState?: string | null;
+  sessionKind?: string | null;
+  role?: string | null;
+  controllerAccess?: ControllerAccess | null;
+  canEditServices?: boolean;
+}): boolean =>
+  session.loginState === "success" &&
+  (session.sessionKind === "human" || session.sessionKind === "workstation") &&
+  (session.role === "admin" ||
+    canEditSongContent(session.controllerAccess) ||
+    session.canEditServices === true);
+
 // Temporary alias for workstation and older call sites. New auth code uses the
 // explicitly named Controller helpers above.
 export const isViewOnlyAccess = isControllerViewOnly;

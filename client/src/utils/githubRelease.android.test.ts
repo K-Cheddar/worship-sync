@@ -1,6 +1,7 @@
 import {
   isAndroidUpdateAvailable,
   parseLatestAndroidReleaseList,
+  readAndroidReleaseAssetText,
   type AndroidReleaseInfo,
 } from "./githubRelease";
 
@@ -65,6 +66,37 @@ const verification = {
 };
 
 describe("Android GitHub release discovery", () => {
+  it("recognizes the currently published v2.60.0 APK and exact sidecar asset names", async () => {
+    const result = await parseLatestAndroidReleaseList([release("2.60.0")], verification);
+
+    expect(result).toEqual({
+      status: "available",
+      release: {
+        versionName: "2.60.0",
+        versionCode: 2_060_000,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.60.0/WorshipSync-Android-2.60.0.apk",
+        sha256: apkSha256,
+        signingCertificateSha256: certificateFingerprint,
+      },
+    });
+  });
+
+  it("reads small GitHub release sidecars through the octet-stream asset endpoint", async () => {
+    const asset = release("2.60.0").assets[1];
+    const body = buildSidecars("2.60.0").metadata;
+    const fetcher = jest.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => null },
+      body: null,
+      text: async () => body,
+    });
+
+    await expect(readAndroidReleaseAssetText(asset, fetcher)).resolves.toBe(body);
+    expect(fetcher).toHaveBeenCalledWith(asset.url, {
+      headers: { Accept: "application/octet-stream" },
+    });
+  });
+
   it("selects the newest stable release after validating its metadata and checksum", async () => {
     const wrongOrigin = release("2.56.0");
     wrongOrigin.assets[0].browser_download_url = "https://example.com/app.apk";
@@ -159,10 +191,12 @@ describe("Android GitHub release discovery", () => {
   });
 
   it("does not advertise official APKs without a trusted official signing fingerprint", async () => {
+    const loadAssetText = jest.fn(loadSidecar);
     expect(await parseLatestAndroidReleaseList([release("2.54.0")], {
-      loadAssetText: loadSidecar,
+      loadAssetText,
       expectedCertificateFingerprint: "",
     })).toEqual({ status: "none" });
+    expect(loadAssetText).not.toHaveBeenCalled();
   });
 
   it("offers an update only when its versionCode is higher than the installed code", () => {
