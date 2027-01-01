@@ -1,3 +1,21 @@
+# [2.61.0](https://github.com/K-Cheddar/worship-sync/compare/v2.60.1...v2.61.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **android:** move release discovery to backend ([8674bdd](https://github.com/K-Cheddar/worship-sync/commit/8674bddb6fb4587ce3d9540d8612dd88140aee27))
+* minor ui tweaks ([a278e2e](https://github.com/K-Cheddar/worship-sync/commit/a278e2e75b38261a069c726c3adc266cc1bf8fc5))
+* **sync:** address controller and recovery regressions ([487a859](https://github.com/K-Cheddar/worship-sync/commit/487a85924f28b6356925baa1db7ac3b0d77c5d6f))
+* **sync:** improve native synchronization recovery ([61749eb](https://github.com/K-Cheddar/worship-sync/commit/61749ebebbddca6eda3eacae87f1a21296d128b0))
+* **sync:** recover stalled board live replication ([d0e2a44](https://github.com/K-Cheddar/worship-sync/commit/d0e2a443f27f70a2f09f03754e1a1f66a437afe7))
+* **ui:** correct floating window safe areas ([8c33596](https://github.com/K-Cheddar/worship-sync/commit/8c335964eee9bb120db4cd3156252346120eccc4))
+
+
+### Features
+
+* improve song details and rehearsal playback ([dbbe2aa](https://github.com/K-Cheddar/worship-sync/commit/dbbe2aa3c260bc02a14af9db4bfaa087fa51c972))
+* **sync:** improve initial loading experience ([cad45c1](https://github.com/K-Cheddar/worship-sync/commit/cad45c1d5b595f5e8c06a9c32b3db399727e6c05))
+
 ## [2.60.1](https://github.com/K-Cheddar/worship-sync/compare/v2.60.0...v2.60.1) (2027-01-01)
 
 
