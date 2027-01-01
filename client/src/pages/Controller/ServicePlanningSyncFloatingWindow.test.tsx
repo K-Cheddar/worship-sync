@@ -1184,7 +1184,7 @@ describe("ServicePlanningSyncFloatingWindow", () => {
         "max-h-[min(var(--radix-popper-available-height),65vh,24rem)]",
       );
       expect(screen.getByTestId("floating-window")).toHaveStyle({
-        maxHeight: `min(${Math.max(height - 32, 240)}px, 100vh)`,
+        maxHeight: `min(${Math.max(height - 32, 240)}px, calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom)))`,
       });
       unmount();
     } finally {
