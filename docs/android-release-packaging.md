@@ -7,14 +7,20 @@ This runbook covers reproducible APK packaging and future release attachment. It
 - Application ID: `net.worshipsync.app`.
 - Android minimum: API 24 (Android 7.0). The release verifier requires an ARM64 build and records every ABI actually present in the universal APK.
 - Release signing is optional for normal debug work and mandatory for the signed release command and official CI job. The Gradle release build never falls back to the Android debug key.
-- The permanent WorshipSync signing identity has not been generated or configured.
-- `ANDROID_RELEASE_ENABLED` defaults to unset/false. Official APK builds and attachment remain off until you configure the key and explicitly set that repository variable to `true`.
-- The GitHub repository is public, so published GitHub Release assets are suitable for direct public downloads. On December 4, 2026, the public release list was checked across its latest 100 entries; none contains the Android APK, metadata, and checksum trio. No real sidecar was available to retrieve, and the website has no Android download action to show today. [WorshipSync releases](https://github.com/K-Cheddar/worship-sync/releases)
-- The Android GitHub Actions workflow has been added but has not run. Source review is not a workflow execution.
+- The public `v2.60.0` release lists the expected `WorshipSync-Android-2.60.0.apk`, JSON metadata, and `.apk.sha256` assets. The release API returned all three assets as uploaded. [WorshipSync releases](https://github.com/K-Cheddar/worship-sync/releases)
+- Release discovery still requires the website build to include the trusted signing fingerprint. This checkout cannot read the production Heroku configuration or retrieve the sidecar text bodies, so the live Heroku pin and published metadata/checksum contents remain unverified here.
 - Phase 5C produced a test-channel APK with a disposable signing key. That artifact predates native controller enablement and is not a Phase 5D test build. Do not use it for controller or upgrade verification.
 - Android packaging now verifies that the selected CouchDB auth mode matches the selected API's read-only `/api/version` response. This checkout has no explicit local mode, and this environment cannot reach the public API, so a current APK has not been produced here.
 - Development and production Capacitor builds now use separate asset directories. Development defaults to the local API and validates the resolved endpoint and built assets before sync/install; the production build still verifies its selected backend auth mode and audits production assets.
 - Release discovery validates official channel, application ID, version, ABI, APK URL, metadata, checksum, and the trusted signing certificate. It accepts either supported CouchDB auth mode without comparing that release mode with the installed client's mode, so legacy clients can discover a signed scoped-mode update. Backend-mode compatibility remains a packaging check against the selected API's `/api/version`.
+
+## Android download discovery in the Heroku web build
+
+The client compiles `VITE_ANDROID_RELEASE_CERT_SHA256` into its browser bundle and rejects APK metadata whose signing-certificate fingerprint does not match it. The Heroku web build must receive the same public SHA-256 fingerprint used as `ANDROID_RELEASE_CERT_SHA256` by the Android release workflow. A missing or malformed value now stops `npm run build:heroku` instead of silently hiding the APK option.
+
+Check the production app with `heroku config:get VITE_ANDROID_RELEASE_CERT_SHA256 --app <APP>` and compare the result with the configured `ANDROID_RELEASE_CERT_SHA256` repository variable. If it is missing, set the verified certificate fingerprint on the web app, then deploy a new build. The value is public certificate metadata; never use an APK signing password or keystore contents here.
+
+The Heroku deployment workflow pushes source to the app, so a GitHub Actions environment variable does not automatically become a Heroku build variable. Heroku classic buildpacks expose config vars during builds. Heroku Cloud Native Buildpacks expose config vars at runtime only by default, so the Vite build needs the Build Time Config Vars feature to be enabled for that app. That feature exposes all app config vars to buildpacks; review it before enabling because other config vars may be secret. See [Heroku config vars](https://devcenter.heroku.com/articles/config-vars) and [Heroku Node.js Cloud Native Buildpack builds](https://devcenter.heroku.com/articles/nodejs-cloud-native-buildpack-builds).
 
 ## Phase 5E local verification — December 4, 2026
 
@@ -91,6 +97,7 @@ The build also needs these **repository variables**. They are public client conf
 - `VITE_FIREBASE_APP_ID`
 - `VITE_COUCHDB_AUTH_MODE` — explicitly set to `legacy` or `scoped` to match the selected backend.
 - `ANDROID_RELEASE_CERT_SHA256` — the SHA-256 fingerprint of the established production signing certificate. Set this only after the permanent signing identity has been created and verified.
+- `VITE_ANDROID_RELEASE_CERT_SHA256` — the same certificate fingerprint for the Heroku web build, so Android browsers only see an APK signed by the trusted WorshipSync identity.
 
 Never put `COUCHDB_USER`, `COUCHDB_PASSWORD`, service account keys, server credentials, or release signing values in `VITE_` variables. Release CI uses the controlled repository variable `VITE_COUCHDB_AUTH_MODE`; it no longer assumes `legacy`. Before building, the packaging verifier reads `/api/version` from the selected `VITE_CAPACITOR_API_URL` and requires its advertised `couchDbAuthMode` to match. A missing or unreachable API, unknown backend mode, or mismatch stops packaging. This check is read-only and does not sign in or modify data. Do not set the release mode until the intended deployment is confirmed.
 
