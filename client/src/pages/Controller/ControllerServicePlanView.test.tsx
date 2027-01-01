@@ -8,6 +8,7 @@ import { hydrateItemCache } from "../../store/allDocsSlice";
 import { getServiceFlowProgress } from "../../services/serviceFlowProgress";
 import FloatingWindow from "../../components/FloatingWindow/FloatingWindow";
 import { FloatingWindowZIndexProvider } from "../../components/FloatingWindow/FloatingWindowZIndexContext";
+import { RehearsalPlaybackProvider } from "../../components/RehearsalPlayer/RehearsalPlaybackContext";
 import ControllerServicePlanView from "./ControllerServicePlanView";
 import { buildServicePlanFlowSnapshot } from "../buildServicePlanFlowSnapshot";
 import { getServicePlanLiveProgress } from "../Services/servicePlanLive";
@@ -97,7 +98,7 @@ const RouteProbe = () => {
 const TestProviders = ({ children }: { children: React.ReactNode }) => (
   <Provider store={store}>
     <MemoryRouter initialEntries={["/controller"]}>
-      {children}
+      <RehearsalPlaybackProvider>{children}</RehearsalPlaybackProvider>
     </MemoryRouter>
   </Provider>
 );
@@ -108,15 +109,17 @@ const renderInFloatingWindow = (ui: React.ReactNode) => render(
   <Provider store={store}>
     <MemoryRouter initialEntries={["/controller"]}>
       <FloatingWindowZIndexProvider>
-        <FloatingWindow
-          title="Service Plan"
-          onClose={jest.fn()}
-          resizable={false}
-          defaultWidth={760}
-          defaultHeight={620}
-        >
-          {ui}
-        </FloatingWindow>
+        <RehearsalPlaybackProvider>
+          <FloatingWindow
+            title="Service Plan"
+            onClose={jest.fn()}
+            resizable={false}
+            defaultWidth={760}
+            defaultHeight={620}
+          >
+            {ui}
+          </FloatingWindow>
+        </RehearsalPlaybackProvider>
       </FloatingWindowZIndexProvider>
     </MemoryRouter>
   </Provider>,
