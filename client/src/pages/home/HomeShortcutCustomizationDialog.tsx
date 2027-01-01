@@ -7,7 +7,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Check, Grip, Plus, X } from "lucide-react";
+import { Check, Grip, Plus, RotateCcw, X } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Modal from "../../components/Modal/Modal";
 import {
@@ -356,9 +356,10 @@ const HomeShortcutCustomizationDialog = ({
         <Button
           type="button"
           variant="tertiary"
+          svg={RotateCcw}
           padding="px-1.5 py-1"
           gap="gap-1"
-          className="min-w-0 flex-1 justify-start text-xs sm:text-sm"
+          className="text-xs sm:text-sm"
           onClick={() => {
             (isQuick ? setDraftIds : setDraftNavigationIds)(currentRecommendedIds.slice(0, currentMax));
             if (isQuick) setResetShortcuts(true);
@@ -366,14 +367,13 @@ const HomeShortcutCustomizationDialog = ({
             setSaveError("");
           }}
         >
-          <span className="block min-w-0 truncate">Restore defaults</span>
+          Restore defaults
         </Button>
         <div className="ml-auto flex shrink-0 flex-nowrap gap-1">
           <Button
             type="button"
             variant="secondary"
             svg={X}
-            iconSize="xs"
             padding="px-1.5 py-1"
             gap="gap-1"
             className="text-xs sm:text-sm"
@@ -385,7 +385,6 @@ const HomeShortcutCustomizationDialog = ({
             type="button"
             variant="primary"
             svg={Check}
-            iconSize="xs"
             padding="px-1.5 py-1"
             gap="gap-1"
             className="text-xs sm:text-sm"
