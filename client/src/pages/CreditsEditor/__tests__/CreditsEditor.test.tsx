@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { BrowserRouter } from "react-router-dom";
@@ -310,7 +310,11 @@ describe("CreditsEditor", () => {
       expect(screen.getByText(/reported progress for a while/)).toBeInTheDocument();
       expect(screen.getByRole("img", { name: "WorshipSync" })).toBeInTheDocument();
       expect(screen.getByText("7% complete")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Retry startup" })).toBeInTheDocument();
+      const retryButton = screen.getByRole("button", { name: "Retry startup" });
+      const inertContent = screen.getByTestId("credits-editor-content");
+      expect(inertContent).toHaveAttribute("inert");
+      expect(within(inertContent).queryByRole("button", { name: "Retry startup" })).toBeNull();
+      expect(retryButton).toBeInTheDocument();
     } finally {
       jest.useRealTimers();
     }

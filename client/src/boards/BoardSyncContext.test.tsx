@@ -343,7 +343,7 @@ describe("BoardSyncProvider auth gating", () => {
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
   });
 
-  it("keeps a healthy idle board listener and retries an active listener that made no progress after foreground grace", async () => {
+  it("requires a fresh post-resume board state and restarts an unfinished initial pull", async () => {
     const initialPulls: MockPouchEvent[] = [];
     const liveSyncs: MockPouchEvent[] = [];
     const localDbs: Array<{ name: string; close: jest.Mock }> = [];
@@ -384,15 +384,67 @@ describe("BoardSyncProvider auth gating", () => {
     act(() => liveSyncs[0].emit("paused"));
 
     const recover = mockNativeRecoveryListeners.at(-1)!;
-    act(() => recover({ reason: "foreground", interruptedAt: Date.now() - 15_000, native: true }));
-    expect(liveSyncs).toHaveLength(1);
-    expect(localDbs[0].close).not.toHaveBeenCalled();
-
-    act(() => liveSyncs[0].emit("active"));
-    act(() => recover({ reason: "foreground", interruptedAt: Date.now() - 15_000, native: true }));
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
     await waitFor(() => expect(initialPulls).toHaveLength(2));
     expect(liveSyncs[0].cancel).toHaveBeenCalledTimes(1);
     expect(localDbs[0].close).toHaveBeenCalled();
+
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    const resumedAt = performance.now() - 1;
+    act(() => liveSyncs[1].emit("paused"));
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: resumedAt - 15_000,
+      resumedAt,
+      native: true,
+    }));
+    expect(initialPulls).toHaveLength(2);
+    view.unmount();
+  });
+
+  it("restarts a board pull interrupted before the initial replication reports activity", async () => {
+    const initialPulls: MockPouchEvent[] = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        return {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+      }
+      return {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0, doc_count: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => createMockPouchEvent()),
+      };
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "user-1",
+      loginState: "success",
+    });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+
+    await waitFor(() => expect(initialPulls).toHaveLength(2));
     view.unmount();
   });
 

@@ -724,11 +724,56 @@ describe("ControllerInfoProvider", () => {
 
     await act(async () => initialPullHandles[1].emit("complete", { ok: true }));
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const resumedAt = performance.now() - 1;
     act(() => liveSyncHandles[0].emit("paused"));
     const recover = mockNativeRecoveryListeners.at(-1)!;
-    act(() => recover({ reason: "foreground", interruptedAt: Date.now() - 15_000, native: true }));
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: resumedAt - 15_000,
+      resumedAt,
+      native: true,
+    }));
     expect(liveSyncHandles).toHaveLength(1);
     expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
+  });
+
+  it("restarts content replication when its idle state predates foreground return", async () => {
+    completeInitialPullAutomatically = false;
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    await act(async () => initialPullHandles[0].emit("complete", { ok: true }));
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    act(() => liveSyncHandles[0].emit("paused"));
+
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(2));
+    expect(liveSyncHandles[0].cancel).toHaveBeenCalled();
+  });
+
+  it("restarts the initial content pull when foreground returns without fresh replication state", async () => {
+    completeInitialPullAutomatically = false;
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(2));
   });
 
   it("shows an indeterminate resuming state when saved data makes a fresh progress baseline unreliable", async () => {

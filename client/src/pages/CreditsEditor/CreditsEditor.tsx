@@ -547,11 +547,7 @@ const CreditsEditor = ({
         </div>
       )}
 
-      <div
-        data-testid="credits-editor-content"
-        inert={!embeddedInOverlayController && !contentReady}
-        className="relative flex min-h-0 flex-1 gap-2 px-4 pb-4"
-      >
+      <div className="relative flex min-h-0 flex-1">
         {!embeddedInOverlayController && (
           <ControllerLoadingOverlay
             dbProgress={dbProgress}
@@ -560,25 +556,31 @@ const CreditsEditor = ({
             subscribeToStartupActivity={subscribeToStartupActivity}
           />
         )}
-        <CreditsEditorContainer
-          className={isPreviewOpen ? "max-md:hidden" : ""}
-          isMobile={isEditorMobile}
-        />
-
-        <section
-          data-testid="credits-preview-container"
-          className={cn(
-            "flex-1 text-center flex flex-col",
-            !isPreviewOpen && "max-md:hidden"
-          )}
+        <div
+          data-testid="credits-editor-content"
+          inert={!embeddedInOverlayController && !contentReady}
+          className="flex min-h-0 flex-1 gap-2 px-4 pb-4"
         >
-          <h2 className="text-lg font-semibold min-h-0">Preview</h2>
-          {creditsLoading ? (
-            <CreditsPreviewSkeleton />
-          ) : (
-            <Credits isPreview credits={list} />
-          )}
-        </section>
+          <CreditsEditorContainer
+            className={isPreviewOpen ? "max-md:hidden" : ""}
+            isMobile={isEditorMobile}
+          />
+
+          <section
+            data-testid="credits-preview-container"
+            className={cn(
+              "flex-1 text-center flex flex-col",
+              !isPreviewOpen && "max-md:hidden"
+            )}
+          >
+            <h2 className="text-lg font-semibold min-h-0">Preview</h2>
+            {creditsLoading ? (
+              <CreditsPreviewSkeleton />
+            ) : (
+              <Credits isPreview credits={list} />
+            )}
+          </section>
+        </div>
       </div>
       <CreditsSettingsDrawer
         isOpen={creditsSettingsDrawerOpen}

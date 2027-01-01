@@ -227,6 +227,7 @@ describe("subscribeToNativeRecovery", () => {
     expect(recover).toHaveBeenCalledWith({
       reason: "foreground",
       interruptedAt: expect.any(Number),
+      resumedAt: expect.any(Number),
       native: true,
     });
     unsubscribe();
@@ -245,6 +246,7 @@ describe("subscribeToNativeRecovery", () => {
     expect(recover).toHaveBeenCalledWith({
       reason: "foreground",
       interruptedAt: expect.any(Number),
+      resumedAt: expect.any(Number),
       native: false,
     });
     unsubscribe();

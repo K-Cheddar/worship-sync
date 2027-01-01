@@ -5,7 +5,13 @@ const RECOVERY_DEDUPE_MS = 1_000;
 const FOREGROUND_RECOVERY_GRACE_MS = 15_000;
 
 export type NativeRecoveryEvent =
-  | { reason: "foreground"; interruptedAt: number; native: boolean }
+  | {
+      reason: "foreground";
+      interruptedAt: number;
+      /** Monotonic timestamp used to require replication evidence after resume. */
+      resumedAt: number;
+      native: boolean;
+    }
   | { reason: "connectivity"; interruptedAt: number | null };
 
 /** Subscribe once per provider and recover sync after a meaningful app interruption. */
@@ -36,15 +42,16 @@ export const subscribeToNativeRecovery = (
     recover(event);
   };
   const scheduleForegroundRecovery = (interruptedAt: number) => {
+    const resumedAt = performance.now();
     if (!native) {
-      dispatchRecovery({ reason: "foreground", interruptedAt, native: false });
+      dispatchRecovery({ reason: "foreground", interruptedAt, resumedAt, native: false });
       return;
     }
     cancelForegroundRecovery();
     foregroundRecoveryTimeout = setTimeout(() => {
       foregroundRecoveryTimeout = undefined;
       if (wasBackgrounded) return;
-      dispatchRecovery({ reason: "foreground", interruptedAt, native: true });
+      dispatchRecovery({ reason: "foreground", interruptedAt, resumedAt, native: true });
     }, FOREGROUND_RECOVERY_GRACE_MS);
   };
 

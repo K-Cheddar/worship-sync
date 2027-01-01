@@ -231,7 +231,7 @@ test("does not follow an untrusted asset redirect and never fetches its destinat
   assert.equal(actual.requestedUrls.length, 0);
 });
 
-test("times out, reports rate limits and network failures as unavailable, and recovers without caching failures", async () => {
+test("times out and caches rate limits and network failures briefly before recovery", async () => {
   const timeoutService = createAndroidReleaseService({
     expectedCertificateFingerprint: fingerprint,
     timeoutMs: 5,
@@ -247,8 +247,11 @@ test("times out, reports rate limits and network failures as unavailable, and re
     () => { throw new Error("network unavailable"); },
   ]) {
     let shouldFail = true;
+    let currentTime = 100;
+    let listRequests = 0;
     const valid = createReleaseFetcher([fixtureRelease()], fixtureSidecars());
     const fetcher = async (url, options) => {
+      if (url === androidReleaseConstants.releasesUrl) listRequests += 1;
       if (url === androidReleaseConstants.releasesUrl && shouldFail) {
         shouldFail = false;
         return failure();
@@ -258,11 +261,35 @@ test("times out, reports rate limits and network failures as unavailable, and re
     const service = createAndroidReleaseService({
       expectedCertificateFingerprint: fingerprint,
       fetcher,
+      now: () => currentTime,
       logger: { warn: () => {}, info: () => {} },
     });
     assert.deepEqual(await service.lookup(), { status: "unavailable" });
+    assert.deepEqual(await service.lookup(), { status: "unavailable" });
+    assert.equal(listRequests, 1);
+    currentTime += androidReleaseConstants.failureCacheMs;
     assert.equal((await service.lookup()).status, "available");
+    assert.equal(listRequests, 2);
   }
+});
+
+test("bounds the complete release lookup deadline across sidecar requests", async () => {
+  const service = createAndroidReleaseService({
+    expectedCertificateFingerprint: fingerprint,
+    timeoutMs: 1_000,
+    lookupTimeoutMs: 20,
+    fetcher: async (url, { signal }) => {
+      if (url === androidReleaseConstants.releasesUrl) return jsonResponse([fixtureRelease()]);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+    logger: { warn: () => {}, info: () => {} },
+  });
+
+  const startedAt = Date.now();
+  assert.deepEqual(await service.lookup(), { status: "unavailable" });
+  assert.ok(Date.now() - startedAt < 500, "the lookup should honor its overall deadline");
 });
 
 test("caches verified results for fifteen minutes and deduplicates concurrent lookups", async () => {
@@ -291,15 +318,16 @@ test("caches verified results for fifteen minutes and deduplicates concurrent lo
   assert.equal(listRequests, 2);
 });
 
-test("does not cache an unavailable lookup or an invalid metadata result", async () => {
+test("backs off repeated upstream failures and short-caches invalid metadata", async () => {
   let listRequests = 0;
-  let fail = true;
+  let failuresRemaining = 2;
+  let currentTime = 100;
   const valid = createReleaseFetcher([fixtureRelease()], fixtureSidecars());
   const fetcher = async (url, options) => {
     if (url === androidReleaseConstants.releasesUrl) {
       listRequests += 1;
-      if (fail) {
-        fail = false;
+      if (failuresRemaining > 0) {
+        failuresRemaining -= 1;
         throw new Error("temporary network error");
       }
     }
@@ -308,11 +336,19 @@ test("does not cache an unavailable lookup or an invalid metadata result", async
   const service = createAndroidReleaseService({
     expectedCertificateFingerprint: fingerprint,
     fetcher,
+    now: () => currentTime,
     logger: { warn: () => {}, info: () => {} },
   });
   assert.equal((await service.lookup()).status, "unavailable");
-  assert.equal((await service.lookup()).status, "available");
+  assert.equal((await service.lookup()).status, "unavailable");
+  assert.equal(listRequests, 1);
+  currentTime += androidReleaseConstants.failureCacheMs;
+  assert.equal((await service.lookup()).status, "unavailable");
+  assert.equal((await service.lookup()).status, "unavailable");
   assert.equal(listRequests, 2);
+  currentTime += androidReleaseConstants.failureCacheMs * 2;
+  assert.equal((await service.lookup()).status, "available");
+  assert.equal(listRequests, 3);
 
   const invalid = createReleaseFetcher([fixtureRelease()], {
     ...fixtureSidecars(),
@@ -321,11 +357,40 @@ test("does not cache an unavailable lookup or an invalid metadata result", async
   const invalidService = createAndroidReleaseService({
     expectedCertificateFingerprint: fingerprint,
     fetcher: invalid.fetcher,
+    now: () => currentTime,
     logger: { warn: () => {}, info: () => {} },
   });
   assert.deepEqual(await invalidService.lookup(), { status: "none" });
   assert.equal((await invalidService.lookup()).status, "none");
+  assert.equal(invalid.requestedUrls.filter((url) => url === androidReleaseConstants.releasesUrl).length, 1);
+  currentTime += androidReleaseConstants.negativeCacheMs;
+  assert.equal((await invalidService.lookup()).status, "none");
   assert.equal(invalid.requestedUrls.filter((url) => url === androidReleaseConstants.releasesUrl).length, 2);
+});
+
+test("caps exponential failure caching at the configured maximum backoff", async () => {
+  let currentTime = 100;
+  let listRequests = 0;
+  const service = createAndroidReleaseService({
+    expectedCertificateFingerprint: fingerprint,
+    now: () => currentTime,
+    fetcher: async () => {
+      listRequests += 1;
+      return response("upstream unavailable", 503);
+    },
+    logger: { warn: () => {}, info: () => {} },
+  });
+
+  let nextBackoff = androidReleaseConstants.failureCacheMs;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    assert.deepEqual(await service.lookup(), { status: "unavailable" });
+    const requestCount = listRequests;
+    assert.deepEqual(await service.lookup(), { status: "unavailable" });
+    assert.equal(listRequests, requestCount);
+    currentTime += nextBackoff;
+    nextBackoff = Math.min(nextBackoff * 2, androidReleaseConstants.maxFailureBackoffMs);
+  }
+  assert.equal(listRequests, 6);
 });
 
 test("emits sanitized diagnostics that distinguish GitHub failures from metadata rejection", async () => {

@@ -42,7 +42,7 @@ type TrackedReplication = {
   result: Promise<void>;
   settled: Promise<void>;
   state: "starting" | "active" | "idle" | "retrying" | "failed" | "complete";
-  lastProgressAt: number;
+  lastStateAt: number;
 };
 
 const trackReplication = (handle: any): TrackedReplication => {
@@ -59,27 +59,33 @@ const trackReplication = (handle: any): TrackedReplication => {
     result,
     settled: terminal.then(() => undefined),
     state: "starting",
-    lastProgressAt: 0,
+    lastStateAt: 0,
   };
   handle.on("complete", () => {
     tracked.state = "complete";
+    tracked.lastStateAt = performance.now();
     settle();
   });
   handle.on("error", (error: unknown) => {
     tracked.state = "failed";
+    tracked.lastStateAt = performance.now();
     settle(error);
   });
-  handle.on("active", () => { tracked.state = "active"; });
+  handle.on("active", () => {
+    tracked.state = "active";
+    tracked.lastStateAt = performance.now();
+  });
   handle.on("change", () => {
     tracked.state = "active";
-    tracked.lastProgressAt = Date.now();
+    tracked.lastStateAt = performance.now();
   });
   handle.on("checkpoint", () => {
     tracked.state = "active";
-    tracked.lastProgressAt = Date.now();
+    tracked.lastStateAt = performance.now();
   });
   handle.on("paused", (error?: unknown) => {
     tracked.state = error ? "retrying" : "idle";
+    tracked.lastStateAt = performance.now();
   });
   return tracked;
 };
@@ -380,18 +386,19 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         boardAuthorizationBlockedRef.current ||
         status === "paused" ||
         retryTimeoutRef.current ||
-        setupInProgressRef.current ||
-        replication?.state === "starting"
+        (setupInProgressRef.current && !initialPullRef.current) ||
+        (replication?.state === "starting" && !initialPullRef.current)
       ) {
         return;
       }
-      const healthyIdle = replication?.state === "idle" && status === "connected";
-      const madeProgress = Boolean(
-        replication && replication.lastProgressAt >= event.interruptedAt,
+      const hasFreshState = Boolean(
+        replication && replication.lastStateAt > event.resumedAt,
       );
-      const healthyProgressing =
-        replication?.state === "active" && madeProgress && status === "connected";
-      if (healthyIdle || healthyProgressing) return;
+      const healthyReplication =
+        hasFreshState &&
+        (replication?.state === "idle" || replication?.state === "active") &&
+        status === "connected";
+      if (healthyReplication) return;
 
       const nextRetryCount = retryCountRef.current + 1;
       if (nextRetryCount > MAX_INITIAL_SESSION_RETRIES) return;

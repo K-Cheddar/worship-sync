@@ -136,7 +136,7 @@ test("dialogs inherit independent floating-window hosts and restore focus", asyn
   const hosts = screen.getAllByTestId("floating-window-overlay-host");
   await user.click(triggers[0]);
   expect(within(hosts[0]).getByRole("dialog", { name: "Review" })).toBeInTheDocument();
-  expect(within(hosts[0]).getByRole("dialog", { name: "Review" })).not.toHaveClass("safe-area-modal-viewport");
+  expect(within(hosts[0]).getByRole("dialog", { name: "Review" })).toHaveClass("safe-area-modal-viewport");
   expect(within(hosts[1]).queryByRole("dialog")).not.toBeInTheDocument();
   await user.keyboard("{Escape}");
   await waitFor(() => expect(triggers[0]).toHaveFocus());
@@ -148,7 +148,7 @@ test("dialogs inherit independent floating-window hosts and restore focus", asyn
   expect(screen.queryByTestId("floating-window-overlay-host")).not.toBeInTheDocument();
 });
 
-test("floating-window-owned fullscreen modals and sheets do not add a second inset", () => {
+test("floating-window portals retain safe-area insets from their full-viewport host", () => {
   const root = document.documentElement;
   root.style.setProperty("--app-safe-area-top", "24px");
   root.style.setProperty("--app-safe-area-right", "48px");
@@ -171,10 +171,11 @@ test("floating-window-owned fullscreen modals and sheets do not add a second ins
   </FloatingWindowZIndexProvider>);
 
   const host = screen.getByTestId("floating-window-overlay-host");
-  expect(screen.getByTestId("modal-surface")).not.toHaveClass("safe-area-fullscreen-surface");
+  expect(host).toHaveStyle({ position: "fixed", inset: "0" });
+  expect(screen.getByTestId("modal-surface")).toHaveClass("safe-area-fullscreen-surface");
   const ownedSheets = within(host).getAllByTestId("sheet-content");
   expect(ownedSheets).toHaveLength(2);
-  ownedSheets.forEach((sheet) => expect(sheet).not.toHaveClass("safe-area-sheet-content"));
+  ownedSheets.forEach((sheet) => expect(sheet).toHaveClass("safe-area-sheet-content"));
   unmount();
   root.style.removeProperty("--app-safe-area-top");
   root.style.removeProperty("--app-safe-area-right");

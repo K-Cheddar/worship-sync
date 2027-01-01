@@ -809,10 +809,7 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
     };
 
     return (
-      <OverlayPortalProvider
-        container={overlayPortalContainer}
-        safeAreaBounded
-      >
+      <OverlayPortalProvider container={overlayPortalContainer}>
         <div
           data-testid="floating-window"
           style={windowStyle}

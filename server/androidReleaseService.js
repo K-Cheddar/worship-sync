@@ -4,8 +4,12 @@ const GITHUB_RELEASES_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITH
 const GITHUB_ASSET_API_ROOT = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPOSITORY}/releases/assets`;
 const GITHUB_DOWNLOAD_ROOT = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPOSITORY}/releases/download`;
 const RELEASE_CACHE_MS = 15 * 60 * 1000;
+const NEGATIVE_CACHE_MS = 60 * 1000;
+const FAILURE_CACHE_MS = 30 * 1000;
+const MAX_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_SIDECAR_BYTES = 16_384;
 const UPSTREAM_TIMEOUT_MS = 8_000;
+const LOOKUP_TIMEOUT_MS = 20_000;
 const MAX_ASSET_REDIRECTS = 3;
 const TRUSTED_ASSET_HOSTS = new Set([
   "api.github.com",
@@ -195,7 +199,8 @@ const readBoundedText = async (response) => {
   }
 };
 
-const makeTimeoutSignal = (timeoutMs) => AbortSignal.timeout(timeoutMs);
+const makeTimeoutSignal = (timeoutMs, lookupSignal) =>
+  AbortSignal.any([lookupSignal, AbortSignal.timeout(timeoutMs)]);
 
 /**
  * Resolve and validate the fixed WorshipSync Android release without fetching
@@ -207,28 +212,60 @@ export const createAndroidReleaseService = ({
   fetcher = globalThis.fetch,
   now = Date.now,
   cacheMs = RELEASE_CACHE_MS,
+  negativeCacheMs = NEGATIVE_CACHE_MS,
+  failureCacheMs = FAILURE_CACHE_MS,
+  maxFailureBackoffMs = MAX_FAILURE_BACKOFF_MS,
   timeoutMs = UPSTREAM_TIMEOUT_MS,
+  lookupTimeoutMs = LOOKUP_TIMEOUT_MS,
   logger = console,
 } = {}) => {
   let cache = null;
   let request = null;
+  let consecutiveFailures = 0;
+
+  const cacheResult = (result, ttl) => {
+    cache = { expiresAt: now() + ttl, result };
+    return result;
+  };
+  const cacheFailure = () => {
+    consecutiveFailures += 1;
+    const backoff = Math.min(
+      maxFailureBackoffMs,
+      failureCacheMs * 2 ** Math.min(consecutiveFailures - 1, 20),
+    );
+    return cacheResult(unavailable(), backoff);
+  };
+  const cacheNegative = (result = none()) => {
+    consecutiveFailures = 0;
+    return cacheResult(result, negativeCacheMs);
+  };
+  const cacheSuccess = (result) => {
+    consecutiveFailures = 0;
+    return cacheResult(result, cacheMs);
+  };
+  const ensureLookupActive = (lookupSignal) => {
+    if (lookupSignal.aborted) {
+      throw new AndroidReleaseUpstreamError("release_lookup", "timeout");
+    }
+  };
 
   const diagnose = (type, details) => {
     const method = type === "android_release_upstream_failure" ? "warn" : "info";
     logger?.[method]?.(`[android-release] ${type}`, details);
   };
 
-  const fetchReleaseList = async () => {
+  const fetchReleaseList = async (lookupSignal) => {
     let response;
     try {
       response = await fetcher(GITHUB_RELEASES_URL, {
         headers: { Accept: "application/vnd.github+json" },
         redirect: "manual",
-        signal: makeTimeoutSignal(timeoutMs),
+        signal: makeTimeoutSignal(timeoutMs, lookupSignal),
       });
     } catch (error) {
-      throw new AndroidReleaseUpstreamError("release_list", error?.name === "TimeoutError" ? "timeout" : "network_failure");
+      throw new AndroidReleaseUpstreamError("release_list", lookupSignal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "network_failure");
     }
+    ensureLookupActive(lookupSignal);
     if (isRedirectStatus(response.status)) throw new AndroidReleaseUpstreamError("release_list", "unexpected_redirect", response.status);
     if (!response.ok) {
       const reason = response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0"
@@ -246,7 +283,7 @@ export const createAndroidReleaseService = ({
     return releases;
   };
 
-  const fetchSidecarText = async (asset, label) => {
+  const fetchSidecarText = async (asset, label, lookupSignal) => {
     const stage = `${label}_sidecar`;
     let url = asset.url;
     for (let redirectCount = 0; redirectCount <= MAX_ASSET_REDIRECTS; redirectCount += 1) {
@@ -256,11 +293,12 @@ export const createAndroidReleaseService = ({
         response = await fetcher(url, {
           headers: { Accept: "application/octet-stream" },
           redirect: "manual",
-          signal: makeTimeoutSignal(timeoutMs),
+          signal: makeTimeoutSignal(timeoutMs, lookupSignal),
         });
       } catch (error) {
-        throw new AndroidReleaseUpstreamError(stage, error?.name === "TimeoutError" ? "timeout" : "network_failure");
+        throw new AndroidReleaseUpstreamError(stage, lookupSignal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "network_failure");
       }
+      ensureLookupActive(lookupSignal);
       if (!isRedirectStatus(response.status)) {
         if (!response.ok) throw new AndroidReleaseUpstreamError(stage, `http_${response.status}`, response.status);
         return readBoundedText(response);
@@ -281,31 +319,37 @@ export const createAndroidReleaseService = ({
   };
 
   const lookup = async () => {
-    if (!normalizeCertificateFingerprint(expectedCertificateFingerprint)) {
-      diagnose("android_release_configuration_failure", { reason: "trusted_certificate_missing_or_malformed" });
-      return unavailable();
-    }
     if (cache && cache.expiresAt > now()) return cache.result;
     if (request) return request;
+    if (!normalizeCertificateFingerprint(expectedCertificateFingerprint)) {
+      diagnose("android_release_configuration_failure", { reason: "trusted_certificate_missing_or_malformed" });
+      return cacheFailure();
+    }
 
     request = (async () => {
+      const lookupController = new AbortController();
+      const lookupTimeout = setTimeout(() => {
+        lookupController.abort(new DOMException("Android release lookup timed out", "TimeoutError"));
+      }, lookupTimeoutMs);
+      const lookupSignal = lookupController.signal;
       try {
-        const releases = await fetchReleaseList();
+        const releases = await fetchReleaseList(lookupSignal);
+        ensureLookupActive(lookupSignal);
         const candidates = releases
           .map(createReleaseCandidate)
           .filter(Boolean)
           .sort((left, right) => right.versionCode - left.versionCode);
         if (candidates.length === 0) {
-          const result = none();
-          cache = { expiresAt: now() + cacheMs, result };
-          return result;
+          return cacheSuccess(none());
         }
 
         for (const candidate of candidates) {
+          ensureLookupActive(lookupSignal);
           const results = await Promise.allSettled([
-            fetchSidecarText(candidate.metadata, "metadata"),
-            fetchSidecarText(candidate.checksum, "checksum"),
+            fetchSidecarText(candidate.metadata, "metadata", lookupSignal),
+            fetchSidecarText(candidate.checksum, "checksum", lookupSignal),
           ]);
+          ensureLookupActive(lookupSignal);
           const upstreamFailure = results.find((result) => result.status === "rejected" && result.reason instanceof AndroidReleaseUpstreamError);
           if (upstreamFailure) {
             const error = upstreamFailure.reason;
@@ -314,7 +358,7 @@ export const createAndroidReleaseService = ({
               reason: error.reason,
               ...(error.status ? { status: error.status } : {}),
             });
-            return unavailable();
+            return cacheFailure();
           }
           const rejectedSidecar = results.find((result) => result.status === "rejected");
           if (rejectedSidecar) {
@@ -335,10 +379,9 @@ export const createAndroidReleaseService = ({
             continue;
           }
           const result = { status: "available", release: verified.release };
-          cache = { expiresAt: now() + cacheMs, result };
-          return result;
+          return cacheSuccess(result);
         }
-        return none();
+        return cacheNegative();
       } catch (error) {
         if (error instanceof AndroidReleaseUpstreamError) {
           diagnose("android_release_upstream_failure", {
@@ -349,8 +392,9 @@ export const createAndroidReleaseService = ({
         } else {
           diagnose("android_release_upstream_failure", { stage: "release_lookup", reason: "unexpected_failure" });
         }
-        return unavailable();
+        return cacheFailure();
       } finally {
+        clearTimeout(lookupTimeout);
         request = null;
       }
     })();
@@ -362,13 +406,18 @@ export const createAndroidReleaseService = ({
     clearCacheForTests: () => {
       cache = null;
       request = null;
+      consecutiveFailures = 0;
     },
   };
 };
 
 export const androidReleaseConstants = Object.freeze({
   cacheMs: RELEASE_CACHE_MS,
+  negativeCacheMs: NEGATIVE_CACHE_MS,
+  failureCacheMs: FAILURE_CACHE_MS,
+  maxFailureBackoffMs: MAX_FAILURE_BACKOFF_MS,
   maxSidecarBytes: MAX_SIDECAR_BYTES,
   upstreamTimeoutMs: UPSTREAM_TIMEOUT_MS,
+  lookupTimeoutMs: LOOKUP_TIMEOUT_MS,
   releasesUrl: GITHUB_RELEASES_URL,
 });

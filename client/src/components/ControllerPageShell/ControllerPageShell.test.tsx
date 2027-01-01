@@ -42,6 +42,26 @@ const FocusedLyricsEditorProbe = () => {
 };
 
 describe("ControllerPageShell thumbnail preview state", () => {
+  it("preserves the original horizontal panel layout around inert content", () => {
+    render(
+      <ControllerPageShell
+        dbProgress={100}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      >
+        <div data-testid="left-controller-panel">Left panel</div>
+        <div data-testid="right-controller-panel">Right panel</div>
+      </ControllerPageShell>,
+    );
+
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveClass(
+      "flex",
+      "overflow-hidden",
+    );
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveClass("flex-col");
+    expect(screen.getByTestId("left-controller-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("right-controller-panel")).toBeInTheDocument();
+  });
+
   it("shares transient view state between the toolbar and page content", () => {
     render(
       <ControllerPageShell
