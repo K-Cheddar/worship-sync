@@ -171,10 +171,18 @@ import {
 import { resolveMinimumSupportedWebVersion } from "./server/webUpdatePolicy.js";
 import { readReleaseNotes } from "./server/releaseNotes.js";
 import { resolveCouchDbAuthMode } from "./server/couchDbAuthMode.js";
+import { createAndroidReleaseService } from "./server/androidReleaseService.js";
+import { createAndroidReleaseHandler } from "./server/androidReleaseApi.js";
+import { normalizeCorsOrigin } from "./server/originPolicy.js";
 
 const packageJson = JSON.parse(readFileSync("./package.json", "utf8"));
 
 dotenv.config();
+
+const androidReleaseService = createAndroidReleaseService({
+  expectedCertificateFingerprint: process.env.VITE_ANDROID_RELEASE_CERT_SHA256 ?? "",
+});
+const androidReleaseHandler = createAndroidReleaseHandler(androidReleaseService);
 
 // Compatibility mode is intentionally opt-in and is not a remediated state.
 const couchDbAuthMode = resolveCouchDbAuthMode(process.env.COUCHDB_AUTH_MODE);
@@ -359,11 +367,7 @@ const corsAllowedOrigins = Array.from(
   new Set(
     configuredAllowedOrigins
       .map((origin) => {
-        try {
-          return new URL(origin).origin;
-        } catch {
-          return origin;
-        }
+        return normalizeCorsOrigin(origin);
       })
       .filter(Boolean),
   ),
@@ -3911,6 +3915,8 @@ app.get("/api/version", (req, res) => {
     couchDbAuthMode,
   });
 });
+
+app.get("/api/releases/android/latest", androidReleaseHandler);
 
 app.post("/api/log", (req, res) => {
   const { level = "log", messages } = req.body || {};

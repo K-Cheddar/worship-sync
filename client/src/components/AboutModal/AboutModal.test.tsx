@@ -113,6 +113,64 @@ describe("AboutModal on native", () => {
     );
   });
 
+  it("reports v2.60.1 as current at versionCode 2060001", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    jest.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+    jest.mocked(App.getInfo).mockResolvedValue({
+      name: "WorshipSync",
+      id: "net.worshipsync.app",
+      version: "2.60.1",
+      build: "2060001",
+    });
+    jest.spyOn(versionUtils, "getServerVersion").mockResolvedValue(null);
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({
+      status: "available",
+      release: {
+        versionName: "2.60.1",
+        versionCode: 2_060_001,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.60.1/WorshipSync-Android-2.60.1.apk",
+        sha256: "a5ab94d796a2d3b7283396ff3c0cf6610612dba195980c6cce7f79504f3b708e",
+        signingCertificateSha256: "55fd98d2c9132b541ac7db42d94540d25edc8b318f273baa63406ff5b0584903",
+      },
+    });
+
+    render(<AboutModal isOpen onClose={jest.fn()} />);
+
+    expect(await screen.findByText("Latest official Android version: 2.60.1. No newer APK is available for this installation.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download update" })).not.toBeInTheDocument();
+  });
+
+  it("offers v2.60.1 as an update to an installation at versionCode 2060000", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    jest.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+    jest.mocked(App.getInfo).mockResolvedValue({
+      name: "WorshipSync",
+      id: "net.worshipsync.app",
+      version: "2.60.0",
+      build: "2060000",
+    });
+    jest.spyOn(versionUtils, "getServerVersion").mockResolvedValue(null);
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({
+      status: "available",
+      release: {
+        versionName: "2.60.1",
+        versionCode: 2_060_001,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.60.1/WorshipSync-Android-2.60.1.apk",
+        sha256: "a5ab94d796a2d3b7283396ff3c0cf6610612dba195980c6cce7f79504f3b708e",
+        signingCertificateSha256: "55fd98d2c9132b541ac7db42d94540d25edc8b318f273baa63406ff5b0584903",
+      },
+    });
+
+    render(<AboutModal isOpen onClose={jest.fn()} />);
+
+    expect(await screen.findByText(/Android version 2\.60\.1 is available/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Download update" })).toBeInTheDocument();
+  });
+
   it("does not offer an older APK and handles missing Android release assets", async () => {
     jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
