@@ -111,6 +111,7 @@ test("busy blocks close, Escape and outside dismissal", async () => {
 test("headerless full-screen dialogs use their supplied accessible name", () => {
   render(<Modal isOpen onClose={jest.fn()} ariaLabel="Photo from Alex" description="Shared photo" size="full" showCloseButton={false}>Photo</Modal>);
   expect(screen.getByRole("dialog", { name: "Photo from Alex" })).toHaveAccessibleDescription("Shared photo");
+  expect(screen.getByTestId("modal-surface")).toHaveClass("safe-area-fullscreen-surface");
 });
 
 test("confirmation disables duplicate actions while busy", () => {

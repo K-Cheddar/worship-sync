@@ -41,10 +41,11 @@ type CollapsibleWorkspaceContentProps = {
   pathname: string;
   renderHeader: (collapsed: boolean, transitionHandlers: HeaderTransitionHandlers) => ReactNode;
   children: ReactNode;
+  showPrimaryNavigation: boolean;
 };
 
 /** Owns scroll state and listeners only for shells that opt into header collapse. */
-const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children }: CollapsibleWorkspaceContentProps) => {
+const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children, showPrimaryNavigation }: CollapsibleWorkspaceContentProps) => {
   const [collapsedAtPath, setCollapsedAtPath] = useState<string | null>(null);
   const collapsed = collapsedAtPath === pathname;
   const contentRef = useRef<HTMLDivElement>(null);
@@ -257,7 +258,9 @@ const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children }: Colla
         onTransitionEnd: handleHeaderTransition,
         onTransitionCancel: handleHeaderTransition,
       })}
-      {children}
+      <div className={cn("safe-area-workspace-body flex min-h-0 flex-1 flex-col", showPrimaryNavigation && "safe-area-workspace-body-with-nav")}>
+        {children}
+      </div>
     </div>
   );
 };
@@ -325,13 +328,15 @@ const AppWorkspaceShell = ({
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       {collapseMobileHeader ? (
-        <CollapsibleWorkspaceContent pathname={pathname} renderHeader={renderHeader}>
+        <CollapsibleWorkspaceContent pathname={pathname} renderHeader={renderHeader} showPrimaryNavigation={showPrimaryNavigation}>
           {children}
         </CollapsibleWorkspaceContent>
       ) : (
         <div className="mx-auto flex min-h-0 w-full flex-1 flex-col">
           {renderHeader(false)}
-          {children}
+          <div className={cn("safe-area-workspace-body flex min-h-0 flex-1 flex-col", showPrimaryNavigation && "safe-area-workspace-body-with-nav")}>
+            {children}
+          </div>
         </div>
       )}
       {showPrimaryNavigation ? (

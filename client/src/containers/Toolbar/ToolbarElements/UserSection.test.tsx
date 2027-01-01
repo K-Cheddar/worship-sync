@@ -321,6 +321,7 @@ describe("UserSection", () => {
       </GlobalInfoContext.Provider>,
     );
 
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
 
     expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();

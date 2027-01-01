@@ -93,7 +93,7 @@ const ControllerLoadingOverlay = ({
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [retryFeedback, setRetryFeedback] = useState("");
   const [showRecoveryConfirmation, setShowRecoveryConfirmation] = useState(false);
-  const [dismissedConnectionBanner, setDismissedConnectionBanner] = useState(false);
+  const [dismissedConnectionBanner, setDismissedConnectionBanner] = useState<string | null>(null);
   const [updateCheckStatus, setUpdateCheckStatus] = useState<"idle" | "checking" | "available" | "unavailable">("idle");
   const [startingUpdate, setStartingUpdate] = useState(false);
   const [connectionActionFeedback, setConnectionActionFeedback] = useState("");
@@ -172,10 +172,32 @@ const ControllerLoadingOverlay = ({
       failure || connectionStatus?.status === "retrying" || connectionStatus?.status === "failed"
     ),
   );
+  const connectionBannerKey = JSON.stringify([
+    connectionStatus?.status,
+    connectionStatus?.failureReason,
+    connectionStatus?.retryCount,
+    failure?.kind,
+    connectionStatus?.message ?? failure?.message,
+  ]);
+  const isWorkstationSession = globalInfo?.sessionKind === "workstation";
+  const updateAvailable = shouldCheckForElectronUpdate && updateCheckStatus === "available";
+  const isCheckingElectronUpdate = shouldCheckForElectronUpdate &&
+    desktopUpdates &&
+    Boolean(window.electronAPI?.checkForUpdates) &&
+    updateCheckStatus !== "available" &&
+    updateCheckStatus !== "unavailable";
+  const canRecoverAuthentication = isTerminalAuthenticationFailure &&
+    !isCheckingElectronUpdate &&
+    (isWorkstationSession
+      ? Boolean(controllerInfo?.recoverContentReplication)
+      : Boolean(globalInfo?.logout));
+  const shouldShowStartupRecoveryActions = connectionStatus?.status === "failed" &&
+    !isComplete &&
+    (failure?.kind === "authentication" || failure?.kind === "server-connection");
 
   useEffect(() => {
     if (connectionStatus?.status === "connected") {
-      setDismissedConnectionBanner(false);
+      setDismissedConnectionBanner(null);
       setConnectionActionFeedback("");
     }
   }, [connectionStatus?.status]);
@@ -240,6 +262,14 @@ const ControllerLoadingOverlay = ({
     } catch {
       setConnectionActionFeedback("WorshipSync couldn't open sign in. Try again from your account menu.");
     }
+  };
+
+  const recoverAuthentication = () => {
+    if (isWorkstationSession) {
+      void retryConnection();
+      return;
+    }
+    void signInAgain();
   };
 
   const updateNow = async () => {
@@ -355,19 +385,12 @@ const ControllerLoadingOverlay = ({
   }
 
   if (dbProgress === 100) {
-    if (!shouldShowConnectionBanner || dismissedConnectionBanner) return null;
+    if (!shouldShowConnectionBanner || dismissedConnectionBanner === connectionBannerKey) return null;
     const message = connectionStatus?.message || failure?.message || (
       connectionStatus?.status === "retrying"
         ? "WorshipSync is reconnecting. Your changes may not sync until the connection returns."
         : "WorshipSync couldn't sync your changes. Check your connection, then try again."
     );
-    const updateAvailable = shouldCheckForElectronUpdate && updateCheckStatus === "available";
-    const isCheckingElectronUpdate = shouldCheckForElectronUpdate &&
-      desktopUpdates &&
-      Boolean(window.electronAPI?.checkForUpdates) &&
-      updateCheckStatus !== "available" &&
-      updateCheckStatus !== "unavailable";
-    const canSignInAgain = isTerminalAuthenticationFailure && !isCheckingElectronUpdate;
     return (
       <div
         data-testid="database-connection-banner"
@@ -394,14 +417,19 @@ const ControllerLoadingOverlay = ({
             >
               {startingUpdate ? "Starting update…" : "Update now"}
             </Button>
-          ) : canSignInAgain ? (
+          ) : canRecoverAuthentication ? (
             <Button
-              onClick={() => void signInAgain()}
-              disabled={!globalInfo?.logout}
+              onClick={recoverAuthentication}
+              disabled={isWorkstationSession
+                ? retryingConnection
+                : !globalInfo?.logout}
+              isLoading={isWorkstationSession && retryingConnection}
               variant="cta"
               padding="px-3 py-1"
             >
-              Sign in again
+              {isWorkstationSession
+                ? retryingConnection ? "Reconnecting…" : "Reconnect"
+                : "Sign in again"}
             </Button>
           ) : connectionStatus?.status === "failed" ? (
             <Button
@@ -415,7 +443,7 @@ const ControllerLoadingOverlay = ({
             </Button>
           ) : null}
           <Button
-            onClick={() => setDismissedConnectionBanner(true)}
+            onClick={() => setDismissedConnectionBanner(connectionBannerKey)}
             variant="tertiary"
             padding="p-1"
             svg={X}
@@ -435,12 +463,53 @@ const ControllerLoadingOverlay = ({
     >
       <WorshipSyncLoadingContent>
         {failure ? (
-          <DbStartupFailurePanel
-            failure={failure}
-            startupInfo={currentStartupInfo}
-            dbProgress={dbProgress}
-            connectionStatus={connectionStatus}
-          />
+          <>
+            <DbStartupFailurePanel
+              failure={failure}
+              startupInfo={currentStartupInfo}
+              dbProgress={dbProgress}
+              connectionStatus={connectionStatus}
+            />
+            {shouldShowStartupRecoveryActions && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {updateAvailable ? (
+                  <Button
+                    onClick={() => void updateNow()}
+                    disabled={startingUpdate}
+                    isLoading={startingUpdate}
+                    variant="cta"
+                    padding="px-3 py-1"
+                  >
+                    {startingUpdate ? "Starting update…" : "Update now"}
+                  </Button>
+                ) : canRecoverAuthentication ? (
+                  <Button
+                    onClick={recoverAuthentication}
+                    disabled={isWorkstationSession
+                      ? retryingConnection
+                      : !globalInfo?.logout}
+                    isLoading={isWorkstationSession && retryingConnection}
+                    variant="cta"
+                    padding="px-3 py-1"
+                  >
+                    {isWorkstationSession
+                      ? retryingConnection ? "Reconnecting…" : "Reconnect"
+                      : "Sign in again"}
+                  </Button>
+                ) : (
+                  <Button
+                    onClick={() => void retryConnection()}
+                    disabled={retryingConnection}
+                    isLoading={retryingConnection}
+                    variant="cta"
+                    padding="px-3 py-1"
+                  >
+                    {retryingConnection ? "Retrying…" : "Retry"}
+                  </Button>
+                )}
+              </div>
+            )}
+          </>
         ) : (
           <>
             <p data-testid="startup-stage" className="text-sm leading-5 text-gray-200">

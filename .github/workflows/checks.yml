@@ -148,6 +148,7 @@ jobs:
           # Pin the API base so developer-specific .env.local files cannot
           # redirect the browser bootstrap outside the fixture.
           VITE_API_BASE_PATH: /
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: npm run build:heroku --prefix client
 
       - name: Generate temporary TLS certificate for browser integration
@@ -210,6 +211,8 @@ jobs:
         run: node --test client/scripts/security/scan-build-artifacts.test.mjs
 
       - name: Build Heroku production bundle
+        env:
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: npm run build:heroku --prefix client
 
       - name: Scan Heroku build artifacts for embedded credentials

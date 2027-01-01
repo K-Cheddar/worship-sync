@@ -2,6 +2,6 @@
   "id": "android-app-discovery-and-branding",
   "date": "2026-12-31",
   "type": "improved",
-  "title": "Clearer Android app downloads",
-  "description": "Android browsers can find the verified WorshipSync APK beside the web app install option, and native installs use WorshipSync launcher and splash branding."
+  "title": "Download the Android app",
+  "description": "Download the verified WorshipSync app directly from Home."
 }

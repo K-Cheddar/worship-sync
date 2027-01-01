@@ -39,9 +39,14 @@ export const subscribeToNativeRecovery = (
   let backgroundedAt = wasBackgrounded ? Date.now() : null;
   let offlineAt = wasOffline ? Date.now() : null;
   let lastRecoveryAt = 0;
-  const recoverAfter = (minimumAwayMs: number, since = backgroundedAt ?? offlineAt) => {
+  const recoverAfter = (
+    minimumAwayMs: number,
+    since = backgroundedAt ?? offlineAt,
+    bypassDedupe = false,
+  ) => {
+    if (navigator.onLine === false) return;
     if (since === null || Date.now() - since < minimumAwayMs) return;
-    if (Date.now() - lastRecoveryAt < RECOVERY_DEDUPE_MS) return;
+    if (!bypassDedupe && Date.now() - lastRecoveryAt < RECOVERY_DEDUPE_MS) return;
     lastRecoveryAt = Date.now();
     recover();
   };
@@ -64,7 +69,7 @@ export const subscribeToNativeRecovery = (
   const onOnline = () => {
     if (!wasOffline) return;
     wasOffline = false;
-    recoverAfter(0, offlineAt);
+    recoverAfter(0, offlineAt, true);
     offlineAt = null;
   };
   const onPageShow = () => {

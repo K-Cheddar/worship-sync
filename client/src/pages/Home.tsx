@@ -50,7 +50,7 @@ const Welcome = () => {
 
       <div
         data-testid="home-content"
-        className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-4 overflow-y-auto overscroll-y-contain px-4 pb-8 pt-3 sm:px-5 lg:pt-5"
+        className="safe-area-home-content safe-area-home-content-with-nav mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-4 overflow-y-auto overscroll-y-contain pt-3 lg:pt-5"
       >
         <PersonalizedHomeDashboard platformNoticeMessage={platformNoticeMessage} />
         {isGuest ? (

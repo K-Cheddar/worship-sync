@@ -33,7 +33,7 @@ const ControllerPanelNavigation = ({
       aria-label="Controller panels"
       data-controller-panel-navigation
       data-testid="controller-mobile-panel-navigation"
-      className="flex h-[calc(44px+env(safe-area-inset-bottom))] shrink-0 items-start gap-1 bg-homepage-canvas px-2 pb-[env(safe-area-inset-bottom)] shadow-[inset_0_1px_0_0_#374151] lg:hidden"
+      className="flex h-[44px] shrink-0 items-start gap-1 bg-homepage-canvas px-2 shadow-[inset_0_1px_0_0_#374151] lg:hidden"
     >
       {items.map(({ side, label, panelId, icon }) => {
         const isActive = activePanel === side;

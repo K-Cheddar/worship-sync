@@ -304,6 +304,23 @@ export const createTeamsAuthHandlers = ({
 }) => {
   const requireTeamsEdit = requireTeamsEditSession || requireAdminSession;
   const requireServicesEdit = requireServicesEditSession || requireTeamsEdit;
+  const requireChurchDefaultBibleVersionEdit = async (req, churchId) => {
+    try {
+      return await requireServicesEdit(req, churchId);
+    } catch (error) {
+      if (error?.statusCode !== 403) throw error;
+
+      const session = await requireHumanSession(req);
+      const controllerAccess = session.controllerAccess ?? session.appAccess;
+      if (
+        session.churchId !== churchId ||
+        (controllerAccess !== "music" && controllerAccess !== "full")
+      ) {
+        throw error;
+      }
+      return session;
+    }
+  };
   const requireTeamsEditForTeam =
     requireTeamsEditForTeamSession ||
     ((req, churchId) => requireTeamsEdit(req, churchId));
@@ -22567,15 +22584,15 @@ export const createTeamsAuthHandlers = ({
       try {
         await assertCsrf(req);
         const churchId = req.params.churchId;
-        await requireAdminSession(req, churchId);
+        await requireChurchDefaultBibleVersionEdit(req, churchId);
         const defaultBibleVersion = normalizeBibleVersion(
           req.body?.defaultBibleVersion,
         );
         if (!defaultBibleVersion) {
           throw httpError(400, "Choose a supported Bible version.");
         }
-        // Recheck membership and administrator status at the mutation boundary.
-        await requireAdminSession(req, churchId);
+        // Recheck membership and permissions at the mutation boundary.
+        await requireChurchDefaultBibleVersionEdit(req, churchId);
         const church = await getDoc(COLLECTIONS.churches, churchId);
         if (!church) throw httpError(404, "Church settings were not found.");
         await updateDocFields(COLLECTIONS.churches, churchId, {

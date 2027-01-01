@@ -335,7 +335,7 @@ describe("ControllerLoadingOverlay", () => {
     render(
       <GlobalInfoContext.Provider value={{ logout: jest.fn() } as never}>
         <ControllerLoadingOverlay
-          dbProgress={100}
+          dbProgress={42}
           startupInfo={makeStartupInfo({
             stage: "failed",
             failure: {
@@ -365,7 +365,7 @@ describe("ControllerLoadingOverlay", () => {
     render(
       <GlobalInfoContext.Provider value={{ logout } as never}>
         <ControllerLoadingOverlay
-          dbProgress={100}
+          dbProgress={42}
           startupInfo={makeStartupInfo({
             stage: "failed",
             failure: { kind: "authentication", message: "Session expired." },
@@ -379,6 +379,31 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
     expect(logout).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconnects a paired workstation after auth failure without signing out or clearing its pairing", async () => {
+    const logout = jest.fn().mockResolvedValue(undefined);
+    const recoverContentReplication = jest.fn().mockResolvedValue(undefined);
+    render(
+      <GlobalInfoContext.Provider value={{ logout, sessionKind: "workstation" } as never}>
+        <ControllerInfoContext.Provider value={{ recoverContentReplication } as never}>
+          <ControllerLoadingOverlay
+            dbProgress={42}
+            startupInfo={makeStartupInfo({
+              stage: "failed",
+              failure: { kind: "authentication", message: "Session expired." },
+            })}
+            connectionStatus={{ status: "failed", failureReason: "authentication", retryCount: 6 }}
+          />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled());
+
+    expect(recoverContentReplication).toHaveBeenCalledTimes(1);
+    expect(logout).not.toHaveBeenCalled();
   });
 
   it("offers retry for terminal connection failures and removes the banner after recovery", async () => {
@@ -446,6 +471,28 @@ describe("ControllerLoadingOverlay", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
     expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
     expect(screen.queryByText("Sync restored")).not.toBeInTheDocument();
+  });
+
+  it("shows an escalated authentication failure after a connection banner was dismissed", () => {
+    const makeTree = (failureReason: "server-connection" | "authentication", message: string) => (
+      <GlobalInfoContext.Provider value={{ logout: jest.fn() } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", failureReason, retryCount: 2, message }}
+        />
+      </GlobalInfoContext.Provider>
+    );
+    const view = render(makeTree("server-connection", "The server is unavailable."));
+
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss sync message" }));
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+
+    view.rerender(makeTree("authentication", "Sign in again before sync can continue."));
+
+    expect(screen.getByTestId("database-connection-banner")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
   });
 
   it("shows no recovery notice for a healthy installation after an app update", () => {

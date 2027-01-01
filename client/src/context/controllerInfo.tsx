@@ -1280,7 +1280,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     useRef<ContentReplicationActivity | null>(null);
   const syncGenerationRef = useRef(0);
   const contentReconnectRequestRef = useRef<Promise<void> | null>(null);
-  const lastContentReconnectAtRef = useRef(0);
+  const contentReconnectRequestedAgainRef = useRef(false);
   const syncBatchSizeRef = useRef<number>(
     getReplicationOptions(isCapacitorNative()).contentLive.batch_size,
   );
@@ -2227,8 +2227,10 @@ const cancelInitialContentReplication = useCallback(async () => {
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
   const recoverContentReplication = useCallback(() => {
-    if (contentReconnectRequestRef.current) return contentReconnectRequestRef.current;
-    const now = Date.now();
+    if (contentReconnectRequestRef.current) {
+      if (navigator.onLine !== false) contentReconnectRequestedAgainRef.current = true;
+      return contentReconnectRequestRef.current;
+    }
 
     const localDb = db;
     const sessionKey = databaseSessionKey;
@@ -2254,8 +2256,6 @@ const cancelInitialContentReplication = useCallback(async () => {
       activeContentRecovery.status === "optimizing" ||
       activeContentRecovery.status === "deferred";
     if (recoveryBlocked) return Promise.resolve();
-    if (now - lastContentReconnectAtRef.current < 1000) return Promise.resolve();
-    lastContentReconnectAtRef.current = now;
 
     setConnectionStatus({ status: "retrying", retryCount: syncRetryRef.current });
     contentDatabaseSessionRef.current?.invalidateLiveReplication();
@@ -2264,6 +2264,7 @@ const cancelInitialContentReplication = useCallback(async () => {
     manualContentPullActivityRef.current?.release();
     manualContentPullActivityRef.current = null;
 
+    let restartRequested = false;
     const request = (async () => {
       if (!hasCouchSessionRef.current) {
         const session = await getCouchSession(isCurrentRequest);
@@ -2290,9 +2291,11 @@ const cancelInitialContentReplication = useCallback(async () => {
       const remoteDb = remoteDbRef.current;
       if (!remoteDb || initialRemoteDatabaseRef.current !== localDb) {
         setInitialPullRestartVersion((current) => current + 1);
+        restartRequested = true;
         return;
       }
       syncDb(localDb, remoteDb, churchKey);
+      restartRequested = true;
     })()
       .catch((error: unknown) => {
         if (!isCurrentRequest()) return;
@@ -2307,6 +2310,16 @@ const cancelInitialContentReplication = useCallback(async () => {
       .finally(() => {
         if (contentReconnectRequestRef.current === request) {
           contentReconnectRequestRef.current = null;
+          const requestedAgain = contentReconnectRequestedAgainRef.current;
+          contentReconnectRequestedAgainRef.current = false;
+          if (
+            requestedAgain &&
+            !restartRequested &&
+            navigator.onLine !== false &&
+            isCurrentRequest()
+          ) {
+            void recoverContentReplication();
+          }
         }
       });
     contentReconnectRequestRef.current = request;
@@ -4136,7 +4149,6 @@ const cancelInitialContentReplication = useCallback(async () => {
                 }
                 if (!isActivePull()) return;
                 contentDatabaseSession.markInitialReplicationComplete();
-                contentDatabaseSession.markLiveReplicationComplete();
                 if (isSequentialStartup) {
                   setContentPullCompletedFor(
                     JSON.stringify([sessionAtStart, localDb.name]),
@@ -4152,6 +4164,17 @@ const cancelInitialContentReplication = useCallback(async () => {
                 }
                 setDbProgress(100);
                 setConnectionStatus({ status: "connected", retryCount: 0 });
+                setStartupMetadata((current) =>
+                  current.sessionKey === sessionAtStart &&
+                  (current.failure?.kind === "authentication" ||
+                    current.failure?.kind === "server-connection")
+                    ? {
+                        ...current,
+                        failure: null,
+                        lastMeaningfulActivityAt: Date.now(),
+                      }
+                    : current,
+                );
                 noteStartupActivity(sessionAtStart, true);
                 initialRemoteDatabaseRef.current = localDb;
                 contentDbRef.current = localDb;
@@ -4235,7 +4258,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       cancelled = true;
       syncGenerationRef.current += 1;
       contentReconnectRequestRef.current = null;
-      lastContentReconnectAtRef.current = 0;
+      contentReconnectRequestedAgainRef.current = false;
       contentDatabaseSession.invalidateLiveReplication();
       contentLiveSyncDiagnosticRunRef.current?.finish("cancelled");
       contentLiveSyncDiagnosticRunRef.current = null;

@@ -113,6 +113,7 @@ const changeFeedHandles: Array<{
 }> = [];
 let completeInitialPullAutomatically = true;
 let localPouchConstructorFailureName: string | null = null;
+let localCheckpointVerificationFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
 const mockDatabaseDocuments = new Map<string, Map<string, Record<string, unknown>>>();
@@ -172,6 +173,12 @@ jest.mock("pouchdb-browser", () => {
       adapter: "cordova-sqlite",
       info: jest.fn(async () => ({ db_name: name, doc_count: mockLocalItemDocs.length, update_seq: 0 })),
       get: jest.fn(async (id: string) => {
+        if (
+          id === "_local/worship-sync-initial-content-replication-v1" &&
+          name === localCheckpointVerificationFailureName
+        ) {
+          throw new Error("Local checkpoint storage is unavailable");
+        }
         if (
           id === "_local/worship-sync-initial-content-replication-v1" &&
           verifiedCheckpointDatabaseNames.has(name)
@@ -429,6 +436,7 @@ describe("ControllerInfoProvider", () => {
     changeFeedHandles.length = 0;
     completeInitialPullAutomatically = true;
     localPouchConstructorFailureName = null;
+    localCheckpointVerificationFailureName = null;
     deferredLocalItemSnapshot = null;
     verifiedCheckpointDatabaseNames.clear();
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
@@ -2457,6 +2465,140 @@ describe("controller replication 413 batch policy", () => {
       "couldn't verify its database session",
     );
     expect(screen.getByTestId("connection-failure-reason")).toHaveTextContent("authentication");
+  });
+
+  it.each(["server-connection", "authentication"] as const)(
+    "clears a recovered %s startup failure after the existing database catches up",
+    async (failureKind) => {
+      jest.useFakeTimers();
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: false,
+        status: failureKind === "authentication" ? 401 : 503,
+        headers: { get: () => "application/json" },
+        json: async () => ({ success: false, failureKind }),
+      });
+      render(
+        <Provider store={store}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+            <MemoryRouter initialEntries={["/controller"]}>
+              <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </Provider>,
+      );
+
+      await act(async () => { await jest.runAllTimersAsync(); });
+      expect(screen.getByTestId("startup-failure")).toHaveTextContent(failureKind);
+      expect(screen.getByTestId("has-db")).toHaveTextContent("yes");
+      const localDatabase = mockPouchInstances.find(({ name }) => name === "worship-sync-test");
+      expect(localDatabase).toBeDefined();
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({ success: true }),
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Recover content" }));
+      await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByTestId("startup-failure")).toBeEmptyDOMElement());
+
+      expect(localDatabase!.destroy).not.toHaveBeenCalled();
+      expect(screen.getByTestId("progress")).toHaveTextContent("100");
+    },
+  );
+
+  it("preserves a local storage startup failure after a successful initial pull", async () => {
+    completeInitialPullAutomatically = false;
+    localCheckpointVerificationFailureName = "worship-sync-local-checkpoint-failure";
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "local-checkpoint-failure" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getByTestId("startup-failure")).toHaveTextContent("local-storage"));
+    act(() => initialPullHandles.at(-1)!.emit("complete", { ok: true }));
+    await waitFor(() => expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes"));
+
+    expect(screen.getByTestId("startup-failure")).toHaveTextContent("local-storage");
+  });
+
+  it("retries after connectivity returns while a content recovery request is pending", async () => {
+    let sessionRequestCount = 0;
+    let resolvePendingSession!: (response: unknown) => void;
+    const pendingSession = new Promise((resolve) => { resolvePendingSession = resolve; });
+    const originalOnlineDescriptor = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    let online = true;
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => online,
+    });
+    const makeSessionResponse = (success: boolean) => ({
+      ok: success,
+      status: success ? 200 : 503,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success, failureKind: "server-connection" }),
+    });
+    global.fetch = jest.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("api/version")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+        } as Response);
+      }
+      sessionRequestCount += 1;
+      if (sessionRequestCount === 1) return Promise.resolve(makeSessionResponse(false) as unknown as Response);
+      if (sessionRequestCount === 2) return pendingSession as Promise<Response>;
+      return Promise.resolve(makeSessionResponse(true) as unknown as Response);
+    }) as jest.Mock;
+
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    try {
+      await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("yes"));
+      expect(sessionRequestCount).toBe(1);
+      fireEvent.click(screen.getByRole("button", { name: "Recover content" }));
+      await waitFor(() => expect(sessionRequestCount).toBe(2));
+      act(() => {
+        online = false;
+        window.dispatchEvent(new Event("offline"));
+        online = true;
+        window.dispatchEvent(new Event("online"));
+      });
+      resolvePendingSession(makeSessionResponse(false));
+
+      await waitFor(() => expect(sessionRequestCount).toBe(3));
+      await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByTestId("progress")).toHaveTextContent("100"));
+    } finally {
+      view.unmount();
+      if (originalOnlineDescriptor) {
+        Object.defineProperty(navigator, "onLine", originalOnlineDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "onLine");
+      }
+    }
   });
 
   it.each(["cancelled", "failed"])("does not enable bootstrap defaults after a %s initial pull", async (outcome) => {

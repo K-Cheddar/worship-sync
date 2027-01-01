@@ -774,7 +774,7 @@ const BoardPage = () => {
           </div>
         </section>
 
-        <section className="mt-4 shrink-0 rounded-xl border border-stone-700 bg-stone-900/95 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+        <section className="mt-4 shrink-0 rounded-xl border border-stone-700 bg-stone-900/95 p-4 pb-[max(1.25rem,var(--app-safe-area-bottom))]">
           {!nameLocked ? (
             <form
               className="space-y-3"

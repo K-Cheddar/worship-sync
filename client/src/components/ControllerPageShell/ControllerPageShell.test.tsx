@@ -53,6 +53,7 @@ describe("ControllerPageShell thumbnail preview state", () => {
     );
 
     expect(screen.getByTestId("preview-mode")).toHaveTextContent("projector");
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveClass("safe-area-controller-content");
     fireEvent.click(
       screen.getByRole("button", { name: "Select Stream from toolbar" }),
     );

@@ -22,6 +22,7 @@ import type { ServicePlanScriptureReference } from "../../types/servicePlan";
 import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useContext } from "react";
+import { canEditSongContent } from "../../utils/accessTiers";
 import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
 import { normalizeBibleVersion, resolveBibleVersion } from "../../utils/bibleVersions";
 
@@ -83,7 +84,11 @@ const ServicePlanScripturePopover = ({
   const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const defaultBibleVersionRef = useRef(defaultBibleVersion);
   defaultBibleVersionRef.current = defaultBibleVersion;
-  const canEditChurchDefaultBibleVersion = globalInfo?.role === "admin";
+  const canEditChurchDefaultBibleVersion =
+    globalInfo?.loginState === "success" &&
+    (globalInfo.role === "admin" ||
+      canEditSongContent(globalInfo.controllerAccess ?? globalInfo.access) ||
+      globalInfo.canEditServices);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = isControlled ? openProp : uncontrolledOpen;
   const setOpen = onOpenChange ?? setUncontrolledOpen;

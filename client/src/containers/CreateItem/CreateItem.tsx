@@ -2097,7 +2097,7 @@ const CreateItem = ({
                 )}
               </div>
             )}
-            <div className="max-md:sticky max-md:bottom-0 max-md:z-10 max-md:-mx-4 max-md:bg-neutral-900/95 max-md:px-4 max-md:py-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:backdrop-blur mt-3 flex shrink-0 flex-col gap-2">
+            <div className="max-md:sticky max-md:bottom-0 max-md:z-10 max-md:-mx-4 max-md:bg-neutral-900/95 max-md:px-4 max-md:py-3 max-md:pb-[max(0.75rem,var(--app-safe-area-bottom))] max-md:backdrop-blur mt-3 flex shrink-0 flex-col gap-2">
               {duplicateReview && duplicateSongs.length > 0 && <section aria-label="Possible duplicate songs" className="space-y-2 rounded-md border border-amber-300/30 p-3">
                 <p className="text-sm text-amber-200">These songs may already be in your library. You can return to editing or create a separate song.</p>
                 {duplicateSongs.map(song => {

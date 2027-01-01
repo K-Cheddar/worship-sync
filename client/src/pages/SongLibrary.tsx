@@ -225,7 +225,7 @@ const SongLibrary = () => {
         churchName={globalInfo?.churchName}
         centerTitleOnMobile
       />
-      <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-2 pb-3 pt-2 sm:px-4">
+      <div className={cn("safe-area-library-content mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col pt-2", showPrimaryNavigation && "safe-area-library-content-with-nav")}>
         {draftActionError ? (
           <p className="mb-2 text-sm text-red-200" role="alert">{draftActionError}</p>
         ) : null}

@@ -14,6 +14,14 @@ const initialState = rootReducer(undefined, { type: "@@controller-mobile-bible" 
 const psalmsIndex = initialState.bible.books.findIndex((book) => book.name === "Psalms");
 const psalms119 = initialState.bible.books[psalmsIndex].chapters[118];
 const startOnLongVerse = new URLSearchParams(window.location.search).get("long-verse") === "1";
+const bibleDb = {
+  get: async (key: string) => ({
+    verses: key.includes("Psalms-119") ? psalms119.verses : initialState.bible.verses,
+    lastUpdated: new Date().toISOString(),
+    isFromBibleGateway: true,
+  }),
+  put: async () => undefined,
+};
 const store = configureStore({
   reducer: rootReducer,
   preloadedState: startOnLongVerse
@@ -45,7 +53,7 @@ const globalInfo = {
 };
 const controllerInfo = {
   db: undefined,
-  bibleDb: undefined,
+  bibleDb,
   bibleDbProgress: 100,
   bibleStartupFailure: null,
   isMobile: true,

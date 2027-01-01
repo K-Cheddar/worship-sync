@@ -55,8 +55,8 @@ describe("Account page identity", () => {
       PAGE_APPEARANCES.churchAdministration.iconColorClass,
     );
     expect(screen.getByTestId("app-toolbar")).toHaveClass(
-      "h-[calc(48px+env(safe-area-inset-top))]",
-      "min-h-[calc(48px+env(safe-area-inset-top))]",
+      "h-[calc(48px+var(--app-safe-area-top))]",
+      "min-h-[calc(48px+var(--app-safe-area-top))]",
     );
   });
 

@@ -9,10 +9,12 @@ jest.mock("@capacitor/app", () => ({ App: { addListener: jest.fn() } }));
 describe("subscribeToNativeRecovery", () => {
   let visibility: DocumentVisibilityState;
   let originalOnline: boolean;
+  let online: boolean;
 
   beforeEach(() => {
     jest.useFakeTimers();
     originalOnline = navigator.onLine;
+    online = true;
     visibility = "visible";
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
@@ -20,7 +22,7 @@ describe("subscribeToNativeRecovery", () => {
     });
     Object.defineProperty(navigator, "onLine", {
       configurable: true,
-      get: () => true,
+      get: () => online,
     });
   });
 
@@ -113,6 +115,36 @@ describe("subscribeToNativeRecovery", () => {
     });
 
     expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("keeps an offline resume from consuming connectivity recovery within 500 ms", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      jest.advanceTimersByTime(10_000);
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    act(() => {
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      jest.advanceTimersByTime(100);
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      jest.advanceTimersByTime(400);
+      online = true;
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(2);
     unsubscribe();
   });
 });

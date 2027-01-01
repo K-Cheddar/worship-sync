@@ -55,6 +55,8 @@ describe("ControllerPanelNavigation", () => {
     const user = userEvent.setup();
     render(<PanelNavigationFixture />);
 
+    expect(screen.getByTestId("controller-mobile-panel-navigation")).toHaveClass("h-[44px]");
+
     await user.click(screen.getByRole("button", { name: "Open Outline panel" }));
     expect(
       screen.getByRole("button", { name: "Close Outline panel" }),

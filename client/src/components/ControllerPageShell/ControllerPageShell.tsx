@@ -101,7 +101,7 @@ const ControllerPageShell = ({
           <div
             data-testid="controller-interaction-layer"
             inert={isStartupLoading}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            className="safe-area-controller-content flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <div
               data-testid="controller-toolbar-region"

@@ -154,6 +154,7 @@
     "test:e2e:schedule-shadow-chip-layout": "node e2e/schedule-shadow-chip-layout.mjs",
     "test:e2e:resources-responsive": "node e2e/resources-responsive.mjs",
     "test:e2e:teams-responsive-navigation": "node --import tsx e2e/responsive-navigation.mjs",
+    "test:e2e:safe-area": "node --import tsx e2e/responsive-navigation.mjs --safe-area-only",
     "test:e2e:responsive-navigation:smoke": "node --import tsx e2e/responsive-navigation.mjs --smoke",
     "test:e2e:schedules-performance": "node e2e/schedules-performance.mjs",
     "test:e2e:schedule-staffing-responsive": "node e2e/schedules-performance.mjs --responsive-only",
@@ -314,6 +315,7 @@
     "jest": "^30.5.2",
     "jest-environment-jsdom": "^30.5.2",
     "qrcode-generator": "^2.0.4",
+    "sharp": "^0.35.6",
     "ts-jest": "^29.4.14",
     "tsx": "^4.23.15",
     "wait-on": "^9.5.1"

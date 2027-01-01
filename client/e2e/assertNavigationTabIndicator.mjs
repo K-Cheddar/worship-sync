@@ -23,6 +23,17 @@ export const assertNavigationTabIndicator = async (page, navigationName, selecte
     const stripBounds = tabList.getBoundingClientRect();
     const indicatorBottom = tabBounds.bottom - Number.parseFloat(indicator.bottom);
     const indicatorTop = indicatorBottom - Number.parseFloat(indicator.height);
+    const colorCanvas = document.createElement('canvas');
+    colorCanvas.width = 1;
+    colorCanvas.height = 1;
+    const colorContext = colorCanvas.getContext('2d');
+    let isWhite = false;
+    if (colorContext) {
+      colorContext.fillStyle = getComputedStyle(tab).color;
+      colorContext.fillRect(0, 0, 1, 1);
+      const [red, green, blue, alpha] = colorContext.getImageData(0, 0, 1, 1).data;
+      isWhite = red >= 254 && green >= 254 && blue >= 254 && alpha >= 254;
+    }
 
     return {
       indicator: {
@@ -58,8 +69,8 @@ export const assertNavigationTabIndicator = async (page, navigationName, selecte
         top: tabBounds.top,
         height: tabBounds.height,
         cssHeight: getComputedStyle(tab).height,
-        color: getComputedStyle(tab).color,
-        weight: Number.parseInt(getComputedStyle(tab).fontWeight, 10),
+        isWhite,
+        weight: Math.round(Number.parseFloat(getComputedStyle(tab).fontWeight)),
       state: tab.getAttribute('data-state'),
       },
     };
@@ -74,7 +85,7 @@ export const assertNavigationTabIndicator = async (page, navigationName, selecte
   assert.notEqual(metrics.indicator.color, 'rgba(0, 0, 0, 0)');
   assert.notEqual(metrics.indicator.radius, '0px');
   assert(metrics.tab.weight >= 600, `${selectedLabel} should retain semibold selected text: ${JSON.stringify(metrics)}`);
-  assert.equal(metrics.tab.color, 'rgb(255, 255, 255)');
+  assert(metrics.tab.isWhite, `${selectedLabel} should retain white selected text`);
   assert.equal(metrics.inactiveBackground, 'rgba(0, 0, 0, 0)');
   assert.equal(metrics.strip.overflowX, 'auto');
   assert.equal(metrics.strip.overflowY, 'hidden');

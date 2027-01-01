@@ -94,6 +94,7 @@ function SheetContent({
         data-slot="sheet-content"
         className={cn(
           "fixed z-50 flex min-h-0 w-full flex-col overflow-hidden border-gray-500/35 bg-sheet-surface text-neutral-100 shadow-xl outline-none",
+          "safe-area-sheet-content",
           animationEnabled && "duration-400 ease-out",
           animationEnabled &&
             "data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
@@ -129,7 +130,7 @@ function SheetContent({
         {children}
         {showClose ? (
           <DialogPrimitive.Close
-            className="ring-offset-background focus:ring-ring absolute top-4 right-4 flex cursor-pointer items-center justify-center rounded-md p-1.5 text-neutral-200 opacity-80 transition-[opacity,background-color,color] hover:bg-neutral-700/80 hover:text-neutral-50 hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none max-md:size-10 [&_svg]:size-5 max-md:[&_svg]:size-6 [&_svg]:shrink-0"
+            className="ring-offset-background focus:ring-ring absolute top-[calc(1rem+var(--app-safe-area-top))] right-[calc(1rem+var(--app-safe-area-right))] flex cursor-pointer items-center justify-center rounded-md p-1.5 text-neutral-200 opacity-80 transition-[opacity,background-color,color] hover:bg-neutral-700/80 hover:text-neutral-50 hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none max-md:size-10 [&_svg]:size-5 max-md:[&_svg]:size-6 [&_svg]:shrink-0"
             aria-label="Close"
           >
             <XIcon className="text-neutral-200" />
