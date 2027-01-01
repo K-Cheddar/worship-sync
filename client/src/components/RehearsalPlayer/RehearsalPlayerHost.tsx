@@ -59,6 +59,7 @@ const RehearsalPlayerHost = () => {
   } = useRehearsalPlaybackController();
 
   const eligible = globalInfo?.loginState === "success" && globalInfo.sessionKind !== "display" && !isRehearsalIneligibleRoute(location.pathname);
+  const churchIdRef = useRef(globalInfo?.churchId);
   const youtubeEntry = useMemo(
     () => currentEntry?.source.kind === "youtube" ? createYouTubeQueueEntry(currentEntry) : null,
     [currentEntry],
@@ -66,8 +67,10 @@ const RehearsalPlayerHost = () => {
   const youtubeQueue = useMemo(() => youtubeEntry ? [youtubeEntry] : [], [youtubeEntry]);
 
   useLayoutEffect(() => {
-    if (!eligible) stop();
-  }, [eligible, stop]);
+    const churchChanged = churchIdRef.current !== globalInfo?.churchId;
+    churchIdRef.current = globalInfo?.churchId;
+    if (!eligible || churchChanged) stop();
+  }, [eligible, globalInfo?.churchId, stop]);
 
   const setYouTubeRef = useCallback((value: YouTubePlaylistPlayerHandle | null) => {
     youtubeRef.current = value;
@@ -99,7 +102,12 @@ const RehearsalPlayerHost = () => {
   return (
     <>
       <audio ref={attachAudioElement} className="hidden" preload="metadata" />
-      {eligible && currentEntry ? <RehearsalPlayerWindow youtubeEngine={engine} /> : null}
+      {eligible && currentEntry ? (
+        <RehearsalPlayerWindow
+          youtubeEngine={currentEntry.source.kind === "youtube" ? engine : null}
+          focusVersion={playVersion}
+        />
+      ) : null}
     </>
   );
 };

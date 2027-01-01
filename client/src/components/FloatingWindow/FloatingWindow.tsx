@@ -80,6 +80,7 @@ const clampSizeToViewport = (
 
 export interface FloatingWindowHandle {
   restore: () => void;
+  focus: () => void;
 }
 
 interface FloatingWindowProps {
@@ -360,8 +361,9 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
             handleMinimize();
           }
         },
+        focus: focusWindow,
       }),
-      [handleMinimize],
+      [focusWindow, handleMinimize],
     );
 
     // ── Drag ─────────────────────────────────────────────────────────────────

@@ -28,8 +28,11 @@ const StartPlayback = () => {
   }])}>Start rehearsal</button>;
 };
 
-const renderHost = (path: string) => render(
-  <GlobalInfoContext.Provider value={{ loginState: "success", sessionKind: "human", userId: "user-1", churchId: "church-1" } as never}>
+const renderHost = (
+  path: string,
+  session: { loginState: string; sessionKind: string } = { loginState: "success", sessionKind: "human" },
+) => render(
+  <GlobalInfoContext.Provider value={{ ...session, userId: "user-1", churchId: "church-1" } as never}>
     <RehearsalPlaybackProvider>
       <MemoryRouter initialEntries={[path]}>
         <Link to="/">Home</Link>
@@ -49,6 +52,45 @@ const renderHost = (path: string) => render(
 );
 
 describe("RehearsalPlayerHost", () => {
+  it("keeps the media engine idle until a playback request exists", () => {
+    renderHost("/home");
+    expect(screen.queryByTestId("youtube-engine")).not.toBeInTheDocument();
+    expect(screen.queryByText("Player")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { loginState: "logged-out", sessionKind: "human" },
+    { loginState: "success", sessionKind: "display" },
+  ])("keeps playback hidden for ineligible sessions (%s)", (session) => {
+    renderHost("/home", session);
+    fireEvent.click(screen.getByRole("button", { name: "Start rehearsal" }));
+    expect(screen.queryByTestId("youtube-engine")).not.toBeInTheDocument();
+    expect(screen.queryByText("Player")).not.toBeInTheDocument();
+  });
+
+  it("stops playback when the active church changes", () => {
+    const hostForChurch = (churchId: string) => (
+      <GlobalInfoContext.Provider value={{ loginState: "success", sessionKind: "human", userId: "user-1", churchId } as never}>
+        <RehearsalPlaybackProvider>
+          <MemoryRouter initialEntries={["/home"]}>
+            <Link to="/">Home</Link>
+            <Link to="/settings">Settings</Link>
+            <Link to="/privacy">Privacy</Link>
+            <StartPlayback />
+            <RehearsalPlayerHost />
+          </MemoryRouter>
+        </RehearsalPlaybackProvider>
+      </GlobalInfoContext.Provider>
+    );
+    const view = render(hostForChurch("church-1"));
+    fireEvent.click(screen.getByRole("button", { name: "Start rehearsal" }));
+    expect(screen.getByText("Player")).toBeInTheDocument();
+
+    view.rerender(hostForChurch("church-2"));
+    expect(screen.queryByText("Player")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("youtube-engine")).not.toBeInTheDocument();
+  });
+
   it("preserves the player and media engine through the Home redirect and another domain", () => {
     renderHost("/teams-and-services/services/plan-1");
     fireEvent.click(screen.getByRole("button", { name: "Start rehearsal" }));
@@ -73,9 +115,9 @@ describe("RehearsalPlayerHost", () => {
   ])("stops and hides the player on %s", (_path, linkName) => {
     renderHost("/home");
     fireEvent.click(screen.getByRole("button", { name: "Start rehearsal" }));
-    expect(screen.getByText("Rehearsal")).toBeInTheDocument();
+    expect(screen.getByText("Player")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: linkName }));
-    expect(screen.queryByText("Rehearsal")).not.toBeInTheDocument();
+    expect(screen.queryByText("Player")).not.toBeInTheDocument();
     expect(screen.queryByTestId("youtube-engine")).not.toBeInTheDocument();
   });
 });

@@ -138,6 +138,27 @@ describe("YouTubeVideoPicker", () => {
     expect(screen.getByText("Search YouTube:")).toHaveClass("text-gray-200");
   });
 
+  it("renders decoded search metadata as plain React text", async () => {
+    const result = {
+      ...firstResult,
+      title: "Grace <strong>Hope</strong>",
+      channelName: "<Phil Wickham>",
+    };
+    mockSearch.mockResolvedValueOnce({ query: "song", cached: false, results: [result] });
+    render(
+      <YouTubeVideoPicker
+        isOpen
+        onClose={jest.fn()}
+        title="Song"
+        onSelect={jest.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Grace <strong>Hope</strong>")).toBeInTheDocument();
+    expect(screen.getByText("<Phil Wickham>")).toBeInTheDocument();
+    expect(screen.queryByText("Hope", { selector: "strong" })).not.toBeInTheDocument();
+  });
+
   it("clears visible results and ignores a pending response after search clear", async () => {
     let resolveSearch: (result: Awaited<ReturnType<typeof searchYouTubeVideos>>) => void = () => undefined;
     mockSearch.mockImplementationOnce(
@@ -213,6 +234,37 @@ describe("YouTubeVideoPicker", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Link video" })[0]);
 
     await waitFor(() => expect(onSelect).toHaveBeenCalledWith(secondResult));
+  });
+
+  it("closes a preview without closing search or losing its query and results", async () => {
+    const onClose = jest.fn();
+    const onSelect = jest.fn();
+    render(
+      <YouTubeVideoPicker
+        isOpen
+        onClose={onClose}
+        title="Living Hope"
+        artist="Phil Wickham"
+        onSelect={onSelect}
+      />,
+    );
+
+    const queryInput = screen.getByLabelText("Search YouTube:");
+    fireEvent.change(queryInput, { target: { value: "Living Hope live" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText("Living Hope (Official Video)");
+    fireEvent.click(screen.getAllByRole("button", { name: "Preview" })[0]);
+    expect(screen.getByRole("region", { name: "YouTube video preview" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close preview" }));
+
+    await waitFor(() => expect(mockPreviewDestroy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("region", { name: "YouTube video preview" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Search YouTube:")).toHaveValue("Living Hope live");
+    expect(screen.getByText("Living Hope (Official Video)")).toBeInTheDocument();
+    expect(screen.getByText("Living Hope (Live)")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
   });
 
   it("destroys the preview player when the modal closes", async () => {

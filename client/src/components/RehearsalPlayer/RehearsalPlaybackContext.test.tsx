@@ -295,6 +295,21 @@ describe("RehearsalPlaybackProvider", () => {
     jest.mocked(HTMLMediaElement.prototype.pause).mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Close window" }));
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled();
+    expect(readState()).toMatchObject({ title: "", playing: false, loading: false });
     await waitFor(() => expect(readState()).toMatchObject({ title: "", playing: false }));
+  });
+
+  it("cancels a pending audio request and clears the player immediately on close", async () => {
+    let resolveUrl: ((value: { url: string; expiresAt: string }) => void) | undefined;
+    jest.mocked(getSongAudioUrl).mockReturnValueOnce(new Promise((resolve) => { resolveUrl = resolve; }));
+    renderPlayer();
+    fireEvent.click(screen.getByRole("button", { name: "Play MP3" }));
+    await waitFor(() => expect(getSongAudioUrl).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close window" }));
+    expect(readState()).toMatchObject({ title: "", playing: false, loading: false });
+    resolveUrl?.({ url: "https://audio.test/late.mp3", expiresAt: "later" });
+    await waitFor(() => expect(readState()).toMatchObject({ title: "", source: "" }));
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
   });
 });

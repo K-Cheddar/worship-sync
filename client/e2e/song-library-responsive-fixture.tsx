@@ -36,6 +36,7 @@ import { itemLibraryUiSlice, type LibraryFilter } from "../src/store/itemLibrary
 import { itemListSlice } from "../src/store/itemListSlice";
 import { setActiveContentDatabase } from "../src/store/deferredItemMutations";
 import { ChurchServiceTimeZoneProvider } from "../src/context/churchServiceTimeZone";
+import { RehearsalPlaybackProvider } from "../src/components/RehearsalPlayer/RehearsalPlaybackContext";
 
 const songNames = [
   "Amazing Grace",
@@ -721,4 +722,8 @@ window.localStorage.setItem("worshipsync_presentation_controller_mode", controll
 document.documentElement.classList.add("dark");
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-createRoot(root).render(controllerEditorFixtureMode ? <ControllerEditorFixture /> : <Fixture />);
+createRoot(root).render(
+  <RehearsalPlaybackProvider>
+    {controllerEditorFixtureMode ? <ControllerEditorFixture /> : <Fixture />}
+  </RehearsalPlaybackProvider>,
+);

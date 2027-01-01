@@ -763,7 +763,7 @@ const AppGlobalManagers: React.FC<{
       controllerProfilesSync: syncControllerProfiles,
       timerManager: startsPresentationRuntime || keepTimerManagerForActiveTimer,
       rehearsalPlaybackProvider: true,
-      rehearsalPlayerHost: capabilities.surface !== "capacitor",
+      rehearsalPlayerHost: true,
     });
   }, [
     capabilities.surface,
@@ -827,7 +827,6 @@ const App: React.FC = () => {
       window.history.replaceState({}, document.title, url.toString());
     }
   }, []);
-  const isNativeMobile = capabilities.nativeAppInfo;
   if (skipGlobalManagers) {
     return (
       <Provider store={store}>
@@ -860,7 +859,7 @@ const App: React.FC = () => {
                   <ToastProvider>
                     <ChatProvider>
                       <AppGlobalManagers capabilities={capabilities} />
-                      {!isNativeMobile ? <RehearsalPlayerHost /> : null}
+                      <RehearsalPlayerHost />
                     </ChatProvider>
                   </ToastProvider>
                 </RehearsalPlaybackProvider>

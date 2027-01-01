@@ -21,9 +21,9 @@ const makeClient = () => {
           {
             id: { videoId: "dQw4w9WgXcQ" },
             snippet: {
-              title: "Example official video",
-              channelTitle: "Example Channel",
-              description: "Description",
+              title: "Example &amp; official &#39;video&#39; &quot;demo&quot; &#x1F3B5;",
+              channelTitle: "Example &quot;Channel&quot; &amp; Group",
+              description: "Description &#x1F642;",
               publishedAt: "2026-01-01T00:00:00Z",
               thumbnails: { high: { url: "https://img.example/thumb.jpg" } },
             },
@@ -64,10 +64,10 @@ test("accepts an edited query and returns normalized enriched results", async ()
   assert.equal(result.query, "Phil Wickham live version");
   assert.deepEqual(result.results[0], {
     videoId: "dQw4w9WgXcQ",
-    title: "Example official video",
-    channelName: "Example Channel",
+    title: "Example & official 'video' \"demo\" 🎵",
+    channelName: "Example \"Channel\" & Group",
     thumbnail: "https://img.example/thumb.jpg",
-    description: "Description",
+    description: "Description 🙂",
     publishedAt: "2026-01-01T00:00:00Z",
     durationSeconds: 192,
     embeddable: true,

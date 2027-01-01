@@ -64,13 +64,17 @@ type YouTubeWindow = Window & {
 };
 
 let iframeApiPromise: Promise<YouTubeApi> | null = null;
+const IFRAME_API_TIMEOUT_MS = 15_000;
+const PLAYER_READY_TIMEOUT_MS = 15_000;
+const PLAYBACK_START_TIMEOUT_MS = 12_000;
 
 export const loadYouTubeIframeApi = () => {
   const currentWindow = window as YouTubeWindow;
   if (currentWindow.YT?.Player) return Promise.resolve(currentWindow.YT);
   if (iframeApiPromise) return iframeApiPromise;
 
-  iframeApiPromise = new Promise<YouTubeApi>((resolve, reject) => {
+  let timeoutId = 0;
+  const apiReady = new Promise<YouTubeApi>((resolve, reject) => {
     const previousReady = currentWindow.onYouTubeIframeAPIReady;
     const resolveIfReady = () => {
       previousReady?.();
@@ -86,7 +90,16 @@ export const loadYouTubeIframeApi = () => {
     script.async = true;
     script.onerror = () => reject(new Error("YouTube player API could not load."));
     document.head.appendChild(script);
-  }).catch((error) => {
+  });
+  const timeout = new Promise<YouTubeApi>((_resolve, reject) => {
+    timeoutId = window.setTimeout(
+      () => reject(new Error("YouTube player API took too long to load.")),
+      IFRAME_API_TIMEOUT_MS,
+    );
+  });
+  iframeApiPromise = Promise.race([apiReady, timeout])
+    .finally(() => window.clearTimeout(timeoutId))
+    .catch((error) => {
     iframeApiPromise = null;
     throw error;
   });
@@ -97,7 +110,7 @@ export type YouTubePlaylistPlayerHandle = {
   playAll: () => void;
   playEntry: (entryKey: string) => void;
   pause: () => void;
-  resume: () => void;
+  resume: () => boolean;
   seekTo: (seconds: number) => void;
   seekToPlaybackPosition: (seconds: number) => void;
   setVolume: (volume: number) => void;
@@ -113,7 +126,7 @@ type YouTubePlaylistPlayerProps = {
   onCurrentEntryChange?: (entryKey: string) => void;
   externalPlayback?: boolean;
   onExternalRangeComplete?: (entryKey: string) => void;
-  onExternalError?: (entryKey: string) => void;
+  onExternalError?: (entryKey: string, errorCode?: number | "timeout" | "initialization") => void;
   onPlaybackProgress?: (entryKey: string, position: number, duration: number) => void;
   onPlaybackStatusChange?: (entryKey: string, isPlaying: boolean) => void;
   onPlaybackRangeChange?: (entryKey: string, rangeIndex: number) => void;
@@ -160,6 +173,7 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
   const onPlaybackStatusChangeRef = useRef(onPlaybackStatusChange);
   const onPlaybackRangeChangeRef = useRef(onPlaybackRangeChange);
   const failedKeysRef = useRef(new Set<string>());
+  const playbackStartTimerRef = useRef<number | null>(null);
   const currentIndexRef = useRef(0);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -202,6 +216,10 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
     activeEntryKeyRef.current = entry.entryKey;
     onPlaybackRangeChangeRef.current?.(entry.entryKey, rangeIndex);
     canResumeRef.current = false;
+    if (playbackStartTimerRef.current !== null) {
+      window.clearTimeout(playbackStartTimerRef.current);
+      playbackStartTimerRef.current = null;
+    }
     const player = playerRef.current;
     if (!player || !playerReadyRef.current) return;
     const range = entry.playbackRanges[rangeIndex] ?? {};
@@ -215,7 +233,18 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
     setPosition(request.startSeconds ?? 0);
     setDuration(0);
     loadedPlaybackIdentityRef.current = getPlaybackIdentity(entry, rangeIndex);
-    if (play) player.loadVideoById(request);
+    if (play) {
+      playbackStartTimerRef.current = window.setTimeout(() => {
+        playbackStartTimerRef.current = null;
+        if (activeEntryKeyRef.current !== entry.entryKey || !shouldPlayRef.current) return;
+        shouldPlayRef.current = false;
+        canResumeRef.current = false;
+        setIsPlaying(false);
+        setMessage("Playback did not start. Tap Play to try again.");
+        onPlaybackStatusChangeRef.current?.(entry.entryKey, false);
+      }, PLAYBACK_START_TIMEOUT_MS);
+      player.loadVideoById(request);
+    }
     else player.cueVideoById(request);
   }, []);
 
@@ -262,11 +291,13 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
     playerRef.current?.pauseVideo();
   }, []);
   const resume = useCallback(() => {
+    if (!playerRef.current || !playerReadyRef.current) return false;
     shouldPlayRef.current = true;
     if (canResumeRef.current && cuedStartSecondsRef.current === null) playerRef.current?.playVideo();
     else if (queueRef.current[currentIndexRef.current]) {
       loadEntry(currentIndexRef.current, true, activeRangeIndexRef.current, cuedStartSecondsRef.current ?? undefined);
     }
+    return true;
   }, [loadEntry]);
   const seekTo = useCallback((seconds: number) => {
     playerRef.current?.seekTo(seconds, true);
@@ -307,6 +338,10 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
     canResumeRef.current = false;
     playerRef.current?.stopVideo();
     setIsPlaying(false);
+    if (playbackStartTimerRef.current !== null) {
+      window.clearTimeout(playbackStartTimerRef.current);
+      playbackStartTimerRef.current = null;
+    }
   }, []);
 
   useImperativeHandle(ref, () => ({ playAll, playEntry, pause, resume, seekTo, seekToPlaybackPosition, setVolume, stop }), [playAll, pause, playEntry, resume, seekTo, seekToPlaybackPosition, setVolume, stop]);
@@ -336,9 +371,18 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
 
   useEffect(() => {
     let cancelled = false;
+    let playerReadyTimer: number | null = null;
     void loadYouTubeIframeApi()
       .then((api) => {
         if (cancelled || !containerRef.current) return;
+        playerReadyTimer = window.setTimeout(() => {
+          if (cancelled || playerReadyRef.current) return;
+          const entry = queueRef.current[currentIndexRef.current];
+          shouldPlayRef.current = false;
+          canResumeRef.current = false;
+          setMessage("The YouTube player took too long to initialize. Try again or open YouTube.");
+          if (entry && externalPlayback) onExternalErrorRef.current?.(entry.entryKey, "timeout");
+        }, PLAYER_READY_TIMEOUT_MS);
         const player = new api.Player(containerRef.current, {
           playerVars: {
             autoplay: 0,
@@ -349,6 +393,7 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
           },
           events: {
             onReady: () => {
+              if (playerReadyTimer !== null) window.clearTimeout(playerReadyTimer);
               playerReadyRef.current = true;
               onPlayerReadyRef.current?.();
               const currentIndex = currentIndexRef.current;
@@ -358,6 +403,10 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
             },
             onStateChange: (event) => {
               if (event.data === 1) {
+                if (playbackStartTimerRef.current !== null) {
+                  window.clearTimeout(playbackStartTimerRef.current);
+                  playbackStartTimerRef.current = null;
+                }
                 shouldPlayRef.current = true;
                 rangeTransitioningRef.current = false;
                 canResumeRef.current = true;
@@ -365,30 +414,49 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
                 onPlaybackStatusChangeRef.current?.(activeEntryKeyRef.current, true);
                 setMessage("");
               } else if (event.data === 2) {
+                if (playbackStartTimerRef.current !== null) {
+                  window.clearTimeout(playbackStartTimerRef.current);
+                  playbackStartTimerRef.current = null;
+                }
                 shouldPlayRef.current = false;
                 canResumeRef.current = true;
                 setIsPlaying(false);
                 onPlaybackStatusChangeRef.current?.(activeEntryKeyRef.current, false);
-              } else if (event.data === 5 && !shouldPlayRef.current) {
+              } else if (event.data === 5) {
+                if (playbackStartTimerRef.current !== null) {
+                  window.clearTimeout(playbackStartTimerRef.current);
+                  playbackStartTimerRef.current = null;
+                }
+                shouldPlayRef.current = false;
                 canResumeRef.current = false;
                 rangeTransitioningRef.current = false;
                 setIsPlaying(false);
+                setMessage("Playback did not start. Tap Play to try again.");
                 onPlaybackStatusChangeRef.current?.(activeEntryKeyRef.current, false);
               } else if (event.data === 0) {
                 canResumeRef.current = false;
                 advanceAfterRange();
               }
             },
-            onError: () => {
+            onError: (event) => {
               const entry = queueRef.current[currentIndexRef.current];
               if (!entry) return;
+              if (playbackStartTimerRef.current !== null) {
+                window.clearTimeout(playbackStartTimerRef.current);
+                playbackStartTimerRef.current = null;
+              }
+              console.warn("YouTube IFrame API playback error", {
+                entryKey: entry.entryKey,
+                videoId: entry.videoId,
+                code: event.data,
+              });
               if (externalPlayback) {
                 shouldPlayRef.current = false;
                 canResumeRef.current = false;
                 playerRef.current?.stopVideo();
                 setIsPlaying(false);
                 onPlaybackStatusChangeRef.current?.(entry.entryKey, false);
-                onExternalErrorRef.current?.(entry.entryKey);
+                onExternalErrorRef.current?.(entry.entryKey, event.data);
                 return;
               }
               const nextFailed = new Set(failedKeysRef.current);
@@ -409,17 +477,25 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
         });
         playerRef.current = player;
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
         setMessage("The YouTube player could not load. Try again.");
         if (externalPlayback) {
           const entry = queueRef.current[currentIndexRef.current];
-          if (entry) onExternalErrorRef.current?.(entry.entryKey);
+          const reason = error instanceof Error && error.message.includes("too long")
+            ? "timeout"
+            : "initialization";
+          if (entry) onExternalErrorRef.current?.(entry.entryKey, reason);
         }
       });
 
     return () => {
       cancelled = true;
+      if (playerReadyTimer !== null) window.clearTimeout(playerReadyTimer);
+      if (playbackStartTimerRef.current !== null) {
+        window.clearTimeout(playbackStartTimerRef.current);
+        playbackStartTimerRef.current = null;
+      }
       playerReadyRef.current = false;
       playerRef.current?.destroy();
       playerRef.current = null;
@@ -546,6 +622,7 @@ const YouTubePlaylistPlayer = forwardRef(function YouTubePlaylistPlayer(
           {message ? <p className="text-xs text-amber-200" role="status">{message}</p> : null}
         </div> : null}
       </div>
+      {externalPlayback && message ? <p className="mt-2 text-xs text-amber-200" role="status">{message}</p> : null}
     </section>
   );
 });

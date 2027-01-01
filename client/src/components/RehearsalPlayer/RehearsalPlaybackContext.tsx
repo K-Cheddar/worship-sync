@@ -49,7 +49,7 @@ type RehearsalPlaybackContextValue = PlayerState & {
   reportYouTubeStatus: (entryKey: string, isPlaying: boolean) => void;
   reportYouTubeRangeChange: (entryKey: string, rangeIndex: number) => void;
   reportYouTubeEnded: (entryKey: string) => void;
-  reportYouTubeError: (entryKey: string) => void;
+  reportYouTubeError: (entryKey: string, errorCode?: number | "timeout" | "initialization") => void;
 };
 
 type RehearsalPlaybackControllerValue = Omit<RehearsalPlaybackContextValue, "currentTime" | "duration">;
@@ -124,10 +124,8 @@ export const RehearsalPlaybackProvider = ({ children }: { children: ReactNode })
     setState(emptyState);
   }, [stopEngines]);
   const closeRequested = useCallback(() => {
-    requestRef.current += 1;
-    stopEngines();
-    setState((current) => ({ ...current, isPlaying: false, isLoading: false }));
-  }, [stopEngines]);
+    stop();
+  }, [stop]);
 
   const playQueue = useCallback((queue: RehearsalPlaybackEntry[], entryKey?: string) => {
     if (!queue.length) return;
@@ -254,8 +252,12 @@ export const RehearsalPlaybackProvider = ({ children }: { children: ReactNode })
       return;
     }
     if (currentEntry.source.kind === "youtube") {
-      youtubeRef.current?.resume();
-      setState((current) => ({ ...current, isLoading: false, isPlaying: true, error: "" }));
+      const requestAccepted = youtubeRef.current?.resume() ?? false;
+      setState((current) => ({
+        ...current,
+        isLoading: requestAccepted,
+        ...(requestAccepted ? { error: "" } : {}),
+      }));
       return;
     }
     requestRef.current += 1;
@@ -293,7 +295,7 @@ export const RehearsalPlaybackProvider = ({ children }: { children: ReactNode })
   }, []);
   const reportYouTubeStatus = useCallback((entryKey: string, isPlaying: boolean) => {
     setState((current) => current.queue[current.index]?.entryKey === entryKey
-      ? { ...current, isPlaying, isLoading: false }
+      ? { ...current, isPlaying, isLoading: false, ...(isPlaying ? { error: "" } : {}) }
       : current);
   }, []);
   const reportYouTubeRangeChange = useCallback((entryKey: string, rangeIndex: number) => {
@@ -304,9 +306,22 @@ export const RehearsalPlaybackProvider = ({ children }: { children: ReactNode })
   const reportYouTubeEnded = useCallback((entryKey: string) => {
     if (state.queue[state.index]?.entryKey === entryKey) next();
   }, [next, state.index, state.queue]);
-  const reportYouTubeError = useCallback((entryKey: string) => {
+  const reportYouTubeError = useCallback((entryKey: string, errorCode?: number | "timeout" | "initialization") => {
     if (state.queue[state.index]?.entryKey === entryKey) {
-      setState((current) => ({ ...current, isLoading: false, isPlaying: false, error: "This video is unavailable or cannot be embedded." }));
+      let message: string;
+      if (errorCode === "timeout") {
+        message = "The YouTube player took too long to initialize. Try again or open it on YouTube.";
+      } else if (errorCode === "initialization") {
+        message = "The YouTube player could not load. Check your connection or open it on YouTube.";
+      } else {
+        message = `This video is unavailable or cannot be embedded${errorCode === undefined ? "" : ` (YouTube error ${errorCode})`}.`;
+      }
+      setState((current) => ({
+        ...current,
+        isLoading: false,
+        isPlaying: false,
+        error: message,
+      }));
     }
   }, [state.index, state.queue]);
 
