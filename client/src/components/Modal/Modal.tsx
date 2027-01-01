@@ -10,7 +10,11 @@ import {
 import Button from "../Button/Button";
 import { X } from "lucide-react";
 import { cn } from "@/utils/cnHelper";
-import { OverlayPortalProvider, useOverlayPortalContainer } from "@/components/FloatingWindow/FloatingWindowPortalContext";
+import {
+  OverlayPortalProvider,
+  useOverlayPortalContainer,
+  useOverlaySafeAreaBoundary,
+} from "@/components/FloatingWindow/FloatingWindowPortalContext";
 
 interface ModalProps {
   isOpen: boolean;
@@ -78,6 +82,7 @@ const Modal = ({
   onCloseAutoFocus,
 }: ModalProps) => {
   const overlayPortalContainer = useOverlayPortalContainer();
+  const safeAreaBounded = useOverlaySafeAreaBoundary();
   const ownerDocument = overlayPortalContainer?.ownerDocument ?? document;
   const returnFocusRef = useRef<HTMLElement | null>(null);
   // Nested portals share this stacking layer without the surface's clipping/transform.
@@ -104,7 +109,10 @@ const Modal = ({
           className="pointer-events-none fixed inset-0 isolate data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200"
           style={{ zIndex: portalZIndex }}
         >
-          <OverlayPortalProvider container={dialogHost ?? overlayPortalContainer}>
+          <OverlayPortalProvider
+            container={dialogHost ?? overlayPortalContainer}
+            safeAreaBounded={safeAreaBounded}
+          >
             <DialogOverlay className={cn(zIndexClass, backdropClassName)} style={{ zIndex: portalZIndex }} />
             <DialogContent
               aria-label={ariaLabel}
@@ -132,7 +140,8 @@ const Modal = ({
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",
                 zIndexClass,
                 sizeClasses[size],
-                size !== "full" && "max-h-[90vh] safe-area-modal-viewport"
+                size !== "full" && "max-h-[90vh]",
+                size !== "full" && !safeAreaBounded && "safe-area-modal-viewport"
               )}
             >
               {!(title || showCloseButton || headerAction) && (
@@ -145,7 +154,7 @@ const Modal = ({
                 data-testid="modal-surface"
                 className={cn(
                   "relative flex w-full min-h-0 flex-1 flex-col overflow-hidden shadow-2xl",
-                  size === "full" && "safe-area-fullscreen-surface",
+                  size === "full" && !safeAreaBounded && "safe-area-fullscreen-surface",
                   surfaceClassName
                     ? surfaceClassName
                     : cn(

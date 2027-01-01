@@ -1217,7 +1217,7 @@ const PortableDataImportDialog = ({ open, onOpenChange, churchId, type, onImport
           {message}
         </p>}
         </div>
-        {inspection && <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-gray-700 bg-gray-900 px-4 pt-3 pb-[max(0.75rem,var(--app-safe-area-bottom))]">
+        {inspection && <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-gray-700 bg-gray-900 px-4 pt-3 pb-3">
           <div className="flex flex-wrap gap-2">
             {preview ? <>
               <Button type="button" variant="tertiary" onClick={returnToSetup} disabled={Boolean(busy)}>{type === "members" ? "Back to match information" : "Back to column mapping"}</Button>

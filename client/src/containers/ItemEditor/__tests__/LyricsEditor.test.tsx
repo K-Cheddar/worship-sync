@@ -314,6 +314,65 @@ describe("LyricsEditor", () => {
     }],
   });
 
+  it("uses the controller safe-area boundary once for the full lyrics editor", async () => {
+    const root = document.documentElement;
+    root.style.setProperty("--app-safe-area-top", "24px");
+    root.style.setProperty("--app-safe-area-right", "36px");
+    root.style.setProperty("--app-safe-area-bottom", "20px");
+    root.style.setProperty("--app-safe-area-left", "12px");
+    const { unmount } = render(
+      <div id="controller-main">
+        <ToastContext.Provider value={{
+          showToast: mockShowToast,
+          updateToast: jest.fn(),
+          removeToast: mockRemoveToast,
+        }}>
+          <ControllerInfoContext.Provider value={{ isMobile: true } as never}>
+            <LyricsEditor />
+          </ControllerInfoContext.Provider>
+        </ToastContext.Provider>
+      </div>,
+    );
+
+    await waitForLyricsEditorPanelReady();
+    expect(screen.getByTestId("lyrics-editor-surface").style.paddingTop).toBe("");
+    const fieldset = screen.getByTestId("lyrics-editor-content-fieldset");
+    expect(fieldset).toHaveClass("px-3");
+    expect(fieldset).not.toHaveClass("pb-[var(--app-safe-area-bottom)]");
+    unmount();
+    root.style.removeProperty("--app-safe-area-top");
+    root.style.removeProperty("--app-safe-area-right");
+    root.style.removeProperty("--app-safe-area-bottom");
+    root.style.removeProperty("--app-safe-area-left");
+  });
+
+  it("does not show a routine reconnect notice but keeps the workspace failure notice", async () => {
+    const editor = (status: "retrying" | "failed") => (
+      <ToastContext.Provider value={{
+        showToast: mockShowToast,
+        updateToast: jest.fn(),
+        removeToast: mockRemoveToast,
+      }}>
+        <ControllerInfoContext.Provider value={{
+          connectionStatus: status === "retrying"
+            ? { status, retryCount: 1 }
+            : { status, retryCount: 6, message: "Workspace sync is unavailable. Local song saves may still work." },
+        } as never}>
+          <LyricsEditor />
+        </ControllerInfoContext.Provider>
+      </ToastContext.Provider>
+    );
+    const view = render(editor("retrying"));
+    await waitForLyricsEditorPanelReady();
+
+    expect(screen.queryByText(/Workspace sync is reconnecting/)).not.toBeInTheDocument();
+
+    view.rerender(editor("failed"));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Workspace sync is unavailable. Local song saves may still work.",
+    );
+  });
+
   it("adopts concurrently merged Song V2 children after a save", async () => {
     const songId = `editor-save-merge-${Date.now()}`;
     const db = new PouchDB(songId, { adapter: "idb" });

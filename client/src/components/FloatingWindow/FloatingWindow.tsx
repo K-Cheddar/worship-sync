@@ -34,13 +34,47 @@ const SIDE_EDGE_RESIZE_CLASS =
 const isTitleBarControlTarget = (target: EventTarget | null) =>
   target instanceof Element && Boolean(target.closest("button"));
 
-/** Keep floating windows inside the viewport — never larger than the screen. */
-const clampSizeToViewport = (width: number, height: number) => {
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+/** Safe viewport bounds, in viewport-relative CSS pixels. */
+type SafeViewport = {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+};
+
+/** Read the shared safe-area values once for the window's viewport geometry. */
+const getSafeViewport = (view: Window = window): SafeViewport => {
+  const rootStyle = view.getComputedStyle(view.document.documentElement);
+  const inset = (name: string) => {
+    const value = Number.parseFloat(rootStyle.getPropertyValue(name));
+    return Number.isFinite(value) ? Math.max(0, value) : 0;
+  };
+  const left = inset("--app-safe-area-left");
+  const top = inset("--app-safe-area-top");
+  const rightInset = inset("--app-safe-area-right");
+  const bottomInset = inset("--app-safe-area-bottom");
+  const right = Math.max(left, view.innerWidth - rightInset);
+  const bottom = Math.max(top, view.innerHeight - bottomInset);
   return {
-    width: Math.min(Math.max(width, Math.min(MIN_WIDTH, vw)), vw),
-    height: Math.min(Math.max(height, Math.min(MIN_HEIGHT, vh)), vh),
+    left,
+    top,
+    right,
+    bottom,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+  };
+};
+
+const clampSizeToViewport = (
+  width: number,
+  height: number,
+  viewport: SafeViewport,
+) => {
+  return {
+    width: Math.min(Math.max(width, Math.min(MIN_WIDTH, viewport.width)), viewport.width),
+    height: Math.min(Math.max(height, Math.min(MIN_HEIGHT, viewport.height)), viewport.height),
   };
 };
 
@@ -119,7 +153,7 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
       (typeof title === "string" && title.trim() ? title.trim() : "Window");
 
     const [size, setSize] = useState(() =>
-      clampSizeToViewport(defaultWidth, defaultHeight),
+      clampSizeToViewport(defaultWidth, defaultHeight, getSafeViewport()),
     );
     const [userResized, setUserResized] = useState(false);
     const sizeRef = useRef(size);
@@ -129,19 +163,15 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
     }, [size]);
 
     const [position, setPosition] = useState(() => {
-      const clampedSize = clampSizeToViewport(defaultWidth, defaultHeight);
+      const viewport = getSafeViewport();
+      const clampedSize = clampSizeToViewport(defaultWidth, defaultHeight, viewport);
       const p = defaultPosition ?? {
-        x: (window.innerWidth - clampedSize.width) / 2,
-        y: (window.innerHeight - clampedSize.height) / 2,
+        x: viewport.left + (viewport.width - clampedSize.width) / 2,
+        y: viewport.top + (viewport.height - clampedSize.height) / 2,
       };
       return {
-        x: Math.min(Math.max(p.x, 0), Math.max(window.innerWidth - clampedSize.width, 0)),
-        y: autoHeight
-          ? Math.max(p.y, 0)
-          : Math.min(
-            Math.max(p.y, 0),
-            Math.max(window.innerHeight - clampedSize.height, 0),
-          ),
+        x: Math.min(Math.max(p.x, viewport.left), viewport.right - clampedSize.width),
+        y: Math.min(Math.max(p.y, viewport.top), viewport.bottom - clampedSize.height),
       };
     });
     const positionRef = useRef(position);
@@ -149,7 +179,10 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
       positionRef.current = position;
     }, [position]);
 
-    const [minimizedY, setMinimizedY] = useState(() => window.innerHeight - TITLE_BAR_HEIGHT);
+    const [minimizedY, setMinimizedY] = useState(() => {
+      const viewport = getSafeViewport();
+      return Math.max(viewport.top, viewport.bottom - TITLE_BAR_HEIGHT);
+    });
     const minimizedYRef = useRef(minimizedY);
     useEffect(() => {
       minimizedYRef.current = minimizedY;
@@ -273,7 +306,10 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
           });
         });
       } else {
-        setMinimizedY(window.innerHeight - TITLE_BAR_HEIGHT);
+        const viewport = getSafeViewport(
+          containerRef.current?.ownerDocument.defaultView ?? window,
+        );
+        setMinimizedY(Math.max(viewport.top, viewport.bottom - TITLE_BAR_HEIGHT));
         transitionToPhase("minimizing");
         animTimerRef.current = setTimeout(
           () => transitionToPhase("minimized"),
@@ -340,18 +376,25 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
     const isMinimizedRef = useRef(false);
     isMinimizedRef.current = phase === "minimized";
 
-    const clampPosition = useCallback((x: number, y: number) => {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const h =
-        isMinimizedRef.current || autoHeightRef.current
-          ? TITLE_BAR_HEIGHT
-          : sizeRef.current.height;
+    const clampPosition = useCallback((
+      x: number,
+      y: number,
+      useMinimizedBounds = isMinimizedRef.current,
+    ) => {
+      const viewport = getSafeViewport(
+        containerRef.current?.ownerDocument.defaultView ?? window,
+      );
+      const width = useMinimizedBounds
+        ? Math.min(minimizedActions ? 300 : 228, viewport.width)
+        : sizeRef.current.width;
+      const h = useMinimizedBounds
+        ? Math.min(TITLE_BAR_HEIGHT, viewport.height)
+        : sizeRef.current.height;
       return {
-        x: Math.min(Math.max(x, 0), Math.max(vw - sizeRef.current.width, 0)),
-        y: Math.min(Math.max(y, 0), Math.max(vh - h, 0)),
+        x: Math.min(Math.max(x, viewport.left), viewport.right - width),
+        y: Math.min(Math.max(y, viewport.top), viewport.bottom - h),
       };
-    }, []);
+    }, [minimizedActions]);
 
     // Keep size/position inside the viewport when the browser window resizes.
     useEffect(() => {
@@ -359,6 +402,9 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
         const nextSize = clampSizeToViewport(
           sizeRef.current.width,
           sizeRef.current.height,
+          getSafeViewport(
+            containerRef.current?.ownerDocument.defaultView ?? window,
+          ),
         );
         sizeRef.current = nextSize;
         setSize((prev) =>
@@ -367,19 +413,24 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
             : nextSize,
         );
 
-        const nextPos = clampPosition(positionRef.current.x, positionRef.current.y);
+        const nextPos = clampPosition(positionRef.current.x, positionRef.current.y, false);
         positionRef.current = nextPos;
         setPosition((prev) =>
           prev.x === nextPos.x && prev.y === nextPos.y ? prev : nextPos,
         );
 
-        const dockY = window.innerHeight - TITLE_BAR_HEIGHT;
-        setMinimizedY((prev) => Math.min(prev, dockY));
-        minimizedYRef.current = Math.min(minimizedYRef.current, dockY);
+        const viewport = getSafeViewport(
+          containerRef.current?.ownerDocument.defaultView ?? window,
+        );
+        const dockY = Math.max(viewport.top, viewport.bottom - TITLE_BAR_HEIGHT);
+        const nextDockY = Math.min(Math.max(minimizedYRef.current, viewport.top), dockY);
+        setMinimizedY(nextDockY);
+        minimizedYRef.current = nextDockY;
       };
 
-      window.addEventListener("resize", onViewportResize);
-      return () => window.removeEventListener("resize", onViewportResize);
+      const view = containerRef.current?.ownerDocument.defaultView ?? window;
+      view.addEventListener("resize", onViewportResize);
+      return () => view.removeEventListener("resize", onViewportResize);
     }, [clampPosition]);
 
     const setGestureTransition = useCallback((active: boolean) => {
@@ -526,8 +577,9 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
       const height = el.offsetHeight;
       sizeRef.current = { width, height };
       // Drop the content max so height can be driven by the gesture, but keep
-      // the viewport cap so the window cannot grow past the screen.
-      el.style.maxHeight = "100vh";
+      // the safe-viewport cap so the window cannot grow past the screen.
+      el.style.maxHeight =
+        "calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom))";
       el.style.height = `${height}px`;
 
       return { width, height };
@@ -535,6 +587,9 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
 
     const applyResize = useCallback((clientX: number, clientY: number) => {
       if (!resizeState.current.isResizing) return;
+      const viewport = getSafeViewport(
+        containerRef.current?.ownerDocument.defaultView ?? window,
+      );
       const { direction, startX, startY, startWidth, startHeight, startPosX, startPosY } =
         resizeState.current;
       const dx = clientX - startX;
@@ -546,32 +601,46 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
       let newY = startPosY;
 
       if (direction.includes("e")) {
+        const maxWidth = Math.max(
+          0,
+          Math.min(viewport.width, viewport.right - startPosX),
+        );
         newWidth = Math.min(
-          Math.max(startWidth + dx, MIN_WIDTH),
-          window.innerWidth - startPosX,
-          window.innerWidth,
+          Math.max(startWidth + dx, Math.min(MIN_WIDTH, maxWidth)),
+          maxWidth,
         );
       }
       if (direction.includes("s")) {
+        const maxHeight = Math.max(
+          0,
+          Math.min(viewport.height, viewport.bottom - startPosY),
+        );
         newHeight = Math.min(
-          Math.max(startHeight + dy, MIN_HEIGHT),
-          window.innerHeight - startPosY,
-          window.innerHeight,
+          Math.max(startHeight + dy, Math.min(MIN_HEIGHT, maxHeight)),
+          maxHeight,
         );
       }
       if (direction.includes("w")) {
         const proposed = startWidth - dx;
+        const maxWidth = Math.max(
+          0,
+          Math.min(viewport.width, startWidth + startPosX - viewport.left),
+        );
         newWidth = Math.min(
-          Math.max(Math.min(proposed, startWidth + startPosX), MIN_WIDTH),
-          window.innerWidth,
+          Math.max(Math.min(proposed, maxWidth), Math.min(MIN_WIDTH, maxWidth)),
+          maxWidth,
         );
         newX = startPosX + (startWidth - newWidth);
       }
       if (direction.includes("n")) {
         const proposed = startHeight - dy;
+        const maxHeight = Math.max(
+          0,
+          Math.min(viewport.height, startHeight + startPosY - viewport.top),
+        );
         newHeight = Math.min(
-          Math.max(Math.min(proposed, startHeight + startPosY), MIN_HEIGHT),
-          window.innerHeight,
+          Math.max(Math.min(proposed, maxHeight), Math.min(MIN_HEIGHT, maxHeight)),
+          maxHeight,
         );
         newY = startPosY + (startHeight - newHeight);
       }
@@ -685,11 +754,14 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
     const isMinimized = phase === "minimized";
     const isTransitioningMinimize =
       phase === "minimizing" || phase === "restoring" || phase === "minimized";
+    const safeViewport = getSafeViewport(
+      containerRef.current?.ownerDocument.defaultView ?? window,
+    );
 
     // Always use `top` so position, height, and content scale all transition together.
     const resolvedTop = isTransitioningMinimize ? minimizedY : position.y;
     const resolvedHeight = isTransitioningMinimize
-      ? TITLE_BAR_HEIGHT
+      ? Math.min(TITLE_BAR_HEIGHT, safeViewport.height)
       : autoHeight && !userResized
         ? undefined
         : size.height;
@@ -704,14 +776,15 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
       position: "fixed",
       left: position.x,
       top: resolvedTop,
-      width: isMinimized ? Math.min(minimizedActions ? 300 : 228, window.innerWidth) : size.width,
-      maxWidth: "100vw",
-      // Cap content growth and fixed heights to the viewport; autoHeight also
-      // keeps its content max when that is smaller than the viewport.
+      width: isMinimized ? Math.min(minimizedActions ? 300 : 228, safeViewport.width) : size.width,
+      maxWidth:
+        "calc(100vw - var(--app-safe-area-left) - var(--app-safe-area-right))",
+      // Cap content growth and fixed heights to the safe viewport; autoHeight
+      // also keeps its content max when that is smaller than the viewport.
       maxHeight:
         resolvedMaxHeight !== undefined
-          ? `min(${resolvedMaxHeight}px, 100vh)`
-          : "100vh",
+          ? `min(${resolvedMaxHeight}px, calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom)))`
+          : "calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom))",
       ...(resolvedHeight !== undefined ? { height: resolvedHeight } : {}),
       zIndex: activeZ,
       transformOrigin: "bottom center",
@@ -736,7 +809,10 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
     };
 
     return (
-      <OverlayPortalProvider container={overlayPortalContainer}>
+      <OverlayPortalProvider
+        container={overlayPortalContainer}
+        safeAreaBounded
+      >
         <div
           data-testid="floating-window"
           style={windowStyle}
@@ -751,10 +827,11 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
         >
           {/* Title bar — keep above content and resize handles for reliable close/minimize taps */}
           <div
+            data-testid="floating-window-titlebar"
             onMouseDown={handleTitleMouseDown}
             onTouchStart={handleTitleTouchStart}
             className={cn(
-              "relative z-20 flex shrink-0 cursor-grab items-center justify-between gap-2 bg-gray-700 pl-[max(0.75rem,var(--app-safe-area-left))] pr-[max(0.75rem,var(--app-safe-area-right))] pt-[calc(0.5rem+var(--app-safe-area-top))] pb-2 select-none active:cursor-grabbing",
+              "relative z-20 flex shrink-0 cursor-grab items-center justify-between gap-2 bg-gray-700 px-3 py-2 select-none active:cursor-grabbing",
               isMinimized && minimizedActions && "h-10 py-1",
             )}
           >
@@ -795,8 +872,9 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
           {/* Content — animates in/out independently for minimize/restore */}
           <div style={contentStyle} aria-hidden={contentHidden} inert={contentHidden} className={cn("flex min-h-0 flex-1 flex-col overflow-hidden", contentHidden && "pointer-events-none")}>
             <div
+              data-testid="floating-window-content"
               className={cn(
-                "min-h-0 flex-1 overflow-y-auto pl-[max(0.75rem,var(--app-safe-area-left))] pr-[max(0.75rem,var(--app-safe-area-right))] pt-3 pb-[max(0.75rem,var(--app-safe-area-bottom))] scrollbar-variable",
+                "min-h-0 flex-1 overflow-y-auto px-3 py-3 scrollbar-variable",
                 contentClassName,
               )}
             >

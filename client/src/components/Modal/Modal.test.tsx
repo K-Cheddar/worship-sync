@@ -6,7 +6,9 @@ import ConfirmDialog from "./ConfirmDialog";
 import FloatingWindow from "../FloatingWindow/FloatingWindow";
 import { FloatingWindowZIndexProvider } from "../FloatingWindow/FloatingWindowZIndexContext";
 import Select from "../Select/Select";
+import Drawer from "../Drawer/Drawer";
 import { dispatchNativeBackAsEscape } from "../../utils/nativeBackButton";
+import { Sheet, SheetContent, SheetTitle } from "../ui/sheet";
 
 const DialogExample = ({ busy = false, onCloseAutoFocus }: { busy?: boolean; onCloseAutoFocus?: ComponentProps<typeof Modal>["onCloseAutoFocus"] }) => {
   const [open, setOpen] = useState(false);
@@ -134,6 +136,7 @@ test("dialogs inherit independent floating-window hosts and restore focus", asyn
   const hosts = screen.getAllByTestId("floating-window-overlay-host");
   await user.click(triggers[0]);
   expect(within(hosts[0]).getByRole("dialog", { name: "Review" })).toBeInTheDocument();
+  expect(within(hosts[0]).getByRole("dialog", { name: "Review" })).not.toHaveClass("safe-area-modal-viewport");
   expect(within(hosts[1]).queryByRole("dialog")).not.toBeInTheDocument();
   await user.keyboard("{Escape}");
   await waitFor(() => expect(triggers[0]).toHaveFocus());
@@ -143,6 +146,53 @@ test("dialogs inherit independent floating-window hosts and restore focus", asyn
   unmount();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.queryByTestId("floating-window-overlay-host")).not.toBeInTheDocument();
+});
+
+test("floating-window-owned fullscreen modals and sheets do not add a second inset", () => {
+  const root = document.documentElement;
+  root.style.setProperty("--app-safe-area-top", "24px");
+  root.style.setProperty("--app-safe-area-right", "48px");
+  root.style.setProperty("--app-safe-area-bottom", "32px");
+  root.style.setProperty("--app-safe-area-left", "20px");
+  const { unmount } = render(<FloatingWindowZIndexProvider>
+    <FloatingWindow title="Tools" onClose={jest.fn()}>
+      <Modal isOpen onClose={jest.fn()} title="Window review" size="full">
+        Window modal content
+      </Modal>
+      <Sheet open>
+        <SheetContent side="right">
+          <SheetTitle>Window options</SheetTitle>
+        </SheetContent>
+      </Sheet>
+      <Drawer isOpen onClose={jest.fn()} title="Window drawer" position="left">
+        Window drawer content
+      </Drawer>
+    </FloatingWindow>
+  </FloatingWindowZIndexProvider>);
+
+  const host = screen.getByTestId("floating-window-overlay-host");
+  expect(screen.getByTestId("modal-surface")).not.toHaveClass("safe-area-fullscreen-surface");
+  const ownedSheets = within(host).getAllByTestId("sheet-content");
+  expect(ownedSheets).toHaveLength(2);
+  ownedSheets.forEach((sheet) => expect(sheet).not.toHaveClass("safe-area-sheet-content"));
+  unmount();
+  root.style.removeProperty("--app-safe-area-top");
+  root.style.removeProperty("--app-safe-area-right");
+  root.style.removeProperty("--app-safe-area-bottom");
+  root.style.removeProperty("--app-safe-area-left");
+});
+
+test("unowned sheets retain content inset padding over an edge-to-edge surface", () => {
+  render(
+    <Sheet open>
+      <SheetContent side="left">
+        <SheetTitle>Page options</SheetTitle>
+      </SheetContent>
+    </Sheet>,
+  );
+
+  const sheet = screen.getByRole("dialog", { name: "Page options" });
+  expect(sheet).toHaveClass("safe-area-sheet-content", "bg-sheet-surface");
 });
 
 test("only the upper confirmation dismisses on Escape", async () => {

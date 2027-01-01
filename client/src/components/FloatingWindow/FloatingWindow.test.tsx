@@ -2,6 +2,23 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import FloatingWindow from "./FloatingWindow";
 import { FloatingWindowZIndexProvider } from "./FloatingWindowZIndexContext";
 
+type SafeInsets = { top: number; right: number; bottom: number; left: number };
+
+const setSafeInsets = ({ top, right, bottom, left }: SafeInsets) => {
+  const root = document.documentElement;
+  root.style.setProperty("--app-safe-area-top", `${top}px`);
+  root.style.setProperty("--app-safe-area-right", `${right}px`);
+  root.style.setProperty("--app-safe-area-bottom", `${bottom}px`);
+  root.style.setProperty("--app-safe-area-left", `${left}px`);
+};
+
+const setViewportSize = (width: number, height: number) => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
+};
+
+let originalViewport = { width: 0, height: 0 };
+
 const renderWindow = (
   onClose = jest.fn(),
   props: Partial<React.ComponentProps<typeof FloatingWindow>> = {},
@@ -16,12 +33,16 @@ const renderWindow = (
 
 describe("FloatingWindow", () => {
   beforeEach(() => {
+    originalViewport = { width: window.innerWidth, height: window.innerHeight };
+    setSafeInsets({ top: 0, right: 0, bottom: 0, left: 0 });
     jest.useFakeTimers();
   });
 
   afterEach(() => {
     jest.runOnlyPendingTimers();
     jest.useRealTimers();
+    setViewportSize(originalViewport.width, originalViewport.height);
+    setSafeInsets({ top: 0, right: 0, bottom: 0, left: 0 });
   });
 
   it("calls onClose when the close button is clicked", () => {
@@ -142,11 +163,156 @@ describe("FloatingWindow", () => {
     expect(windowEl).toHaveStyle({ width: "460px", height: "360px" });
   });
 
+  it("keeps the compact title bar and content padding unchanged across inset values", () => {
+    const { unmount } = renderWindow();
+    const titleBarPadding = screen.getByTestId("floating-window-titlebar").className;
+    const contentPadding = screen.getByTestId("floating-window-content").className;
+    expect(titleBarPadding).toContain("px-3 py-2");
+    expect(titleBarPadding).not.toContain("safe-area");
+    expect(contentPadding).toContain("px-3 py-3");
+    expect(contentPadding).not.toContain("safe-area");
+    unmount();
+
+    setSafeInsets({ top: 28, right: 64, bottom: 18, left: 36 });
+    renderWindow();
+    expect(screen.getByTestId("floating-window-titlebar").className).toBe(titleBarPadding);
+    expect(screen.getByTestId("floating-window-content").className).toBe(contentPadding);
+  });
+
+  it("positions and sizes the full window inside asymmetric safe-area boundaries", () => {
+    setViewportSize(900, 500);
+    setSafeInsets({ top: 24, right: 70, bottom: 36, left: 30 });
+    renderWindow(jest.fn(), {
+      defaultWidth: 1200,
+      defaultHeight: 900,
+      defaultPosition: { x: 0, y: 0 },
+    });
+
+    const windowEl = screen.getByTestId("floating-window");
+    expect(windowEl).toHaveStyle({
+      left: "30px",
+      top: "24px",
+      width: "800px",
+      height: "440px",
+      maxWidth: "calc(100vw - var(--app-safe-area-left) - var(--app-safe-area-right))",
+      maxHeight: "calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom))",
+    });
+  });
+
+  it("keeps dragging and southeast resizing inside the safe viewport", () => {
+    setSafeInsets({ top: 24, right: 80, bottom: 60, left: 32 });
+    const { unmount } = renderWindow(jest.fn(), {
+      defaultWidth: 400,
+      defaultHeight: 300,
+      defaultPosition: { x: 100, y: 100 },
+    });
+
+    const windowEl = screen.getByTestId("floating-window");
+    fireEvent.mouseDown(screen.getByTestId("floating-window-titlebar"), {
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.mouseMove(document, { clientX: 1200, clientY: 1200 });
+    fireEvent.mouseUp(document);
+    expect(windowEl).toHaveStyle({ left: "544px", top: "408px" });
+
+    unmount();
+    renderWindow(jest.fn(), {
+      defaultWidth: 400,
+      defaultHeight: 300,
+      defaultPosition: { x: 100, y: 100 },
+    });
+    const resizeWindow = screen.getByTestId("floating-window");
+    fireEvent.mouseDown(screen.getByTestId("resize-handle-se"), {
+      clientX: 500,
+      clientY: 400,
+    });
+    fireEvent.mouseMove(document, { clientX: 1600, clientY: 1600 });
+    fireEvent.mouseUp(document);
+    expect(resizeWindow).toHaveStyle({ width: "844px", height: "608px" });
+  });
+
+  it("keeps west resize edges inside asymmetric safe insets", () => {
+    setSafeInsets({ top: 20, right: 50, bottom: 40, left: 30 });
+    renderWindow(jest.fn(), {
+      defaultWidth: 400,
+      defaultHeight: 300,
+      defaultPosition: { x: 100, y: 100 },
+    });
+
+    const windowEl = screen.getByTestId("floating-window");
+    fireEvent.mouseDown(screen.getByTestId("resize-handle-w"), {
+      clientX: 100,
+      clientY: 200,
+    });
+    fireEvent.mouseMove(document, { clientX: -1000, clientY: 200 });
+    fireEvent.mouseUp(document);
+    expect(windowEl).toHaveStyle({ left: "30px", width: "470px" });
+  });
+
+  it("caps auto-height against the whole safe viewport", () => {
+    setSafeInsets({ top: 30, right: 0, bottom: 60, left: 0 });
+    renderWindow(jest.fn(), {
+      autoHeight: true,
+      defaultHeight: 600,
+      defaultPosition: { x: 100, y: 500 },
+    });
+
+    const windowEl = screen.getByTestId("floating-window");
+    expect(windowEl).toHaveStyle({
+      top: "108px",
+      maxHeight: "min(600px, calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom)))",
+    });
+  });
+
+  it("reclamps position and size when portrait changes to asymmetric landscape", () => {
+    setViewportSize(800, 1000);
+    setSafeInsets({ top: 24, right: 0, bottom: 32, left: 0 });
+    renderWindow(jest.fn(), {
+      defaultWidth: 700,
+      defaultHeight: 850,
+      defaultPosition: { x: 50, y: 50 },
+    });
+
+    const windowEl = screen.getByTestId("floating-window");
+    expect(windowEl).toHaveStyle({ width: "700px", height: "850px" });
+    act(() => {
+      setViewportSize(1000, 500);
+      setSafeInsets({ top: 12, right: 32, bottom: 20, left: 48 });
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    expect(windowEl).toHaveStyle({ left: "50px", top: "12px", width: "700px", height: "468px" });
+  });
+
+  it("docks and restores a minimized window within the safe viewport", () => {
+    setSafeInsets({ top: 24, right: 70, bottom: 50, left: 32 });
+    renderWindow(jest.fn(), {
+      initiallyMinimized: true,
+      defaultPosition: { x: 100, y: 300 },
+    });
+    const windowEl = screen.getByTestId("floating-window");
+    expect(windowEl).toHaveStyle({ top: "678px", width: "228px", height: "40px" });
+
+    act(() => {
+      setViewportSize(1000, 400);
+      setSafeInsets({ top: 20, right: 32, bottom: 20, left: 48 });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(windowEl).toHaveStyle({ top: "340px" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore window" }));
+    act(() => jest.advanceTimersByTime(50));
+    expect(windowEl).toHaveStyle({ left: "100px", top: "80px" });
+  });
+
   it("clears autoHeight maxHeight after the first resize", () => {
     renderWindow(jest.fn(), { autoHeight: true, defaultHeight: 300 });
 
     const windowEl = screen.getByTestId("floating-window");
-    expect(windowEl).toHaveStyle({ maxHeight: "min(300px, 100vh)" });
+    expect(windowEl).toHaveStyle({
+      maxHeight: "min(300px, calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom)))",
+    });
 
     fireEvent.mouseDown(screen.getByTestId("resize-handle-e"), {
       clientX: 400,
@@ -156,7 +322,10 @@ describe("FloatingWindow", () => {
     fireEvent.mouseUp(document);
 
     // Content-specific max is cleared; viewport cap remains.
-    expect(windowEl).toHaveStyle({ maxHeight: "100vh", maxWidth: "100vw" });
+    expect(windowEl).toHaveStyle({
+      maxHeight: "calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom))",
+      maxWidth: "calc(100vw - var(--app-safe-area-left) - var(--app-safe-area-right))",
+    });
   });
 
   it("clamps default size to the viewport", () => {
@@ -172,8 +341,8 @@ describe("FloatingWindow", () => {
     expect(windowEl).toHaveStyle({
       width: `${vw}px`,
       height: `${vh}px`,
-      maxWidth: "100vw",
-      maxHeight: "100vh",
+      maxWidth: "calc(100vw - var(--app-safe-area-left) - var(--app-safe-area-right))",
+      maxHeight: "calc(100vh - var(--app-safe-area-top) - var(--app-safe-area-bottom))",
     });
   });
 
