@@ -623,6 +623,27 @@ describe("App Component", () => {
     expect(screen.getByTestId("app-entry-page")).toBeInTheDocument();
   });
 
+  test.each(["capacitor", "pwa", "desktop-browser", "mobile-browser", "electron"] as const)(
+    "mounts the shared rehearsal player host on %s",
+    (surface) => {
+      mockIsCapacitorNative.mockReturnValue(surface === "capacitor");
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilities.resolvePlatformCapabilities(surface),
+      );
+      renderApp();
+
+      expect(screen.getByTestId("mock-rehearsal-playback-provider")).toBeInTheDocument();
+      expect(screen.getByTestId("mock-rehearsal-player-host")).toBeInTheDocument();
+      expect(mockGlobalManagerMounts.rehearsalPlaybackProvider).toHaveBeenCalled();
+      expect(mockGlobalManagerMounts.rehearsalPlayerHost).toHaveBeenCalled();
+      expect(startupDiagnostics.recordStartupDiagnostic).toHaveBeenCalledWith(
+        "manager",
+        "app-global-managers.mounted",
+        expect.objectContaining({ rehearsalPlaybackProvider: true, rehearsalPlayerHost: true }),
+      );
+    },
+  );
+
   test("keeps native navigation registries ready and defers live presentation managers", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
@@ -633,11 +654,12 @@ describe("App Component", () => {
     expect(screen.getByTestId("mock-display-outputs-sync")).toBeInTheDocument();
     expect(screen.getByTestId("mock-controller-profiles-sync")).toBeInTheDocument();
     expect(screen.queryByTestId("mock-timer-manager")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("mock-rehearsal-player-host")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mock-rehearsal-player-host")).toBeInTheDocument();
     expect(screen.getByTestId("mock-rehearsal-playback-provider")).toBeInTheDocument();
     expect(mockGlobalManagerMounts.displayOutputsSync).toHaveBeenCalled();
     expect(mockGlobalManagerMounts.controllerProfilesSync).toHaveBeenCalled();
     expect(mockGlobalManagerMounts.timerManager).not.toHaveBeenCalled();
     expect(mockGlobalManagerMounts.rehearsalPlaybackProvider).toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.rehearsalPlayerHost).toHaveBeenCalled();
   });
 });

@@ -4,7 +4,13 @@ import { useRef } from "react";
 import ControllerPanelNavigation from "./ControllerPanelNavigation";
 import { useControllerPanelNavigation } from "./useControllerPanelNavigation";
 
-const PanelNavigationFixture = ({ canOpenMedia = true }: { canOpenMedia?: boolean }) => {
+const PanelNavigationFixture = ({
+  canOpenMedia = true,
+  disabled = false,
+}: {
+  canOpenMedia?: boolean;
+  disabled?: boolean;
+}) => {
   const {
     activePanel,
     togglePanel,
@@ -45,6 +51,7 @@ const PanelNavigationFixture = ({ canOpenMedia = true }: { canOpenMedia?: boolea
         activePanel={activePanel}
         items={items}
         onToggle={togglePanel}
+        disabled={disabled}
       />
     </div>
   );
@@ -101,5 +108,18 @@ describe("ControllerPanelNavigation", () => {
 
     expect(screen.getByRole("button", { name: "Open Outline panel" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open Media panel" })).not.toBeInTheDocument();
+  });
+
+  it("keeps Outline and Media visibly disabled until controller content is ready", async () => {
+    const user = userEvent.setup();
+    render(<PanelNavigationFixture disabled />);
+
+    const outline = screen.getByRole("button", { name: "Open Outline panel" });
+    const media = screen.getByRole("button", { name: "Open Media panel" });
+    expect(outline).toBeDisabled();
+    expect(media).toBeDisabled();
+    expect(outline).toHaveClass("opacity-60");
+    await user.click(outline);
+    expect(outline).toHaveAttribute("aria-expanded", "false");
   });
 });

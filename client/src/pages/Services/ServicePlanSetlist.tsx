@@ -267,7 +267,7 @@ const ServicePlanSetlist = ({
             {song?.songLinks?.length ? (
               <div className="ml-7 flex min-w-0 flex-wrap items-center gap-1.5">
                 {song.songLinks?.map((link) => (
-                  <SongLinkPreview key={link.id} link={link} compact />
+                  <SongLinkPreview key={link.id} link={link} compact songId={song._id} artist={song.songMetadata?.artistName} />
                 ))}
               </div>
             ) : null}

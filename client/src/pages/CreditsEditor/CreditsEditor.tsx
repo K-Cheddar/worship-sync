@@ -78,6 +78,7 @@ import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { interfaceZoomMenuItem } from "../../components/InterfaceZoomMenuControl/InterfaceZoomMenuControl";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import { isControllerStartupBlockingContent } from "../../utils/controllerStartupReadiness";
 
 export type CreditsEditorProps = {
   /** Render inside overlay controller shell (no duplicate menu, outlines, or full-page loading). */
@@ -123,7 +124,13 @@ const CreditsEditor = ({
     connectionStatus,
     startupInfo,
     subscribeToStartupActivity,
+    contentDatabaseRecovery,
   } = useContext(ControllerInfoContext) ?? {};
+  const contentReady = !isControllerStartupBlockingContent({
+    dbProgress,
+    recovery: contentDatabaseRecovery,
+    startupInfo,
+  });
   const [isEditorMobile, setIsEditorMobile] = useState(false);
 
   const { churchId, firebaseDb, access } = useContext(GlobalInfoContext) || {};
@@ -153,21 +160,21 @@ const CreditsEditor = ({
       items.push({
         id: "generate-credits",
         label: isGenerating ? "Generating..." : justGenerated ? "Generated." : "Generate Credits",
-        disabled: !hasOverlays || isGenerating,
+        disabled: !contentReady || !hasOverlays || isGenerating,
         renderButton: (isMeasure) => (
           <Button
             data-testid={isMeasure ? undefined : "generate-credits-button"}
-            disabled={!hasOverlays || isGenerating}
+            disabled={!contentReady || !hasOverlays || isGenerating}
             isLoading={isGenerating}
             tabIndex={isMeasure ? -1 : undefined}
-            onClick={isMeasure ? undefined : () => generateFromOverlays()}
+            onClick={isMeasure || !contentReady ? undefined : () => generateFromOverlays()}
             color={justGenerated ? "#84cc16" : "#22d3ee"}
             svg={justGenerated ? Check : RefreshCcw}
           >
             {isGenerating ? "Generating..." : justGenerated ? "Generated." : "Generate Credits"}
           </Button>
         ),
-        onOverflowSelect: () => generateFromOverlays(),
+        onOverflowSelect: () => { if (contentReady) generateFromOverlays(); },
         renderOverflowItem: () => (
           <span className="flex items-center gap-1.5">
             {justGenerated
@@ -181,20 +188,20 @@ const CreditsEditor = ({
     items.push({
       id: "open-service-plan",
       label: "Open Service Plan",
-      disabled: !serviceOutline,
+      disabled: !contentReady || !serviceOutline,
       renderButton: (isMeasure) => (
         <Button
           variant="primary"
           color="#22d3ee"
           svg={PanelsTopLeft}
-          disabled={!serviceOutline}
+          disabled={!contentReady || !serviceOutline}
           tabIndex={isMeasure ? -1 : undefined}
-          onClick={isMeasure ? undefined : () => dispatch(setServicePlanningFloatingWindowDismissed(false))}
+          onClick={isMeasure || !contentReady ? undefined : () => dispatch(setServicePlanningFloatingWindowDismissed(false))}
         >
           Open Service Plan
         </Button>
       ),
-      onOverflowSelect: () => dispatch(setServicePlanningFloatingWindowDismissed(false)),
+      onOverflowSelect: () => { if (contentReady) dispatch(setServicePlanningFloatingWindowDismissed(false)); },
       renderOverflowItem: () => (
         <span className="flex items-center gap-1.5">
           <PanelsTopLeft className="size-3.5 shrink-0 text-cyan-400" aria-hidden />
@@ -203,7 +210,7 @@ const CreditsEditor = ({
       ),
     });
     return items;
-  }, [canEditCredits, dispatch, generateFromOverlays, hasOverlays, isGenerating, justGenerated, serviceOutline]);
+  }, [canEditCredits, contentReady, dispatch, generateFromOverlays, hasOverlays, isGenerating, justGenerated, serviceOutline]);
 
   const mobileActionBarItemDefs = useMemo((): ActionBarItemDef[] => {
     const items: ActionBarItemDef[] = [];
@@ -211,20 +218,20 @@ const CreditsEditor = ({
       items.push({
         id: "generate-credits",
         label: isGenerating ? "Generating..." : justGenerated ? "Generated." : "Generate Credits",
-        disabled: !hasOverlays || isGenerating,
+        disabled: !contentReady || !hasOverlays || isGenerating,
         renderButton: (isMeasure) => (
           <Button
-            disabled={!hasOverlays || isGenerating}
+            disabled={!contentReady || !hasOverlays || isGenerating}
             isLoading={isGenerating}
             tabIndex={isMeasure ? -1 : undefined}
-            onClick={isMeasure ? undefined : () => generateFromOverlays()}
+            onClick={isMeasure || !contentReady ? undefined : () => generateFromOverlays()}
             color={justGenerated ? "#84cc16" : "#22d3ee"}
             svg={justGenerated ? Check : RefreshCcw}
           >
             {isGenerating ? "Generating..." : justGenerated ? "Generated." : "Generate Credits"}
           </Button>
         ),
-        onOverflowSelect: () => generateFromOverlays(),
+        onOverflowSelect: () => { if (contentReady) generateFromOverlays(); },
         renderOverflowItem: () => (
           <span className="flex items-center gap-1.5">
             {justGenerated
@@ -238,19 +245,19 @@ const CreditsEditor = ({
     items.push({
       id: "open-service-plan",
       label: "Open Service Plan",
-      disabled: !serviceOutline,
+      disabled: !contentReady || !serviceOutline,
       renderButton: (isMeasure) => (
         <Button
           variant="secondary"
           svg={PanelsTopLeft}
-          disabled={!serviceOutline}
+          disabled={!contentReady || !serviceOutline}
           tabIndex={isMeasure ? -1 : undefined}
-          onClick={isMeasure ? undefined : () => dispatch(setServicePlanningFloatingWindowDismissed(false))}
+          onClick={isMeasure || !contentReady ? undefined : () => dispatch(setServicePlanningFloatingWindowDismissed(false))}
         >
           Open Service Plan
         </Button>
       ),
-      onOverflowSelect: () => dispatch(setServicePlanningFloatingWindowDismissed(false)),
+      onOverflowSelect: () => { if (contentReady) dispatch(setServicePlanningFloatingWindowDismissed(false)); },
       renderOverflowItem: () => (
         <span className="flex items-center gap-1.5">
           <PanelsTopLeft className="size-3.5 shrink-0 text-cyan-400" aria-hidden />
@@ -259,7 +266,7 @@ const CreditsEditor = ({
       ),
     });
     return items;
-  }, [canEditCredits, dispatch, generateFromOverlays, hasOverlays, isGenerating, justGenerated, serviceOutline]);
+  }, [canEditCredits, contentReady, dispatch, generateFromOverlays, hasOverlays, isGenerating, justGenerated, serviceOutline]);
 
   const creditsSettingsDrawerOpen = embeddedInOverlayController
     ? overlayCreditsSettingsDrawerOpen
@@ -385,7 +392,7 @@ const CreditsEditor = ({
       return;
     }
 
-    navigate("/");
+    navigate("/home");
   }, [navigate]);
 
   const creditsMenuItems = useMemo(
@@ -408,7 +415,7 @@ const CreditsEditor = ({
             Home
           </div>
         ),
-        onClick: () => navigate("/"),
+        onClick: () => navigate("/home"),
       },
       {
         element: (
@@ -512,7 +519,7 @@ const CreditsEditor = ({
               />
               {canEditCredits && (
                 <div className="border-l-2 border-gray-400 pl-4">
-                  <Undo />
+                  <Undo disabled={!contentReady} />
                 </div>
               )}
               <div className="hidden min-w-0 flex-1 items-center gap-2 border-l-2 border-gray-400 pl-4 md:flex">
@@ -540,35 +547,40 @@ const CreditsEditor = ({
         </div>
       )}
 
-      {!embeddedInOverlayController && (
-        <ControllerLoadingOverlay
-          dbProgress={dbProgress}
-          connectionStatus={connectionStatus}
-          startupInfo={startupInfo}
-          subscribeToStartupActivity={subscribeToStartupActivity}
-        />
-      )}
-
-      <div className="flex min-h-0 flex-1 gap-2 px-4 pb-4">
-        <CreditsEditorContainer
-          className={isPreviewOpen ? "max-md:hidden" : ""}
-          isMobile={isEditorMobile}
-        />
-
-        <section
-          data-testid="credits-preview-container"
-          className={cn(
-            "flex-1 text-center flex flex-col",
-            !isPreviewOpen && "max-md:hidden"
-          )}
+      <div className="relative flex min-h-0 flex-1">
+        {!embeddedInOverlayController && (
+          <ControllerLoadingOverlay
+            dbProgress={dbProgress}
+            connectionStatus={connectionStatus}
+            startupInfo={startupInfo}
+            subscribeToStartupActivity={subscribeToStartupActivity}
+          />
+        )}
+        <div
+          data-testid="credits-editor-content"
+          inert={!embeddedInOverlayController && !contentReady}
+          className="flex min-h-0 flex-1 gap-2 px-4 pb-4"
         >
-          <h2 className="text-lg font-semibold min-h-0">Preview</h2>
-          {creditsLoading ? (
-            <CreditsPreviewSkeleton />
-          ) : (
-            <Credits isPreview credits={list} />
-          )}
-        </section>
+          <CreditsEditorContainer
+            className={isPreviewOpen ? "max-md:hidden" : ""}
+            isMobile={isEditorMobile}
+          />
+
+          <section
+            data-testid="credits-preview-container"
+            className={cn(
+              "flex-1 text-center flex flex-col",
+              !isPreviewOpen && "max-md:hidden"
+            )}
+          >
+            <h2 className="text-lg font-semibold min-h-0">Preview</h2>
+            {creditsLoading ? (
+              <CreditsPreviewSkeleton />
+            ) : (
+              <Credits isPreview credits={list} />
+            )}
+          </section>
+        </div>
       </div>
       <CreditsSettingsDrawer
         isOpen={creditsSettingsDrawerOpen}

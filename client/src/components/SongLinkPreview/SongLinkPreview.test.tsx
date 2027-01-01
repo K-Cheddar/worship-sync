@@ -1,17 +1,35 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 
 import { getRichLinkPreview } from "../../api/auth";
+import { openExternalUrl } from "../../utils/openExternalUrl";
+import { RehearsalPlaybackProvider, useRehearsalPlayback } from "../RehearsalPlayer/RehearsalPlaybackContext";
 import SongLinkPreview from "./SongLinkPreview";
 
 jest.mock("../../api/auth", () => ({
   getRichLinkPreview: jest.fn(),
 }));
+jest.mock("../../utils/openExternalUrl", () => ({ openExternalUrl: jest.fn() }));
 
 const mockGetRichLinkPreview = jest.mocked(getRichLinkPreview);
+const mockOpenExternalUrl = jest.mocked(openExternalUrl);
+
+const CurrentPlayback = () => {
+  const playback = useRehearsalPlayback();
+  return <output data-testid="shared-playback-request">{JSON.stringify(playback.currentEntry)}</output>;
+};
+
+const renderWithPlayback = (content: ReactNode) => render(
+  <RehearsalPlaybackProvider>
+    {content}
+    <CurrentPlayback />
+  </RehearsalPlaybackProvider>,
+);
 
 describe("SongLinkPreview", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockOpenExternalUrl.mockResolvedValue(true);
   });
 
   it("shows rich YouTube details and plays inside the app", async () => {
@@ -29,7 +47,7 @@ describe("SongLinkPreview", () => {
       supportsSegments: true,
     });
 
-    render(
+    renderWithPlayback(
       <SongLinkPreview
         link={{
           id: "youtube-1",
@@ -50,13 +68,79 @@ describe("SongLinkPreview", () => {
 
     fireEvent.click(playButton);
 
-    expect(screen.getByTitle("YouTube player demo")).toHaveAttribute(
-      "src",
-      "https://www.youtube-nocookie.com/embed/M7lc1UVf-VE?autoplay=1&rel=0",
+    expect(screen.getByTestId("shared-playback-request").textContent).toContain(
+      '"videoId":"M7lc1UVf-VE"',
     );
-    expect(screen.getAllByRole("link", { name: /Open on YouTube/ })).toHaveLength(
-      1,
+    expect(screen.queryByTitle("YouTube player demo")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /Open on YouTube/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("link", { name: /Open on YouTube/ }));
+    expect(mockOpenExternalUrl).toHaveBeenCalledWith(
+      "https://youtu.be/M7lc1UVf-VE",
+      { allowArbitraryHttps: true },
     );
+  });
+
+  it("plays the exact selected link and replaces the current video", async () => {
+    mockGetRichLinkPreview
+      .mockResolvedValueOnce({
+        provider: "youtube", kind: "video", resourceId: "aaaaaaaaaaa", title: "First video",
+        canonicalUrl: "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+        embedUrl: "https://www.youtube-nocookie.com/embed/aaaaaaaaaaa", supportsSegments: true,
+      })
+      .mockResolvedValueOnce({
+        provider: "youtube", kind: "video", resourceId: "bbbbbbbbbbb", title: "Second video",
+        canonicalUrl: "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+        embedUrl: "https://www.youtube-nocookie.com/embed/bbbbbbbbbbb", supportsSegments: true,
+      });
+
+    renderWithPlayback(
+      <>
+        <SongLinkPreview songId="song-1" link={{ id: "first", url: "https://youtu.be/aaaaaaaaaaa?t=17" }} />
+        <SongLinkPreview songId="song-1" link={{ id: "second", url: "https://youtu.be/bbbbbbbbbbb?t=42" }} />
+      </>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Play First video in WorshipSync" }));
+    expect(JSON.parse(screen.getByTestId("shared-playback-request").textContent || "null")).toMatchObject({
+      songId: "song-1",
+      title: "First video",
+      source: { videoId: "aaaaaaaaaaa", ranges: [{ startSeconds: 17 }] },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Play Second video in WorshipSync" }));
+    expect(JSON.parse(screen.getByTestId("shared-playback-request").textContent || "null")).toMatchObject({
+      songId: "song-1",
+      title: "Second video",
+      source: {
+        videoId: "bbbbbbbbbbb",
+        ranges: [{ startSeconds: 42 }],
+        externalUrl: "https://youtu.be/bbbbbbbbbbb?t=42",
+      },
+    });
+  });
+
+  it("keeps the full-video action distinct from saved segment playback", async () => {
+    mockGetRichLinkPreview.mockResolvedValue({
+      provider: "youtube", kind: "video", resourceId: "ccccccccccc", title: "Service video",
+      canonicalUrl: "https://www.youtube.com/watch?v=ccccccccccc",
+      embedUrl: "https://www.youtube-nocookie.com/embed/ccccccccccc", supportsSegments: true,
+    });
+
+    renderWithPlayback(
+      <SongLinkPreview
+        link={{
+          id: "service-link",
+          url: "https://youtu.be/ccccccccccc?t=35",
+          durationSeconds: 180,
+          segments: [{ id: "chorus", startSeconds: 90, endSeconds: 120 }],
+        }}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Play full video" }));
+    expect(JSON.parse(screen.getByTestId("shared-playback-request").textContent || "null")).toMatchObject({
+      source: { videoId: "ccccccccccc", ranges: [{ startSeconds: 35 }], durationSeconds: 145 },
+    });
   });
 
   it("shows Spotify details and opens its player inside the app", async () => {
@@ -74,7 +158,7 @@ describe("SongLinkPreview", () => {
       supportsSegments: false,
     });
 
-    render(
+    renderWithPlayback(
       <SongLinkPreview
         compact
         link={{
@@ -101,7 +185,7 @@ describe("SongLinkPreview", () => {
   });
 
   it("keeps unsupported resources as ordinary links", () => {
-    render(
+    renderWithPlayback(
       <SongLinkPreview
         link={{
           id: "chart-1",
@@ -119,7 +203,7 @@ describe("SongLinkPreview", () => {
   });
 
   it("uses the URL when an ordinary link has no label", () => {
-    render(
+    renderWithPlayback(
       <SongLinkPreview
         link={{ id: "chart-2", url: "https://example.com/unlabelled" }}
       />,
@@ -143,7 +227,7 @@ describe("SongLinkPreview", () => {
       supportsSegments: true,
     });
 
-    render(
+    renderWithPlayback(
       <SongLinkPreview
         compact
         link={{
@@ -167,9 +251,12 @@ describe("SongLinkPreview", () => {
       }),
     );
 
-    expect(screen.getByTitle("Service recording — Chorus")).toHaveAttribute(
-      "src",
-      "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1&rel=0&start=90&end=125",
+    expect(screen.getByTestId("shared-playback-request").textContent).toContain(
+      '"videoId":"dQw4w9WgXcQ"',
     );
+    expect(screen.getByTestId("shared-playback-request").textContent).toContain(
+      '"ranges":[{"startSeconds":90,"endSeconds":125}]',
+    );
+    expect(screen.queryByTitle("Service recording — Chorus")).not.toBeInTheDocument();
   });
 });

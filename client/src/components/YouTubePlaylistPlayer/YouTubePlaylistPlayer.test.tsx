@@ -306,3 +306,88 @@ describe("seeking across playback ranges", () => {
     delete (window as Window & { YT?: unknown }).YT;
   });
 });
+
+describe("external player recovery", () => {
+  it("allows manual playback after blocked autoplay and records YouTube error codes", async () => {
+    const player = {
+      playVideo: jest.fn(), pauseVideo: jest.fn(), stopVideo: jest.fn(),
+      cueVideoById: jest.fn(), loadVideoById: jest.fn(), seekTo: jest.fn(),
+      getCurrentTime: jest.fn(() => 0), getDuration: jest.fn(() => 0),
+      setVolume: jest.fn(), destroy: jest.fn(),
+    };
+    let events: {
+      onReady?: () => void;
+      onStateChange?: (event: { data: number }) => void;
+      onError?: (event: { data: number }) => void;
+    } = {};
+    const Player = jest.fn((_element: HTMLElement, options: { events?: typeof events }) => {
+      events = options.events || {};
+      queueMicrotask(() => events.onReady?.());
+      return player;
+    });
+    (window as Window & { YT?: unknown }).YT = { Player };
+    const onExternalError = jest.fn();
+    const onPlaybackStatusChange = jest.fn();
+    const playerHandle = createRef<YouTubePlaylistPlayerHandle>();
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const view = render(
+      <YouTubePlaylistPlayer
+        ref={playerHandle}
+        queue={[queue[0]]}
+        externalPlayback
+        onExternalError={onExternalError}
+        onPlaybackStatusChange={onPlaybackStatusChange}
+      />,
+    );
+
+    await waitFor(() => expect(Player).toHaveBeenCalledTimes(1));
+    act(() => playerHandle.current?.playEntry("one"));
+    expect(player.loadVideoById).toHaveBeenCalledWith({ videoId: "aaaaaaaaaaa" });
+    act(() => events.onStateChange?.({ data: 5 }));
+    expect(onPlaybackStatusChange).toHaveBeenLastCalledWith("one", false);
+    expect(screen.getByRole("status")).toHaveTextContent("Tap Play to try again");
+
+    let accepted = false;
+    act(() => { accepted = playerHandle.current?.resume() ?? false; });
+    expect(accepted).toBe(true);
+    expect(player.loadVideoById).toHaveBeenCalledTimes(2);
+    act(() => events.onStateChange?.({ data: 1 }));
+    expect(onPlaybackStatusChange).toHaveBeenLastCalledWith("one", true);
+
+    act(() => events.onError?.({ data: 153 }));
+    expect(onExternalError).toHaveBeenCalledWith("one", 153);
+    expect(warn).toHaveBeenCalledWith("YouTube IFrame API playback error", {
+      entryKey: "one", videoId: "aaaaaaaaaaa", code: 153,
+    });
+
+    view.unmount();
+    warn.mockRestore();
+    delete (window as Window & { YT?: unknown }).YT;
+  });
+
+  it("times out an IFrame API player that never becomes ready", async () => {
+    jest.useFakeTimers();
+    const player = {
+      playVideo: jest.fn(), pauseVideo: jest.fn(), stopVideo: jest.fn(),
+      cueVideoById: jest.fn(), loadVideoById: jest.fn(), seekTo: jest.fn(),
+      getCurrentTime: jest.fn(() => 0), getDuration: jest.fn(() => 0),
+      setVolume: jest.fn(), destroy: jest.fn(),
+    };
+    const Player = jest.fn(() => player);
+    (window as Window & { YT?: unknown }).YT = { Player };
+    const onExternalError = jest.fn();
+    const view = render(
+      <YouTubePlaylistPlayer queue={[queue[0]]} externalPlayback onExternalError={onExternalError} />,
+    );
+
+    await act(async () => { await Promise.resolve(); });
+    expect(Player).toHaveBeenCalledTimes(1);
+    await act(async () => { await jest.advanceTimersByTimeAsync(15_000); });
+
+    expect(onExternalError).toHaveBeenCalledWith("one", "timeout");
+    expect(screen.getByRole("status")).toHaveTextContent("took too long to initialize");
+    view.unmount();
+    jest.useRealTimers();
+    delete (window as Window & { YT?: unknown }).YT;
+  });
+});

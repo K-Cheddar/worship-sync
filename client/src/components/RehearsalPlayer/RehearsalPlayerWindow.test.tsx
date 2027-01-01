@@ -1,6 +1,7 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import FloatingWindow from "../FloatingWindow/FloatingWindow";
 import { FloatingWindowZIndexProvider } from "../FloatingWindow/FloatingWindowZIndexContext";
 import { useRehearsalPlayback } from "./RehearsalPlaybackContext";
 import RehearsalPlayerWindow from "./RehearsalPlayerWindow";
@@ -22,9 +23,12 @@ const setPlayback = (overrides = {}) => {
   } as unknown as ReturnType<typeof useRehearsalPlayback>);
 };
 
-const player = () => (
+const player = (focusVersion = 0, otherWindow = false) => (
   <FloatingWindowZIndexProvider>
-    <RehearsalPlayerWindow youtubeEngine={<div data-testid="media-engine" />} />
+    <>
+      <RehearsalPlayerWindow youtubeEngine={<div data-testid="media-engine" />} focusVersion={focusVersion} />
+      {otherWindow ? <FloatingWindow title="Other" onClose={() => {}}><button type="button">Use other</button></FloatingWindow> : null}
+    </>
   </FloatingWindowZIndexProvider>
 );
 
@@ -73,5 +77,19 @@ describe("minimized rehearsal controls", () => {
     await user.click(screen.getByRole("button", { name: "Close window" }));
     expect(closeRequested).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+  });
+
+  it("brings the existing player forward and restores it for a new request", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(player(0, true));
+    const [playerWindow] = screen.getAllByTestId("floating-window");
+    await user.click(within(playerWindow).getByRole("button", { name: "Minimize window" }));
+    await screen.findByRole("button", { name: "Restore window" });
+    await user.click(screen.getByRole("button", { name: "Use other" }));
+
+    rerender(player(1, true));
+
+    expect(await screen.findByRole("slider", { name: "Rehearsal progress" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Player" })).toHaveAttribute("aria-pressed", "true");
   });
 });

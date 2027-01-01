@@ -204,18 +204,32 @@ const YouTubeVideoPicker = ({
               onVideoUnavailable={() => setPreviewError("This video is unavailable or cannot be embedded.")}
               previewAction={
                 previewResult ? (
-                  <Button
-                    type="button"
-                    variant="primary"
-                    svg={Link}
-                    padding="px-2 py-1"
-                    className="text-xs max-md:min-h-0"
-                    disabled={selectingVideoId !== null}
-                    isLoading={selectingVideoId === previewResult.videoId}
-                    onClick={() => void handleSelect(previewResult)}
-                  >
-                    Link video
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="cta"
+                      svg={Link}
+                      padding="px-2 py-1"
+                      className="text-xs"
+                      disabled={selectingVideoId !== null}
+                      isLoading={selectingVideoId === previewResult.videoId}
+                      onClick={() => void handleSelect(previewResult)}
+                    >
+                      Link video
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="tertiary"
+                      padding="px-2 py-1"
+                      className="text-xs"
+                      onClick={() => {
+                        setPreviewResult(null);
+                        setPreviewError("");
+                      }}
+                    >
+                      Close preview
+                    </Button>
+                  </div>
                 ) : null
               }
             />
@@ -241,27 +255,28 @@ const YouTubeVideoPicker = ({
               return (
                 <article
                   key={result.videoId}
-                  className="flex min-w-0 gap-3 rounded-lg border border-gray-700 bg-gray-900/70 p-2"
+                  className="grid min-w-0 grid-cols-[5rem_minmax(0,1fr)] gap-2 rounded-lg border border-gray-700 bg-gray-900/70 p-2 md:grid-cols-[8rem_minmax(0,1fr)] md:gap-3"
                 >
                   <img
                     src={result.thumbnail}
                     alt=""
                     loading="lazy"
-                    className="h-20 w-32 shrink-0 rounded object-cover"
+                    className="h-16 w-20 rounded object-cover md:h-20 md:w-32"
                   />
-                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <div className="flex min-w-0 flex-col gap-1">
                     <p className="line-clamp-2 text-sm font-semibold text-white" title={result.title}>
                       {result.title}
                     </p>
                     <p className="truncate text-xs text-gray-400">{result.channelName}</p>
                     {duration ? <p className="text-xs tabular-nums text-gray-400">{duration}</p> : null}
-                    <div className="mt-auto flex flex-wrap items-center gap-2">
+                  </div>
+                  <div className="col-span-2 flex min-w-0 items-center gap-2 md:col-span-1 md:col-start-2">
                       <Button
                         type="button"
                         svg={Play}
                         variant="secondary"
                         padding="px-2 py-1"
-                        className="text-xs max-md:min-h-0"
+                        className="min-w-0 flex-1 text-xs md:flex-none"
                         disabled={selectingVideoId !== null}
                         title={
                           result.embeddable === false
@@ -280,17 +295,16 @@ const YouTubeVideoPicker = ({
                       </Button>
                       <Button
                         type="button"
-                        variant="primary"
+                        variant="cta"
                         svg={Link}
                         padding="px-2 py-1"
-                        className="text-xs max-md:min-h-0"
+                        className="min-w-0 flex-1 text-xs md:flex-none"
                         disabled={selectingVideoId !== null || result.embeddable === false}
                         isLoading={selectingVideoId === result.videoId}
                         onClick={() => void handleSelect(result)}
                       >
                         Link video
                       </Button>
-                    </div>
                   </div>
                 </article>
               );

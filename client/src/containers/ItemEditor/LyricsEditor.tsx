@@ -107,6 +107,10 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
     : "unavailable";
   const sessionOwnerKey = contentOwnerKey(sessionOwner);
   const inheritedOverlayHost = useOverlayPortalContainer();
+  const controllerMain = typeof document !== "undefined"
+    ? document.getElementById("controller-main")
+    : null;
+  const safeAreaBounded = Boolean(controllerMain);
   const [editorOverlayHost, setEditorOverlayHost] = useState<HTMLDivElement | null>(null);
   const handleSavePendingChange = (pending: boolean) => setSavePending(pending);
   const handlePanelClose = () => {
@@ -248,6 +252,7 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
         recoveryOwner={sessionOwner}
         ownerStatus={ownerStatus}
         parentDismissBlocked={parentDismissBlocked}
+        safeAreaBounded={safeAreaBounded}
       />
     );
   }
@@ -255,8 +260,7 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   // Library entry points can live inside a sheet. Portal the editor so it
   // retains the controller's normal full-screen editing layout.
   if (isLibraryEditor && typeof document !== "undefined") {
-    const editorContainer =
-      document.getElementById("controller-main") ?? document.body;
+    const editorContainer = controllerMain ?? document.body;
     const panelWithOwnedOverlays = inheritedOverlayHost || !editorOverlayHost
       ? panel
       : <OverlayPortalProvider container={editorOverlayHost}>{panel}</OverlayPortalProvider>;

@@ -314,7 +314,7 @@ const ServicePlanSongDetailsPanel = ({ song, canEdit = false, onEditingChange }:
         </dl>
       ) : null}
       {!isEditing && song.songAudio ? <section><h3 className="mb-2 text-sm font-semibold text-white">Reference MP3</h3><SongAudioPlayer audio={song.songAudio} onGetUrl={getSongAudioUrlForEdit} /></section> : null}
-      {!isEditing && song.songLinks?.length ? <section><h3 className="mb-2 text-sm font-semibold text-white">Links</h3><div className="space-y-2">{song.songLinks.map((link) => <SongLinkPreview key={link.id} link={link} />)}</div></section> : null}
+      {!isEditing && song.songLinks?.length ? <section><h3 className="mb-2 text-sm font-semibold text-white">Links</h3><div className="space-y-2">{song.songLinks.map((link) => <SongLinkPreview key={link.id} link={link} songId={song._id} artist={song.songMetadata?.artistName} />)}</div></section> : null}
       <section className={isEditing ? "hidden" : undefined}>
         <h3 className="mb-2 text-sm font-semibold text-white">Lyrics and arrangements</h3>
         <SongArrangementSectionsPanel song={song} mode="view" arrangementIndex={arrangementIndex} onArrangementIndexChange={setArrangementIndex} arrangementSelectId="service-plan-song-arrangement" />

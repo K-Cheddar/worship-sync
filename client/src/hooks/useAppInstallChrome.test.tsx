@@ -112,6 +112,35 @@ describe("useAppInstallChrome", () => {
     openSpy.mockRestore();
   });
 
+  it("keeps Android APK discovery independent of PWA installation availability", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
+    jest.spyOn(platform, "getAppOs").mockReturnValue("android");
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: false,
+      installPwa: jest.fn(),
+      isStandalone: false,
+    });
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({
+      status: "available",
+      release: {
+        versionName: "2.60.1",
+        versionCode: 2_060_001,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.60.1/WorshipSync-Android-2.60.1.apk",
+        sha256: "a5ab94d796a2d3b7283396ff3c0cf6610612dba195980c6cce7f79504f3b708e",
+        signingCertificateSha256: "55fd98d2c9132b541ac7db42d94540d25edc8b318f273baa63406ff5b0584903",
+      },
+    });
+
+    const { result } = renderHook(() => useAppInstallChrome());
+    await waitFor(() => expect(result.current.installMenuItems[0]?.subItems).toHaveLength(2));
+    expect(result.current.installMenuItems[0].subItems?.map((action) => action.text)).toEqual([
+      "Download Android app",
+      "Install web app",
+    ]);
+  });
+
   it("keeps the web install available and hides Android download when no APK is published", async () => {
     jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("mobile-browser"),

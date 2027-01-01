@@ -51,6 +51,7 @@ const renderStandaloneSongList = ({
   setSearchValue = jest.fn(),
   onSongDetailsVisibilityChange,
   onAddSongToServicePlan,
+  usageContext = "standalone-song-library",
 }: {
   songs?: any[];
   documents?: any[];
@@ -60,6 +61,7 @@ const renderStandaloneSongList = ({
   setSearchValue?: (value: string) => void;
   onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
   onAddSongToServicePlan?: (song: any) => void;
+  usageContext?: "standalone-song-library" | "controller-item-library";
 } = {}) => render(
   <Provider store={createTestStore()}>
     <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
@@ -74,7 +76,7 @@ const renderStandaloneSongList = ({
             allDocs={documents}
             searchValue={query}
             setSearchValue={setSearchValue}
-            usageContext="standalone-song-library"
+            usageContext={usageContext}
             libraryFilter="song"
             onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
             onAddSongToServicePlan={onAddSongToServicePlan}
@@ -172,6 +174,47 @@ describe("FilteredItems", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close drawer" }));
     await waitFor(() => expect(callback).toHaveBeenLastCalledWith(false));
+  });
+
+  it("opens wide controller song details from the title and exposes View details as the only overflow action", async () => {
+    const previousClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      value: 1200,
+    });
+    const song = { _id: "wide-song", name: "Wide controller song", type: "song", listId: "wide-song" } as any;
+    try {
+      renderStandaloneSongList({
+        songs: [song],
+        documents: [song],
+        access: "view",
+        usageContext: "controller-item-library",
+      });
+
+      const title = await screen.findByRole("button", {
+        name: "View song details for Wide controller song",
+      });
+      expect(within(screen.getByRole("listitem")).getAllByRole("button", {
+        name: "View song details for Wide controller song",
+      })).toHaveLength(1);
+      await userEvent.setup().click(title);
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close drawer" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+      await userEvent.setup().click(screen.getByRole("button", { name: "Actions for Wide controller song" }));
+      expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
+      await userEvent.setup().click(screen.getByRole("menuitem", { name: "View details" }));
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    } finally {
+      if (previousClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", previousClientWidth);
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
   });
 
   it("keeps service-plan attachment separate from song editing and row detail opening", async () => {
@@ -1368,7 +1411,8 @@ describe("FilteredItems", () => {
     expect(await screen.findByRole("button", { name: "View song details for View-only Song" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Create song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "Select all matching songs" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Actions for View-only Song" })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Actions for View-only Song" }));
+    expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
   });
@@ -1584,7 +1628,7 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("button", { name: /Search online by song title/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Create a new song/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /View song details/i })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Actions for Living Hope" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Actions for Living Hope" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^Attach$/i }));
 
@@ -1602,6 +1646,9 @@ describe("FilteredItems", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
+    await user.click(screen.getByRole("button", { name: "Actions for Living Hope" }));
+    expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
   });
   it("ranks a strong lyric phrase above a weak title and keeps highlights tied to the result query", async () => {
     const items = [

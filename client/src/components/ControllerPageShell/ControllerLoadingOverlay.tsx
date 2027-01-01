@@ -1,8 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import {
-  BOOTSTRAP_LOADING_MESSAGES,
-  RotatingLoadingMessage,
   WorshipSyncLoadingContent,
 } from "../LoadingScreenPresentation";
 import { useSlowStartupMessage } from "../../hooks/useSlowStartupMessage";
@@ -77,6 +75,37 @@ const RecoveryProgress = ({ progress }: { progress?: ContentDatabaseRecoveryProg
         )}
       </div>
       <p className="text-sm leading-5 text-gray-200">{activity}</p>
+    </div>
+  );
+};
+
+const StartupProgress = ({ progress }: { progress: number | null }) => {
+  const isDeterminate = Number.isFinite(progress);
+  const value = isDeterminate ? Math.max(0, Math.min(100, progress as number)) : undefined;
+
+  return (
+    <div className="w-full max-w-xs space-y-1.5" data-testid="startup-progress">
+      <div
+        role="progressbar"
+        aria-label="Church content sync progress"
+        aria-valuemin={isDeterminate ? 0 : undefined}
+        aria-valuemax={isDeterminate ? 100 : undefined}
+        aria-valuenow={value}
+        aria-valuetext={isDeterminate ? `${value}% complete` : "Sync progress unavailable"}
+        className="h-2 overflow-hidden rounded-full bg-white/20"
+      >
+        {isDeterminate ? (
+          <div
+            className="h-full rounded-full bg-orange-400 transition-[width] duration-300"
+            style={{ width: `${value}%` }}
+          />
+        ) : (
+          <div className="h-full w-1/3 rounded-full bg-orange-400 motion-safe:animate-pulse" />
+        )}
+      </div>
+      <p className="text-xs text-gray-300">
+        {isDeterminate ? `${value}% complete` : "Progress is still being measured"}
+      </p>
     </div>
   );
 };
@@ -170,9 +199,9 @@ const ControllerLoadingOverlay = ({
     isTerminalAuthenticationFailure || connectionStatus.failureReason === "auth-mode"
   );
   const shouldShowConnectionBanner = Boolean(
-    connectionStatus?.status !== "connected" && (
-      failure || connectionStatus?.status === "retrying" || connectionStatus?.status === "failed"
-    ),
+    connectionStatus?.status !== "retrying" &&
+    connectionStatus?.status !== "connected" &&
+    (failure || connectionStatus?.status === "failed"),
   );
   const connectionBannerKey = JSON.stringify([
     connectionStatus?.status,
@@ -330,7 +359,7 @@ const ControllerLoadingOverlay = ({
         role="status"
         aria-live="polite"
         aria-busy="true"
-        className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-4 bg-homepage-canvas/85 px-4 text-center text-white backdrop-blur-[2px]"
+        className="absolute inset-0 z-[60] flex h-full min-h-0 w-full flex-col items-center justify-center gap-4 overflow-y-auto bg-homepage-canvas/85 px-4 text-center text-white backdrop-blur-[2px]"
       >
         <WorshipSyncLoadingContent title="Restoring sync">
           <p className="max-w-lg text-sm leading-5 text-gray-200">
@@ -351,7 +380,7 @@ const ControllerLoadingOverlay = ({
           <div
             data-testid="content-database-recovery-deferred-banner"
             role="alert"
-            className="relative z-[60] flex w-full shrink-0 items-center gap-3 border-b border-yellow-400/40 bg-yellow-950 px-3 py-2 text-left text-white shadow-lg sm:px-4"
+            className="absolute inset-x-0 top-0 z-[60] flex w-full items-center gap-3 border-b border-yellow-400/40 bg-yellow-950 px-3 py-2 text-left text-white shadow-lg sm:px-4"
           >
             <div className="min-w-0 flex-1 space-y-1">
               <p className="text-sm font-semibold leading-5">{copy.title}</p>
@@ -392,7 +421,7 @@ const ControllerLoadingOverlay = ({
     return (
       <div
         data-testid="content-database-recovery-deferred"
-        className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-5 bg-homepage-canvas/90 px-4 text-center text-white backdrop-blur-[2px]"
+        className="absolute inset-0 z-[60] flex h-full min-h-0 w-full flex-col items-center justify-center gap-5 overflow-y-auto bg-homepage-canvas/90 px-4 text-center text-white backdrop-blur-[2px]"
       >
         <WorshipSyncLoadingContent title={copy.title}>
           <div role="alert" className="space-y-2">
@@ -416,16 +445,13 @@ const ControllerLoadingOverlay = ({
 
   if (dbProgress === 100) {
     if (!shouldShowConnectionBanner || dismissedConnectionBanner === connectionBannerKey) return null;
-    const message = connectionStatus?.message || failure?.message || (
-      connectionStatus?.status === "retrying"
-        ? "WorshipSync is reconnecting. Your changes may not sync until the connection returns."
-        : "WorshipSync couldn't sync your changes. Check your connection, then try again."
-    );
+    const message = connectionStatus?.message || failure?.message ||
+      "WorshipSync couldn't sync your changes. Check your connection, then try again.";
     return (
       <div
         data-testid="database-connection-banner"
         role={connectionStatus?.status === "failed" ? "alert" : "status"}
-        className={`relative flex w-full shrink-0 flex-col gap-2 border-b px-3 py-2 text-left text-white sm:flex-row sm:items-center sm:gap-3 sm:px-4 ${connectionStatus?.status === "failed" ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
+        className={`absolute inset-x-0 top-0 z-[60] flex w-full flex-col gap-2 border-b px-3 py-2 text-left text-white sm:flex-row sm:items-center sm:gap-3 sm:px-4 ${connectionStatus?.status === "failed" ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
       >
         <div className="min-w-0 flex-1 space-y-1">
           <p className="text-sm leading-5">{message}</p>
@@ -478,7 +504,7 @@ const ControllerLoadingOverlay = ({
   return (
     <div
       data-testid="controller-loading-overlay"
-      className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-6 bg-homepage-canvas/85 px-4 text-white backdrop-blur-[2px]"
+      className="absolute inset-0 z-[60] flex h-full min-h-0 w-full flex-col items-center justify-center gap-5 overflow-y-auto bg-homepage-canvas/85 px-4 text-white backdrop-blur-[2px]"
       aria-busy={!failure}
     >
       <WorshipSyncLoadingContent>
@@ -528,17 +554,12 @@ const ControllerLoadingOverlay = ({
             <p data-testid="startup-stage" className="text-sm leading-5 text-gray-200">
               {getStartupStageLabel(currentStartupInfo.stage)}
             </p>
-            <RotatingLoadingMessage messages={BOOTSTRAP_LOADING_MESSAGES} />
-            {connectionStatus?.status === "retrying" && (
-              <p role="status" className="text-sm text-yellow-300">
-                Reconnecting to the server… WorshipSync will automatically try again.
+            {currentStartupInfo.stage !== "synchronizing-database-content" && (
+              <p className="text-sm leading-5 text-gray-200">
+                Syncing your church’s content…
               </p>
             )}
-            {dbProgress !== null && dbProgress < 100 && (
-              <p className="text-xs text-gray-400">
-                Database sync: {dbProgress}%
-              </p>
-            )}
+            <StartupProgress progress={dbProgress} />
             {showSlowStartupMessage && connectionStatus?.status !== "retrying" && (
               <div className="flex flex-col items-center gap-3">
                 <p role="status" aria-live="polite" className="max-w-lg text-center text-sm">

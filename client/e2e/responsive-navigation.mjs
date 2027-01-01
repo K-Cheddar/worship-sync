@@ -38,10 +38,14 @@ import TeamsAndServices from '/src/pages/Teams/TeamsAndServices';
 import PrimaryNavigation from '/src/components/PrimaryNavigation/PrimaryNavigation';
 import ControllerPageShell from '/src/components/ControllerPageShell/ControllerPageShell';
 import ControllerPanelNavigation from '/src/components/ControllerPanelNavigation/ControllerPanelNavigation';
+import FloatingWindow from '/src/components/FloatingWindow/FloatingWindow';
 import Modal from '/src/components/Modal/Modal';
+import {Sheet,SheetContent} from '/src/components/ui/sheet';
 import '/src/index.css';
-function SafeAreaController(){const [modalOpen,setModalOpen]=React.useState(false);return <ControllerPageShell dbProgress={100} mobilePanelNavigation={<ControllerPanelNavigation activePanel={null} items={[{side:'left',label:'Outline',panelId:'outline'}]} onToggle={()=>{}}/>}><div className="flex min-h-0 flex-1 flex-col"><button onClick={()=>setModalOpen(true)}>Open safe area modal</button><div id="outline">Controller content</div></div>{modalOpen?<Modal isOpen onClose={()=>setModalOpen(false)} title="Safe area dialog" size="full"><button>Modal action</button></Modal>:null}</ControllerPageShell>}
-createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/safe-area-controller" element={<SafeAreaController />}/><Route path="/home" element={<><div>Home</div><PrimaryNavigation /></>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
+function SafeAreaController(){const [modalOpen,setModalOpen]=React.useState(false);return <ControllerPageShell dbProgress={100} mobilePanelNavigation={<ControllerPanelNavigation activePanel={null} items={[{side:'left',label:'Outline',panelId:'outline'}]} onToggle={()=>{}}/>}><div data-testid="controller-left-panel" className="min-w-0 flex-1"><button onClick={()=>setModalOpen(true)}>Open safe area modal</button><div id="outline">Controller content</div></div><div data-testid="controller-right-panel" className="min-w-0 flex-1">Second controller panel</div>{modalOpen?<Modal isOpen onClose={()=>setModalOpen(false)} title="Safe area dialog" size="full"><button>Modal action</button></Modal>:null}</ControllerPageShell>}
+function SafeAreaFloatingModal(){const [modalOpen,setModalOpen]=React.useState(false);return <FloatingWindow title="Safe area floating window" onClose={()=>{}}><button onClick={()=>setModalOpen(true)}>Open floating window modal</button>{modalOpen?<Modal isOpen onClose={()=>setModalOpen(false)} title="Floating safe area dialog" size="full"><button>Floating modal action</button></Modal>:null}</FloatingWindow>}
+function SafeAreaFloatingSheet(){return <FloatingWindow title="Safe area floating window" onClose={()=>{}}><Sheet open><SheetContent side="right"><button>Floating sheet action</button></SheetContent></Sheet></FloatingWindow>}
+createRoot(document.getElementById('root')).render(<Provider store={store}><FloatingWindowZIndexProvider><RehearsalPlaybackProvider><ToastProvider><HashRouter><Routes><Route path="/teams-and-services/*" element={<TeamsAndServices />}/><Route path="/safe-area-controller" element={<SafeAreaController />}/><Route path="/safe-area-floating-modal" element={<SafeAreaFloatingModal />}/><Route path="/safe-area-floating-sheet" element={<SafeAreaFloatingSheet />}/><Route path="/home" element={<><div>Home</div><PrimaryNavigation /></>}/></Routes></HashRouter></ToastProvider></RehearsalPlaybackProvider></FloatingWindowZIndexProvider></Provider>);`;
 const runSafeAreaRegression = async (page) => {
   const simulatedInsets={top:24,right:18,bottom:30,left:16};
   const applySimulatedInsets=()=>page.evaluate(values=>{
@@ -81,6 +85,15 @@ const runSafeAreaRegression = async (page) => {
   assert(browserFallback.toolbar&&Math.abs(browserFallback.toolbar.y)<1&&Math.abs(browserFallback.toolbar.height-48)<1,`desktop toolbar changed with browser safe-area fallbacks: ${JSON.stringify(browserFallback)}`);
   assert(browserFallback.workspace&&Math.abs(browserFallback.workspace.x)<1&&Math.abs(browserFallback.workspace.right-1440)<1,`desktop workspace width changed with browser safe-area fallbacks: ${JSON.stringify(browserFallback)}`);
   assert.equal(browserFallback.nav,'none');
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
+  await page.getByTestId('controller-left-panel').waitFor();
+  const desktopPanels=await page.evaluate(()=>{
+    const left=document.querySelector('[data-testid="controller-left-panel"]')?.getBoundingClientRect();
+    const right=document.querySelector('[data-testid="controller-right-panel"]')?.getBoundingClientRect();
+    return {left:left?.toJSON(),right:right?.toJSON()};
+  });
+  assert(desktopPanels.left&&desktopPanels.right&&desktopPanels.left.width>0&&desktopPanels.right.width>0&&Math.abs(desktopPanels.left.y-desktopPanels.right.y)<1&&desktopPanels.right.x>=desktopPanels.left.right-1,`desktop controller panels stacked instead of sharing a row: ${JSON.stringify(desktopPanels)}`);
   for(const [width,height] of [[390,844],[844,390]]){
     await page.setViewportSize({width,height});
     await page.goto('http://127.0.0.1:3107/navigation#/safe-area-controller');
@@ -108,7 +121,38 @@ const runSafeAreaRegression = async (page) => {
   });
   assert.deepEqual([modalInsets.paddingTop,modalInsets.paddingRight,modalInsets.paddingBottom,modalInsets.paddingLeft],['24px','18px','30px','16px']);
   assert(modalInsets.action&&modalInsets.action.x>=simulatedInsets.left-1&&modalInsets.action.right<=390-simulatedInsets.right+1&&modalInsets.action.y>=simulatedInsets.top-1&&modalInsets.action.bottom<=844-simulatedInsets.bottom+1,`full-screen modal action entered an unsafe inset: ${JSON.stringify(modalInsets)}`);
-  console.log('PASS simulated four-edge insets in portrait and landscape app shells, controller navigation, and full-screen modal');
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('http://127.0.0.1:3107/navigation#/safe-area-floating-modal');
+  await page.getByRole('button',{name:'Open floating window modal'}).waitFor();
+  await applySimulatedInsets();
+  await page.getByRole('button',{name:'Open floating window modal'}).click();
+  await page.getByRole('dialog',{name:'Floating safe area dialog'}).waitFor();
+  await page.locator('[data-testid="floating-window-overlay-host"] [data-testid="modal-surface"]').waitFor();
+  const floatingModalInsets=await page.evaluate(()=>{
+    const action=document.querySelector('[role="dialog"] button:not([aria-label])')?.getBoundingClientRect();
+    const surface=document.querySelector('[data-testid="modal-surface"]');
+    const style=surface?getComputedStyle(surface):null;
+    return {action:action?.toJSON(),paddingTop:style?.paddingTop,paddingRight:style?.paddingRight,paddingBottom:style?.paddingBottom,paddingLeft:style?.paddingLeft};
+  });
+  assert.deepEqual([floatingModalInsets.paddingTop,floatingModalInsets.paddingRight,floatingModalInsets.paddingBottom,floatingModalInsets.paddingLeft],['24px','18px','30px','16px']);
+  assert(floatingModalInsets.action&&floatingModalInsets.action.x>=simulatedInsets.left-1&&floatingModalInsets.action.right<=390-simulatedInsets.right+1&&floatingModalInsets.action.y>=simulatedInsets.top-1&&floatingModalInsets.action.bottom<=844-simulatedInsets.bottom+1,`floating-window modal action entered an unsafe inset: ${JSON.stringify(floatingModalInsets)}`);
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('http://127.0.0.1:3107/navigation#/safe-area-floating-sheet');
+  await page.getByRole('dialog').waitFor();
+  await page.locator('[data-testid="floating-window-overlay-host"] [data-testid="sheet-content"]').waitFor();
+  await page.waitForTimeout(500);
+  await applySimulatedInsets();
+  const floatingSheetInsets=await page.evaluate(()=>{
+    const host=document.querySelector('[data-testid="floating-window-overlay-host"]');
+    const sheet=host?.querySelector('[data-testid="sheet-content"]');
+    const close=sheet?.querySelector('button[aria-label="Close"]')?.getBoundingClientRect();
+    const style=sheet?getComputedStyle(sheet):null;
+    return {viewport:{width:window.innerWidth,height:window.innerHeight},host:host?.getBoundingClientRect().toJSON(),sheet:sheet?.getBoundingClientRect().toJSON(),close:close?.toJSON(),paddingTop:style?.paddingTop,paddingRight:style?.paddingRight,paddingBottom:style?.paddingBottom,paddingLeft:style?.paddingLeft};
+  });
+  assert.deepEqual([floatingSheetInsets.paddingTop,floatingSheetInsets.paddingRight,floatingSheetInsets.paddingBottom,floatingSheetInsets.paddingLeft],['24px','18px','30px','16px']);
+  assert.deepEqual([floatingSheetInsets.viewport.width,floatingSheetInsets.viewport.height],[390,844]);
+  assert(floatingSheetInsets.close&&floatingSheetInsets.close.x>=simulatedInsets.left-1&&floatingSheetInsets.close.right<=floatingSheetInsets.viewport.width-simulatedInsets.right+1&&floatingSheetInsets.close.y>=simulatedInsets.top-1&&floatingSheetInsets.close.bottom<=floatingSheetInsets.viewport.height-simulatedInsets.bottom+1,`floating-window sheet close control entered an unsafe inset: ${JSON.stringify(floatingSheetInsets)}`);
+  console.log('PASS simulated four-edge insets, horizontal controller panels, controller navigation, and full-viewport floating-window dialogs and sheets');
 };
 const server = await createServer({
   configFile: false, root,

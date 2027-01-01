@@ -3,7 +3,7 @@ import {
   Check,
   CalendarPlus,
   EllipsisVertical,
-  LayoutList,
+  Info,
   Pencil,
   Plus,
   Trash2,
@@ -162,7 +162,7 @@ const FilteredItem = ({
   const ItemTypeIcon = svgMap.get(item.type);
   const itemTypeLabel = getItemTypeLabel(item.type);
   const hasOverflowActions = Boolean(
-    onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
+    (onViewDetails && item.type === "song") || onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
   );
   let rowColumns = FILTERED_ITEM_GRID_COLUMNS;
   if (useDetailsGrid) rowColumns = FILTERED_DETAILS_GRID_COLUMNS;
@@ -196,7 +196,9 @@ const FilteredItem = ({
   const wideUpdatedColumn = selectionMode ? "col-start-4" : "col-start-3";
   const wideUpdatedByColumn = selectionMode ? "col-start-5" : "col-start-4";
   const wideActionsColumn = selectionMode ? "col-start-6" : "col-start-5";
-  const detailsFromTitle = Boolean(onViewDetails && (standaloneLibrary || compactLayout));
+  const detailsFromTitle = Boolean(
+    onViewDetails && (item.type === "song" || standaloneLibrary || compactLayout),
+  );
   const addActionLabel = justAdded
     ? `Added to outline: ${item.name}`
     : `Add to outline: ${item.name}`;
@@ -267,7 +269,7 @@ const FilteredItem = ({
               <button
                 type="button"
                 className={cn(
-                  "min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
+                  "group min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
                   compactLayout ? "min-h-[44px]" : "min-h-0",
                 )}
                 data-testid="item-library-title"
@@ -278,7 +280,7 @@ const FilteredItem = ({
                   searchValue={searchValue}
                   string={item.name.trimStart()}
                   className={cn(
-                    "block text-base font-medium",
+                    "block text-base font-medium group-hover:text-cyan-200 group-focus-visible:underline",
                     compactLayout ? "whitespace-normal break-words" : "truncate",
                   )}
                   highlightWordColor={showWords ? "text-white" : "text-orange-400"}
@@ -364,7 +366,7 @@ const FilteredItem = ({
             <Button
               type="button"
               onClick={onViewDetails}
-              svg={LayoutList}
+              svg={Info}
               variant="tertiary"
               color="#22d3ee"
               iconSize="sm"
@@ -411,6 +413,11 @@ const FilteredItem = ({
                 />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                {onViewDetails && item.type === "song" ? (
+                  <DropdownMenuItem onSelect={onViewDetails}>
+                    <Info />View details
+                  </DropdownMenuItem>
+                ) : null}
                 {onEdit ? (
                   <DropdownMenuItem onSelect={onEdit}>
                     <Pencil />Edit song

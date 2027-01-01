@@ -3,6 +3,7 @@ import cn from "classnames";
 import { ChevronsUpDown } from "lucide-react";
 import { ChevronsDownUp } from "lucide-react";
 import { FileQuestion } from "lucide-react";
+import { Info } from "lucide-react";
 import { Pencil } from "lucide-react";
 import { PencilLine } from "lucide-react";
 import { Headphones, Type, Layers } from "lucide-react";
@@ -263,6 +264,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
   const [isItemDetailsModalOpen, setIsItemDetailsModalOpen] = useState(false);
   const [isSongDetailsDrawerOpen, setIsSongDetailsDrawerOpen] = useState(false);
   const [isOpeningLyricsEditor, setIsOpeningLyricsEditor] = useState(false);
+  const returnToSongDetailsAfterLyricsRef = useRef<string | null>(null);
   const [isVideoInputRelinkOpen, setIsVideoInputRelinkOpen] = useState(false);
 
   const [isBoxLocked, setIsBoxLocked] = useState<boolean[]>([]);
@@ -357,6 +359,21 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
       setIsOpeningLyricsEditor(false);
     }
   }, [isLyricsEditorOpen]);
+
+  const requestControllerLyricsEditorOpen = useCallback(() => {
+    setIsOpeningLyricsEditor(true);
+    // Give the controller action a paint before switching the active Redux editor.
+    window.setTimeout(() => dispatch(setIsLyricsEditorOpen(true)), 0);
+  }, [dispatch]);
+
+  useEffect(() => {
+    const returnToSongId = returnToSongDetailsAfterLyricsRef.current;
+    if (!returnToSongId || isLyricsEditorOpen) return;
+    returnToSongDetailsAfterLyricsRef.current = null;
+    if (type === "song" && _id === returnToSongId) {
+      setIsSongDetailsDrawerOpen(true);
+    }
+  }, [_id, isLyricsEditorOpen, type]);
 
   const handleKeepLocalEdits = useCallback(() => {
     dispatch(keepLocalItemChanges());
@@ -731,6 +748,13 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
       songMetadata,
     ],
   );
+
+  const handleEditLyricsFromDetails = useCallback(() => {
+    if (!canEdit) return;
+    returnToSongDetailsAfterLyricsRef.current = controllerSong._id;
+    setIsSongDetailsDrawerOpen(false);
+    if (!isLyricsEditorOpen) requestControllerLyricsEditorOpen();
+  }, [canEdit, controllerSong._id, isLyricsEditorOpen, requestControllerLyricsEditorOpen]);
 
   const applyBoxChange = useCallback(({
     index,
@@ -1870,13 +1894,15 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
                 size="md"
               />
             </span>
-            {!isPresentMode && type === "song" ? (
+            {type === "song" ? (
               <Button
                 variant="tertiary"
-                disabled={isLoading || !canEdit}
-                svg={Pencil}
+                disabled={isLoading}
+                svg={Info}
+                color="#22d3ee"
                 onClick={() => setIsSongDetailsDrawerOpen(true)}
-                aria-label={nameEditButtonAriaLabel}
+                aria-label="Song details"
+                title="Song details"
               />
             ) : !isPresentMode ? (
               <Button
@@ -1929,11 +1955,7 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
               }
               isLoading={isOpeningLyricsEditor && !isLyricsEditorOpen}
               onClick={() => {
-                setIsOpeningLyricsEditor(true);
-                // Defer so React can paint the button loading state before Redux + lyrics panel work.
-                window.setTimeout(() => {
-                  dispatch(setIsLyricsEditorOpen(true));
-                }, 0);
+                requestControllerLyricsEditorOpen();
               }}
               svg={PencilLine}
             >
@@ -2015,10 +2037,10 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
         <ViewSongSectionsDrawer
           song={controllerSong}
           isOpen={isSongDetailsDrawerOpen}
-          initialMode="edit"
+          initialMode="view"
           onClose={() => setIsSongDetailsDrawerOpen(false)}
           onSave={saveSongDetails}
-          onSaveSuccess={() => setIsSongDetailsDrawerOpen(false)}
+          onEditLyrics={handleEditLyricsFromDetails}
           onUploadSongAudio={attachSongAudio}
           onGetSongAudioUrl={resolveSongAudioUrl}
           onRemoveSongAudio={removeSongAudio}

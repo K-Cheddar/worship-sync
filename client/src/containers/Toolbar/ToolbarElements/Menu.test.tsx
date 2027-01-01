@@ -111,6 +111,14 @@ describe("ToolbarMenu display selection", () => {
     mockElectronWindows.setDisplayPreference.mockClear();
   });
 
+  it("navigates directly to Home so controller sync stays mounted", async () => {
+    const user = userEvent.setup();
+    renderMenu();
+
+    await user.click(screen.getByRole("button", { name: "Open menu" }));
+    expect(screen.getByRole("menuitem", { name: "Home" })).toHaveAttribute("href", "/home");
+  });
+
   it("never launches an Electron output when discovery fails and offers retry", async () => {
     const user = userEvent.setup();
     mockElectronWindows.displays = [];

@@ -29,4 +29,14 @@ describe("replication progress", () => {
     expect(contentProgress(50)).toBe(50);
     expect(bibleProgress(2)).toBe(50);
   });
+
+  it("continues from a retained pending baseline after a checkpointed restart", () => {
+    const firstAttempt = createReplicationProgressTracker();
+    expect(firstAttempt(10)).toBe(0);
+    expect(firstAttempt(6)).toBe(40);
+
+    const resumedAttempt = createReplicationProgressTracker(firstAttempt.getMaxPending());
+    expect(resumedAttempt(5)).toBe(50);
+    expect(resumedAttempt.getMaxPending()).toBe(10);
+  });
 });

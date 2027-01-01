@@ -105,7 +105,7 @@ export default defineConfig({
     },
     {
       name: "chromium",
-      testMatch: /controller\.spec\.ts$/,
+      testMatch: /(?:controller|initialSyncNavigation)\.spec\.ts$/,
       dependencies: ["setup"],
       use: {
         ...devices["Desktop Chrome"],

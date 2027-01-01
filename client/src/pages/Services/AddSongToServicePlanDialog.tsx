@@ -1001,7 +1001,7 @@ const AddSongToServicePlanDialog = ({
             </div>
           ) : null}
 
-          <div className="sticky bottom-0 -mx-4 -mb-4 flex flex-wrap items-center justify-between gap-2 border-t border-gray-700 bg-gray-800 px-4 py-3 pb-[calc(0.75rem+var(--app-safe-area-bottom))]">
+          <div className="sticky bottom-0 -mx-4 -mb-4 flex flex-wrap items-center justify-between gap-2 border-t border-gray-700 bg-gray-800 px-4 py-3 pb-3">
             <p className="flex min-w-0 flex-1 items-start gap-2 text-xs text-gray-400">
               <Music2 className="mt-0.5 size-4 shrink-0 text-cyan-300" aria-hidden="true" />
               {currentSelectedPlan?.plan?.date ? (

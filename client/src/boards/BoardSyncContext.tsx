@@ -16,6 +16,7 @@ import {
   releaseLocalPouchDatabase,
 } from "../utils/localPouchDatabase";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
+import type { NativeRecoveryEvent } from "../utils/nativeLifecycle";
 import { BOARD_REMOTE_DB_NAME, getTenantBoardRemoteDbName } from "./boardUtils";
 import { GlobalInfoContext } from "../context/globalInfo";
 import {
@@ -40,6 +41,8 @@ type TrackedReplication = {
   handle: any;
   result: Promise<void>;
   settled: Promise<void>;
+  state: "starting" | "active" | "idle" | "retrying" | "failed" | "complete";
+  lastStateAt: number;
 };
 
 const trackReplication = (handle: any): TrackedReplication => {
@@ -47,17 +50,44 @@ const trackReplication = (handle: any): TrackedReplication => {
   const terminal = new Promise<{ error?: unknown }>((resolve) => {
     settle = (error) => resolve({ error });
   });
-  handle.on("complete", () => settle());
-  handle.on("error", (error: unknown) => settle(error));
   const result = terminal.then(({ error }) => {
     if (error) throw error;
   });
   void result.catch(() => undefined);
-  return {
+  const tracked: TrackedReplication = {
     handle,
     result,
     settled: terminal.then(() => undefined),
+    state: "starting",
+    lastStateAt: 0,
   };
+  handle.on("complete", () => {
+    tracked.state = "complete";
+    tracked.lastStateAt = performance.now();
+    settle();
+  });
+  handle.on("error", (error: unknown) => {
+    tracked.state = "failed";
+    tracked.lastStateAt = performance.now();
+    settle(error);
+  });
+  handle.on("active", () => {
+    tracked.state = "active";
+    tracked.lastStateAt = performance.now();
+  });
+  handle.on("change", () => {
+    tracked.state = "active";
+    tracked.lastStateAt = performance.now();
+  });
+  handle.on("checkpoint", () => {
+    tracked.state = "active";
+    tracked.lastStateAt = performance.now();
+  });
+  handle.on("paused", (error?: unknown) => {
+    tracked.state = error ? "retrying" : "idle";
+    tracked.lastStateAt = performance.now();
+  });
+  return tracked;
 };
 
 /** Pull a human-readable line out of the varied shapes PouchDB/fetch throw
@@ -195,9 +225,12 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       status: "connecting",
       retryCount: 0,
     });
+  const connectionStatusRef = useRef(connectionStatus);
+  connectionStatusRef.current = connectionStatus;
   const syncRef = useRef<PouchDB.Replication.Sync<{}> | null>(null);
   const syncReplicationRef = useRef<TrackedReplication | null>(null);
   const initialPullRef = useRef<TrackedReplication | null>(null);
+  const setupInProgressRef = useRef(false);
   const manualPullsRef = useRef(new Set<TrackedReplication>());
   const closePromiseRef = useRef<Promise<void> | null>(null);
   const remoteDbRef = useRef<PouchDB.Database | null>(null);
@@ -345,18 +378,47 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     if (!isCurrent()) throw new Error("Board access changed while refreshing. Reload the board and try again.");
   }, [database, isAuthenticated, scopedCouchDbAuthEnabled]);
 
-  const retryNow = useCallback(() => {
+  const retryNow = useCallback((event?: NativeRecoveryEvent) => {
+    if (event?.reason === "foreground" && event.native) {
+      const status = connectionStatusRef.current.status;
+      const initialPull = initialPullRef.current;
+      const replication = initialPull ?? syncReplicationRef.current;
+      if (
+        boardAuthorizationBlockedRef.current ||
+        status === "paused" ||
+        retryTimeoutRef.current ||
+        (setupInProgressRef.current && !replication)
+      ) {
+        return;
+      }
+      const hasFreshState = Boolean(
+        replication && replication.lastStateAt > event.resumedAt,
+      );
+      const hasHealthyFreshState =
+        hasFreshState &&
+        (replication?.state === "idle" || replication?.state === "active");
+      const healthyInitialPull = initialPull !== null && hasHealthyFreshState;
+      const healthyLiveReplication =
+        initialPull === null && hasHealthyFreshState && status === "connected";
+      if (healthyInitialPull || healthyLiveReplication) return;
+
+      const nextRetryCount = retryCountRef.current + 1;
+      if (nextRetryCount > MAX_INITIAL_SESSION_RETRIES) return;
+      retryCountRef.current = nextRetryCount;
+      setConnectionStatus({ status: "retrying", retryCount: nextRetryCount });
+    } else {
+      retryCountRef.current = 0;
+      authorizationRetryCountRef.current = 0;
+      boardAuthorizationBlockedRef.current = false;
+      setConnectionStatus({ status: "connecting", retryCount: 0 });
+    }
     clearRetryTimeout();
     clearAuthorizationRetryTimeout();
-    retryCountRef.current = 0;
-    authorizationRetryCountRef.current = 0;
-    boardAuthorizationBlockedRef.current = false;
-    setConnectionStatus({ status: "connecting", retryCount: 0 });
     setRetryNonce((current) => current + 1);
   }, [clearRetryTimeout, clearAuthorizationRetryTimeout]);
 
   useEffect(
-    () => subscribeToNativeRecovery(retryNow),
+    () => subscribeToNativeRecovery((event) => retryNow(event)),
     [retryNow],
   );
 
@@ -632,6 +694,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     const openController = new AbortController();
     const setup = async () => {
       const generation = ++setupGeneration;
+      setupInProgressRef.current = true;
       clearRetryTimeout();
       clearAuthorizationRetryTimeout();
       setConnectionStatus({
@@ -730,6 +793,8 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           describeBoardSyncError(error),
         );
         scheduleRetry(retryCountRef.current + 1);
+      } finally {
+        if (setupGeneration === generation) setupInProgressRef.current = false;
       }
     };
 
@@ -737,6 +802,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
     return () => {
       cancelled = true;
+      setupInProgressRef.current = false;
       openController.abort();
       clearRetryTimeout();
       clearAuthorizationRetryTimeout();

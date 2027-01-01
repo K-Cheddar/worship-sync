@@ -95,12 +95,14 @@ jest.mock("./ToolbarElements/ToolbarButton", () => ({
     children,
     hidden,
     isActive,
+    disabled,
     onClick,
     to,
   }: {
     children?: ReactNode;
     hidden?: boolean;
     isActive?: boolean;
+    disabled?: boolean;
     onClick?: () => void;
     to?: string;
   }) =>
@@ -109,7 +111,7 @@ jest.mock("./ToolbarElements/ToolbarButton", () => ({
         {children}
       </a>
     ) : (
-      <button type="button" onClick={onClick} data-active={isActive}>
+      <button type="button" onClick={onClick} disabled={disabled} data-active={isActive}>
         {children}
       </button>
     ),
@@ -143,7 +145,7 @@ jest.mock("./ToolbarElements/ItemEditTools", () => ({
 
 jest.mock("./ToolbarElements/Undo", () => ({
   __esModule: true,
-  default: () => <div>Undo</div>,
+  default: ({ disabled }: { disabled?: boolean }) => <button disabled={disabled}>Undo</button>,
 }));
 
 jest.mock("./ToolbarElements/UserSection", () => ({
@@ -253,14 +255,16 @@ const renderToolbar = ({
   lastControllerConfigurationRoute,
   variant,
   workspaceMode,
+  contentReady = true,
   isMobile = false,
   shouldSendTo = { projector: true, monitor: true, stream: true },
 }: {
   access: "full" | "music" | "view";
   itemType: string;
   lastControllerConfigurationRoute?: ControllerConfigurationRoute;
-  variant?: "default" | "aux";
+  variant?: "default" | "aux" | "overlay";
   workspaceMode?: "present" | "edit";
+  contentReady?: boolean;
   isMobile?: boolean;
   shouldSendTo?: ShouldSendTo;
 }) => {
@@ -290,7 +294,7 @@ const renderToolbar = ({
     (profile) => profile.id === "presentation",
   ) as ControllerProfile;
 
-  const toolbar = <Toolbar className="toolbar" variant={variant} />;
+  const toolbar = <Toolbar className="toolbar" variant={variant} contentReady={contentReady} />;
   return render(
     <ThumbnailPreviewModeProvider>
       <GlobalInfoContext.Provider value={{ access } as any}>
@@ -355,6 +359,38 @@ const renderToolbarOverlay = ({
 };
 
 describe("Toolbar", () => {
+  it("keeps configuration navigation available while disabling content-dependent controls during startup", () => {
+    renderToolbar({
+      access: "full",
+      itemType: "song",
+      workspaceMode: "edit",
+      contentReady: false,
+    });
+
+    expect(screen.getByRole("button", { name: "Present" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "All Tools" })).toBeDisabled();
+    expect(screen.getByRole("link", { name: "Configurations" })).toBeEnabled();
+  });
+
+  it("disables overlay presentation actions during startup but keeps display settings available", () => {
+    renderToolbar({
+      access: "full",
+      itemType: "song",
+      variant: "overlay",
+      workspaceMode: "edit",
+      contentReady: false,
+    });
+
+    expect(screen.getByRole("button", { name: "Present" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Displays" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Overlays" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open Service Plan" })).toBeDisabled();
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
     localStorage.clear();

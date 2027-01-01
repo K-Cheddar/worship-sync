@@ -6,6 +6,7 @@ import {
   RectangleEllipsis,
   Pencil,
   MonitorPlay,
+  SlidersHorizontal,
 } from "lucide-react";
 import Menu from "./ToolbarElements/Menu";
 import ToolbarOverlay from "./ToolbarElements/ToolbarOverlay";
@@ -14,6 +15,7 @@ import ItemEditTools from "./ToolbarElements/ItemEditTools";
 import Undo from "./ToolbarElements/Undo";
 import UserSection from "./ToolbarElements/UserSection";
 import ToolbarButton from "./ToolbarElements/ToolbarButton";
+import Button from "../../components/Button/Button";
 import { useDispatch, useSelector } from "../../hooks";
 import {
   useCallback,
@@ -101,9 +103,11 @@ const scopeConfigurationRoute = (
 const Toolbar = ({
   className,
   variant = "default",
+  contentReady = true,
 }: {
   className: string;
   variant?: ToolbarVariant;
+  contentReady?: boolean;
 }) => {
   const location = useLocation();
   const controllerBasePath = useControllerBasePath();
@@ -327,6 +331,7 @@ const Toolbar = ({
         </div>
       ) :
         onItemPage &&
+        contentReady &&
         !isViewOnlyAccess(access) &&
         canShowSlideAndBoxTools &&
         (section === "editing" || mode === "present") ? (
@@ -378,6 +383,23 @@ const Toolbar = ({
             ) : null
           }
         </AllToolsDrawer>
+      ) :
+        onItemPage &&
+        !contentReady &&
+        !isViewOnlyAccess(access) &&
+        canShowSlideAndBoxTools &&
+        (section === "editing" || mode === "present") ? (
+        <Button
+          type="button"
+          variant="tertiary"
+          svg={SlidersHorizontal}
+          iconSize="sm"
+          className="shrink-0"
+          aria-label="All Tools"
+          disabled
+        >
+          All Tools
+        </Button>
       ) : null}
     </div>
   );
@@ -393,6 +415,7 @@ const Toolbar = ({
           svg={option === "present" ? MonitorPlay : Pencil}
           isActive={mode === option}
           className="rounded-none first:rounded-l-md last:rounded-r-md"
+          disabled={!contentReady}
           onClick={() => {
             if (option === "present") {
               setAllToolsOpen(false);
@@ -427,13 +450,14 @@ const Toolbar = ({
                 {onItemPage && access === "full" && Boolean(itemType) && (
                   <SendRoutingIndicator
                     isOpen={allToolsOpen}
+                    disabled={!contentReady}
                     onClick={() => {
                       openAtRoutingControlsRef.current = true;
                       setAllToolsOpen(true);
                     }}
                   />
                 )}
-                {mode === "edit" && !isLyricsEditorOpen && !isViewOnlyAccess(access) && <Undo />}
+                {mode === "edit" && !isLyricsEditorOpen && !isViewOnlyAccess(access) && <Undo disabled={!contentReady} />}
                 {mode === "edit" && renderConfigurationsButton()}
               </div>
             </div>
@@ -474,11 +498,12 @@ const Toolbar = ({
                 </div>
                 {modeToggle}
                 {mode === "edit" && <MediaSurfaceDiagnostics />}
-                {!isLyricsEditorOpen && !isViewOnlyAccess(access) && <Undo />}
+                {!isLyricsEditorOpen && !isViewOnlyAccess(access) && <Undo disabled={!contentReady} />}
                 <ToolbarOverlay
                   toolbarRow={mode === "edit" ? "primary" : "present"}
                   quickLinksDrawerOpen={quickLinksDrawerOpen}
                   onQuickLinksOpenChange={setQuickLinksDrawerOpen}
+                  contentReady={contentReady}
                 />
               </div>
             </div>
@@ -493,6 +518,7 @@ const Toolbar = ({
                     toolbarRow="secondary"
                     quickLinksDrawerOpen={quickLinksDrawerOpen}
                     onQuickLinksOpenChange={setQuickLinksDrawerOpen}
+                    contentReady={contentReady}
                   />
                 </div>
               </>

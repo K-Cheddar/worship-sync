@@ -3,10 +3,16 @@
  * Pending counts only support a percentage after a positive baseline is known;
  * 100% is reserved for the caller's successful completion milestone.
  */
-export const createReplicationProgressTracker = () => {
-  let maxPending: number | null = null;
+export type ReplicationProgressTracker = ((pending: unknown) => number | null) & {
+  getMaxPending: () => number | null;
+};
 
-  return (pending: unknown): number | null => {
+export const createReplicationProgressTracker = (
+  initialMaxPending: number | null = null,
+): ReplicationProgressTracker => {
+  let maxPending = initialMaxPending;
+
+  const progress = ((pending: unknown): number | null => {
     if (
       typeof pending !== "number" ||
       !Number.isSafeInteger(pending) ||
@@ -19,5 +25,7 @@ export const createReplicationProgressTracker = () => {
     if (maxPending === 0) return null;
 
     return Math.min(99, Math.max(0, Math.floor((1 - pending / maxPending) * 100)));
-  };
+  }) as ReplicationProgressTracker;
+  progress.getMaxPending = () => maxPending;
+  return progress;
 };

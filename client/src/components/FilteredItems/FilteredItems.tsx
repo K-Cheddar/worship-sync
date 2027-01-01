@@ -504,7 +504,9 @@ const FilteredItems = ({
       Boolean(onAddSongToServicePlan) && searchResultsAreCurrent &&
       item.type === "song" && songDocument?.type === "song";
     const canDeleteItem = allowDelete && searchResultsAreCurrent;
-    const hasOverflowActions = canEdit || canAttachToPlan || canDeleteItem ||
+    const canViewSongDetails = searchResultsAreCurrent && item.type === "song" &&
+      (type !== "all" || effectiveFilter === "all" || effectiveFilter === "song");
+    const hasOverflowActions = canViewSongDetails || canEdit || canAttachToPlan || canDeleteItem ||
       Boolean(item.matchedWords && showLibraryControls);
     return getCompactActionWidths(
       allowAdd && searchResultsAreCurrent,

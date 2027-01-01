@@ -123,6 +123,7 @@ type LyricsEditorPanelProps = {
   ownerStatus?: "active" | "unavailable" | "changed";
   onSavePendingChange?: (pending: boolean) => void;
   parentDismissBlocked?: boolean;
+  safeAreaBounded?: boolean;
 };
 
 const LyricsEditorPanel = ({
@@ -134,6 +135,7 @@ const LyricsEditorPanel = ({
   ownerStatus = "active",
   onSavePendingChange,
   parentDismissBlocked = false,
+  safeAreaBounded = false,
 }: LyricsEditorPanelProps) => {
   const controllerItem = useSelector((state: RootState) => state.undoable.present.item);
   const item = librarySong ?? controllerItem;
@@ -346,11 +348,9 @@ const LyricsEditorPanel = ({
   );
 
   const { isMobile = false, db, connectionStatus } = useContext(ControllerInfoContext) || {};
-  const workspaceSyncNotice = connectionStatus?.status === "retrying"
-    ? connectionStatus.message || "Workspace sync is reconnecting. Song saves remain on this device until upload resumes."
-    : connectionStatus?.status === "failed"
-      ? connectionStatus.message || "Workspace sync is unavailable. Local song saves may still work."
-      : null;
+  const workspaceSyncNotice = connectionStatus?.status === "failed"
+    ? connectionStatus.message || "Workspace sync is unavailable. Local song saves may still work."
+    : null;
 
   const [mobilePanelTab, setMobilePanelTab] = useState<MobileLyricsEditorTab>("lyrics");
   const [isArrangementManagerOpen, setIsArrangementManagerOpen] = useState(false);
@@ -1929,7 +1929,7 @@ const LyricsEditorPanel = ({
           "bg-homepage-canvas text-white flex h-full max-h-[100dvh] w-full flex-col overflow-hidden lg:border-r-2 border-gray-500",
           isLibraryEditor ? "absolute inset-0 z-[70]" : "absolute inset-0 z-30",
         )}
-        style={{ paddingTop: "var(--app-safe-area-top)" }}
+        style={safeAreaBounded ? undefined : { paddingTop: "var(--app-safe-area-top)" }}
       >
         <header className="flex shrink-0 flex-col border-b border-white/20 bg-black/60">
           <div className="flex min-h-12 items-center gap-2 px-2">
@@ -2120,9 +2120,10 @@ const LyricsEditorPanel = ({
         ) : null}
 
         <fieldset
+          data-testid="lyrics-editor-content-fieldset"
           disabled={!canEditSession || isSaving || partialWritePending}
           aria-busy={isSaving || undefined}
-          className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile ? "px-3 pb-[var(--app-safe-area-bottom)]" : "")}
+          className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile && "px-3", isMobile && !safeAreaBounded && "pb-[var(--app-safe-area-bottom)]")}
         >
           {isMobile ? (
             <main className="flex min-h-0 min-w-0 flex-1 flex-col">

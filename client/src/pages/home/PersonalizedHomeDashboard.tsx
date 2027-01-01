@@ -691,7 +691,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
           <h2 id="home-quick-access-heading" className="text-sm font-semibold text-white">Quick access</h2>
           <div className="flex items-center gap-1">
             <PendingNavigationLink to="/more" pendingLabel="All tools" className="hidden min-h-[32px] items-center gap-1.5 rounded px-2 text-xs font-medium text-cyan-200 hover:bg-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 min-[1024px]:inline-flex">
-              {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="size-3.5 animate-spin" /> : <Grid2X2 aria-hidden className="size-3.5" />}All tools</>}
+              {(isPending) => <>{isPending ? <LoaderCircle aria-hidden className="animate-spin" /> : <Grid2X2 aria-hidden />}All tools</>}
             </PendingNavigationLink>
             {canSaveShortcuts ? (
               <FeatureHint
@@ -708,7 +708,7 @@ const PersonalizedHomeDashboard = ({ platformNoticeMessage }: { platformNoticeMe
                       setCustomizeOpen(true);
                     }}
                   >
-                    <Pencil aria-hidden className="mr-1.5 size-3.5" />Customize
+                    <Pencil aria-hidden className="mr-1.5" />Customize
                   </Button>
                 )}
                 title="Make it yours"

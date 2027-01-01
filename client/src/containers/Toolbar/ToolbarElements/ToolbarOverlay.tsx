@@ -30,9 +30,10 @@ export type ToolbarOverlayProps = {
   quickLinksDrawerOpen: boolean;
   onQuickLinksOpenChange: (open: boolean) => void;
   toolbarRow?: "present" | "primary" | "secondary";
+  contentReady?: boolean;
 };
 
-const CreditsToolbarControls = () => {
+const CreditsToolbarControls = ({ contentReady }: { contentReady: boolean }) => {
   const { access } = useContext(GlobalInfoContext) || {};
   const dispatch = useDispatch();
   const generateCredits = useGenerateCreditsFromOverlays();
@@ -44,7 +45,7 @@ const CreditsToolbarControls = () => {
       <ToolbarButton
         svg={generateCredits.justGenerated ? Check : RefreshCcw}
         onClick={() => generateCredits.generateFromOverlays()}
-        disabled={!generateCredits.hasOverlays || generateCredits.isGenerating}
+        disabled={!contentReady || !generateCredits.hasOverlays || generateCredits.isGenerating}
         isActive={generateCredits.justGenerated}
       >
         {generateCredits.isGenerating
@@ -55,7 +56,10 @@ const CreditsToolbarControls = () => {
       </ToolbarButton>
       <ToolbarButton
         svg={Settings}
-        onClick={() => dispatch(setOverlayCreditsSettingsDrawerOpen(true))}
+        onClick={() => {
+          if (contentReady) dispatch(setOverlayCreditsSettingsDrawerOpen(true));
+        }}
+        disabled={!contentReady}
         aria-label="Credits settings"
       >
         Settings
@@ -72,6 +76,7 @@ const ToolbarOverlay = ({
   quickLinksDrawerOpen,
   onQuickLinksOpenChange,
   toolbarRow = "present",
+  contentReady = true,
 }: ToolbarOverlayProps) => {
   const { access } = useContext(GlobalInfoContext) || {};
   const dispatch = useDispatch();
@@ -119,6 +124,7 @@ const ToolbarOverlay = ({
           <ToolbarButton
             svg={RectangleEllipsis}
             onClick={() => onQuickLinksOpenChange(true)}
+            disabled={!contentReady}
             isActive={quickLinksDrawerOpen}
           >
             Quick Links
@@ -137,7 +143,7 @@ const ToolbarOverlay = ({
         </ToolbarButton>
       )}
       {showSecondaryRow && isEditMode && overlayControllerPanel === "credits" && (
-        <CreditsToolbarControls />
+        <CreditsToolbarControls contentReady={contentReady} />
       )}
       {showPrimaryRow && <GeneratedCreditsFloatingWindow />}
       {showPrimaryRow && <ToolbarButton
@@ -146,6 +152,7 @@ const ToolbarOverlay = ({
         }}
         svg={Layers}
         onClick={() => dispatch(setOverlayControllerPanel("overlays"))}
+        disabled={!contentReady}
         isActive={overlayControllerPanel === "overlays"}
       >
         Overlays
@@ -158,6 +165,7 @@ const ToolbarOverlay = ({
             }}
             svg={MessageSquare}
             onClick={() => dispatch(setOverlayControllerPanel("boardPosts"))}
+            disabled={!contentReady}
             isActive={overlayControllerPanel === "boardPosts"}
           >
             Board Posts
@@ -169,6 +177,7 @@ const ToolbarOverlay = ({
             className="hidden xl:flex"
             svg={Columns3}
             onClick={() => dispatch(setOverlayControllerPanel("overlaysAndPosts"))}
+            disabled={!contentReady}
             isActive={overlayControllerPanel === "overlaysAndPosts"}
           >
             Overlays &amp; Posts
@@ -182,6 +191,7 @@ const ToolbarOverlay = ({
           }}
           svg={ScrollText}
           onClick={() => dispatch(setOverlayControllerPanel("credits"))}
+          disabled={!contentReady}
           isActive={overlayControllerPanel === "credits"}
         >
           Credits Editor
@@ -194,6 +204,7 @@ const ToolbarOverlay = ({
           }}
           svg={Clock}
           onClick={() => dispatch(setOverlayControllerPanel("serviceTimes"))}
+          disabled={!contentReady}
           isActive={overlayControllerPanel === "serviceTimes"}
         >
           Service Times
@@ -201,8 +212,10 @@ const ToolbarOverlay = ({
       )}
       {showPrimaryRow && <ToolbarButton
         svg={PanelsTopLeft}
-        disabled={!serviceOutline}
-        onClick={() => dispatch(setServicePlanningFloatingWindowDismissed(false))}
+        disabled={!contentReady || !serviceOutline}
+        onClick={() => {
+          if (contentReady) dispatch(setServicePlanningFloatingWindowDismissed(false));
+        }}
         aria-label="Open service plan"
       >
         Open Service Plan

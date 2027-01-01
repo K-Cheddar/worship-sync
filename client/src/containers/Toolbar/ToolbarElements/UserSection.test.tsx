@@ -305,6 +305,32 @@ describe("UserSection", () => {
     expect(screen.queryByText("Sync paused")).not.toBeInTheDocument();
   });
 
+  it("returns to Synced after automatic reconnection and live replication catch up", () => {
+    const databaseName = "toolbar-reconnected-sync";
+    const contentSession = beginContentDatabaseSession(databaseName);
+    contentSession.markLiveReplicationComplete();
+    const globalInfo = createMockGlobalInfo();
+    const renderSection = (status: "retrying" | "connected") => (
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={createMockControllerContext({
+          db: { name: databaseName } as never,
+          connectionStatus: { status, retryCount: status === "retrying" ? 1 : 0 },
+        }) as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
+    );
+
+    const view = render(renderSection("retrying"));
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+
+    view.rerender(renderSection("connected"));
+    expect(screen.getByText("Synced")).toBeInTheDocument();
+    expect(screen.queryByText("Syncing...")).not.toBeInTheDocument();
+    contentSession.release();
+  });
+
   it("keeps the paused sync indicator after dismissing a connection banner", () => {
     const controllerInfo = createMockControllerContext({
       connectionStatus: { status: "failed", failureReason: "server-connection", retryCount: 2 },

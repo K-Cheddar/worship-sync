@@ -62,6 +62,8 @@ type ViewSongSectionsDrawerProps = {
   onAddToServicePlan?: (song: DBItem) => void;
   /** Override persistence when the caller owns the active editor state. */
   onSave?: (payload: ItemDetailsSavePayload) => void | Promise<void>;
+  /** Hands lyrics editing to a caller that owns the active song draft. */
+  onEditLyrics?: () => void;
   /** Override the default successful-save transition back to read-only details. */
   onSaveSuccess?: () => void;
   onUploadSongAudio?: (file: File) => Promise<void>;
@@ -79,6 +81,7 @@ const ViewSongSectionsDrawer = ({
   standaloneLibrary = false,
   onAddToServicePlan,
   onSave,
+  onEditLyrics,
   onSaveSuccess,
   onUploadSongAudio: onUploadSongAudioOverride,
   onGetSongAudioUrl: onGetSongAudioUrlOverride,
@@ -113,6 +116,7 @@ const ViewSongSectionsDrawer = ({
   const [isEditing, setIsEditing] = useState(false);
   const [isEditingLyrics, setIsEditingLyrics] = useState(false);
   const previousSongIdRef = useRef<string | null>(null);
+  const wasOpenRef = useRef(false);
   const canEdit = allowEditing && Boolean(db && (access === "full" || access === "music"));
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
@@ -127,17 +131,23 @@ const ViewSongSectionsDrawer = ({
   useEffect(() => {
     if (!song) {
       previousSongIdRef.current = null;
+      wasOpenRef.current = isOpen;
       return;
     }
-    const def = Math.min(
-      Math.max(song.selectedArrangement ?? 0, 0),
-      Math.max(0, (song.arrangements?.length ?? 1) - 1),
-    );
-    if (previousSongIdRef.current !== song._id) {
-      previousSongIdRef.current = song._id;
-      setArrangementIndex(def);
+    const songChanged = previousSongIdRef.current !== song._id;
+    const opening = isOpen && !wasOpenRef.current;
+    const lastArrangementIndex = Math.max(0, (song.arrangements?.length ?? 1) - 1);
+    if (songChanged || opening) {
+      setArrangementIndex(Math.min(Math.max(song.selectedArrangement ?? 0, 0), lastArrangementIndex));
+    } else if (song.arrangements?.length === 0) {
+      setArrangementIndex(0);
+    } else {
+      setArrangementIndex((current) => Math.min(Math.max(current, 0), lastArrangementIndex));
     }
-  }, [song]);
+    previousSongIdRef.current = song._id;
+    wasOpenRef.current = isOpen;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- reset from stable song fields only
+  }, [isOpen, song?._id, song?.arrangements?.length, song?.selectedArrangement]);
 
   useEffect(() => {
     setIsEditing(isOpen && allowEditing && initialMode === "edit");
@@ -445,7 +455,7 @@ const ViewSongSectionsDrawer = ({
           <h3 className="mb-2 text-sm font-semibold text-white">Links and attachments</h3>
           <ul className="space-y-2">
             {song.songLinks.map((link) => (
-              <li key={link.id}><SongLinkPreview link={link} /></li>
+              <li key={link.id}><SongLinkPreview link={link} songId={song._id} artist={song.songMetadata?.artistName} /></li>
             ))}
           </ul>
         </section>
@@ -489,7 +499,7 @@ const ViewSongSectionsDrawer = ({
         <div>
           <h3 className="mb-1 text-sm font-semibold text-white">Links</h3>
           <ul className="space-y-2">
-            {song.songLinks.map((link) => <li key={link.id}><SongLinkPreview link={link} /></li>)}
+            {song.songLinks.map((link) => <li key={link.id}><SongLinkPreview link={link} songId={song._id} artist={song.songMetadata?.artistName} /></li>)}
           </ul>
         </div>
       ) : null}
@@ -559,7 +569,7 @@ const ViewSongSectionsDrawer = ({
                       type="button"
                       variant="secondary"
                       svg={Pencil}
-                      onClick={() => setIsEditingLyrics(true)}
+                      onClick={() => onEditLyrics ? onEditLyrics() : setIsEditingLyrics(true)}
                     >
                       Edit lyrics
                     </Button>
@@ -610,11 +620,11 @@ const ViewSongSectionsDrawer = ({
           ) : (
             <>
               {canEdit ? (
-                <div className="flex shrink-0 justify-end gap-2">
-                  <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditingLyrics(true)}>
+                <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:justify-end">
+                  <Button type="button" variant="secondary" svg={Pencil} className="w-full sm:w-auto" onClick={() => onEditLyrics ? onEditLyrics() : setIsEditingLyrics(true)}>
                     Edit lyrics
                   </Button>
-                  <Button type="button" variant="secondary" svg={Pencil} onClick={() => setIsEditing(true)}>
+                  <Button type="button" variant="secondary" svg={Pencil} className="w-full sm:w-auto" onClick={() => setIsEditing(true)}>
                     Edit details
                   </Button>
                 </div>

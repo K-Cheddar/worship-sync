@@ -10,7 +10,11 @@ import {
 import Button from "../Button/Button";
 import { X } from "lucide-react";
 import { cn } from "@/utils/cnHelper";
-import { OverlayPortalProvider, useOverlayPortalContainer } from "@/components/FloatingWindow/FloatingWindowPortalContext";
+import {
+  OverlayPortalProvider,
+  useOverlayPortalContainer,
+  useOverlaySafeAreaBoundary,
+} from "@/components/FloatingWindow/FloatingWindowPortalContext";
 
 interface ModalProps {
   isOpen: boolean;
@@ -50,6 +54,15 @@ const sizeClasses = {
   fit: "w-fit max-w-[calc(100%-2rem)]",
   full: "inset-0 left-0 top-0 h-full max-h-full w-full max-w-none translate-x-0 translate-y-0 p-0",
 };
+const sizeMaxWidths = {
+  sm: "28rem",
+  md: "42rem",
+  lg: "56rem",
+  xl: "72rem",
+  "2xl": "80rem",
+  fit: "calc(100% - 2rem)",
+  full: "none",
+} satisfies Record<NonNullable<ModalProps["size"]>, string>;
 
 const getControllerElement = (ownerDocument: Document = document) => {
   const controllerMain = ownerDocument.getElementById("controller-main");
@@ -78,6 +91,7 @@ const Modal = ({
   onCloseAutoFocus,
 }: ModalProps) => {
   const overlayPortalContainer = useOverlayPortalContainer();
+  const safeAreaBounded = useOverlaySafeAreaBoundary();
   const ownerDocument = overlayPortalContainer?.ownerDocument ?? document;
   const returnFocusRef = useRef<HTMLElement | null>(null);
   // Nested portals share this stacking layer without the surface's clipping/transform.
@@ -104,7 +118,10 @@ const Modal = ({
           className="pointer-events-none fixed inset-0 isolate data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200"
           style={{ zIndex: portalZIndex }}
         >
-          <OverlayPortalProvider container={dialogHost ?? overlayPortalContainer}>
+          <OverlayPortalProvider
+            container={dialogHost ?? overlayPortalContainer}
+            safeAreaBounded={safeAreaBounded}
+          >
             <DialogOverlay className={cn(zIndexClass, backdropClassName)} style={{ zIndex: portalZIndex }} />
             <DialogContent
               aria-label={ariaLabel}
@@ -126,13 +143,18 @@ const Modal = ({
                   returnFocusRef.current.focus({ preventScroll: true });
                 }
               }}
-              style={{ pointerEvents: "auto", zIndex: portalZIndex }}
+              style={{
+                pointerEvents: "auto",
+                zIndex: portalZIndex,
+                "--modal-max-width": sizeMaxWidths[size],
+              } as React.CSSProperties}
               className={cn(
                 "fixed left-1/2 top-1/2 flex w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border-0 bg-transparent p-0 shadow-none outline-none",
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",
                 zIndexClass,
                 sizeClasses[size],
-                size !== "full" && "max-h-[90vh] safe-area-modal-viewport"
+                size !== "full" && "max-h-[90vh]",
+                size !== "full" && !safeAreaBounded && "safe-area-modal-viewport"
               )}
             >
               {!(title || showCloseButton || headerAction) && (
@@ -145,7 +167,7 @@ const Modal = ({
                 data-testid="modal-surface"
                 className={cn(
                   "relative flex w-full min-h-0 flex-1 flex-col overflow-hidden shadow-2xl",
-                  size === "full" && "safe-area-fullscreen-surface",
+                  size === "full" && !safeAreaBounded && "safe-area-fullscreen-surface",
                   surfaceClassName
                     ? surfaceClassName
                     : cn(

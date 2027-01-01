@@ -47,11 +47,13 @@ describe("ControllerLoadingOverlay", () => {
       </StrictMode>,
     );
 
-    expect(screen.getByText("Database sync: 0%")).toBeInTheDocument();
+    expect(screen.getByText("0% complete")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Church content sync progress" }))
+      .toHaveAttribute("aria-valuenow", "0");
     expect(screen.queryByRole("button", { name: "Retry startup" })).toBeNull();
     act(() => jest.advanceTimersByTime(SLOW_STARTUP_MESSAGE_DELAY_MS));
     expect(screen.getByText(/hasn.*reported progress for a while/)).toBeInTheDocument();
-    expect(screen.getByText("Database sync: 0%")).toBeInTheDocument();
+    expect(screen.getByText("0% complete")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry startup" })).toBeInTheDocument();
   });
 
@@ -69,7 +71,8 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByTestId("startup-details-progress")).toHaveTextContent(
       "Not yet measurable",
     );
-    expect(screen.queryByText(/Database sync: 0%/)).toBeNull();
+    expect(screen.getByRole("progressbar", { name: "Church content sync progress" }))
+      .not.toHaveAttribute("aria-valuenow");
   });
 
   it("shows the recovery status without inventing replication progress", () => {
@@ -850,9 +853,9 @@ describe("ControllerLoadingOverlay", () => {
     );
     act(() => jest.advanceTimersByTime(SLOW_STARTUP_MESSAGE_DELAY_MS));
 
-    expect(screen.getByText("Database sync: 42%")).toBeInTheDocument();
+    expect(screen.getByText("42% complete")).toBeInTheDocument();
     expect(screen.getByTestId("startup-stage")).toHaveTextContent(
-      "Synchronizing database content",
+      "Syncing your church’s content…",
     );
   });
 
@@ -904,10 +907,10 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.queryByText(/reported progress for a while/)).toBeNull();
     act(() => jest.advanceTimersByTime(1));
     expect(screen.getByText(/reported progress for a while/)).toBeInTheDocument();
-    expect(screen.getByText("Database sync: 42%")).toBeInTheDocument();
+    expect(screen.getByText("42% complete")).toBeInTheDocument();
   });
 
-  it("explains automatic reconnection without offering a reload", () => {
+  it("keeps routine startup reconnection out of the overlay status notices", () => {
     render(
       <ControllerLoadingOverlay
         dbProgress={null}
@@ -916,9 +919,8 @@ describe("ControllerLoadingOverlay", () => {
       />,
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Reconnecting to the server… WorshipSync will automatically try again.",
-    );
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent("Reconnecting to the server");
+    expect(screen.queryByText(/automatically try again/)).not.toBeInTheDocument();
     expect(screen.getByTestId("startup-details-summary")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("startup-details-summary"));
     expect(screen.getByTestId("startup-details-connection")).toHaveTextContent(
@@ -950,21 +952,36 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByRole("button", { name: "Reload WorshipSync" })).toBeEnabled();
   });
 
-  it("keeps post-startup connection warnings non-blocking", () => {
-    render(
+  it("keeps routine reconnection banner-free while preserving actionable failure banners", () => {
+    const { rerender } = render(
       <ControllerLoadingOverlay
         dbProgress={100}
         connectionStatus={{ status: "retrying", retryCount: 1 }}
       />,
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "WorshipSync is reconnecting. Your changes may not sync until the connection returns.",
-    );
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+    expect(screen.queryByText(/WorshipSync is reconnecting/)).not.toBeInTheDocument();
     expect(screen.queryByTestId("loading-logo")).toBeNull();
+
+    rerender(
+      <ControllerLoadingOverlay
+        dbProgress={100}
+        connectionStatus={{
+          status: "failed",
+          failureReason: "server-connection",
+          retryCount: 6,
+          message: "WorshipSync couldn't reconnect to the server. Check your connection, then try again.",
+        }}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "WorshipSync couldn't reconnect to the server. Check your connection, then try again.",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("keeps the logo and shared message rotation continuous across startup states", () => {
+  it("keeps the logo continuous while the standalone bootstrap screen rotates its copy", () => {
     const { rerender } = render(
       <StrictMode>
         <BootstrapLoadingScreen />
@@ -976,10 +993,10 @@ describe("ControllerLoadingOverlay", () => {
       </StrictMode>,
     );
     const logo = screen.getAllByTestId("loading-logo")[1];
-    expect(screen.getAllByText("Preparing your workspace…")).toHaveLength(2);
+    expect(screen.getAllByText("Preparing your workspace…")).toHaveLength(1);
 
     act(() => jest.advanceTimersByTime(4500));
-    expect(screen.getAllByText("Getting everything in place…")).toHaveLength(2);
+    expect(screen.getAllByText("Getting everything in place…")).toHaveLength(1);
     rerender(
       <StrictMode>
         <BootstrapLoadingScreen />
@@ -993,7 +1010,7 @@ describe("ControllerLoadingOverlay", () => {
 
     expect(screen.getAllByTestId("loading-logo")[1]).toBe(logo);
     expect(screen.getByTestId("startup-stage")).toHaveTextContent(
-      "Synchronizing database content",
+      "Syncing your church’s content…",
     );
   });
 });

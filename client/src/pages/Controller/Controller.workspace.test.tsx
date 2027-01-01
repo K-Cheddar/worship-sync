@@ -18,11 +18,13 @@ jest.mock("../../components/ControllerPageShell/ControllerPageShell", () => ({
   default: ({ children, hideToolbar, mobilePanelNavigation }: {
     children: React.ReactNode;
     hideToolbar?: boolean;
-    mobilePanelNavigation?: React.ReactNode;
+    mobilePanelNavigation?: React.ReactNode | ((contentReady: boolean) => React.ReactNode);
   }) => (
     <div data-testid="controller-shell" data-toolbar-hidden={String(Boolean(hideToolbar))}>
       {children}
-      {mobilePanelNavigation}
+      {typeof mobilePanelNavigation === "function"
+        ? mobilePanelNavigation(true)
+        : mobilePanelNavigation}
     </div>
   ),
 }));

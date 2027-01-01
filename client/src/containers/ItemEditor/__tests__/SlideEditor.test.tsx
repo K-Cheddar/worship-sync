@@ -629,6 +629,7 @@ describe("SlideEditor", () => {
     const { rerender, unmount } = render(view("church-a", dbA));
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Song details" }));
+    await user.click(screen.getByRole("button", { name: "Edit details" }));
     await user.upload(screen.getByLabelText("Choose MP3"), new File(["mp3"], "reference.mp3", { type: "audio/mpeg" }));
     expect(screen.getByLabelText("Choose MP3")).toBeDisabled();
     expect(uploadMock).toHaveBeenCalledWith(expect.objectContaining({ churchId: "church-a", songId: "song-A" }));
@@ -1646,7 +1647,7 @@ describe("SlideEditor", () => {
     expect(mockSetShouldShowItemEditor).toHaveBeenCalledWith(false);
   });
 
-  it("opens song details sheet in edit mode when song name edit button is clicked", () => {
+  it("opens song details read-only and enters metadata editing intentionally", async () => {
     mockState = makeBaseState({
       undoable: {
         present: {
@@ -1658,10 +1659,89 @@ describe("SlideEditor", () => {
       },
     });
 
-    render(<SlideEditor access="full" />);
+    renderWithControllerContexts();
     fireEvent.click(screen.getByRole("button", { name: /song details/i }));
 
+    expect(screen.getByRole("heading", { name: "Song details — Sample Item" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Song name:")).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Edit details" }));
     expect(screen.getByLabelText("Song name:")).toBeInTheDocument();
+  });
+
+  it("lets view-only users open Song details from Present mode", async () => {
+    mockState = makeBaseState({
+      undoable: {
+        present: {
+          item: {
+            _id: "view-song",
+            name: "View only song",
+            type: "song",
+            arrangements: [{ name: "Default", slides: [], formattedLyrics: [] }],
+          },
+        },
+      },
+    });
+    const db = createMockPouchDB();
+    render(
+      <ControllerInfoContext.Provider value={createMockControllerContext({ db }) as never}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ access: "view" }) as never}>
+          <SlideEditor access="view" presentationMode="present" />
+        </GlobalInfoContext.Provider>
+      </ControllerInfoContext.Provider>,
+    );
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Song details" }));
+
+    expect(screen.getByRole("heading", { name: "Song details — View only song" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Song name/i)).not.toBeInTheDocument();
+  });
+
+  it("uses the controller lyrics editor from Song details and returns to the same arrangement", async () => {
+    mockState = makeBaseState({
+      undoable: {
+        present: {
+          item: {
+            _id: "song-lyrics-return",
+            name: "Living Hope",
+            type: "song",
+            selectedArrangement: 1,
+            arrangements: [
+              { name: "Default", slides: [], formattedLyrics: [] },
+              { name: "Acoustic", slides: [], formattedLyrics: [] },
+            ],
+            isLyricsEditorOpen: false,
+          },
+        },
+      },
+    });
+    const db = createMockPouchDB();
+    const renderEditor = () => (
+      <ControllerInfoContext.Provider value={createMockControllerContext({ db }) as never}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ access: "full" }) as never}>
+          <SlideEditor access="full" />
+        </GlobalInfoContext.Provider>
+      </ControllerInfoContext.Provider>
+    );
+    const view = render(renderEditor());
+    await userEvent.setup().click(screen.getByRole("button", { name: "Song details" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Edit lyrics" }));
+
+    await waitFor(() => expect(mockSetIsLyricsEditorOpen).toHaveBeenCalledWith(true));
+    expect(screen.queryByRole("heading", { name: "Song details — Living Hope" })).not.toBeInTheDocument();
+    expect(mockDispatch).toHaveBeenCalledWith({
+      type: "item/setIsLyricsEditorOpen",
+      payload: true,
+    });
+
+    mockState.undoable.present.item.isLyricsEditorOpen = true;
+    view.rerender(renderEditor());
+    mockState.undoable.present.item.isLyricsEditorOpen = false;
+    view.rerender(renderEditor());
+
+    expect(await screen.findByRole("heading", { name: "Song details — Living Hope" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /Arrangement/ })).toHaveTextContent("Acoustic");
   });
 
   it("closes controller item details after Redux accepts the updated name", async () => {
@@ -1692,7 +1772,7 @@ describe("SlideEditor", () => {
     expect(screen.getByRole("heading", { name: "Updated item" })).toBeInTheDocument();
   });
 
-  it("closes controller song details after an accepted save and reopens in edit mode with current state", async () => {
+  it("returns to read-only details after an accepted save and reopens with current state", async () => {
     mockState = makeBaseState({
       undoable: {
         present: {
@@ -1726,8 +1806,10 @@ describe("SlideEditor", () => {
       return action;
     });
 
-    renderWithControllerContexts();
+    const view = renderWithControllerContexts();
     fireEvent.click(screen.getByRole("button", { name: "Song details" }));
+    expect(screen.getByRole("button", { name: "Edit details" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit details" }));
     fireEvent.change(screen.getByLabelText(/Song name/i), {
       target: { value: "Living Hope (Acoustic)" },
     });
@@ -1742,6 +1824,17 @@ describe("SlideEditor", () => {
         payload: { name: "Living Hope (Acoustic)" },
       }),
     );
+    view.rerender(
+      <ControllerInfoContext.Provider
+        value={createMockControllerContext({ db: createMockPouchDB() }) as never}
+      >
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({ access: "full", churchId: "church-1" }) as never}
+        >
+          <SlideEditor access="full" />
+        </GlobalInfoContext.Provider>
+      </ControllerInfoContext.Provider>,
+    );
     expect(screen.queryByLabelText(/Song name/i)).not.toBeInTheDocument();
     expect(mockState.undoable.present.item).toEqual(
       expect.objectContaining({
@@ -1755,25 +1848,29 @@ describe("SlideEditor", () => {
       }),
     );
 
+    expect(screen.getByRole("heading", { name: "Song details — Living Hope (Acoustic)" })).toBeInTheDocument();
+    expect(screen.getByText("Phil Wickham and team")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit details" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close drawer" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Song details" }));
-    expect(await screen.findByLabelText(/Song name/i)).toHaveValue(
-      "Living Hope (Acoustic)",
-    );
-    expect(screen.getByLabelText(/Artist/i)).toHaveValue("Phil Wickham and team");
-    expect(
-      screen.getByRole("heading", { name: "Song details — Living Hope (Acoustic)" }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Song details — Living Hope (Acoustic)" })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Song name/i)).not.toBeInTheDocument();
   });
 
-  it("keeps controller song details open and preserves the draft when its database is unavailable", async () => {
+  it("keeps controller metadata editing open and preserves the draft after a failed save", async () => {
     mockState = makeBaseState({
       undoable: { present: { item: { _id: "song-1", name: "Living Hope", type: "song" } } },
     });
 
-    render(<SlideEditor access="full" />);
+    renderWithControllerContexts();
     fireEvent.click(screen.getByRole("button", { name: "Song details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit details" }));
     fireEvent.change(screen.getByLabelText(/Song name/i), {
       target: { value: "Living Hope (Acoustic)" },
+    });
+    mockDispatch.mockImplementation(() => {
+      throw new Error("The song library is not available. Try again.");
     });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
