@@ -210,6 +210,60 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(screen.getByTestId("content-database-recovery-deferred-banner")).not.toHaveClass("fixed");
   });
 
+  it("keeps Home and toolbar controls accessible beside an in-layout connection banner", () => {
+    const homeAction = jest.fn();
+    render(
+      <ControllerInfoContext.Provider value={{} as never}>
+        <ControllerPageShell
+          dbProgress={100}
+          connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 2 }}
+        >
+          <button type="button" onClick={homeAction}>Home</button>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    const banner = screen.getByTestId("database-connection-banner");
+    const homeButton = screen.getByRole("button", { name: "Home" });
+    const toolbarButton = screen.getByRole("button", { name: "Select Stream from toolbar" });
+    expect(banner).not.toHaveClass("fixed");
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveAttribute("inert");
+    expect(homeButton).toBeEnabled();
+    expect(toolbarButton).toBeEnabled();
+    fireEvent.click(homeButton);
+    fireEvent.click(toolbarButton);
+    expect(homeAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves local content and pending changes when retrying database sync", async () => {
+    const localDocuments = new Map([["pending-edit", { value: "unsynced local change" }]]);
+    const db = {
+      name: "worship-sync-controller-shell-retry",
+      destroy: jest.fn(),
+      get: jest.fn(async (id: string) => localDocuments.get(id)),
+    };
+    const recoverContentReplication = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ControllerInfoContext.Provider value={{
+        db,
+        recoverContentReplication,
+      } as never}>
+        <ControllerPageShell
+          dbProgress={100}
+          connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 2 }}
+        >
+          <button type="button">Home</button>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(recoverContentReplication).toHaveBeenCalledTimes(1);
+    expect(db.destroy).not.toHaveBeenCalled();
+    await expect(db.get("pending-edit")).resolves.toEqual({ value: "unsynced local change" });
+  });
+
   it("keeps the controller blocked when the selected copy has not passed offline readiness checks", () => {
     render(
       <ControllerInfoContext.Provider value={{

@@ -1,4 +1,5 @@
-import { useContext, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
+import { X } from "lucide-react";
 import {
   BOOTSTRAP_LOADING_MESSAGES,
   RotatingLoadingMessage,
@@ -13,6 +14,8 @@ import {
 import Button from "../Button/Button";
 import ConfirmDialog from "../Modal/ConfirmDialog";
 import { ControllerInfoContext } from "../../context/controllerInfo";
+import { GlobalInfoContext } from "../../context/globalInfo";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import { getContentDatabaseRecoveryCopy } from "../../utils/contentDatabaseRecoveryUi";
 import type {
   ConnectionStatus,
@@ -85,9 +88,16 @@ const ControllerLoadingOverlay = ({
   subscribeToStartupActivity,
 }: ControllerLoadingOverlayProps) => {
   const controllerInfo = useContext(ControllerInfoContext);
+  const globalInfo = useContext(GlobalInfoContext);
   const [retryingRecovery, setRetryingRecovery] = useState(false);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [retryFeedback, setRetryFeedback] = useState("");
   const [showRecoveryConfirmation, setShowRecoveryConfirmation] = useState(false);
+  const [dismissedConnectionBanner, setDismissedConnectionBanner] = useState(false);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<"idle" | "checking" | "available" | "unavailable">("idle");
+  const [startingUpdate, setStartingUpdate] = useState(false);
+  const [connectionActionFeedback, setConnectionActionFeedback] = useState("");
+  const desktopUpdates = getPlatformCapabilities().desktopUpdates;
   const recovery = controllerInfo?.contentDatabaseRecovery;
   const recoveryCopy = recovery?.status === "deferred"
     ? getContentDatabaseRecoveryCopy(
@@ -149,6 +159,104 @@ const ControllerLoadingOverlay = ({
         }
       : null;
   const failure = currentStartupInfo.failure ?? fallbackFailure;
+  const isTerminalAuthenticationFailure = connectionStatus?.status === "failed" && (
+    connectionStatus.failureReason
+      ? connectionStatus.failureReason === "authentication"
+      : failure?.kind === "authentication"
+  );
+  const shouldCheckForElectronUpdate = connectionStatus?.status === "failed" && (
+    isTerminalAuthenticationFailure || connectionStatus.failureReason === "auth-mode"
+  );
+  const shouldShowConnectionBanner = Boolean(
+    connectionStatus?.status !== "connected" && (
+      failure || connectionStatus?.status === "retrying" || connectionStatus?.status === "failed"
+    ),
+  );
+
+  useEffect(() => {
+    if (connectionStatus?.status === "connected") {
+      setDismissedConnectionBanner(false);
+      setConnectionActionFeedback("");
+    }
+  }, [connectionStatus?.status]);
+
+  useEffect(() => {
+    const checkForDesktopUpdate = window.electronAPI?.checkForUpdates;
+    if (!shouldCheckForElectronUpdate || !desktopUpdates || !checkForDesktopUpdate) {
+      setUpdateCheckStatus("idle");
+      return undefined;
+    }
+
+    let cancelled = false;
+    const unsubAvailable = window.electronAPI?.onUpdateAvailable?.(() => {
+      if (!cancelled) setUpdateCheckStatus("available");
+    });
+    const unsubDownloaded = window.electronAPI?.onUpdateDownloaded?.(() => {
+      if (!cancelled) setUpdateCheckStatus("available");
+    });
+    setUpdateCheckStatus("checking");
+    void checkForDesktopUpdate()
+      .then((result) => {
+        if (!cancelled) {
+          setUpdateCheckStatus((current) => current === "available" || result.available
+            ? "available"
+            : "unavailable");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setUpdateCheckStatus((current) => current === "available" ? current : "unavailable");
+        }
+      });
+    return () => {
+      cancelled = true;
+      unsubAvailable?.();
+      unsubDownloaded?.();
+    };
+  }, [desktopUpdates, shouldCheckForElectronUpdate]);
+
+  const retryConnection = async () => {
+    if (retryingConnection) return;
+    setConnectionActionFeedback("");
+    setRetryingConnection(true);
+    try {
+      if (controllerInfo?.recoverContentReplication) {
+        await controllerInfo.recoverContentReplication();
+      } else {
+        window.location.reload();
+      }
+    } catch {
+      setConnectionActionFeedback("WorshipSync couldn't reconnect. Try again.");
+    } finally {
+      setRetryingConnection(false);
+    }
+  };
+
+  const signInAgain = async () => {
+    if (!globalInfo?.logout) return;
+    setConnectionActionFeedback("");
+    try {
+      await globalInfo.logout();
+    } catch {
+      setConnectionActionFeedback("WorshipSync couldn't open sign in. Try again from your account menu.");
+    }
+  };
+
+  const updateNow = async () => {
+    if (!window.electronAPI?.installUpdate || startingUpdate) return;
+    setStartingUpdate(true);
+    setConnectionActionFeedback("");
+    try {
+      const result = await window.electronAPI.installUpdate();
+      if (!result.ok) {
+        setConnectionActionFeedback("WorshipSync couldn't start the update. Try again from About.");
+      }
+    } catch {
+      setConnectionActionFeedback("WorshipSync couldn't start the update. Try again from About.");
+    } finally {
+      setStartingUpdate(false);
+    }
+  };
   const showSlowStartupMessage = useSlowStartupMessage(
     currentStartupInfo.lastMeaningfulActivityAt,
     isComplete || Boolean(failure),
@@ -247,16 +355,74 @@ const ControllerLoadingOverlay = ({
   }
 
   if (dbProgress === 100) {
-    if (!failure && connectionStatus?.status !== "retrying" && connectionStatus?.status !== "failed") return null;
+    if (!shouldShowConnectionBanner || dismissedConnectionBanner) return null;
+    const message = connectionStatus?.message || failure?.message || (
+      connectionStatus?.status === "retrying"
+        ? "WorshipSync is reconnecting. Your changes may not sync until the connection returns."
+        : "WorshipSync couldn't sync your changes. Check your connection, then try again."
+    );
+    const updateAvailable = shouldCheckForElectronUpdate && updateCheckStatus === "available";
+    const isCheckingElectronUpdate = shouldCheckForElectronUpdate &&
+      desktopUpdates &&
+      Boolean(window.electronAPI?.checkForUpdates) &&
+      updateCheckStatus !== "available" &&
+      updateCheckStatus !== "unavailable";
+    const canSignInAgain = isTerminalAuthenticationFailure && !isCheckingElectronUpdate;
     return (
       <div
+        data-testid="database-connection-banner"
         role={connectionStatus?.status === "failed" ? "alert" : "status"}
-        className={`fixed top-0 inset-x-0 z-[60] border-b px-4 py-2 text-center text-sm text-white shadow-lg ${connectionStatus?.status === "failed" ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
+        className={`relative flex w-full shrink-0 flex-col gap-2 border-b px-3 py-2 text-left text-white sm:flex-row sm:items-center sm:gap-3 sm:px-4 ${connectionStatus?.status === "failed" ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
       >
-        {connectionStatus?.message ||
-          (connectionStatus?.status === "failed"
-            ? "WorshipSync couldn't sync your changes. Check your connection, then reload to try again."
-            : "WorshipSync is reconnecting. Your changes may not sync until the connection returns.")}
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="text-sm leading-5">{message}</p>
+          {updateCheckStatus === "checking" && shouldCheckForElectronUpdate ? (
+            <p role="status" className="text-xs leading-4 text-red-100">Checking for an Electron update…</p>
+          ) : null}
+          {connectionActionFeedback ? (
+            <p role="status" className="text-xs leading-4 text-red-100">{connectionActionFeedback}</p>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {updateAvailable ? (
+            <Button
+              onClick={() => void updateNow()}
+              disabled={startingUpdate}
+              isLoading={startingUpdate}
+              variant="cta"
+              padding="px-3 py-1"
+            >
+              {startingUpdate ? "Starting update…" : "Update now"}
+            </Button>
+          ) : canSignInAgain ? (
+            <Button
+              onClick={() => void signInAgain()}
+              disabled={!globalInfo?.logout}
+              variant="cta"
+              padding="px-3 py-1"
+            >
+              Sign in again
+            </Button>
+          ) : connectionStatus?.status === "failed" ? (
+            <Button
+              onClick={() => void retryConnection()}
+              disabled={retryingConnection}
+              isLoading={retryingConnection}
+              variant="cta"
+              padding="px-3 py-1"
+            >
+              {retryingConnection ? "Retrying…" : "Retry"}
+            </Button>
+          ) : null}
+          <Button
+            onClick={() => setDismissedConnectionBanner(true)}
+            variant="tertiary"
+            padding="p-1"
+            svg={X}
+            aria-label="Dismiss sync message"
+            className="shrink-0"
+          />
+        </div>
       </div>
     );
   }
