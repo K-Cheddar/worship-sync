@@ -8,6 +8,7 @@ import { GlobalInfoContext } from "../../../context/globalInfo";
 import { ToastProvider } from "../../../context/toastContext";
 import { createMockGlobalContext } from "../../../test/mocks";
 import {
+  applyServicePlanTemplateBulk,
   getServicePlan,
   getServicePlanAssignments,
   getServicePlanAssignmentHistory,
@@ -35,6 +36,7 @@ jest.mock("../../../api/auth", () => ({
     status?: number;
     details?: unknown;
   },
+  applyServicePlanTemplateBulk: jest.fn(),
   listServicePlans: jest.fn(),
   // The nested ServicePlanEditor still uses this API outside the bulk flow.
   listServicePlanTemplates: jest.fn(),
@@ -122,6 +124,13 @@ const oneTimeService = (
 
 const octoberService = oneTimeService("october", "October Service", "2026-10-10");
 const novemberService = oneTimeService("november", "November Service", "2026-11-10");
+const template = (templateId: string, name = templateId, serviceId?: string): ServicePlanTemplate => ({
+  templateId,
+  churchId: "church-1",
+  name,
+  ...(serviceId ? { serviceId } : {}),
+  sections: [],
+});
 const expectDisplayedRange = (start: string, end: string) => {
   expect(screen.getByText(formatResolvedDateRange({ start, end }))).toBeInTheDocument();
 };
@@ -166,6 +175,7 @@ jest.mock("../../../context/churchServiceTimeZone", () => ({
 }));
 
 const mockGetServicePlan = jest.mocked(getServicePlan);
+const mockApplyServicePlanTemplateBulk = jest.mocked(applyServicePlanTemplateBulk);
 const mockGetServicePlanMicrophones = jest.mocked(getServicePlanMicrophones);
 const mockGetServiceEquipment = jest.mocked(getServiceEquipment);
 const mockUpdateTeamScheduleAssignmentMicrophones = jest.mocked(updateTeamScheduleAssignmentMicrophones);
@@ -264,6 +274,13 @@ describe("TeamsPlansPage", () => {
     });
     mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
     mockListServicePlanTemplates.mockResolvedValue({ success: true, templates: [] });
+    mockApplyServicePlanTemplateBulk.mockResolvedValue({
+      success: true,
+      created: [],
+      skippedExisting: [],
+      skippedNoTemplate: [],
+      failed: [],
+    });
     mockGetServicePlan.mockResolvedValue({ success: true, servicePlan: null });
     mockGetServicePlanAssignments.mockResolvedValue({ success: true, assignments: [] });
     mockGetServicePlanAssignmentHistory.mockResolvedValue({ success: true, values: [] });
@@ -304,7 +321,7 @@ describe("TeamsPlansPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "Apply template" }));
 
-    expect(await screen.findByRole("heading", { name: "Apply plan templates" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Create plans from templates" })).toBeInTheDocument();
     expect(mockTemplatesResource.ensureLoaded).toHaveBeenCalledTimes(1);
     expect(mockListServicePlanTemplates).not.toHaveBeenCalled();
   });
@@ -523,9 +540,9 @@ describe("TeamsPlansPage", () => {
     expect(applyTemplateButton).toHaveAttribute("data-variant", "presentPrimary");
     await user.click(applyTemplateButton);
 
-    const dialog = await screen.findByRole("dialog", { name: "Apply plan templates" });
-    expect(within(dialog).getByRole("checkbox", { name: "Sabbath Service" })).toBeChecked();
-    expect(within(dialog).getByRole("checkbox", { name: "Easter Sunday" })).not.toBeChecked();
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("checkbox", { name: /Sabbath Service/ })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).not.toBeChecked();
   });
 
   it("selects or deselects every service in the Apply template dialog", async () => {
@@ -537,18 +554,18 @@ describe("TeamsPlansPage", () => {
     await screen.findByRole("heading", { name: "Sabbath Service" });
     await user.click(screen.getAllByRole("button", { name: "Apply template" })[0]);
 
-    const dialog = await screen.findByRole("dialog", { name: "Apply plan templates" });
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
     const selectAllButton = within(dialog).getByRole("button", { name: "Select all" });
-    expect(within(dialog).getByRole("checkbox", { name: "Sabbath Service" })).toBeChecked();
-    expect(within(dialog).getByRole("checkbox", { name: "Easter Sunday" })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Sabbath Service/ })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).not.toBeChecked();
 
     await user.click(selectAllButton);
-    expect(within(dialog).getByRole("checkbox", { name: "Sabbath Service" })).toBeChecked();
-    expect(within(dialog).getByRole("checkbox", { name: "Easter Sunday" })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Sabbath Service/ })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).toBeChecked();
 
     await user.click(within(dialog).getByRole("button", { name: "Deselect all" }));
-    expect(within(dialog).getByRole("checkbox", { name: "Sabbath Service" })).not.toBeChecked();
-    expect(within(dialog).getByRole("checkbox", { name: "Easter Sunday" })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Sabbath Service/ })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).not.toBeChecked();
   });
 
   it("scopes By date Apply template to selected service filters", async () => {
@@ -562,9 +579,315 @@ describe("TeamsPlansPage", () => {
     expect(applyTemplateButton).toHaveAttribute("data-variant", "presentPrimary");
     await user.click(applyTemplateButton);
 
-    const dialog = await screen.findByRole("dialog", { name: "Apply plan templates" });
-    expect(within(dialog).getByRole("checkbox", { name: "Sabbath Service" })).toBeChecked();
-    expect(within(dialog).getByRole("checkbox", { name: "Easter Sunday" })).not.toBeChecked();
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("checkbox", { name: /Sabbath Service/ })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).not.toBeChecked();
+  });
+
+  it("prefers available service defaults once and lets the operator switch modes", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+    const preferred = template("preferred", "Sabbath order", "another-service");
+    mockTemplatesResource.data = [preferred];
+    useServices([{ ...octoberService, defaultPlanTemplateId: preferred.templateId }]);
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    const defaults = within(dialog).getByRole("button", { name: "Service defaults" });
+    const specific = within(dialog).getByRole("button", { name: "Specific template" });
+    await waitFor(() => expect(defaults).toHaveAttribute("aria-pressed", "true"));
+    expect(within(dialog).getByText("Sabbath order")).toBeInTheDocument();
+
+    await user.click(specific);
+    expect(specific).toHaveAttribute("aria-pressed", "true");
+    expect(within(dialog).getByRole("combobox", { name: /Template/ })).toHaveTextContent("Sabbath order");
+    expect(defaults).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("shows occurrence rows only for services with occurrences in the inherited range", async () => {
+    useServices([oneTimeService("past", "Past service", "2020-01-01"), easterOneTime]);
+    mockTemplatesResource.data = [template("any", "Any service")];
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).queryByRole("checkbox", { name: /Past service/ })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).toBeInTheDocument();
+    expect(within(dialog).getByText("Date range")).toBeInTheDocument();
+  });
+
+  it("reports missing and unavailable defaults without creating those dates", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+    useServices([
+      { ...oneTimeService("missing", "Missing default", "2026-10-10"), defaultPlanTemplateId: "deleted-template" },
+      oneTimeService("none", "No default", "2026-10-10"),
+    ]);
+    mockTemplatesResource.data = [template("available", "Available template")];
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("checkbox", { name: /Unavailable default/ })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /No default template/ })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Service defaults" }));
+    expect(within(dialog).getByText("Dates skipped because of missing or unavailable defaults: 2")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Create 0 plans" })).toBeDisabled();
+    expect(mockApplyServicePlanTemplateBulk).not.toHaveBeenCalled();
+  });
+
+  it("keeps confirmed existing plans out of the preview and request", async () => {
+    useServices([easterOneTime]);
+    const existingKey = `easter@${oneTimePlainDate}`;
+    mockListServicePlans.mockResolvedValue({
+      success: true,
+      servicePlans: [{ planKey: existingKey, serviceId: "easter", date: oneTimePlainDate, name: "Existing empty plan" }],
+    });
+    mockTemplatesResource.data = [template("any", "Any service")];
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByText("Existing plans skipped: 1")).toBeInTheDocument();
+    expect(within(dialog).getByText(/New plans to create: 0/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /1 occurrence · 0 unplanned/ })).toBeChecked();
+    expect(within(dialog).getByRole("button", { name: "Create 0 plans" })).toBeDisabled();
+    expect(mockApplyServicePlanTemplateBulk).not.toHaveBeenCalled();
+  });
+
+  it("shows template loading failures and lets the operator retry the shared resource", async () => {
+    mockTemplatesResource.loaded = false;
+    mockTemplatesResource.error = new Error("Offline");
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Could not load service plan templates");
+    expect(within(dialog).getByRole("button", { name: "Checking…" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Retry template loading" }));
+    expect(mockTemplatesResource.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks creation after plan-status failure until retry confirms the saved plans", async () => {
+    useServices([easterOneTime]);
+    const existingKey = `easter@${oneTimePlainDate}`;
+    mockListServicePlans
+      .mockRejectedValueOnce(new Error("Network unavailable"))
+      .mockResolvedValueOnce({
+        success: true,
+        servicePlans: [{ planKey: existingKey, serviceId: "easter", date: oneTimePlainDate, name: "Concurrent plan" }],
+      });
+    mockTemplatesResource.data = [template("any", "Any service")];
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not check existing plans");
+    expect(within(dialog).getByRole("button", { name: "Checking…" })).toBeDisabled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Retry plan check" }));
+    await waitFor(() => expect(within(dialog).getByText("Existing plans skipped: 1")).toBeInTheDocument());
+    expect(mockListServicePlans).toHaveBeenCalledTimes(2);
+    expect(within(dialog).getByRole("button", { name: "Create 0 plans" })).toBeDisabled();
+  });
+
+  it("submits one shared combined occurrence and independent group-service occurrences", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+    const groupA: TeamService = {
+      ...sabbath,
+      serviceId: "group-a",
+      id: "group-a",
+      name: "Group A",
+      serviceGroupId: "shared-group",
+      defaultPlanTemplateId: "group-primary-default",
+    };
+    const groupB: TeamService = {
+      ...oneTimeService("group-b", "Group B", "2026-10-10"),
+      serviceGroupId: "shared-group",
+      defaultPlanTemplateId: "group-secondary-default",
+    };
+    useServices([groupA, groupB]);
+    mockTemplatesResource.data = [
+      template("group-primary-default", "Primary service template"),
+      template("group-secondary-default", "Secondary service template"),
+      template("other-service-template", "Other service template", "elsewhere"),
+    ];
+    mockApplyServicePlanTemplateBulk.mockResolvedValue({
+      success: true,
+      created: [
+        "group-a@2026-10-03",
+        "group-a@2026-10-17",
+      ],
+      skippedExisting: ["group-a@2026-10-24"],
+      skippedNoTemplate: ["group-a@2026-10-31"],
+      failed: [{ planKey: "group:shared-group@2026-10-10", error: "Template was removed" }],
+    });
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getAllByRole("checkbox", { name: /Group A/ })[0]).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Group A & Group B.*Primary service template/ })).toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: /Group A & Group B/ })).not.toHaveAccessibleName(/Secondary service template/);
+    await user.click(within(dialog).getByRole("button", { name: "Specific template" }));
+    await user.click(within(dialog).getByRole("combobox", { name: /Template/ }));
+    await user.click(screen.getByRole("option", { name: "Other service template" }));
+    expect(within(dialog).getByRole("button", { name: "Create 5 plans" })).toBeEnabled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Create 5 plans" }));
+    await waitFor(() => expect(mockApplyServicePlanTemplateBulk).toHaveBeenCalledTimes(1));
+    const [churchId, request] = mockApplyServicePlanTemplateBulk.mock.calls[0];
+    expect(churchId).toBe("church-1");
+    expect(request.targets).toHaveLength(5);
+    expect(request.targets.find((target) => target.groupId)).toMatchObject({
+      serviceId: "group-a",
+      serviceIds: ["group-a", "group-b"],
+      groupId: "shared-group",
+      occurrenceId: "group:shared-group@2026-10-10",
+    });
+    expect(request.targets.filter((target) => !target.groupId).map((target) => target.serviceId)).toEqual([
+      "group-a", "group-a", "group-a", "group-a",
+    ]);
+    expect(request.existingPlanMode).toBe("skip");
+    expect(request.templateId).toBe("other-service-template");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Created 2 service plans. 1 existing plan was skipped. 1 plan was skipped because a template was unavailable. 1 could not be created.",
+    );
+  });
+
+  it("never submits a partial combined target containing an archived group member", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+    const activeMember: TeamService = {
+      ...sabbath,
+      serviceId: "active-member-a",
+      id: "active-member-a",
+      name: "Active member A",
+      serviceGroupId: "archived-group",
+    };
+    const secondActiveMember: TeamService = {
+      ...activeMember,
+      serviceId: "active-member-b",
+      id: "active-member-b",
+      name: "Active member B",
+      serviceGroupId: "archived-group",
+    };
+    const archivedMember: TeamService = {
+      ...oneTimeService("archived-member", "Archived member", "2026-10-10", "2026-10-11T00:00:00.000Z"),
+      serviceGroupId: "archived-group",
+    };
+    useServices([activeMember, secondActiveMember, archivedMember]);
+    mockTemplatesResource.data = [template("any", "Any service")];
+    mockApplyServicePlanTemplateBulk.mockResolvedValue({
+      success: true,
+      created: [],
+      skippedExisting: [],
+      skippedNoTemplate: [],
+      failed: [],
+    });
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).queryByRole("checkbox", { name: /Archived member/ })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Create 4 plans" }));
+    await waitFor(() => expect(mockApplyServicePlanTemplateBulk).toHaveBeenCalledTimes(1));
+    const request = mockApplyServicePlanTemplateBulk.mock.calls[0][1];
+    expect(request.targets).toHaveLength(4);
+    expect(request.targets.every((target) => target.groupId === "archived-group")).toBe(true);
+    expect(request.targets.every((target) => target.serviceIds.length === 2)).toBe(true);
+    expect(request.targets.every((target) => !target.serviceIds.includes("archived-member"))).toBe(true);
+  });
+
+  it("does not show or create a service that has no occurrences in the selected range", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+    const activeMember: TeamService = {
+      ...sabbath,
+      serviceId: "active-member",
+      id: "active-member",
+      name: "Active member",
+      serviceGroupId: "archived-group",
+    };
+    useServices([activeMember, oneTimeService("no-occurrences", "No occurrences", "2020-01-01")]);
+    mockTemplatesResource.data = [template("any", "Any service")];
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("checkbox", { name: /Active member/ })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: /No occurrences/ })).not.toBeInTheDocument();
+  });
+
+  it("blocks actual target sets above the 100-plan API limit", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2027-01-01T12:00:00.000Z"));
+    const manyServices = Array.from({ length: 8 }, (_, index): TeamService => ({
+      ...sabbath,
+      id: `limit-${index}`,
+      serviceId: `limit-${index}`,
+      name: `Limit service ${index}`,
+    }));
+    useServices(manyServices);
+    mockTemplatesResource.data = [template("any", "Any service")];
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Range preset: Upcoming" }));
+    await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "This quarter" }));
+    await user.click(screen.getByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("limit is 100");
+    expect(within(dialog).getByRole("button", { name: "Create 104 plans" })).toBeDisabled();
+    expect(mockApplyServicePlanTemplateBulk).not.toHaveBeenCalled();
+  });
+
+  it("disables every modal edit control while the create request is pending", async () => {
+    useServices([easterOneTime]);
+    let finishCreate!: (value: {
+      success: true;
+      created: string[];
+      skippedExisting: string[];
+      skippedNoTemplate: string[];
+      failed: [];
+    }) => void;
+    mockTemplatesResource.data = [template("any", "Any service")];
+    mockApplyServicePlanTemplateBulk.mockReturnValue(new Promise((resolve) => {
+      finishCreate = resolve as typeof finishCreate;
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Apply template" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create plans from templates" });
+    const create = within(dialog).getByRole("button", { name: "Create 1 plan" });
+    await user.click(create);
+    expect(await within(dialog).findByRole("button", { name: "Creating…" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Service defaults" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Specific template" })).toBeDisabled();
+    expect(within(dialog).getByRole("combobox", { name: /Template/ })).toBeDisabled();
+    expect(within(dialog).getByRole("checkbox", { name: /Easter Sunday/ })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+
+    await act(async () => finishCreate({
+      success: true,
+      created: [`easter@${oneTimePlainDate}`],
+      skippedExisting: [],
+      skippedNoTemplate: [],
+      failed: [],
+    }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create plans from templates" })).not.toBeInTheDocument());
   });
 
   it("lists each service's occurrences as date tiles without repeating Add plan labels", async () => {

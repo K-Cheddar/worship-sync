@@ -181,7 +181,7 @@
 
   .safe-area-modal-viewport {
     max-width: min(
-      calc(100% - 2rem),
+      var(--modal-max-width, calc(100% - 2rem)),
       calc(100% - var(--app-safe-area-left) - var(--app-safe-area-right) - 2rem)
     );
     max-height: min(

@@ -116,6 +116,13 @@ test("headerless full-screen dialogs use their supplied accessible name", () => 
   expect(screen.getByTestId("modal-surface")).toHaveClass("safe-area-fullscreen-surface");
 });
 
+test("keeps the requested modal width inside the safe-area viewport", () => {
+  render(<Modal isOpen onClose={jest.fn()} title="Compact review" size="md">Review details</Modal>);
+  const dialog = screen.getByRole("dialog", { name: "Compact review" });
+  expect(dialog).toHaveClass("safe-area-modal-viewport", "max-w-2xl");
+  expect(dialog.style.getPropertyValue("--modal-max-width")).toBe("42rem");
+});
+
 test("confirmation disables duplicate actions while busy", () => {
   const onConfirm = jest.fn();
   const onCancel = jest.fn();

@@ -54,6 +54,15 @@ const sizeClasses = {
   fit: "w-fit max-w-[calc(100%-2rem)]",
   full: "inset-0 left-0 top-0 h-full max-h-full w-full max-w-none translate-x-0 translate-y-0 p-0",
 };
+const sizeMaxWidths = {
+  sm: "28rem",
+  md: "42rem",
+  lg: "56rem",
+  xl: "72rem",
+  "2xl": "80rem",
+  fit: "calc(100% - 2rem)",
+  full: "none",
+} satisfies Record<NonNullable<ModalProps["size"]>, string>;
 
 const getControllerElement = (ownerDocument: Document = document) => {
   const controllerMain = ownerDocument.getElementById("controller-main");
@@ -134,7 +143,11 @@ const Modal = ({
                   returnFocusRef.current.focus({ preventScroll: true });
                 }
               }}
-              style={{ pointerEvents: "auto", zIndex: portalZIndex }}
+              style={{
+                pointerEvents: "auto",
+                zIndex: portalZIndex,
+                "--modal-max-width": sizeMaxWidths[size],
+              } as React.CSSProperties}
               className={cn(
                 "fixed left-1/2 top-1/2 flex w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border-0 bg-transparent p-0 shadow-none outline-none",
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",

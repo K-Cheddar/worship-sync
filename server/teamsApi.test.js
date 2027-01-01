@@ -11059,7 +11059,22 @@ test("bulk template application reuses another service's template and preserves 
     },
   );
   const templateId = templateResponse.payload.template.templateId;
-  const targets = ["2026-10-03", "2026-10-10"].map((date) => ({
+  const existingEmptyPlanKey = "bulk-sabbath@2026-10-17";
+  const existingEmptyPlan = {
+    planId: `${context.churchId}::${existingEmptyPlanKey}`,
+    churchId: context.churchId,
+    planKey: existingEmptyPlanKey,
+    serviceId: "bulk-sabbath",
+    date: "2026-10-17",
+    startsAt: "2026-10-17T10:00:00.000Z",
+    name: "Existing empty plan",
+    sections: [],
+    published: false,
+    revision: 1,
+  };
+  await setDoc(COLLECTIONS.servicePlans, existingEmptyPlan.planId, existingEmptyPlan);
+  const existingEmptyPlanBefore = await getDoc(COLLECTIONS.servicePlans, existingEmptyPlan.planId);
+  const targets = ["2026-10-03", "2026-10-10", "2026-10-17"].map((date) => ({
     serviceId: "bulk-sabbath",
     serviceIds: ["bulk-sabbath"],
     occurrenceId: `bulk-sabbath@${date}T10:00:00.000Z`,
@@ -11072,7 +11087,7 @@ test("bulk template application reuses another service's template and preserves 
   });
   assert.equal(applied.statusCode, 200);
   assert.equal(applied.payload.created.length, 2);
-  assert.deepEqual(applied.payload.skippedExisting, []);
+  assert.deepEqual(applied.payload.skippedExisting, [existingEmptyPlanKey]);
   const repeated = await callHandler(
     authHandlers.applyServicePlanTemplateBulk,
     {
@@ -11081,7 +11096,29 @@ test("bulk template application reuses another service's template and preserves 
     },
   );
   assert.deepEqual(repeated.payload.created, []);
-  assert.equal(repeated.payload.skippedExisting.length, 2);
+  assert.equal(repeated.payload.skippedExisting.length, 3);
+
+  const concurrentTarget = {
+    serviceId: "bulk-sabbath",
+    serviceIds: ["bulk-sabbath"],
+    occurrenceId: "bulk-sabbath@2026-10-24T10:00:00.000Z",
+    startsAt: "2026-10-24T10:00:00.000Z",
+    date: "2026-10-24",
+  };
+  const concurrentBody = {
+    templateId,
+    targets: [concurrentTarget],
+    existingPlanMode: "skip",
+    timeZone: "UTC",
+  };
+  const [concurrentA, concurrentB] = await Promise.all([
+    callHandler(authHandlers.applyServicePlanTemplateBulk, { context, body: concurrentBody }),
+    callHandler(authHandlers.applyServicePlanTemplateBulk, { context, body: concurrentBody }),
+  ]);
+  assert.equal(concurrentA.statusCode, 200);
+  assert.equal(concurrentB.statusCode, 200);
+  assert.equal(concurrentA.payload.created.length + concurrentB.payload.created.length, 1);
+  assert.equal(concurrentA.payload.skippedExisting.length + concurrentB.payload.skippedExisting.length, 1);
 
   const plans = await callHandler(authHandlers.listServicePlans, { context });
   const planDocs = await Promise.all(
@@ -11091,15 +11128,23 @@ test("bulk template application reuses another service's template and preserves 
   );
   const sections = planDocs.map((plan) => plan.sections[0]);
   const elements = sections.map((section) => section.elements[0]);
-  assert.equal(plans.payload.servicePlans.length, 2);
+  assert.equal(plans.payload.servicePlans.length, 4);
   assert.equal(sections[0].phase, "pre");
   assert.equal(sections[1].phase, "pre");
   assert.equal(planDocs[0].name, "Sabbath Service");
   assert.equal(planDocs[0].clonedFromPlanKey, templateId);
+  assert.deepEqual(elements[0].title, richText("Opening song"));
+  assert.equal(planDocs[0].published, false);
+  assert.equal(planDocs[1].published, false);
   assert.notEqual(sections[0].id, sections[1].id);
   assert.notEqual(elements[0].id, elements[1].id);
   assert.deepEqual(elements[0].scheduledPositionIds, ["worship-lead"]);
   assert.deepEqual(elements[1].scheduledPositionIds, ["worship-lead"]);
+  assert.deepEqual(await getDoc(COLLECTIONS.servicePlans, existingEmptyPlan.planId), existingEmptyPlanBefore);
+  const concurrentPlan = await getDoc(COLLECTIONS.servicePlans, `${context.churchId}::bulk-sabbath@2026-10-24`);
+  assert.equal(concurrentPlan.published, false);
+  assert.equal(concurrentPlan.clonedFromPlanKey, templateId);
+  assert.deepEqual(concurrentPlan.sections[0].elements[0].title, richText("Opening song"));
 });
 
 test("bulk service defaults apply another service's template and skip missing defaults", async (t) => {
