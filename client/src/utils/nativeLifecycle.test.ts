@@ -233,6 +233,45 @@ describe("subscribeToNativeRecovery", () => {
     unsubscribe();
   });
 
+  it("reschedules a qualifying native recovery after a shorter interruption", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    let nativeStateListener: ((state: { isActive: boolean }) => void) | undefined;
+    jest.mocked(App.addListener).mockImplementation(((_event, listener) => {
+      nativeStateListener = listener as (state: { isActive: boolean }) => void;
+      return Promise.resolve({ remove: jest.fn() } as never);
+    }) as typeof App.addListener);
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    let interruptedAt = 0;
+    act(() => {
+      interruptedAt = Date.now();
+      nativeStateListener?.({ isActive: false });
+      jest.advanceTimersByTime(10_000);
+      nativeStateListener?.({ isActive: true });
+      jest.advanceTimersByTime(5_000);
+      nativeStateListener?.({ isActive: false });
+      jest.advanceTimersByTime(1_000);
+      nativeStateListener?.({ isActive: true });
+      jest.advanceTimersByTime(14_999);
+    });
+
+    expect(recover).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+
+    expect(recover).toHaveBeenCalledWith({
+      reason: "foreground",
+      interruptedAt,
+      resumedAt: expect.any(Number),
+      native: true,
+    });
+    unsubscribe();
+  });
+
   it("preserves immediate browser foreground recovery", () => {
     const recover = jest.fn();
     const unsubscribe = subscribeToNativeRecovery(recover);

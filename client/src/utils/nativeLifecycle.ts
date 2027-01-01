@@ -22,6 +22,7 @@ export const subscribeToNativeRecovery = (
   const native = isCapacitorNative();
   let removeAppListener: (() => void) | undefined;
   let foregroundRecoveryTimeout: ReturnType<typeof setTimeout> | undefined;
+  let pendingForegroundRecoveryAt: number | null = null;
   let wasBackgrounded = document.visibilityState === "hidden";
   let wasOffline = navigator.onLine === false;
   let backgroundedAt = wasBackgrounded ? Date.now() : null;
@@ -39,19 +40,32 @@ export const subscribeToNativeRecovery = (
     if (!bypassDedupe && Date.now() - lastRecoveryAt < RECOVERY_DEDUPE_MS) return;
     lastRecoveryAt = Date.now();
     cancelForegroundRecovery();
+    pendingForegroundRecoveryAt = null;
     recover(event);
   };
   const scheduleForegroundRecovery = (interruptedAt: number) => {
+    pendingForegroundRecoveryAt ??= interruptedAt;
+    const recoveryInterruptedAt = pendingForegroundRecoveryAt;
     const resumedAt = performance.now();
     if (!native) {
-      dispatchRecovery({ reason: "foreground", interruptedAt, resumedAt, native: false });
+      dispatchRecovery({
+        reason: "foreground",
+        interruptedAt: recoveryInterruptedAt,
+        resumedAt,
+        native: false,
+      });
       return;
     }
     cancelForegroundRecovery();
     foregroundRecoveryTimeout = setTimeout(() => {
       foregroundRecoveryTimeout = undefined;
       if (wasBackgrounded) return;
-      dispatchRecovery({ reason: "foreground", interruptedAt, resumedAt, native: true });
+      dispatchRecovery({
+        reason: "foreground",
+        interruptedAt: recoveryInterruptedAt,
+        resumedAt,
+        native: true,
+      });
     }, FOREGROUND_RECOVERY_GRACE_MS);
   };
 
@@ -66,9 +80,17 @@ export const subscribeToNativeRecovery = (
     bypassDedupe = false,
   ) => {
     if (navigator.onLine === false) return;
+    if (reason === "foreground") {
+      if (since !== null && Date.now() - since >= minimumAwayMs) {
+        pendingForegroundRecoveryAt ??= since;
+      }
+      if (pendingForegroundRecoveryAt !== null) {
+        scheduleForegroundRecovery(pendingForegroundRecoveryAt);
+      }
+      return;
+    }
     if (since === null || Date.now() - since < minimumAwayMs) return;
-    if (reason === "foreground") scheduleForegroundRecovery(since);
-    else dispatchRecovery({ reason, interruptedAt: since }, bypassDedupe);
+    dispatchRecovery({ reason, interruptedAt: since }, bypassDedupe);
   };
 
   if (native) {
