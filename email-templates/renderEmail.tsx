@@ -24,13 +24,26 @@ export async function renderSignInCodeEmail(
   code: string,
   options?: { loginWithCodeUrl?: string; expiresIn?: string }
 ) {
-  return renderEmailHtmlAndText(
+  const expiresIn = options?.expiresIn ?? "10 minutes";
+  const { html } = await renderEmailHtmlAndText(
     <SignInCodeEmail
       code={code}
       loginWithCodeUrl={options?.loginWithCodeUrl}
-      expiresIn={options?.expiresIn}
+      expiresIn={expiresIn}
     />
   );
+  const text = [
+    `${code} is your WorshipSync verification code.`,
+    "",
+    "Enter this code on the sign-in screen to sign in to WorshipSync.",
+    ...(options?.loginWithCodeUrl
+      ? ["", `Open WorshipSync with this code: ${options.loginWithCodeUrl}`]
+      : []),
+    "",
+    `This code expires in ${expiresIn}. If you did not try to sign in, you can ignore this message.`,
+  ].join("\n");
+
+  return { html, text };
 }
 
 export async function renderPasswordResetEmail(resetUrl: string) {

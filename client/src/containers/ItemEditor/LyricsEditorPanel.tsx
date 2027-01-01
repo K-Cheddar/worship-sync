@@ -1929,7 +1929,7 @@ const LyricsEditorPanel = ({
           "bg-homepage-canvas text-white flex h-full max-h-[100dvh] w-full flex-col overflow-hidden lg:border-r-2 border-gray-500",
           isLibraryEditor ? "absolute inset-0 z-[70]" : "absolute inset-0 z-30",
         )}
-        style={{ paddingTop: "env(safe-area-inset-top)" }}
+        style={{ paddingTop: "var(--app-safe-area-top)" }}
       >
         <header className="flex shrink-0 flex-col border-b border-white/20 bg-black/60">
           <div className="flex min-h-12 items-center gap-2 px-2">
@@ -2122,7 +2122,7 @@ const LyricsEditorPanel = ({
         <fieldset
           disabled={!canEditSession || isSaving || partialWritePending}
           aria-busy={isSaving || undefined}
-          className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile ? "px-3 pb-[env(safe-area-inset-bottom)]" : "")}
+          className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile ? "px-3 pb-[var(--app-safe-area-bottom)]" : "")}
         >
           {isMobile ? (
             <main className="flex min-h-0 min-w-0 flex-1 flex-col">

@@ -1,0 +1,7 @@
+{
+  "id": "content-replication-background-resume",
+  "date": "2026-12-31",
+  "type": "improved",
+  "title": "Resume content sync automatically",
+  "description": "Content changes now sync both ways after WorshipSync returns from the background or reconnects to the network."
+}

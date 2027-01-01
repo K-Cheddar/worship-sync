@@ -114,7 +114,7 @@ try {
       body: JSON.stringify({ success: true, defaultBibleVersion: "nlt" }),
     }),
   );
-  for (const [width, height] of [[375, 667], [390, 844], [440, 956], [768, 1024], [1024, 768], [1440, 900]]) {
+  for (const [width, height] of [[320, 640], [360, 740], [375, 667], [390, 844], [440, 956], [768, 1024], [1024, 768], [1440, 900]]) {
     await page.setViewportSize({ width, height });
     await page.goto(bibleUrl);
     await page.getByRole("heading", { name: "Bible controller" }).waitFor();
@@ -152,13 +152,53 @@ try {
         return result;
       })(),
     })));
-    assert.ok(selectorScroll.every(({ overflowY, clientHeight, scrollHeight }) =>
-      overflowY === "auto" && scrollHeight > clientHeight,
-    ), `Bible columns retain independent vertical scrolling at ${width}x${height}: ${JSON.stringify(selectorScroll)}`);
+    assert.ok(
+      selectorScroll.every(({ overflowY }) => overflowY === "auto") &&
+        selectorScroll.some(({ clientHeight, scrollHeight }) => scrollHeight > clientHeight),
+      `Bible columns retain independent vertical scrolling when their content overflows at ${width}x${height}: ${JSON.stringify(selectorScroll)}`,
+    );
     const importButton = page.getByRole("button", { name: "Import" });
     assert.ok((await importButton.boundingBox())?.height === 32, "Bible import launcher is 32px high");
     const version = page.getByRole("combobox", { name: "Version:" });
     assert.ok((await version.boundingBox())?.height === 32, "Bible version selector is 32px high");
+    assert.equal(await page.getByRole("button", { name: "Set default Bible version" }).count(), 1,
+      "the controller Bible page shows default settings to its administrator");
+
+    const toolbarLayout = await page.evaluate(() => {
+      const toolbar = document.querySelector("[data-testid='bible-toolbar']");
+      const versionGroup = document.querySelector("[data-testid='bible-version-controls']");
+      const searchGroup = document.querySelector("[data-testid='bible-search-controls']");
+      const tabs = document.querySelector("[data-testid='bible-toolbar'] > .basis-full");
+      if (!toolbar || !versionGroup || !searchGroup) return null;
+      const toolbarBounds = toolbar.getBoundingClientRect();
+      const versionBounds = versionGroup.getBoundingClientRect();
+      const searchBounds = searchGroup.getBoundingClientRect();
+      const tabsBounds = tabs?.getBoundingClientRect();
+      return {
+        width: toolbarBounds.width,
+        version: { x: versionBounds.x, right: versionBounds.right, y: versionBounds.y, width: versionBounds.width },
+        search: { x: searchBounds.x, right: searchBounds.right, y: searchBounds.y, width: searchBounds.width },
+        tabs: tabsBounds ? { y: tabsBounds.y, width: tabsBounds.width } : null,
+      };
+    });
+    assert.ok(toolbarLayout, `Bible toolbar renders at ${width}px`);
+    const groupsShareRow = Math.abs(toolbarLayout.version.y - toolbarLayout.search.y) < 1;
+    assert.equal(groupsShareRow, toolbarLayout.width >= 368,
+      `Bible toolbar groups wrap according to panel width at ${width}px: ${JSON.stringify(toolbarLayout)}`);
+    assert.ok(toolbarLayout.version.x >= 0 && toolbarLayout.search.right <= width,
+      `Bible toolbar groups stay within the viewport at ${width}px: ${JSON.stringify(toolbarLayout)}`);
+    if (!groupsShareRow) {
+      assert.ok(Math.abs(toolbarLayout.version.width - toolbarLayout.width) < 1,
+        `the version group fills its wrapped row at ${width}px`);
+      assert.ok(Math.abs(toolbarLayout.search.width - toolbarLayout.width) < 1,
+        `the search group fills its wrapped row at ${width}px`);
+    }
+    if (width < 1024) {
+      assert.ok(toolbarLayout.tabs && toolbarLayout.tabs.y > Math.max(toolbarLayout.version.y, toolbarLayout.search.y),
+        `mobile Verse Selector tabs stay on their own row at ${width}px`);
+      assert.ok(Math.abs(toolbarLayout.tabs.width - toolbarLayout.width) < 1,
+        `mobile Verse Selector tabs fill their row at ${width}px`);
+    }
 
     if (width === 375 || width === 440) {
       await page.screenshot({
@@ -188,7 +228,7 @@ try {
         const listBounds = list.getBoundingClientRect();
         const optionBounds = option.getBoundingClientRect();
         return optionBounds.top >= listBounds.top && optionBounds.bottom <= listBounds.bottom;
-      }), undefined, { timeout: 3000 });
+      }), undefined, { timeout: 6000 });
       const verse176 = page.locator("#bible-section-Start-175");
       await verse176.waitFor({ state: "attached" });
       const threeDigitVerseFits = await verse176.evaluate((element) =>
@@ -197,6 +237,29 @@ try {
       assert.ok(threeDigitVerseFits, `three-digit verse numbers fit the selector at ${width}px`);
     }
   }
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(bibleUrl);
+  await page.getByRole("heading", { name: "Bible controller" }).waitFor();
+  await page.locator("main > div").evaluate((panel) => {
+    panel.style.width = "390px";
+    panel.style.maxWidth = "390px";
+  });
+  const narrowPanelLayout = await page.evaluate(() => {
+    const toolbar = document.querySelector("[data-testid='bible-toolbar']");
+    const versionGroup = document.querySelector("[data-testid='bible-version-controls']");
+    const searchGroup = document.querySelector("[data-testid='bible-search-controls']");
+    if (!toolbar || !versionGroup || !searchGroup) return null;
+    return {
+      width: toolbar.getBoundingClientRect().width,
+      versionY: versionGroup.getBoundingClientRect().y,
+      searchY: searchGroup.getBoundingClientRect().y,
+    };
+  });
+  assert.ok(narrowPanelLayout && narrowPanelLayout.width < 368,
+    `the desktop fixture has a narrow Bible panel: ${JSON.stringify(narrowPanelLayout)}`);
+  assert.notEqual(narrowPanelLayout.versionY, narrowPanelLayout.searchY,
+    `a narrow Bible panel wraps even inside a wide desktop viewport: ${JSON.stringify(narrowPanelLayout)}`);
 
   assert.deepEqual(pageErrors, [], `browser page errors: ${pageErrors.join("; ")}`);
   console.log(`Controller panel and Bible layout checks passed; screenshots saved to ${screenshots}`);

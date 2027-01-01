@@ -32,6 +32,34 @@ afterEach(async () => {
 });
 
 describe("outline winner and intention behavior across PouchDB replicas", () => {
+  it("catches up PWA and desktop outline changes after a live sync is replaced", async () => {
+    const shared = database("resume-shared");
+    const pwa = database("resume-pwa");
+    const desktop = database("resume-desktop");
+    await shared.put({ _id: "outline-pwa", docType: "itemListDetails", items: [row("pwa-before", "Before")], overlays: [] });
+    await shared.put({ _id: "outline-desktop", docType: "itemListDetails", items: [row("desktop-before", "Before")], overlays: [] });
+    await Promise.all([pwa.sync(shared), desktop.sync(shared)]);
+
+    const interrupted = pwa.sync(shared, { live: true, retry: true });
+    await interrupted.cancel();
+    const pwaOutline = await pwa.get<DBItemListDetails>("outline-pwa");
+    await pwa.put({
+      ...pwaOutline,
+      items: [...(pwaOutline.items ?? []), row("pwa-during-away", "Saved on PWA")],
+    });
+    const desktopOutline = await desktop.get<DBItemListDetails>("outline-desktop");
+    await desktop.put({
+      ...desktopOutline,
+      items: [...(desktopOutline.items ?? []), row("desktop-during-away", "Saved on desktop")],
+    });
+    await desktop.sync(shared);
+
+    await pwa.sync(shared);
+
+    expect((await shared.get<DBItemListDetails>("outline-pwa")).items?.map(item => item.name)).toContain("Saved on PWA");
+    expect((await pwa.get<DBItemListDetails>("outline-desktop")).items?.map(item => item.name)).toContain("Saved on desktop");
+  });
+
   it("replays a pending move over a received insertion and preserves remote row metadata", async () => {
     const shared = database("compatible-shared");
     const local = database("compatible-local");

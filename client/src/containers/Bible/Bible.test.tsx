@@ -1,6 +1,6 @@
 import { allDocsSlice } from "../../store/allDocsSlice";
 import { configureStore } from "@reduxjs/toolkit";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { MemoryRouter } from "react-router-dom";
@@ -24,6 +24,7 @@ import { preferencesSlice } from "../../store/preferencesSlice";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { ChurchBibleVersionProvider } from "../../context/churchBibleVersion";
+import { ToastProvider } from "../../context/toastContext";
 import { createMockControllerContext } from "../../test/mocks";
 import type { ItemState } from "../../types";
 import { createNewBible } from "../../utils/itemUtil";
@@ -230,6 +231,76 @@ describe("Bible", () => {
     const clearButton = screen.getByRole("button", { name: "Clear search" });
     expect(clearButton).toHaveClass("size-[32px]", "min-h-[32px]");
     expect(clearButton).not.toHaveClass("max-md:size-[44px]");
+  });
+
+  it("keeps the toolbar layout and gates default settings by edit permissions", () => {
+    const store = createBibleStore();
+    const renderForPermissions = (globalInfo: Record<string, unknown>) =>
+      render(
+        <GlobalInfoContext.Provider value={globalInfo as any}>
+          <ToastProvider>
+            <Provider store={store}>
+              <ControllerInfoContext.Provider
+                value={createMockControllerContext({ isMobile: true }) as any}
+              >
+                <MemoryRouter initialEntries={["/controller/bible"]}>
+                  <Bible />
+                </MemoryRouter>
+              </ControllerInfoContext.Provider>
+            </Provider>
+          </ToastProvider>
+        </GlobalInfoContext.Provider>,
+      );
+
+    const { unmount: unmountAdmin } = renderForPermissions({
+      role: "admin",
+      loginState: "success",
+      sessionKind: "human",
+      controllerAccess: "full",
+      canEditServices: true,
+    });
+    const toolbar = screen.getByTestId("bible-toolbar");
+    const versionControls = screen.getByTestId("bible-version-controls");
+    const searchControls = screen.getByTestId("bible-search-controls");
+    const defaultSettings = screen.getByRole("button", {
+      name: "Set default Bible version",
+    });
+
+    expect(toolbar).toHaveClass("flex-wrap", "items-center");
+    expect(toolbar).not.toHaveClass("flex-col");
+    expect(versionControls).toHaveClass("grow", "basis-[10rem]", "min-w-0");
+    expect(searchControls).toHaveClass("grow", "basis-[12.5rem]", "min-w-0");
+    expect(
+      within(versionControls).getByRole("combobox", { name: "Version:" }),
+    ).toBeInTheDocument();
+    expect(
+      within(versionControls).getByRole("button", {
+        name: "Set default Bible version",
+      }),
+    ).toBe(defaultSettings);
+    unmountAdmin();
+    const permissionCases = [
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "music", allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "full", allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", canEditServices: true, allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", controllerAccess: "music", allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", controllerAccess: "full", allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", canEditServices: true, allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "view", allowed: false },
+      { role: "member", loginState: "success", sessionKind: "human", permissions: { services: "view" }, allowed: false },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "none", allowed: false },
+      { role: "admin", loginState: "success", sessionKind: "display", controllerAccess: "full", canEditServices: true, allowed: false },
+      { role: "member", loginState: "guest", sessionKind: "human", controllerAccess: "full", allowed: false },
+    ];
+    for (const permissionCase of permissionCases) {
+      const { allowed, ...globalInfo } = permissionCase;
+      const { unmount } = renderForPermissions(globalInfo);
+      const settings = screen.queryByRole("button", {
+        name: "Set default Bible version",
+      });
+      expect(Boolean(settings)).toBe(allowed);
+      unmount();
+    }
   });
 
   it("shows a recoverable message when initial Bible sync fails", async () => {

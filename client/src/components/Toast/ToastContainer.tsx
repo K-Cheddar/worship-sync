@@ -20,12 +20,12 @@ type ToastContainerProps = {
 };
 
 const positionGroupClassName: Record<ToastPosition, string> = {
-  "top-left": "top-4 left-4 items-start",
-  "top-right": "top-4 right-4 items-end",
-  "top-center": "top-4 left-1/2 -translate-x-1/2 items-center",
-  "bottom-left": "bottom-4 left-4 items-start",
-  "bottom-right": "bottom-4 right-4 items-end",
-  "bottom-center": "bottom-4 left-1/2 -translate-x-1/2 items-center",
+  "top-left": "top-[calc(1rem+var(--app-safe-area-top))] left-[calc(1rem+var(--app-safe-area-left))] items-start",
+  "top-right": "top-[calc(1rem+var(--app-safe-area-top))] right-[calc(1rem+var(--app-safe-area-right))] items-end",
+  "top-center": "top-[calc(1rem+var(--app-safe-area-top))] left-1/2 -translate-x-1/2 items-center",
+  "bottom-left": "bottom-[calc(1rem+var(--app-safe-area-bottom))] left-[calc(1rem+var(--app-safe-area-left))] items-start",
+  "bottom-right": "bottom-[calc(1rem+var(--app-safe-area-bottom))] right-[calc(1rem+var(--app-safe-area-right))] items-end",
+  "bottom-center": "bottom-[calc(1rem+var(--app-safe-area-bottom))] left-1/2 -translate-x-1/2 items-center",
 };
 
 type ToastStackProps = {
@@ -43,7 +43,7 @@ const ToastStack: React.FC<ToastStackProps> = ({
   return (
     <div
       className={cn(
-        "toast-group fixed flex flex-col gap-2 max-w-[75vw]",
+        "toast-group fixed flex max-w-[calc(100vw-var(--app-safe-area-left)-var(--app-safe-area-right)-2rem)] flex-col gap-2",
         `toast-group-${position}`,
         positionGroupClassName[position]
       )}

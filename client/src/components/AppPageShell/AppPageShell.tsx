@@ -52,7 +52,7 @@ const AppPageShell = ({
       )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
-      <div className="mx-auto flex min-h-0 w-full flex-1 flex-col px-2 pb-6 sm:px-4 lg:px-6">
+      <div className="mx-auto flex min-h-0 w-full flex-1 flex-col">
         <AppToolbar
           title={title}
           icon={icon}
@@ -64,7 +64,8 @@ const AppPageShell = ({
 
         <section
           className={cn(
-            "mx-auto mt-3 flex min-h-0 w-full flex-1 flex-col overflow-y-auto overscroll-y-contain lg:mt-4",
+            "safe-area-app-page-content mx-auto mt-3 flex min-h-0 w-full flex-1 flex-col overflow-y-auto overscroll-y-contain lg:mt-4",
+            showPrimaryNavigation && "safe-area-app-page-content-with-nav",
             contentClassName,
           )}
         >

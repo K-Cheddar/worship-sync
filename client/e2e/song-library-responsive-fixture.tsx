@@ -577,7 +577,7 @@ const SongLibraryFixture = () => {
         <ResponsiveControllerInfoProvider>
           <PresentationControllerModeProvider>
             <MemoryRouter initialEntries={[creationMode ? "/song-library/create" : standalone ? "/song-library" : "/controller"]}>
-              <main className={`flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white ${standalone && !editorMode ? "pb-[calc(64px_+_env(safe-area-inset-bottom))] lg:pb-0" : ""}`}>
+              <main className={`flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white ${standalone && !editorMode ? "pb-[calc(64px_+_var(--app-safe-area-bottom))] lg:pb-0" : ""}`}>
                 {!editorMode ? <header className="flex h-12 shrink-0 items-center border-b border-gray-700 px-4">
                   <h1 className="text-base font-semibold">
                     {standalone ? "Song Library" : "Controller Item Library"}

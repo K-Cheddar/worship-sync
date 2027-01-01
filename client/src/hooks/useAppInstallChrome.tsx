@@ -264,7 +264,6 @@ export const useAppInstallChrome = (): AppInstallChrome => {
           </div>
         ),
         subItems: [
-          { text: "Install web app", onClick: installWebApp },
           {
             text: "Download Android app",
             onClick: () => {
@@ -272,6 +271,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
               setAndroidInstallHelpDialogOpen(true);
             },
           },
+          { text: "Install web app", onClick: installWebApp },
         ],
       } : {
         element: (

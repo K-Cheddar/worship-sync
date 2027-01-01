@@ -132,7 +132,7 @@ const Modal = ({
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",
                 zIndexClass,
                 sizeClasses[size],
-                size !== "full" && "max-h-[90vh]"
+                size !== "full" && "max-h-[90vh] safe-area-modal-viewport"
               )}
             >
               {!(title || showCloseButton || headerAction) && (
@@ -142,8 +142,10 @@ const Modal = ({
                 {description || "Dialog content"}
               </DialogDescription>}
               <div
+                data-testid="modal-surface"
                 className={cn(
                   "relative flex w-full min-h-0 flex-1 flex-col overflow-hidden shadow-2xl",
+                  size === "full" && "safe-area-fullscreen-surface",
                   surfaceClassName
                     ? surfaceClassName
                     : cn(

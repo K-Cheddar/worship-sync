@@ -100,12 +100,13 @@ const isReleaseAssetApiUrl = (asset: GitHubReleaseAsset): boolean =>
   Number.isSafeInteger(asset.id) && (asset.id ?? 0) > 0 &&
   isExpectedAssetUrl(asset.url, `${androidReleaseAssetsApiRoot}/${asset.id}`);
 
-const readAndroidReleaseAssetText = async (
+export const readAndroidReleaseAssetText = async (
   asset: GitHubReleaseAsset,
+  fetcher: typeof fetch = fetch,
 ): Promise<string | null> => {
   if (!isReleaseAssetApiUrl(asset)) return null;
   try {
-    const response = await fetch(asset.url!, {
+    const response = await fetcher(asset.url!, {
       headers: { Accept: "application/octet-stream" },
     });
     if (!response.ok) return null;
@@ -241,6 +242,11 @@ export const parseLatestAndroidReleaseList = async (
 ): Promise<AndroidReleaseLookup> => {
   const candidates = collectAndroidReleaseCandidates(releases);
   if (!candidates) return { status: "unavailable" };
+  const expectedCertificateFingerprint =
+    options.expectedCertificateFingerprint ?? expectedAndroidReleaseCertificateSha256;
+  if (!normalizeCertificateFingerprint(expectedCertificateFingerprint)) {
+    return { status: "none" };
+  }
   const loadAssetText = options.loadAssetText ?? readAndroidReleaseAssetText;
   let unavailable = false;
   for (const candidate of candidates) {
@@ -256,7 +262,7 @@ export const parseLatestAndroidReleaseList = async (
       candidate,
       metadataText,
       checksumText,
-      options.expectedCertificateFingerprint ?? expectedAndroidReleaseCertificateSha256,
+      expectedCertificateFingerprint,
     );
     if (release) return { status: "available", release };
   }

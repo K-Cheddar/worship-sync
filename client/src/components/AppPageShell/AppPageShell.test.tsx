@@ -33,8 +33,8 @@ describe("AppPageShell icon color", () => {
     const titleIcon = title.querySelector("svg");
     expect(titleIcon?.parentElement).toHaveClass("text-teal-300");
     expect(screen.getByTestId("app-toolbar")).toHaveClass(
-      "h-[calc(48px+env(safe-area-inset-top))]",
-      "min-h-[calc(48px+env(safe-area-inset-top))]",
+      "h-[calc(48px+var(--app-safe-area-top))]",
+      "min-h-[calc(48px+var(--app-safe-area-top))]",
     );
   });
 

@@ -20,8 +20,9 @@ it("provides the shared app identity, navigation, actions, church mark and compa
   );
 
   expect(screen.getByRole("banner", { name: "Application header" })).toHaveClass(
-    "h-[calc(48px+env(safe-area-inset-top))]",
-    "min-h-[calc(48px+env(safe-area-inset-top))]",
+    "h-[calc(48px+var(--app-safe-area-top))]",
+    "min-h-[calc(48px+var(--app-safe-area-top))]",
+    "app-toolbar-safe-padding",
     "grid-cols-[minmax(0,1fr)_auto]",
   );
   expect(screen.getByRole("heading", { name: "Resources" })).toBeInTheDocument();

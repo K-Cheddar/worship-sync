@@ -85,6 +85,7 @@ export function createMockControllerContext(
     login: jest.fn(),
     connectionStatus: { status: "connected" as const, retryCount: 0 },
     pullFromRemote: jest.fn(),
+    recoverContentReplication: jest.fn().mockResolvedValue(undefined),
     ...rest,
   };
 }

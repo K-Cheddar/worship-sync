@@ -13,6 +13,12 @@ const config: CapacitorConfig = {
     androidScheme: "https",
   },
   plugins: {
+    // Keep edge-to-edge content while exposing native inset values to the
+    // shared CSS safe-area variables on Android WebViews before Chromium 140.
+    SystemBars: {
+      insetsHandling: "css",
+      initialViewportFitValueHint: "cover",
+    },
     CapacitorCookies: { enabled: true },
     // Keep WebView fetch semantics for PouchDB, Firebase, streaming and binary
     // consumers. Native HTTP replacement is intentionally not enabled.

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useContext, useLayoutEffect, useState } from "react";
 import ControllerPageShell from "./ControllerPageShell";
 import { FocusedLyricsEditorContext } from "./FocusedLyricsEditorContext";
@@ -53,6 +53,8 @@ describe("ControllerPageShell thumbnail preview state", () => {
     );
 
     expect(screen.getByTestId("preview-mode")).toHaveTextContent("projector");
+    expect(screen.getByTestId("controller-page-shell-root")).toHaveClass("safe-area-controller-content");
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveClass("safe-area-controller-content");
     fireEvent.click(
       screen.getByRole("button", { name: "Select Stream from toolbar" }),
     );
@@ -208,6 +210,115 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(screen.getByTestId("controller-page-content")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Select Stream from toolbar" })).toBeEnabled();
     expect(screen.getByTestId("content-database-recovery-deferred-banner")).not.toHaveClass("fixed");
+  });
+
+  it("keeps Home and toolbar controls accessible beside an in-layout connection banner", () => {
+    const homeAction = jest.fn();
+    render(
+      <ControllerInfoContext.Provider value={{} as never}>
+        <ControllerPageShell
+          dbProgress={100}
+          connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 2 }}
+        >
+          <button type="button" onClick={homeAction}>Home</button>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    const banner = screen.getByTestId("database-connection-banner");
+    const homeButton = screen.getByRole("button", { name: "Home" });
+    const toolbarButton = screen.getByRole("button", { name: "Select Stream from toolbar" });
+    expect(banner).not.toHaveClass("fixed");
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveAttribute("inert");
+    expect(homeButton).toBeEnabled();
+    expect(toolbarButton).toBeEnabled();
+    fireEvent.click(homeButton);
+    fireEvent.click(toolbarButton);
+    expect(homeAction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["connection", "database-recovery"] as const)(
+    "keeps the %s banner, toolbar, and content under the safe-area owner in portrait and landscape layouts",
+    (bannerKind) => {
+      const contentRecovery = bannerKind === "database-recovery"
+        ? {
+            status: "deferred",
+            savedContentAvailable: true,
+            reason: "single-context-prerequisite",
+          }
+        : undefined;
+      render(
+        <ControllerInfoContext.Provider value={{
+          contentDatabaseRecovery: contentRecovery,
+          retryContentDatabaseRecovery: jest.fn(),
+        } as never}>
+          <ControllerPageShell
+            dbProgress={bannerKind === "connection" ? 100 : null}
+            connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 1 }}
+          >
+            <div data-testid="safe-area-controller-content-probe">Controller content</div>
+          </ControllerPageShell>
+        </ControllerInfoContext.Provider>,
+      );
+
+      const shell = screen.getByTestId("controller-page-shell-root");
+      const bannerTestId = bannerKind === "connection"
+        ? "database-connection-banner"
+        : "content-database-recovery-deferred-banner";
+      const insetLayouts = [
+        { orientation: "portrait", top: "28px", right: "0px", bottom: "24px", left: "0px" },
+        { orientation: "landscape", top: "0px", right: "32px", bottom: "0px", left: "32px" },
+        { orientation: "desktop", top: "0px", right: "0px", bottom: "0px", left: "0px" },
+      ];
+
+      for (const layout of insetLayouts) {
+        shell.style.setProperty("--app-safe-area-top", layout.top);
+        shell.style.setProperty("--app-safe-area-right", layout.right);
+        shell.style.setProperty("--app-safe-area-bottom", layout.bottom);
+        shell.style.setProperty("--app-safe-area-left", layout.left);
+
+        expect(shell).toHaveClass("safe-area-controller-content");
+        expect(within(shell).getByTestId(bannerTestId)).toBeInTheDocument();
+        expect(within(shell).getByTestId("controller-toolbar-region")).toBeInTheDocument();
+        expect(within(shell).getByTestId("safe-area-controller-content-probe")).toBeInTheDocument();
+        expect(shell.style.getPropertyValue("--app-safe-area-top")).toBe(layout.top);
+        expect(shell.style.getPropertyValue("--app-safe-area-right")).toBe(layout.right);
+        expect(shell.style.getPropertyValue("--app-safe-area-bottom")).toBe(layout.bottom);
+        expect(shell.style.getPropertyValue("--app-safe-area-left")).toBe(layout.left);
+        expect(within(shell).getByTestId("controller-interaction-layer")).not.toHaveClass(
+          "safe-area-controller-content",
+        );
+      }
+    },
+  );
+
+  it("preserves local content and pending changes when retrying database sync", async () => {
+    const localDocuments = new Map([["pending-edit", { value: "unsynced local change" }]]);
+    const db = {
+      name: "worship-sync-controller-shell-retry",
+      destroy: jest.fn(),
+      get: jest.fn(async (id: string) => localDocuments.get(id)),
+    };
+    const recoverContentReplication = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ControllerInfoContext.Provider value={{
+        db,
+        recoverContentReplication,
+      } as never}>
+        <ControllerPageShell
+          dbProgress={100}
+          connectionStatus={{ status: "failed", failureReason: "server-connection", retryCount: 2 }}
+        >
+          <button type="button">Home</button>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(recoverContentReplication).toHaveBeenCalledTimes(1);
+    expect(db.destroy).not.toHaveBeenCalled();
+    await expect(db.get("pending-edit")).resolves.toEqual({ value: "unsynced local change" });
   });
 
   it("keeps the controller blocked when the selected copy has not passed offline readiness checks", () => {
