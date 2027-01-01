@@ -22,7 +22,7 @@ import type { ServicePlanScriptureReference } from "../../types/servicePlan";
 import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { useContext } from "react";
-import { canEditSongContent } from "../../utils/accessTiers";
+import { canEditChurchDefaultBibleVersion } from "../../utils/accessTiers";
 import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
 import { normalizeBibleVersion, resolveBibleVersion } from "../../utils/bibleVersions";
 
@@ -84,11 +84,13 @@ const ServicePlanScripturePopover = ({
   const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const defaultBibleVersionRef = useRef(defaultBibleVersion);
   defaultBibleVersionRef.current = defaultBibleVersion;
-  const canEditChurchDefaultBibleVersion =
-    globalInfo?.loginState === "success" &&
-    (globalInfo.role === "admin" ||
-      canEditSongContent(globalInfo.controllerAccess ?? globalInfo.access) ||
-      globalInfo.canEditServices);
+  const canEditChurchBibleDefault = canEditChurchDefaultBibleVersion({
+    loginState: globalInfo?.loginState,
+    sessionKind: globalInfo?.sessionKind,
+    role: globalInfo?.role,
+    controllerAccess: globalInfo?.controllerAccess ?? globalInfo?.access,
+    canEditServices: globalInfo?.canEditServices,
+  });
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = isControlled ? openProp : uncontrolledOpen;
   const setOpen = onOpenChange ?? setUncontrolledOpen;
@@ -322,7 +324,7 @@ const ServicePlanScripturePopover = ({
               options={bibleVersions}
               className="min-w-0 flex-1"
             />
-            {canEditChurchDefaultBibleVersion ? (
+            {canEditChurchBibleDefault ? (
               <Button
                 type="button"
                 variant="tertiary"
@@ -442,7 +444,7 @@ const ServicePlanScripturePopover = ({
         </div>
       </PopoverContent>
     </Popover>
-    {canEditChurchDefaultBibleVersion ? (
+    {canEditChurchBibleDefault ? (
       <DefaultBibleVersionDialog
         open={defaultVersionDialogOpen}
         onOpenChange={setDefaultVersionDialogOpen}

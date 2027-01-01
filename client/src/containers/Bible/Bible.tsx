@@ -74,7 +74,7 @@ import {
   PopoverTrigger,
 } from "../../components/ui/Popover";
 import cn from "classnames";
-import { canEditSongContent, isViewOnlyAccess } from "../../utils/accessTiers";
+import { canEditChurchDefaultBibleVersion, isViewOnlyAccess } from "../../utils/accessTiers";
 import { useControllerBasePath } from "../../context/activeController";
 import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 import DefaultBibleVersionDialog from "../../components/Bible/DefaultBibleVersionDialog";
@@ -198,12 +198,15 @@ const Bible = () => {
     canEditServices,
     loginState,
     role,
+    sessionKind,
   } = useContext(GlobalInfoContext) || {};
-  const canEditChurchDefaultBibleVersion =
-    loginState === "success" &&
-    (role === "admin" ||
-      canEditSongContent(controllerAccess ?? access) ||
-      canEditServices);
+  const canEditChurchBibleDefault = canEditChurchDefaultBibleVersion({
+    loginState,
+    sessionKind,
+    role,
+    controllerAccess: controllerAccess ?? access,
+    canEditServices,
+  });
   const canAddBibleToOutline = !isViewOnlyAccess(access);
   const isOfflineGuest = loginState === "guest";
 
@@ -1068,7 +1071,7 @@ const Bible = () => {
               hideLabel
               options={bibleVersions}
             />
-            {canEditChurchDefaultBibleVersion ? (
+            {canEditChurchBibleDefault ? (
               <Button
                 type="button"
                 variant="tertiary"
@@ -1224,7 +1227,7 @@ const Bible = () => {
           </>
         )}
       </div>
-      {canEditChurchDefaultBibleVersion ? (
+      {canEditChurchBibleDefault ? (
         <DefaultBibleVersionDialog
           open={defaultVersionDialogOpen}
           onOpenChange={setDefaultVersionDialogOpen}

@@ -168,9 +168,13 @@ describe("ServicePlanScripturePopover", () => {
       { controllerAccess: "music", allowed: true },
       { controllerAccess: "full", allowed: true },
       { canEditServices: true, allowed: true },
+      { sessionKind: "workstation", role: null, controllerAccess: "music", allowed: true },
+      { sessionKind: "workstation", role: null, controllerAccess: "full", allowed: true },
+      { sessionKind: "workstation", role: null, canEditServices: true, allowed: true },
       { controllerAccess: "view", allowed: false },
       { permissions: { services: "view" }, allowed: false },
       { controllerAccess: "none", allowed: false },
+      { sessionKind: "display", role: "admin", controllerAccess: "full", canEditServices: true, allowed: false },
       { controllerAccess: "full", loginState: "guest", allowed: false },
     ];
     for (const permissionCase of permissionCases) {

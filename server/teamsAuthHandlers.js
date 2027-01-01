@@ -310,9 +310,12 @@ export const createTeamsAuthHandlers = ({
     } catch (error) {
       if (error?.statusCode !== 403) throw error;
 
-      const session = await requireHumanSession(req);
-      const controllerAccess = session.controllerAccess ?? session.appAccess;
+      const session = await resolveRequestBootstrap(req);
+      const controllerAccess = session?.controllerAccess ?? session?.appAccess;
       if (
+        !session?.authenticated ||
+        (session.sessionKind !== "human" &&
+          session.sessionKind !== "workstation") ||
         session.churchId !== churchId ||
         (controllerAccess !== "music" && controllerAccess !== "full")
       ) {

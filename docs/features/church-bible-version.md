@@ -2,9 +2,9 @@
 
 **Contract status:** Confirmed by the current user request
 
-**Approval source:** Current user request, 2026-12-29
+**Approval source:** Current user requests, 2026-12-29 and 2027-01-01
 
-**Last reviewed:** 2026-12-29
+**Last reviewed:** 2027-01-01
 
 ## Operator workflow
 
@@ -12,7 +12,7 @@ Church administrators set the Bible version used for new Scripture selections fr
 
 ## Expected behavior
 
-- Only church administrators can save the default. Saving uses the authenticated church API and its existing CSRF and administrator-session checks. Reads expose only this setting to an authenticated member or supported display/workstation session for the same church.
+- Church administrators, Controller Music and Controller Full editors, and Services editors can save the default. Eligible paired workstations receive the same access through their Controller role or Services workspace grant. Saving uses the authenticated church API, its existing CSRF checks, and current church-scoped permissions. Reads expose only this setting to an authenticated member or supported display/workstation session for the same church.
 - A fresh Bible controller session initializes to the church default. A deliberate version choice in that controller remains active for that church and authenticated session, even if the saved church default changes while it is open.
 - Each new service plan Scripture selection starts at the current church default. Editing an existing attachment keeps its saved translation.
 - A translation stated in a Bible search, URL, or imported Scripture reference overrides the default. Bulk Bible import continues to use the selected Bible controller translation unless the import text names a version.
@@ -27,7 +27,7 @@ Church administrators set the Bible version used for new Scripture selections fr
 - **Approved behavior:** Keep the church default separate from the current Bible browser selection. Use the default for new selections and unversioned service planning imports, while retaining explicit and previously saved versions.
 - **Why:** Churches can standardize new Scripture without changing existing service content or interrupting an operator's current work.
 - **Material alternative rejected:** Store the default as a personal/controller preference or overwrite existing Scripture references when the setting changes.
-- **Approval source/date:** Current user request, 2026-12-29.
+- **Approval source/date:** Current user request, 2026-12-29; expanded by the current user request, 2027-01-01, to include Controller Music, Controller Full, Services editors, and eligible paired workstations.
 
 ## Implementation references
 

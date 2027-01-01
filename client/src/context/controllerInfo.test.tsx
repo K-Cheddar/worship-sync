@@ -2438,6 +2438,75 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
   });
 
+  it.each([
+    ["a late authentication failure", false],
+    ["a late authentication success", true],
+  ] as const)(
+    "ignores %s from an older startup request after content recovery succeeds",
+    async (_description, olderRequestSucceeds) => {
+      completeInitialPullAutomatically = false;
+      let resolveOlderStartupRequest!: (response: unknown) => void;
+      const olderStartupRequest = new Promise((resolve) => {
+        resolveOlderStartupRequest = resolve;
+      });
+      const olderRequestSignal: { current: AbortSignal | null } = { current: null };
+      let sessionRequestCount = 0;
+      const makeSessionResponse = (success: boolean) => ({
+        ok: success,
+        status: success ? 200 : 401,
+        headers: { get: () => "application/json" },
+        json: async () => ({
+          success,
+          ...(success ? {} : { failureKind: "authentication" }),
+        }),
+      });
+      global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("api/version")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+          } as Response);
+        }
+        sessionRequestCount += 1;
+        if (sessionRequestCount === 1) {
+          olderRequestSignal.current = init?.signal as AbortSignal;
+          return olderStartupRequest as Promise<Response>;
+        }
+        return Promise.resolve(makeSessionResponse(true) as unknown as Response);
+      }) as jest.Mock;
+
+      render(
+        <Provider store={store}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+            <MemoryRouter initialEntries={["/controller"]}>
+              <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </Provider>,
+      );
+
+      await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("yes"));
+      await waitFor(() => expect(sessionRequestCount).toBe(1));
+      fireEvent.click(screen.getByRole("button", { name: "Recover content" }));
+      await waitFor(() => expect(sessionRequestCount).toBe(2));
+      await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+      act(() => initialPullHandles[0].emit("complete", { ok: true }));
+      await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("connected"));
+      expect(olderRequestSignal.current?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveOlderStartupRequest(makeSessionResponse(olderRequestSucceeds));
+        await olderStartupRequest;
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId("status")).toHaveTextContent("connected");
+      expect(screen.getByTestId("connection-failure-reason")).toBeEmptyDOMElement();
+      expect(initialPullHandles).toHaveLength(1);
+    },
+  );
+
   it("identifies exhausted session authentication failures separately from network failures", async () => {
     jest.useFakeTimers();
     (global.fetch as jest.Mock).mockResolvedValue({

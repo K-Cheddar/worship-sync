@@ -1307,6 +1307,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const bibleLocalInitRetryCountRef = useRef(0);
   const bibleLocalInitRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialSessionRetryRef = useRef(0);
+  const startupSessionRequestControllerRef = useRef<AbortController | null>(null);
   const lastSessionFailureKindRef =
     useRef<CouchSessionResult["failureKind"]>("server-connection");
   const lastSessionFailureDiagnosticRef = useRef<string | undefined>(undefined);
@@ -2288,6 +2289,9 @@ const cancelInitialContentReplication = useCallback(async () => {
       }
       if (!isCurrentRequest()) return;
 
+      startupSessionRequestControllerRef.current?.abort();
+      startupSessionRequestControllerRef.current = null;
+      setHasCheckedSession(true);
       const remoteDb = remoteDbRef.current;
       if (!remoteDb || initialRemoteDatabaseRef.current !== localDb) {
         setInitialPullRestartVersion((current) => current + 1);
@@ -2486,8 +2490,20 @@ const cancelInitialContentReplication = useCallback(async () => {
     let retryTimeout: number | undefined;
     let resolveRetry: (() => void) | undefined;
     const requestController = new AbortController();
+    const resolveRetryOnAbort = () => {
+      if (retryTimeout !== undefined) {
+        window.clearTimeout(retryTimeout);
+        retryTimeout = undefined;
+      }
+      const resolve = resolveRetry;
+      resolveRetry = undefined;
+      resolve?.();
+    };
+    requestController.signal.addEventListener("abort", resolveRetryOnAbort);
     const isCurrentSession = () =>
-      !cancelled && databaseSessionRef.current === databaseSessionKey;
+      !cancelled &&
+      !requestController.signal.aborted &&
+      databaseSessionRef.current === databaseSessionKey;
     const waitForRetry = (retryCount: number) =>
       new Promise<void>((resolve) => {
         resolveRetry = resolve;
@@ -2514,6 +2530,7 @@ const cancelInitialContentReplication = useCallback(async () => {
         !hasCheckedSession &&
         !isGuestSession
       ) {
+        startupSessionRequestControllerRef.current = requestController;
         lastSessionFailureKindRef.current = "server-connection";
         lastSessionFailureDiagnosticRef.current = undefined;
         setConnectionStatus({ status: "connecting", retryCount: 0 });
@@ -2610,6 +2627,10 @@ const cancelInitialContentReplication = useCallback(async () => {
     return () => {
       cancelled = true;
       requestController.abort();
+      requestController.signal.removeEventListener("abort", resolveRetryOnAbort);
+      if (startupSessionRequestControllerRef.current === requestController) {
+        startupSessionRequestControllerRef.current = null;
+      }
       if (retryTimeout !== undefined) {
         window.clearTimeout(retryTimeout);
         retryTimeout = undefined;

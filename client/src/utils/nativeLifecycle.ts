@@ -20,7 +20,9 @@ export const subscribeToNativeRecovery = (
           }
           if (wasBackgrounded) {
             wasBackgrounded = false;
+            if (navigator.onLine === false) recordOfflineState();
             recoverAfter(MIN_INTERRUPTION_MS);
+            backgroundedAt = null;
           }
         }),
       )
@@ -50,6 +52,10 @@ export const subscribeToNativeRecovery = (
     lastRecoveryAt = Date.now();
     recover();
   };
+  const recordOfflineState = () => {
+    if (!wasOffline) offlineAt = Date.now();
+    wasOffline = true;
+  };
   const onVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
       wasBackgrounded = true;
@@ -58,14 +64,12 @@ export const subscribeToNativeRecovery = (
     }
     if (wasBackgrounded) {
       wasBackgrounded = false;
+      if (navigator.onLine === false) recordOfflineState();
       recoverAfter(MIN_INTERRUPTION_MS, backgroundedAt);
       backgroundedAt = null;
     }
   };
-  const onOffline = () => {
-    wasOffline = true;
-    offlineAt = Date.now();
-  };
+  const onOffline = recordOfflineState;
   const onOnline = () => {
     if (!wasOffline) return;
     wasOffline = false;
@@ -75,6 +79,7 @@ export const subscribeToNativeRecovery = (
   const onPageShow = () => {
     if (wasBackgrounded) {
       wasBackgrounded = false;
+      if (navigator.onLine === false) recordOfflineState();
       recoverAfter(MIN_INTERRUPTION_MS, backgroundedAt);
       backgroundedAt = null;
     }

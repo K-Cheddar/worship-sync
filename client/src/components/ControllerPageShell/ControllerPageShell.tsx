@@ -81,8 +81,9 @@ const ControllerPageShell = ({
   return (
     <ThumbnailPreviewModeProvider>
       <div
+        data-testid="controller-page-shell-root"
         onClick={onRootClick}
-        className="dark bg-homepage-canvas flex h-dvh w-dvw list-none flex-col overflow-hidden text-white"
+        className="safe-area-controller-content dark bg-homepage-canvas flex h-dvh w-dvw list-none flex-col overflow-hidden text-white"
         style={
           {
             "--scrollbar-width": scrollbarWidth,
@@ -101,7 +102,7 @@ const ControllerPageShell = ({
           <div
             data-testid="controller-interaction-layer"
             inert={isStartupLoading}
-            className="safe-area-controller-content flex min-h-0 flex-1 flex-col overflow-hidden"
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <div
               data-testid="controller-toolbar-region"

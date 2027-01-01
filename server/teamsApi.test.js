@@ -2184,7 +2184,7 @@ test("church service timezone is stored separately from Chat browser hints", asy
   assert.equal(invalid.statusCode, 400);
 });
 
-test("church default Bible version follows Controller and Services edit permissions", async (t) => {
+test("church default Bible version follows Controller and Services edit permissions, including paired workstations", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("church_default_bible_version");
   await setDoc(COLLECTIONS.churches, context.churchId, {
@@ -2256,6 +2256,68 @@ test("church default Bible version follows Controller and Services edit permissi
     assert.equal(result.statusCode, 200, `${editor.name} can change the church default`);
     assert.equal(result.payload.defaultBibleVersion, editor.version);
   }
+
+  for (const editor of [
+    { appAccess: "music", serviceWorkspaceAccess: false, version: "asv" },
+    { appAccess: "full", serviceWorkspaceAccess: false, version: "nlt" },
+    { appAccess: "view", serviceWorkspaceAccess: true, version: "esv" },
+  ]) {
+    const pairing = await callHandler(authHandlers.createWorkstationPairing, {
+      context,
+      body: {
+        label: `Bible default ${editor.appAccess} ${editor.serviceWorkspaceAccess ? "Services" : "Controller"}`,
+        platformType: "web",
+        appAccess: editor.appAccess,
+        serviceWorkspaceAccess: editor.serviceWorkspaceAccess,
+      },
+    });
+    assert.equal(pairing.statusCode, 200);
+    const redeemed = createRes();
+    await authHandlers.redeemWorkstationPairing(
+      createReq({
+        session: createSession(),
+        body: { token: pairing.payload.pairing.token, platformType: "web" },
+      }),
+      redeemed,
+    );
+    const workstation = {
+      churchId: context.churchId,
+      headers: { "x-workstation-token": redeemed.payload.credential },
+      session: createSession(),
+    };
+    const result = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+      context: workstation,
+      body: { defaultBibleVersion: editor.version },
+    });
+    assert.equal(result.statusCode, 200, `${editor.appAccess} paired workstation can edit the church default`);
+    assert.equal(result.payload.defaultBibleVersion, editor.version);
+  }
+
+  const viewOnlyPairing = await callHandler(authHandlers.createWorkstationPairing, {
+    context,
+    body: { label: "Bible default view-only workstation", platformType: "web", appAccess: "view" },
+  });
+  assert.equal(viewOnlyPairing.statusCode, 200);
+  const viewOnlyRedeemed = createRes();
+  await authHandlers.redeemWorkstationPairing(
+    createReq({
+      session: createSession(),
+      body: { token: viewOnlyPairing.payload.pairing.token, platformType: "web" },
+    }),
+    viewOnlyRedeemed,
+  );
+  const viewOnly = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: {
+      churchId: context.churchId,
+      headers: { "x-workstation-token": viewOnlyRedeemed.payload.credential },
+      session: createSession(),
+    },
+    body: { defaultBibleVersion: "nkjv" },
+  });
+  assert.equal(viewOnly.statusCode, 403);
+  await setDoc(COLLECTIONS.churches, context.churchId, {
+    defaultBibleVersion: "nkjv",
+  }, { merge: true });
 
   const invalid = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
     context,
@@ -2358,6 +2420,32 @@ test("church default Bible version follows Controller and Services edit permissi
     },
   );
   assert.equal(crossChurchControllerAccess.statusCode, 403);
+  assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
+
+  const otherChurch = await createAdminContext("church_default_bible_version_other_workstation");
+  const otherChurchPairing = await callHandler(authHandlers.createWorkstationPairing, {
+    context: otherChurch,
+    body: { label: "Other church Controller", platformType: "web", appAccess: "full" },
+  });
+  assert.equal(otherChurchPairing.statusCode, 200);
+  const otherChurchWorkstation = createRes();
+  await authHandlers.redeemWorkstationPairing(
+    createReq({
+      session: createSession(),
+      body: { token: otherChurchPairing.payload.pairing.token, platformType: "web" },
+    }),
+    otherChurchWorkstation,
+  );
+  const crossChurchWorkstation = await callHandler(authHandlers.updateChurchDefaultBibleVersion, {
+    context: {
+      churchId: otherChurch.churchId,
+      headers: { "x-workstation-token": otherChurchWorkstation.payload.credential },
+      session: createSession(),
+    },
+    params: { churchId: context.churchId },
+    body: { defaultBibleVersion: "esv" },
+  });
+  assert.equal(crossChurchWorkstation.statusCode, 403);
   assert.equal((await getDoc(COLLECTIONS.churches, context.churchId)).defaultBibleVersion, "nkjv");
 });
 

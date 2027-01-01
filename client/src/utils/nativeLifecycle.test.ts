@@ -147,4 +147,58 @@ describe("subscribeToNativeRecovery", () => {
     expect(recover).toHaveBeenCalledTimes(2);
     unsubscribe();
   });
+
+  it("records a missed offline event when resuming and recovers on the next online event", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      jest.advanceTimersByTime(10_000);
+      online = false;
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(recover).not.toHaveBeenCalled();
+    act(() => {
+      online = true;
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("records a missed offline event on native resume and recovers on connectivity restoration", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    let nativeStateListener: ((state: { isActive: boolean }) => void) | undefined;
+    jest.mocked(App.addListener).mockImplementation(((_event, listener) => {
+      nativeStateListener = listener as (state: { isActive: boolean }) => void;
+      return Promise.resolve({ remove: jest.fn() } as never);
+    }) as typeof App.addListener);
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    act(() => {
+      nativeStateListener?.({ isActive: false });
+      jest.advanceTimersByTime(10_000);
+      online = false;
+      nativeStateListener?.({ isActive: true });
+    });
+
+    expect(recover).not.toHaveBeenCalled();
+    act(() => {
+      online = true;
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
 });

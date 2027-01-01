@@ -255,6 +255,7 @@ describe("Bible", () => {
     const { unmount: unmountAdmin } = renderForPermissions({
       role: "admin",
       loginState: "success",
+      sessionKind: "human",
       controllerAccess: "full",
       canEditServices: true,
     });
@@ -279,13 +280,17 @@ describe("Bible", () => {
     ).toBe(defaultSettings);
     unmountAdmin();
     const permissionCases = [
-      { role: "member", loginState: "success", controllerAccess: "music", allowed: true },
-      { role: "member", loginState: "success", controllerAccess: "full", allowed: true },
-      { role: "member", loginState: "success", canEditServices: true, allowed: true },
-      { role: "member", loginState: "success", controllerAccess: "view", allowed: false },
-      { role: "member", loginState: "success", permissions: { services: "view" }, allowed: false },
-      { role: "member", loginState: "success", controllerAccess: "none", allowed: false },
-      { role: "member", loginState: "guest", controllerAccess: "full", allowed: false },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "music", allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "full", allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", canEditServices: true, allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", controllerAccess: "music", allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", controllerAccess: "full", allowed: true },
+      { role: null, loginState: "success", sessionKind: "workstation", canEditServices: true, allowed: true },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "view", allowed: false },
+      { role: "member", loginState: "success", sessionKind: "human", permissions: { services: "view" }, allowed: false },
+      { role: "member", loginState: "success", sessionKind: "human", controllerAccess: "none", allowed: false },
+      { role: "admin", loginState: "success", sessionKind: "display", controllerAccess: "full", canEditServices: true, allowed: false },
+      { role: "member", loginState: "guest", sessionKind: "human", controllerAccess: "full", allowed: false },
     ];
     for (const permissionCase of permissionCases) {
       const { allowed, ...globalInfo } = permissionCase;
