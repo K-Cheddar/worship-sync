@@ -381,24 +381,26 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const retryNow = useCallback((event?: NativeRecoveryEvent) => {
     if (event?.reason === "foreground" && event.native) {
       const status = connectionStatusRef.current.status;
-      const replication = initialPullRef.current ?? syncReplicationRef.current;
+      const initialPull = initialPullRef.current;
+      const replication = initialPull ?? syncReplicationRef.current;
       if (
         boardAuthorizationBlockedRef.current ||
         status === "paused" ||
         retryTimeoutRef.current ||
-        (setupInProgressRef.current && !initialPullRef.current) ||
-        (replication?.state === "starting" && !initialPullRef.current)
+        (setupInProgressRef.current && !replication)
       ) {
         return;
       }
       const hasFreshState = Boolean(
         replication && replication.lastStateAt > event.resumedAt,
       );
-      const healthyReplication =
+      const hasHealthyFreshState =
         hasFreshState &&
-        (replication?.state === "idle" || replication?.state === "active") &&
-        status === "connected";
-      if (healthyReplication) return;
+        (replication?.state === "idle" || replication?.state === "active");
+      const healthyInitialPull = initialPull !== null && hasHealthyFreshState;
+      const healthyLiveReplication =
+        initialPull === null && hasHealthyFreshState && status === "connected";
+      if (healthyInitialPull || healthyLiveReplication) return;
 
       const nextRetryCount = retryCountRef.current + 1;
       if (nextRetryCount > MAX_INITIAL_SESSION_RETRIES) return;
