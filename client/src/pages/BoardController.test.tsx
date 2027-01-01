@@ -478,6 +478,33 @@ describe("BoardControllerContent", () => {
     }
   };
 
+  it("keeps the toolbar and board content inside portrait, landscape, and desktop safe areas", () => {
+    renderPage();
+
+    const main = screen.getByRole("main");
+    const toolbar = main.querySelector("[data-board-toolbar]");
+    const layouts = [
+      { orientation: "portrait", top: "28px", right: "0px", bottom: "24px", left: "0px" },
+      { orientation: "landscape", top: "0px", right: "32px", bottom: "0px", left: "32px" },
+      { orientation: "desktop", top: "0px", right: "0px", bottom: "0px", left: "0px" },
+    ];
+
+    expect(main).toHaveClass("safe-area-controller-content");
+    expect(toolbar).toHaveClass("h-[48px]", "min-h-[48px]");
+    for (const layout of layouts) {
+      main.style.setProperty("--app-safe-area-top", layout.top);
+      main.style.setProperty("--app-safe-area-right", layout.right);
+      main.style.setProperty("--app-safe-area-bottom", layout.bottom);
+      main.style.setProperty("--app-safe-area-left", layout.left);
+
+      expect(main).toHaveClass("safe-area-controller-content");
+      expect(main.style.getPropertyValue("--app-safe-area-top")).toBe(layout.top);
+      expect(main.style.getPropertyValue("--app-safe-area-right")).toBe(layout.right);
+      expect(main.style.getPropertyValue("--app-safe-area-bottom")).toBe(layout.bottom);
+      expect(main.style.getPropertyValue("--app-safe-area-left")).toBe(layout.left);
+    }
+  });
+
   it(
     "creates boards and sends moderation actions to the board api",
     async () => {
