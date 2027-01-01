@@ -56,6 +56,7 @@ jest.mock("../../../hooks", () => ({
 
 jest.mock("../../../store/presentationSlice", () => ({
   clearOutput: (outputId: string) => mockClearOutput(outputId),
+  selectDisplayRenderIdentity: jest.fn(() => undefined),
   updateProjector: (payload: any) => mockUpdateProjector(payload),
   updateMonitor: (payload: any) => mockUpdateMonitor(payload),
   updateStream: (payload: any) => mockUpdateStream(payload),

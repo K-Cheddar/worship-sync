@@ -1,0 +1,94 @@
+name: CouchDB tenant and board integration
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/couchdb-board-lifecycle.yml"
+      - ".github/workflows/checks.yml"
+      - "server.js"
+      - "instrument.js"
+      - "authService.js"
+      - "server/appSessionGuards.js"
+      - "server/authErrorResponse.js"
+      - "server/sharedDataAuthClaims.js"
+      - "server/firebaseAdminRuntime.js"
+      - "server/boardService.js"
+      - "server/boardAliasRegistry.js"
+      - "server/boardAliasCreation.js"
+      - "server/boardAliasAggregateStore.js"
+      - "server/boardAliasMigration.js"
+      - "server/boardCleanupHandlers.js"
+      - "server/boardPostLookup.js"
+      - "server/boardBulkDelete.js"
+      - "server/boardRouting.js"
+      - "server/couchBoardServerAuth.js"
+      - "server/couchBoardDatabase.js"
+      - "server/couchBoardValidator.js"
+      - "server/couchContentDatabase.js"
+      - "server/couchContentValidator.js"
+      - "server/couchBibleDatabase.js"
+      - "server/couchDbAuthMode.js"
+      - "server/couchDbConstants.js"
+      - "server/couchDbCredentialApi.js"
+      - "server/couchDbJwt.js"
+      - "server/couchDatabaseName.js"
+      - "scripts/security/couchdb-board-api-integration.mjs"
+      - "scripts/security/couchdb-tenant-integration.mjs"
+      - "scripts/security/run-couchdb-tenant-integration.mjs"
+      - "scripts/security/couchdb-test/**"
+      - "client/src/context/controllerInfo.tsx"
+      - "client/src/utils/deniedContentReplication.ts"
+      - "client/src/utils/deniedContentReplication*.test.ts"
+      - "client/src/utils/contentDatabaseRecovery.ts"
+      - "client/src/utils/contentDatabaseRecoveryState.ts"
+      - "client/src/utils/contentDatabaseLocalDocs.ts"
+      - "client/src/utils/localPouchDatabase.ts"
+      - "client/src/utils/couchDbCredentials.ts"
+      - "client/src/utils/couchDbCredentialTransport.ts"
+      - "client/src/utils/replicationDiagnostics.ts"
+      - "client/package.json"
+      - "client/package-lock.json"
+      - "package.json"
+      - "package-lock.json"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CouchDB version to verify
+        required: true
+        type: choice
+        options:
+          - "3.3.3"
+          - "3.5.3"
+        default: "3.3.3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: couchdb-tenant-board-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  couchdb_integration:
+    # Keep the 3.3.3 context stable for existing required-check configuration.
+    name: CouchDB ${{ inputs.version || '3.3.3' }} integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Run isolated CouchDB integration
+        env:
+          COUCHDB_TEST_VERSION: ${{ inputs.version || '3.3.3' }}
+        run: npm run test:integration:couchdb

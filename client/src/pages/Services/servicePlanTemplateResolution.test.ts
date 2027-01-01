@@ -13,10 +13,9 @@ const template = (
 });
 
 describe("resolvePrimaryServicePlanTemplate", () => {
-  it("uses an explicit service default before last-used history", () => {
+  it("uses an explicit default from another service before last-used history", () => {
     const result = resolvePrimaryServicePlanTemplate({
-      templates: [template("default", "service-1"), template("last-used")],
-      serviceId: "service-1",
+      templates: [template("default", "service-2"), template("last-used")],
       defaultTemplateId: "default",
       lastUsedTemplateId: "last-used",
     });
@@ -27,17 +26,24 @@ describe("resolvePrimaryServicePlanTemplate", () => {
   it("uses last-used history when there is no explicit default", () => {
     const result = resolvePrimaryServicePlanTemplate({
       templates: [template("first"), template("last-used")],
-      serviceId: "service-1",
       lastUsedTemplateId: "last-used",
     });
 
     expect(result?.templateId).toBe("last-used");
   });
 
-  it("ignores missing history and falls back to the only applicable template", () => {
+  it("uses last-used history when its template is associated with another service", () => {
     const result = resolvePrimaryServicePlanTemplate({
-      templates: [template("only", "service-1"), template("other", "service-2")],
-      serviceId: "service-1",
+      templates: [template("first"), template("last-used", "service-2")],
+      lastUsedTemplateId: "last-used",
+    });
+
+    expect(result?.templateId).toBe("last-used");
+  });
+
+  it("ignores missing history and falls back to the only church template", () => {
+    const result = resolvePrimaryServicePlanTemplate({
+      templates: [template("only", "service-2")],
       lastUsedTemplateId: "deleted",
     });
 
@@ -47,18 +53,6 @@ describe("resolvePrimaryServicePlanTemplate", () => {
   it("returns no primary when multiple applicable templates remain", () => {
     const result = resolvePrimaryServicePlanTemplate({
       templates: [template("one"), template("two")],
-      serviceId: "service-1",
-    });
-
-    expect(result).toBeNull();
-  });
-
-  it("does not resolve another service's template", () => {
-    const result = resolvePrimaryServicePlanTemplate({
-      templates: [template("other", "service-2")],
-      serviceId: "service-1",
-      defaultTemplateId: "other",
-      lastUsedTemplateId: "other",
     });
 
     expect(result).toBeNull();

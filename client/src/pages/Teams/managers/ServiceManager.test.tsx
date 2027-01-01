@@ -72,6 +72,23 @@ const roundTripPersistedService = (service: ServiceTime): ServiceTime =>
 const toPersistedTeamService = (service: ServiceTime) =>
   toTeamService(roundTripPersistedService(service));
 
+const simulateFirebaseRtdbPersistence = <T,>(value: T): T => {
+  if (Array.isArray(value)) {
+    return value.map(simulateFirebaseRtdbPersistence) as T;
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).filter(([, nestedValue]) =>
+        nestedValue !== undefined && !(Array.isArray(nestedValue) && nestedValue.length === 0),
+      ).map(([key, nestedValue]) => [key, simulateFirebaseRtdbPersistence(nestedValue)]),
+    ) as T;
+  }
+  return value;
+};
+
+const toFirebasePersistedTeamService = (service: ServiceTime) =>
+  toTeamService(simulateFirebaseRtdbPersistence(service));
+
 const sundayMorning = service({
   serviceId: "first",
   name: "First Service",
@@ -164,6 +181,57 @@ afterEach(() => {
 });
 
 describe("ServiceManager combined services", () => {
+  it("creates a service with defaults without opening the countdown appearance editor", async () => {
+    const user = userEvent.setup();
+    renderManager([sundayMorning, sundayLate, midweek]);
+
+    await user.click(screen.getAllByRole("button", { name: "Create service" })[0]);
+    await user.type(screen.getByLabelText(/^Name:?$/), "New Service");
+    await user.click(serviceFormSaveButton());
+
+    const [add] = findActions(mockDispatch.mock.calls, "serviceTimes/addService");
+    expect(add?.payload).toMatchObject({
+      name: "New Service",
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+
+  it("does not include countdown appearance in unrelated metadata edits", async () => {
+    const user = userEvent.setup();
+    const customized = service({
+      serviceId: "first",
+      name: "First Service",
+      color: "#123456",
+      background: "transparent",
+      position: "center",
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    });
+    renderManager([customized, sundayLate, midweek]);
+
+    await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "First Service Updated" },
+    });
+    await user.click(serviceFormSaveButton());
+
+    const update = findActions(mockDispatch.mock.calls, "serviceTimes/updateService")[0];
+    const changes = (update?.payload as { changes: Record<string, unknown> }).changes;
+    expect(changes).toMatchObject({ name: "First Service Updated" });
+    expect(changes).not.toHaveProperty("color");
+    expect(changes).not.toHaveProperty("background");
+    expect(changes).not.toHaveProperty("position");
+    expect(changes).not.toHaveProperty("nameFontSize");
+    expect(changes).not.toHaveProperty("timeFontSize");
+    expect(changes).not.toHaveProperty("shouldShowName");
+  });
+
   it("reloads an absolute one-time service in church local time without shifting it on save", async () => {
     const user = userEvent.setup();
     renderManager([service({ serviceId: "book-launch", name: "Book Launch 2026", reccurence: "one_time", dateTimeISO: "2026-11-07T21:30:00.000Z" })]);
@@ -314,6 +382,260 @@ describe("ServiceManager combined services", () => {
     rerender(managerElement([persistedService, ...adaptedServices.slice(1)]));
 
     expect(screen.getByRole("button", { name: "Saved" })).toBeDisabled();
+  });
+
+  it("acknowledges a new service when Firebase omits empty position requirements", async () => {
+    const user = userEvent.setup();
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    const initialServices = [sundayMorning, sundayLate].map(toFirebasePersistedTeamService);
+    const { rerender } = renderManager(initialServices);
+
+    await user.click(screen.getAllByRole("button", { name: "Create service" })[0]);
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "New Service Without Positions" },
+    });
+    await user.click(serviceFormSaveButton());
+    expect(screen.getByRole("button", { name: "Saving\u2026" })).toBeDisabled();
+
+    const [add] = findActions(mockDispatch.mock.calls, "serviceTimes/addService");
+    const committedService = simulateFirebaseRtdbPersistence(add.payload as ServiceTime);
+    expect(committedService).not.toHaveProperty("positionRequirements");
+
+    mockSelectorState = {
+      autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+    };
+    rerender(managerElement(initialServices));
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    rerender(managerElement([
+      toTeamService(committedService),
+      ...initialServices,
+    ]));
+
+    expect(await screen.findByRole("button", { name: "Saved" })).toBeDisabled();
+    const editor = screen.getByRole("region", { name: "Edit service" });
+    expect(within(editor).getByRole("button", { name: "Close" })).toBeEnabled();
+    await user.click(within(editor).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Edit service" })).not.toBeInTheDocument();
+  });
+
+  it("acknowledges an edit without positions and switches services without a discard prompt", async () => {
+    const user = userEvent.setup();
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    const initialServices = [sundayMorning, sundayLate].map(toFirebasePersistedTeamService);
+    const { rerender } = renderManager(initialServices);
+
+    await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "First Service Updated" },
+    });
+    await user.click(screen.getByRole("button", { name: "Save service" }));
+    expect(screen.getByRole("button", { name: "Saving\u2026" })).toBeDisabled();
+
+    const [update] = findActions(mockDispatch.mock.calls, "serviceTimes/updateService");
+    const changes = (update.payload as { changes: Partial<ServiceTime> }).changes;
+    const committedService = simulateFirebaseRtdbPersistence({
+      ...sundayMorning,
+      ...changes,
+    });
+    expect(committedService).not.toHaveProperty("positionRequirements");
+
+    mockSelectorState = {
+      autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+    };
+    rerender(managerElement(initialServices));
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    rerender(managerElement([
+      toTeamService(committedService),
+      initialServices[1],
+    ]));
+
+    expect(await screen.findByRole("button", { name: "Saved" })).toBeDisabled();
+    const editor = screen.getByRole("region", { name: "Edit service" });
+    expect(within(editor).getByRole("button", { name: "Close" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /Edit Second Service/i }));
+
+    expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Edit service" })).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Name:?$/)).toHaveValue("Second Service");
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "Second Service Updated" },
+    });
+    expect(screen.getByRole("button", { name: "Save service" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
+  it("acknowledges removing the final required position when Firebase omits the empty collection", async () => {
+    const user = userEvent.setup();
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    const team: TeamRecord = {
+      teamId: "media",
+      churchId: "church-1",
+      name: "Media",
+      memberIds: [],
+    };
+    const position: TeamPosition = {
+      positionId: "producer",
+      churchId: "church-1",
+      teamId: team.teamId,
+      name: "Producer",
+    };
+    const staffedService = service({
+      serviceId: "staffed",
+      name: "Staffed service",
+      positionRequirements: [{ positionId: position.positionId, count: 1 }],
+    });
+    const initialServices = [staffedService, sundayLate].map(toFirebasePersistedTeamService);
+    const { rerender } = renderManager(initialServices, [position], [team]);
+
+    await user.click(screen.getByRole("button", { name: "Edit Staffed service" }));
+    await user.click(screen.getByRole("checkbox", { name: "Producer" }));
+    await user.click(screen.getByRole("button", { name: "Save service" }));
+
+    const [update] = findActions(mockDispatch.mock.calls, "serviceTimes/updateService");
+    const changes = (update.payload as { changes: Partial<ServiceTime> }).changes;
+    expect(changes.positionRequirements).toEqual([]);
+    const committedService = simulateFirebaseRtdbPersistence({
+      ...staffedService,
+      ...changes,
+    });
+    expect(committedService).not.toHaveProperty("positionRequirements");
+
+    mockSelectorState = {
+      autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+    };
+    rerender(managerElement(initialServices, [position], [team]));
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    rerender(managerElement([
+      toTeamService(committedService),
+      initialServices[1],
+    ], [position], [team]));
+
+    expect(await screen.findByRole("button", { name: "Saved" })).toBeDisabled();
+    const editor = screen.getByRole("region", { name: "Edit service" });
+    expect(within(editor).getByRole("button", { name: "Close" })).toBeEnabled();
+  });
+
+  it.each(["omitted", "null", "empty"] as const)(
+    "treats persisted %s position requirements as equivalent to an empty submission",
+    async (persistedShape) => {
+      const user = userEvent.setup();
+      mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+      const initialServices = [sundayMorning, sundayLate].map(toFirebasePersistedTeamService);
+      const { rerender } = renderManager(initialServices);
+
+      await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+      fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+        target: { value: "First Service Updated" },
+      });
+      await user.click(screen.getByRole("button", { name: "Save service" }));
+
+      const [update] = findActions(mockDispatch.mock.calls, "serviceTimes/updateService");
+      const changes = (update.payload as { changes: Partial<ServiceTime> }).changes;
+      const committedService = simulateFirebaseRtdbPersistence({
+        ...sundayMorning,
+        ...changes,
+      });
+      const persistedService = persistedShape === "null"
+        ? { ...committedService, positionRequirements: null } as unknown as ServiceTime
+        : persistedShape === "empty"
+          ? { ...committedService, positionRequirements: [] }
+          : committedService;
+
+      mockSelectorState = {
+        autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+      };
+      rerender(managerElement(initialServices));
+      mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+      rerender(managerElement([
+        toTeamService(persistedService),
+        initialServices[1],
+      ]));
+
+      expect(await screen.findByRole("button", { name: "Saved" })).toBeDisabled();
+      const editor = screen.getByRole("region", { name: "Edit service" });
+      expect(within(editor).getByRole("button", { name: "Close" })).toBeEnabled();
+    },
+  );
+
+  it("keeps a submitted save acknowledgment from replacing a newer local edit", async () => {
+    const user = userEvent.setup();
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    const initialServices = [sundayMorning, sundayLate].map(toFirebasePersistedTeamService);
+    const { rerender } = renderManager(initialServices);
+
+    await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "Submitted Service Name" },
+    });
+    await user.click(screen.getByRole("button", { name: "Save service" }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "Newer Local Edit" },
+    });
+
+    const [update] = findActions(mockDispatch.mock.calls, "serviceTimes/updateService");
+    const changes = (update.payload as { changes: Partial<ServiceTime> }).changes;
+    const committedService = simulateFirebaseRtdbPersistence({
+      ...sundayMorning,
+      ...changes,
+    });
+    mockSelectorState = {
+      autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+    };
+    rerender(managerElement(initialServices));
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    rerender(managerElement([
+      toTeamService(committedService),
+      initialServices[1],
+    ]));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save service" })).toBeEnabled();
+    });
+    expect(screen.queryByRole("button", { name: "Saving\u2026" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/^Name:?$/)).toHaveValue("Newer Local Edit");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
+  it("keeps mismatched nonempty position requirements dirty and retryable", async () => {
+    const user = userEvent.setup();
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    const serviceWithPositions = service({
+      serviceId: "first",
+      name: "First Service",
+      positionRequirements: [{ positionId: "lead", count: 1 }],
+    });
+    const initialServices = [serviceWithPositions, sundayLate].map(
+      toFirebasePersistedTeamService,
+    );
+    const { rerender } = renderManager(initialServices);
+
+    await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
+    fireEvent.change(screen.getByLabelText(/^Name:?$/), {
+      target: { value: "First Service Updated" },
+    });
+    await user.click(screen.getByRole("button", { name: "Save service" }));
+    const [firstUpdate] = findActions(mockDispatch.mock.calls, "serviceTimes/updateService");
+    const firstChanges = (firstUpdate.payload as { changes: Partial<ServiceTime> }).changes;
+
+    mockSelectorState = {
+      autosaveIndicator: { debouncedSaveDepth: { "debounced/serviceTimes": 1 } },
+    };
+    rerender(managerElement(initialServices));
+    mockSelectorState = { autosaveIndicator: { debouncedSaveDepth: {} } };
+    rerender(managerElement([
+      toFirebasePersistedTeamService({
+        ...serviceWithPositions,
+        ...firstChanges,
+        positionRequirements: [{ positionId: "lead", count: 2 }],
+      }),
+      initialServices[1],
+    ]));
+
+    expect(screen.getByRole("button", { name: "Save service" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save service" }));
+    expect(findActions(mockDispatch.mock.calls, "serviceTimes/updateService")).toHaveLength(2);
   });
 
   it("acknowledges a persisted ServiceTime despite adapter metadata and closes cleanly", async () => {
@@ -479,6 +801,14 @@ describe("ServiceManager combined services", () => {
     expect(firstMutation.primary.mode).toBe("add");
     const groupId = firstMutation.primary.service.serviceGroupId;
     expect(groupId).toBeTruthy();
+    expect(firstMutation.primary.service).toMatchObject({
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
 
     expect(firstMutation.partnerUpdates).toEqual([
       { id: "first", serviceGroupId: groupId },
@@ -522,6 +852,34 @@ describe("ServiceManager combined services", () => {
 });
 
 describe("ServiceManager position requirements", () => {
+  it("keeps an empty position requirement draft clean when zero is committed", async () => {
+    const user = userEvent.setup();
+    const team: TeamRecord = {
+      teamId: "media",
+      churchId: "church-1",
+      name: "Media",
+      memberIds: [],
+    };
+    const position: TeamPosition = {
+      positionId: "producer",
+      churchId: "church-1",
+      teamId: team.teamId,
+      name: "Producer",
+    };
+    renderManager([sundayMorning], [position], [team]);
+
+    await user.click(screen.getByRole("button", { name: "Edit First Service" }));
+    const countInput = screen.getByRole("spinbutton", {
+      name: "People needed for Producer",
+    });
+    fireEvent.change(countInput, { target: { value: "0" } });
+    fireEvent.blur(countInput);
+
+    expect(serviceFormSaveButton()).toBeDisabled();
+    const editor = screen.getByRole("region", { name: "Edit service" });
+    expect(within(editor).getByRole("button", { name: "Close" })).toBeEnabled();
+  });
+
   it("marks unblurred position counts dirty and saves their current value", async () => {
     const user = userEvent.setup();
     const team: TeamRecord = {
@@ -599,16 +957,16 @@ describe("ServiceManager position requirements", () => {
 });
 
 describe("ServiceManager default plan template", () => {
-  it("saves the template that should initialize new plans", async () => {
+  it("saves another service's template as this service's default", async () => {
     const user = userEvent.setup();
     const template: ServicePlanTemplate = {
       templateId: "template-standard",
       churchId: "church-1",
-      serviceId: sundayMorning.serviceId,
+      serviceId: sundayLate.serviceId,
       name: "Standard service",
       sections: [],
     };
-    renderManager([sundayMorning], [], [], [template]);
+    renderManager([sundayMorning, sundayLate], [], [], [template]);
 
     await user.click(screen.getByRole("button", { name: /Edit First Service/i }));
     await user.click(

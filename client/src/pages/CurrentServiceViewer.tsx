@@ -2,6 +2,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import Button from "../components/Button/Button";
 import Select from "../components/Select/Select";
 import { GlobalInfoContext } from "../context/globalInfo";
 import { useChurchServiceTimeZone } from "../context/churchServiceTimeZone";
+import { useToast } from "../context/toastContext";
 import { ChurchServiceTimeZoneNotice } from "./Teams/components/ChurchServiceTimeZoneGate";
 import { useChat } from "../chat/ChatContext";
 import { useSelector } from "../hooks";
@@ -24,6 +26,7 @@ import {
   getServicePlanViewer,
 } from "../api/auth";
 import type { TeamScheduleOccurrence } from "../api/authTypes";
+import { getAuthenticatedSessionGeneration } from "../api/authErrorBus";
 import type { ServiceTime } from "../types";
 import type { ServicePlan } from "../types/servicePlan";
 import type { ChurchBranding } from "../api/authTypes";
@@ -35,9 +38,10 @@ import {
   type ServicePlanStreamEvent,
 } from "./Services/useServicePlanLiveSync";
 import {
-  getCurrentServiceResolutionRecheckAtMs,
+  findCurrentServiceOccurrenceByIdentity,
+  getNextCurrentServiceRecommendationBoundaryAtMs,
   listCurrentServiceOccurrences,
-  resolveCurrentServiceOccurrence,
+  pickCurrentServiceOccurrence,
   type CurrentServiceResolutionReason,
 } from "../utils/currentServiceResolution";
 import {
@@ -48,7 +52,9 @@ import {
 import { getServicePlanKey } from "../utils/servicePlanKeys";
 import { calendarDateInTimeZone, serviceDateTimeInTimeZone } from "../utils/teamScheduleOccurrences";
 import { formatPlainDate, parsePlainDate } from "../utils/plainDate";
-import ServicePublicView from "./ServicePublicView";
+import ServicePublicView, {
+  CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS,
+} from "./ServicePublicView";
 import { buildServicePlanFlowSnapshot } from "./buildServicePlanFlowSnapshot";
 import type { Option } from "../types";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
@@ -158,7 +164,11 @@ export const buildCurrentServiceViewerOptions = (
   );
 };
 
-export const useCurrentServiceViewerSelection = (services: ServiceTime[]) => {
+export const useCurrentServiceViewerSelection = (
+  services: ServiceTime[],
+  servicesInitialized = true,
+  scopeKey = "default",
+) => {
   const timeZone = useChurchServiceTimeZone().timeZone;
   const serverTimeOffset = useSyncExternalStore(
     subscribeServerTimeOffset,
@@ -166,25 +176,150 @@ export const useCurrentServiceViewerSelection = (services: ServiceTime[]) => {
     getServerTimeOffset,
   );
   const [clockTick, setClockTick] = useState(0);
-  const [selectedOccurrenceId, setSelectedOccurrenceId] = useState<
-    string | null
-  >(null);
+  const [pinnedSelection, setPinnedSelection] = useState<{
+    scopeKey: string;
+    occurrence: TeamScheduleOccurrence | null;
+    isManual: boolean;
+  } | null>(null);
+  const [dismissedRecommendations, setDismissedRecommendations] = useState<{
+    scopeKey: string;
+    pairKeys: Set<string>;
+  } | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<{
+    scopeKey: string;
+    key: string;
+    previousName: string;
+    nextName: string;
+  } | null>(null);
   const nowMs = serverDate().getTime();
+  const windowDate = timeZone
+    ? calendarDateInTimeZone(new Date(nowMs), timeZone)
+    : "";
+  const windowAnchorMs = timeZone && windowDate
+    ? serviceDateTimeInTimeZone(windowDate, "12:00", timeZone)?.getTime() ?? nowMs
+    : nowMs;
   const occurrences = useMemo(
     () => timeZone
-      ? listCurrentServiceOccurrences(services, nowMs, {
+      ? listCurrentServiceOccurrences(services, windowAnchorMs, {
         lookaheadDays: VIEWER_OCCURRENCE_LOOKAHEAD_DAYS,
         timeZone,
       })
       : [],
-    [nowMs, services, timeZone],
+    [services, timeZone, windowAnchorMs],
   );
-  const automaticResolution = useMemo(
-    () => timeZone
-      ? resolveCurrentServiceOccurrence(occurrences, nowMs, timeZone)
-      : { occurrence: null, reason: "none" as const },
-    [occurrences, nowMs, timeZone],
+  const recommendedOccurrence = servicesInitialized && timeZone
+    ? pickCurrentServiceOccurrence(occurrences, nowMs)
+    : null;
+
+  const activePinnedSelection = pinnedSelection?.scopeKey === scopeKey
+    ? pinnedSelection
+    : null;
+  const canonicalPinnedOccurrence = useMemo(() => {
+    const pinned = activePinnedSelection?.occurrence;
+    if (!pinned) return null;
+    if (!servicesInitialized) return pinned;
+    if (!timeZone) return pinned;
+    const matchingOccurrence = occurrences.find(
+      (candidate) => candidate.occurrenceId === pinned.occurrenceId,
+    ) ?? findCurrentServiceOccurrenceByIdentity(services, pinned, timeZone);
+    return matchingOccurrence?.startsAt === pinned.startsAt
+      ? matchingOccurrence
+      : null;
+  }, [activePinnedSelection, occurrences, services, servicesInitialized, timeZone]);
+  const displayedOccurrence = canonicalPinnedOccurrence ?? recommendedOccurrence;
+  const isPinnedOccurrenceInvalid = Boolean(
+    activePinnedSelection?.occurrence &&
+    !canonicalPinnedOccurrence,
   );
+
+  const dismissedPairKeys = dismissedRecommendations?.scopeKey === scopeKey
+    ? dismissedRecommendations.pairKeys
+    : new Set<string>();
+
+  const handoverPairKey = !activePinnedSelection?.isManual &&
+    displayedOccurrence &&
+    recommendedOccurrence &&
+    displayedOccurrence.occurrenceId !== recommendedOccurrence.occurrenceId &&
+    Date.parse(recommendedOccurrence.startsAt) > Date.parse(displayedOccurrence.startsAt)
+    ? JSON.stringify([
+      scopeKey,
+      displayedOccurrence.occurrenceId,
+      recommendedOccurrence.occurrenceId,
+    ])
+    : null;
+  const handoverRecommendation = handoverPairKey ? recommendedOccurrence : null;
+  const handoverDismissed = Boolean(
+    handoverPairKey && dismissedPairKeys.has(handoverPairKey),
+  );
+
+  const currentSelectionRef = useRef<{
+    scopeKey: string;
+    displayedOccurrence: TeamScheduleOccurrence | null;
+    recommendedOccurrence: TeamScheduleOccurrence | null;
+    occurrences: TeamScheduleOccurrence[];
+    isManual: boolean;
+  } | null>(null);
+  useLayoutEffect(() => {
+    currentSelectionRef.current = {
+      scopeKey,
+      displayedOccurrence,
+      recommendedOccurrence,
+      occurrences,
+      isManual: Boolean(activePinnedSelection?.isManual),
+    };
+  }, [
+    activePinnedSelection?.isManual,
+    displayedOccurrence,
+    occurrences,
+    recommendedOccurrence,
+    scopeKey,
+  ]);
+
+  useEffect(() => {
+    if (pinnedSelection?.scopeKey === scopeKey) return;
+    setPinnedSelection({ scopeKey, occurrence: null, isManual: false });
+    setDismissedRecommendations({ scopeKey, pairKeys: new Set() });
+    setRecoveryNotice(null);
+  }, [pinnedSelection?.scopeKey, scopeKey]);
+
+  useEffect(() => {
+    if (
+      !servicesInitialized ||
+      !recommendedOccurrence ||
+      activePinnedSelection?.occurrence
+    ) return;
+    setPinnedSelection({
+      scopeKey,
+      occurrence: recommendedOccurrence,
+      isManual: false,
+    });
+  }, [
+    activePinnedSelection?.occurrence,
+    recommendedOccurrence,
+    scopeKey,
+    servicesInitialized,
+  ]);
+
+  useEffect(() => {
+    if (!isPinnedOccurrenceInvalid || !activePinnedSelection?.occurrence) return;
+    const previous = activePinnedSelection.occurrence;
+    setRecoveryNotice({
+      scopeKey,
+      key: `${previous.occurrenceId}:${previous.startsAt}`,
+      previousName: previous.name,
+      nextName: recommendedOccurrence?.name ?? "",
+    });
+    setPinnedSelection({
+      scopeKey,
+      occurrence: recommendedOccurrence,
+      isManual: false,
+    });
+  }, [
+    activePinnedSelection?.occurrence,
+    isPinnedOccurrenceInvalid,
+    recommendedOccurrence,
+    scopeKey,
+  ]);
 
   useEffect(() => {
     if (!timeZone) return undefined;
@@ -193,49 +328,109 @@ export const useCurrentServiceViewerSelection = (services: ServiceTime[]) => {
     const boundary = nextDate
       ? serviceDateTimeInTimeZone(formatPlainDate(nextDate), "00:00", timeZone)?.getTime() ?? Number.POSITIVE_INFINITY
       : Number.POSITIVE_INFINITY;
-    const recheckAt = getCurrentServiceResolutionRecheckAtMs(
+    const recommendationBoundary = getNextCurrentServiceRecommendationBoundaryAtMs(
       occurrences,
       nowMs,
-      timeZone,
     );
-    const nextAt = Math.min(recheckAt ?? Number.POSITIVE_INFINITY, boundary);
+    const nextAt = Math.min(
+      recommendationBoundary ?? Number.POSITIVE_INFINITY,
+      boundary,
+    );
     if (!Number.isFinite(nextAt)) return;
     const timeoutId = window.setTimeout(
       () => setClockTick((tick) => tick + 1),
-      Math.max(1_000, nextAt - serverDate().getTime()),
+      Math.max(0, nextAt - serverDate().getTime()),
     );
     return () => window.clearTimeout(timeoutId);
   }, [nowMs, occurrences, serverTimeOffset, clockTick, timeZone]);
 
-  useEffect(() => {
-    if (
-      selectedOccurrenceId &&
-      !occurrences.some(
-        (occurrence) => occurrence.occurrenceId === selectedOccurrenceId,
-      )
-    ) {
-      setSelectedOccurrenceId(null);
-    }
-  }, [occurrences, selectedOccurrenceId]);
-
-  const selectedOccurrence = occurrences.find(
-    (occurrence) => occurrence.occurrenceId === selectedOccurrenceId,
-  );
-  const occurrence = selectedOccurrence ?? automaticResolution.occurrence;
-
   const selectOccurrence = useCallback((occurrenceId: string) => {
-    setSelectedOccurrenceId(occurrenceId);
-  }, []);
+    const current = currentSelectionRef.current;
+    const selected = current?.occurrences.find(
+      (candidate) => candidate.occurrenceId === occurrenceId,
+    );
+    if (
+      !servicesInitialized ||
+      !current ||
+      current.scopeKey !== scopeKey ||
+      !selected
+    ) return;
+    setPinnedSelection({ scopeKey, occurrence: selected, isManual: true });
+  }, [scopeKey, servicesInitialized]);
+
   const returnToCurrent = useCallback(() => {
-    setSelectedOccurrenceId(null);
+    const current = currentSelectionRef.current;
+    if (!servicesInitialized || !current || current.scopeKey !== scopeKey) return;
+    setPinnedSelection({
+      scopeKey,
+      occurrence: current.recommendedOccurrence,
+      isManual: false,
+    });
+  }, [scopeKey, servicesInitialized]);
+
+  const dismissRecommendation = useCallback((pairKey: string) => {
+    if (currentSelectionRef.current?.scopeKey !== scopeKey) return;
+    setDismissedRecommendations((current) => {
+      const keys = current?.scopeKey === scopeKey
+        ? new Set(current.pairKeys)
+        : new Set<string>();
+      keys.add(pairKey);
+      return { scopeKey, pairKeys: keys };
+    });
+  }, [scopeKey]);
+
+  const switchToRecommendation = useCallback((pairKey: string) => {
+    const current = currentSelectionRef.current;
+    if (
+      !current ||
+      current.scopeKey !== scopeKey ||
+      current.isManual ||
+      !current.displayedOccurrence ||
+      !current.recommendedOccurrence
+    ) return false;
+    const currentPairKey = JSON.stringify([
+      scopeKey,
+      current.displayedOccurrence.occurrenceId,
+      current.recommendedOccurrence.occurrenceId,
+    ]);
+    if (
+      currentPairKey !== pairKey ||
+      Date.parse(current.recommendedOccurrence.startsAt) <=
+        Date.parse(current.displayedOccurrence.startsAt)
+    ) return false;
+    setPinnedSelection({
+      scopeKey,
+      occurrence: current.recommendedOccurrence,
+      isManual: false,
+    });
+    dismissRecommendation(pairKey);
+    return true;
+  }, [dismissRecommendation, scopeKey]);
+
+  const reconcileClock = useCallback(() => {
+    setClockTick((tick) => tick + 1);
   }, []);
+  useSyncOnReconnect(reconcileClock);
 
   return {
-    automaticResolution,
     timeZone,
     occurrences,
-    occurrence: occurrence ?? null,
-    selectedOccurrenceId,
+    occurrence: displayedOccurrence ?? null,
+    recommendedOccurrence,
+    selectedOccurrenceId: activePinnedSelection?.isManual
+      ? displayedOccurrence?.occurrenceId ?? null
+      : null,
+    showReturnToCurrent: servicesInitialized && Boolean(
+      activePinnedSelection?.isManual ||
+      displayedOccurrence?.occurrenceId !== recommendedOccurrence?.occurrenceId,
+    ),
+    handoverPairKey,
+    handoverRecommendation,
+    handoverDismissed,
+    dismissRecommendation,
+    switchToRecommendation,
+    recoveryNotice: recoveryNotice?.scopeKey === scopeKey ? recoveryNotice : null,
+    scopeKey,
     selectOccurrence,
     returnToCurrent,
     nowMs,
@@ -546,14 +741,14 @@ const CurrentServiceViewerTeamChatAction = () => {
 
 const CurrentServiceViewerToolbar = ({
   options,
-  selectedOccurrenceId,
+  showReturnToCurrent,
   selectedValue,
   liveUpdatesDelayed,
   onSelect,
   onReturnToCurrent,
 }: {
   options: Option[];
-  selectedOccurrenceId: string | null;
+  showReturnToCurrent: boolean;
   selectedValue: string;
   liveUpdatesDelayed: boolean;
   onSelect: (value: string) => void;
@@ -590,7 +785,7 @@ const CurrentServiceViewerToolbar = ({
           contentClassName="max-h-80"
         />
       ) : null}
-      {selectedOccurrenceId ? (
+      {showReturnToCurrent ? (
         <Button
           variant="textLink"
           svg={RotateCcw}
@@ -625,7 +820,10 @@ const CurrentServiceViewerFrame = ({
 }) => (
   <main className="h-dvh overflow-x-hidden overflow-y-auto bg-neutral-950 text-neutral-100">
     {topBar}
-    <div className="mx-auto max-w-3xl px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6">
+    <div
+      data-testid="current-service-viewer-content"
+      className={`mx-auto w-full ${CURRENT_SERVICE_VIEWER_READING_WIDTH_CLASS} px-3 pb-24 pt-4 sm:px-5 sm:pb-28 sm:pt-6`}
+    >
       {children}
     </div>
   </main>
@@ -668,10 +866,136 @@ const CurrentServiceViewer = () => {
   const serviceTimes = useSelector(
     (state) => state.undoable.present.serviceTimes.list,
   );
+  const servicesInitialized = useSelector(
+    (state) => state.undoable.present.serviceTimes.isInitialized,
+  );
   const scrollbarWidth = useSelector(
     (state) => state.undoable.present.preferences.scrollbarWidth,
   );
-  const selection = useCurrentServiceViewerSelection(serviceTimes);
+  const selectionScopeKey = JSON.stringify([
+    churchId,
+    userId,
+    sessionKind || "",
+    canViewServices,
+    getAuthenticatedSessionGeneration(),
+  ]);
+  const selection = useCurrentServiceViewerSelection(
+    serviceTimes,
+    servicesInitialized,
+    selectionScopeKey,
+  );
+  const {
+    dismissRecommendation,
+    handoverDismissed,
+    handoverPairKey,
+    handoverRecommendation,
+    occurrence: displayedOccurrence,
+    recoveryNotice,
+    switchToRecommendation,
+    timeZone,
+  } = selection;
+  const { showToast, removeToast } = useToast();
+  const activeHandoverToastRef = useRef<{ pairKey: string; toastId: string } | null>(null);
+  const shownRecoveryNoticeRef = useRef("");
+
+  useEffect(() => {
+    const pairKey = handoverPairKey;
+    const nextOccurrence = handoverRecommendation;
+    if (
+      !pairKey ||
+      !nextOccurrence ||
+      !displayedOccurrence ||
+      handoverDismissed
+    ) {
+      const active = activeHandoverToastRef.current;
+      if (active) {
+        removeToast(active.toastId);
+        activeHandoverToastRef.current = null;
+      }
+      return undefined;
+    }
+
+    const existing = activeHandoverToastRef.current;
+    if (existing?.pairKey === pairKey) return undefined;
+    if (existing) removeToast(existing.toastId);
+
+    const formattedStart = formatOccurrenceOptionDate(
+      nextOccurrence.startsAt,
+      timeZone || "UTC",
+    );
+    const toastId = showToast({
+      variant: "info",
+      position: "bottom-center",
+      persist: true,
+      onClose: () => dismissRecommendation(pairKey),
+      children: (currentToastId) => (
+        <div className="max-w-[min(34rem,calc(100vw-2rem))] px-1">
+          <p className="text-sm font-semibold text-white">Next service available</p>
+          <p className="mt-1 text-sm text-neutral-100">
+            {nextOccurrence.name} · {formattedStart}
+          </p>
+          <p className="mt-2 text-xs leading-5 text-neutral-300">
+            Would you like to switch to the next service or continue viewing the current service?
+          </p>
+          <div className="mt-3 flex flex-wrap justify-end gap-2">
+            <Button
+              variant="secondary"
+              className="min-h-10 cursor-pointer text-xs sm:text-sm"
+              onClick={() => {
+                dismissRecommendation(pairKey);
+                removeToast(currentToastId);
+              }}
+            >
+              Stay here
+            </Button>
+            <Button
+              variant="primary"
+              className="min-h-10 cursor-pointer text-xs sm:text-sm"
+              onClick={() => {
+                if (switchToRecommendation(pairKey)) {
+                  removeToast(currentToastId);
+                }
+              }}
+            >
+              Switch service
+            </Button>
+          </div>
+        </div>
+      ),
+    });
+    activeHandoverToastRef.current = { pairKey, toastId };
+    return () => {
+      const active = activeHandoverToastRef.current;
+      if (active?.pairKey === pairKey) {
+        removeToast(active.toastId);
+        activeHandoverToastRef.current = null;
+      }
+    };
+  }, [
+    removeToast,
+    dismissRecommendation,
+    handoverDismissed,
+    handoverPairKey,
+    handoverRecommendation,
+    displayedOccurrence,
+    switchToRecommendation,
+    timeZone,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    const notice = recoveryNotice;
+    if (!notice || shownRecoveryNoticeRef.current === notice.key) return;
+    shownRecoveryNoticeRef.current = notice.key;
+    showToast({
+      variant: "warning",
+      position: "top-center",
+      duration: 12000,
+      message: notice.nextName
+        ? `${notice.previousName} is no longer on the schedule. Showing ${notice.nextName}.`
+        : `${notice.previousName} is no longer on the schedule.`,
+    });
+  }, [recoveryNotice, showToast]);
   const requiresDetailedSnapshot =
     canViewTeams || sessionKind === "workstation";
   const data = useCurrentServiceViewerData(
@@ -683,9 +1007,16 @@ const CurrentServiceViewer = () => {
     requiresDetailedSnapshot,
     selection.occurrence,
   );
+  const optionOccurrences = selection.occurrence && !selection.occurrences.some(
+    (candidate) => candidate.occurrenceId === selection.occurrence?.occurrenceId,
+  )
+    ? [...selection.occurrences, selection.occurrence].sort(
+      (left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt),
+    )
+    : selection.occurrences;
   const options = useMemo(
-    () => buildCurrentServiceViewerOptions(selection.occurrences, selection.nowMs, selection.timeZone),
-    [selection.nowMs, selection.occurrences, selection.timeZone],
+    () => buildCurrentServiceViewerOptions(optionOccurrences, selection.nowMs, selection.timeZone),
+    [optionOccurrences, selection.nowMs, selection.timeZone],
   );
   const isOffline =
     typeof navigator !== "undefined" && navigator.onLine === false;
@@ -703,7 +1034,7 @@ const CurrentServiceViewer = () => {
   const topBar = (
     <CurrentServiceViewerToolbar
       options={options}
-      selectedOccurrenceId={selection.selectedOccurrenceId}
+      showReturnToCurrent={selection.showReturnToCurrent}
       selectedValue={selection.occurrence?.occurrenceId ?? ""}
       liveUpdatesDelayed={
         canViewServices && (
@@ -769,6 +1100,7 @@ const CurrentServiceViewer = () => {
   if (hasPlanContent) {
     return (
       <ServicePublicView
+        layoutVariant="current-service-viewer"
         scrollbarWidth={scrollbarWidth}
         snapshot={
           data.publicSnapshot ??

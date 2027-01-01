@@ -80,7 +80,6 @@ import { ServiceTime } from "../../types";
 import { onValue, ref } from "firebase/database";
 import { getChurchDataPath } from "../../utils/firebasePaths";
 import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
-import { useSyncOnReconnect } from "../../hooks";
 import { CONTROLLER_PAGE_READY, RootState } from "../../store/store";
 import {
   setServicePlanningOutlinePlanBinding,
@@ -155,7 +154,7 @@ export const useControllerPageLifecycle = () => {
   const activeControllerId = useActiveControllerId();
   const activeControllerProfile = useActiveControllerProfile();
   const { showToast } = useToast();
-  const { db, cloud, updater, setIsMobile, setIsPhone, pullFromRemote, bootstrapReady = true } =
+  const { db, cloud, updater, setIsPhone, bootstrapReady = true } =
     useContext(ControllerInfoContext) || {};
   const contentDatabaseSessionToken = useSyncExternalStore(
     subscribeToContentActivity,
@@ -289,17 +288,15 @@ export const useControllerPageLifecycle = () => {
 
   const teardownRefs = useRef({
     refreshPresentationListeners,
-    setIsMobile,
     setIsPhone,
   });
 
   useEffect(() => {
     teardownRefs.current = {
       refreshPresentationListeners,
-      setIsMobile,
       setIsPhone,
     };
-  }, [refreshPresentationListeners, setIsMobile, setIsPhone]);
+  }, [refreshPresentationListeners, setIsPhone]);
 
   const updateOutlineFromExternal = useCallback(
     async (event: CustomEventInit) => {
@@ -739,8 +736,6 @@ export const useControllerPageLifecycle = () => {
     };
   }, [db, contentDatabaseSessionToken, dispatch, store, updater]);
 
-  useSyncOnReconnect(pullFromRemote);
-
   const layoutRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
@@ -751,30 +746,20 @@ export const useControllerPageLifecycle = () => {
         } else {
           setIsPhone?.(false);
         }
-        if (width < 1024) {
-          setIsMobile?.(true);
-        } else {
-          setIsMobile?.(false);
-        }
       });
       resizeObserver.observe(node);
       return () => resizeObserver.disconnect();
     },
-    [setIsMobile, setIsPhone],
+    [setIsPhone],
   );
 
   useEffect(() => {
     return () => {
       const {
         refreshPresentationListeners,
-        setIsMobile,
         setIsPhone,
       } = teardownRefs.current;
 
-      // Button (and others) read sticky isMobile from context; leaving it true
-      // after leaving the controller makes Account/settings icons jump to xl
-      // until a full refresh resets the provider.
-      setIsMobile?.(false);
       setIsPhone?.(false);
       // Soft reset: clears presentation/session slices but keeps church
       // registries so Home does not flash built-in controller names.

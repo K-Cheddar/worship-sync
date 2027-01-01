@@ -77,6 +77,8 @@ export type HistorySuggestFieldProps = {
   /** Passed through to Input when multiline is false. */
   inputClassName?: string;
   disabled?: boolean;
+  spellCheck?: boolean;
+  autoCorrect?: "on" | "off";
   /** Only for multiline: enable auto-resize on TextArea. */
   autoResize?: boolean;
   "data-ignore-undo"?: string;
@@ -103,6 +105,8 @@ const HistorySuggestField = ({
   labelStyle,
   inputClassName,
   disabled = false,
+  spellCheck = true,
+  autoCorrect = "off",
   autoResize = true,
   "data-ignore-undo": dataIgnoreUndo,
   onFieldBlur,
@@ -245,6 +249,8 @@ const HistorySuggestField = ({
     className: className ?? "flex flex-col gap-1",
     labelClassName,
     disabled,
+    spellCheck,
+    autoCorrect,
     "data-ignore-undo": dataIgnoreUndo,
   };
 
@@ -358,7 +364,7 @@ const HistorySuggestField = ({
               */}
               <div
                 data-testid="history-suggestion-row"
-                className="flex min-h-8 items-center justify-between gap-2"
+                className="flex min-h-[32px] items-center justify-between gap-2"
               >
                 <span className="text-white">{s}</span>
                 {onRemoveHistoryValue &&

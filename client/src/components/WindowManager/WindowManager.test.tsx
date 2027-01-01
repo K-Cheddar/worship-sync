@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import WindowManager from "./WindowManager";
+import { ToastProvider } from "../../context/toastContext";
 
 const mockUseElectronWindows = jest.fn();
 
@@ -19,7 +20,11 @@ describe("WindowManager", () => {
       windowStates: null,
     });
 
-    render(<WindowManager />);
+    render(
+      <ToastProvider>
+        <WindowManager />
+      </ToastProvider>,
+    );
 
     expect(screen.queryByText("Window Management")).not.toBeInTheDocument();
   });
@@ -27,10 +32,10 @@ describe("WindowManager", () => {
   it("renders the default projector and monitor controls and wires their actions", async () => {
     const refreshDisplays = jest.fn();
     const refreshWindowStates = jest.fn();
-    const openWindow = jest.fn();
+    const openWindow = jest.fn().mockResolvedValue(true);
     const closeWindow = jest.fn();
     const focusWindow = jest.fn();
-    const moveWindowToDisplay = jest.fn();
+    const moveWindowToDisplay = jest.fn().mockResolvedValue("placed");
 
     mockUseElectronWindows.mockReturnValue({
       isElectron: true,
@@ -81,7 +86,11 @@ describe("WindowManager", () => {
       moveWindowToDisplay,
     });
 
-    render(<WindowManager />);
+    render(
+      <ToastProvider>
+        <WindowManager />
+      </ToastProvider>,
+    );
 
     expect(screen.getByText("Projector Window")).toBeInTheDocument();
     expect(screen.getByText("Stage Monitor Window")).toBeInTheDocument();

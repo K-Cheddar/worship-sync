@@ -1,10 +1,15 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 
 const TEST_PROJECT_ID = "demo-worshipsync";
 const OFFLINE_FIRESTORE_GUARD = "127.0.0.1:1";
 const ADC_SENTINEL = path.join(os.tmpdir(), "worshipsync-server-tests-no-adc.json");
-const DISABLED_EXTERNAL_CREDENTIALS = [
+const inheritedEnvironmentNames = [
+  "PATH", "Path", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
+  "APPDATA", "LOCALAPPDATA", "JAVA_HOME", "CI",
+];
+const disabledExternalCredentials = [
   "AUTH_SESSION_SECRET", "AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET", "AUTH_TEAM_INTAKE_RECIPIENT_TOKEN_SECRET",
   "AUTH_EXTERNAL_RESOURCE_TOKEN_SECRET", "AUTH_INVITE_TOKEN_ENCRYPTION_KEY", "AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET",
   "RESEND_API_KEY", "RESEND_WEBHOOK_SECRET", "RESEND_FROM_EMAIL", "RESEND_FROM_NAME",
@@ -57,33 +62,68 @@ export const resolveServerTestMode = (args = [], parentEnv = {}) => {
 
 export const buildServerTestEnvironment = (parentEnv = {}, mode = "offline") => {
   if (mode !== "offline" && mode !== "emulator") throw new Error("Unknown server test mode.");
-  const env = { ...parentEnv };
-  for (const key of Object.keys(env)) {
-    if (/^(FIREBASE_|VITE_FIREBASE_)/.test(key) || [
-      "GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS",
-      "CLOUDSDK_CONFIG", "FIREBASE_TOKEN", "FIREBASE_CLI_EXPERIMENTS",
-    ].includes(key)) delete env[key];
+  if (mode === "emulator" && !isLoopbackHost(parentEnv.FIRESTORE_EMULATOR_HOST || "")) {
+    throw new Error("Firestore emulator tests require FIRESTORE_EMULATOR_HOST to point to a local loopback host.");
   }
-  env.WORSHIPSYNC_SERVER_TEST_MODE = mode;
-  env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
-  env.FIREBASE_PROJECT_ID = TEST_PROJECT_ID;
-  env.FIREBASE_CLIENT_EMAIL = "";
-  env.FIREBASE_PRIVATE_KEY = "";
-  env.FIREBASE_DATABASE_URL = "";
-  env.FIREBASE_CONFIG = JSON.stringify({ projectId: TEST_PROJECT_ID });
-  env.GCLOUD_PROJECT = TEST_PROJECT_ID;
-  env.GOOGLE_CLOUD_PROJECT = TEST_PROJECT_ID;
-  // Prevent Google ADC discovery from reaching workstation or metadata credentials.
-  env.GOOGLE_APPLICATION_CREDENTIALS = ADC_SENTINEL;
-  env.FIREBASE_AUTH_EMULATOR_HOST = OFFLINE_FIRESTORE_GUARD;
-  for (const key of DISABLED_EXTERNAL_CREDENTIALS) env[key] = "";
-  env.AUTH_SESSION_SECRET = "offline-server-test-session-secret";
-  env.AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET = "offline-server-test-assignment-token-secret";
-  env.AUTH_TEAM_INTAKE_RECIPIENT_TOKEN_SECRET = "offline-server-test-recipient-token-secret";
-  env.AUTH_EXTERNAL_RESOURCE_TOKEN_SECRET = "offline-server-test-resource-token-secret";
-  env.SCHEDULE_BULK_DISPATCH_ENABLED = "false";
-  env.FIRESTORE_EMULATOR_HOST = mode === "emulator"
-    ? parentEnv.FIRESTORE_EMULATOR_HOST
-    : OFFLINE_FIRESTORE_GUARD;
+  const env = Object.fromEntries(
+    inheritedEnvironmentNames
+      .filter((name) => parentEnv[name])
+      .map((name) => [name, parentEnv[name]]),
+  );
+  Object.assign(env, {
+    NODE_ENV: "test",
+    WORSHIPSYNC_SERVER_TEST_MODE: mode,
+    WORSHIPSYNC_SERVER_TEST_SUPPORT: "1",
+    FIREBASE_PROJECT_ID: TEST_PROJECT_ID,
+    FIREBASE_CLIENT_EMAIL: "",
+    FIREBASE_PRIVATE_KEY: "",
+    FIREBASE_DATABASE_URL: "",
+    FIREBASE_CONFIG: JSON.stringify({ projectId: TEST_PROJECT_ID }),
+    GCLOUD_PROJECT: TEST_PROJECT_ID,
+    GOOGLE_CLOUD_PROJECT: TEST_PROJECT_ID,
+    GOOGLE_APPLICATION_CREDENTIALS: ADC_SENTINEL,
+    FIREBASE_AUTH_EMULATOR_HOST: OFFLINE_FIRESTORE_GUARD,
+    FIRESTORE_EMULATOR_HOST: mode === "emulator"
+      ? parentEnv.FIRESTORE_EMULATOR_HOST
+      : OFFLINE_FIRESTORE_GUARD,
+    AUTH_SESSION_SECRET: "offline-server-test-session-secret",
+    AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET: "offline-server-test-assignment-token-secret",
+    AUTH_TEAM_INTAKE_RECIPIENT_TOKEN_SECRET: "offline-server-test-recipient-token-secret",
+    AUTH_EXTERNAL_RESOURCE_TOKEN_SECRET: "offline-server-test-resource-token-secret",
+    SCHEDULE_BULK_DISPATCH_ENABLED: "false",
+  });
+  for (const key of disabledExternalCredentials) env[key] = "";
   return env;
+};
+
+/** Create a sanitized test process environment with an owned, empty dotenv file. */
+export const createHermeticServerTestEnvironment = async (
+  source = process.env,
+  mode = "offline",
+) => {
+  let ownedTempDirectory;
+  let cleanupPromise;
+  try {
+    ownedTempDirectory = await mkdtemp(path.join(os.tmpdir(), "worshipsync-server-tests-"));
+    const dotenvPath = path.join(ownedTempDirectory, ".env");
+    await writeFile(dotenvPath, "", { encoding: "utf8", flag: "wx" });
+    const env = buildServerTestEnvironment(source, mode);
+    env.DOTENV_CONFIG_PATH = dotenvPath;
+    return {
+      env,
+      cleanup: () => {
+        if (!cleanupPromise) {
+          const directoryToRemove = ownedTempDirectory;
+          ownedTempDirectory = undefined;
+          cleanupPromise = directoryToRemove
+            ? rm(directoryToRemove, { recursive: true, force: true })
+            : Promise.resolve();
+        }
+        return cleanupPromise;
+      },
+    };
+  } catch (error) {
+    if (ownedTempDirectory) await rm(ownedTempDirectory, { recursive: true, force: true });
+    throw error;
+  }
 };

@@ -72,7 +72,6 @@ export function createMockControllerContext(
     bootstrapReady: true,
     canCreateBootstrapDocuments: () => true,
     isGuestSession: false,
-    setIsMobile: jest.fn(),
     updater: new MockEventTarget(),
     bibleDb: undefined,
     cloud: new Cloudinary({ cloud: { cloudName: "test" } }),
@@ -80,11 +79,13 @@ export function createMockControllerContext(
     isPhone: false,
     bibleDbProgress: 100,
     bibleStartupFailure: null,
+    retryBibleSetup: jest.fn(),
     setIsPhone: jest.fn(),
     logout: jest.fn(),
     login: jest.fn(),
     connectionStatus: { status: "connected" as const, retryCount: 0 },
     pullFromRemote: jest.fn(),
+    recoverContentReplication: jest.fn().mockResolvedValue(undefined),
     ...rest,
   };
 }

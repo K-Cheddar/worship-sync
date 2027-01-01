@@ -6,6 +6,7 @@ export const AUTOSAVE_DEBOUNCE_KEYS = {
   credits: "debounced/credits",
   media: "debounced/media",
   preferences: "debounced/preferences",
+  preferencePublication: "debounced/preference-publication",
   serviceTimes: "debounced/serviceTimes",
   itemLists: "debounced/itemLists",
   teams: "debounced/teams",

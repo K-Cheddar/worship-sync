@@ -12,6 +12,7 @@ import { DEFAULT_OUTLINE_SCOPE } from "../utils/outlineScope";
 import {
   ControllerProfile,
   PRESENTATION_CONTROLLER_ID,
+  getControllerRoutePath,
   resolveControllerProfile,
 } from "../utils/controllerProfiles";
 
@@ -27,9 +28,7 @@ import {
  * from the home page) has to resolve exactly as it did before profiles existed,
  * and the presentation profile ships unscoped.
  */
-const ActiveControllerContext = createContext<string>(
-  PRESENTATION_CONTROLLER_ID,
-);
+const ActiveControllerContext = createContext<string | null>(null);
 
 /**
  * Marks the tree below as belonging to one controller, and moves the outline
@@ -72,7 +71,12 @@ export const ActiveControllerProvider = ({
   );
 };
 
-export const useActiveControllerId = () => useContext(ActiveControllerContext);
+export const useActiveControllerId = () =>
+  useContext(ActiveControllerContext) ?? PRESENTATION_CONTROLLER_ID;
+
+/** Whether the current tree belongs to a controller route rather than a church-wide surface. */
+export const useHasActiveControllerContext = () =>
+  useContext(ActiveControllerContext) !== null;
 
 /**
  * The active controller's profile, resolved against the church registry.
@@ -122,9 +126,7 @@ export const useControllerProfileRegistry = (): {
  */
 export const useControllerBasePath = (): string => {
   const profile = useActiveControllerProfile();
-  return profile.type === "aux-presentation"
-    ? `/aux-controller/${profile.id}`
-    : "/controller";
+  return getControllerRoutePath(profile.id);
 };
 
 export default ActiveControllerContext;

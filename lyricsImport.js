@@ -1,5 +1,5 @@
 import axios from "axios";
-import * as cheerio from "cheerio";
+import { parseDocument } from "htmlparser2";
 import lyricsImportFilter from "./lyricsImportFilter.cjs";
 import {
   pickBestImportablePlainLyrics,
@@ -293,22 +293,69 @@ export const createLyricsImportService = ({ geniusAccessToken } = {}) => {
       return null;
     }
 
-    const $ = cheerio.load(html);
-    const containers = $("#lyrics-root [data-lyrics-container='true']");
+    const document = parseDocument(html);
+    const containers = [];
+    const pendingNodes = [...(document.children ?? [])].reverse().map((node) => ({
+      node,
+      insideLyricsRoot: false,
+    }));
+
+    while (pendingNodes.length > 0) {
+      const { node, insideLyricsRoot } = pendingNodes.pop();
+      const isElement = node.type === "tag";
+      if (
+        insideLyricsRoot &&
+        isElement &&
+        node.attribs?.["data-lyrics-container"] === "true"
+      ) {
+        containers.push(node);
+      }
+
+      const withinLyricsRoot =
+        insideLyricsRoot ||
+        (isElement && node.attribs?.id === "lyrics-root");
+      const children = node.children ?? [];
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        pendingNodes.push({
+          node: children[index],
+          insideLyricsRoot: withinLyricsRoot,
+        });
+      }
+    }
+
     if (containers.length === 0) {
       return null;
     }
 
     const lyrics = containers
-      .map((_, element) => {
-        const clone = $(element).clone();
-        // Genius keeps song descriptions and annotation UI inside the lyrics
-        // container. Those nodes are explicitly marked as non-lyric text.
-        clone.find("[data-exclude-from-selection='true']").remove();
-        clone.find("br").replaceWith("\n");
-        return clone.text();
+      .map((container) => {
+        const parts = [];
+        const pendingTextNodes = [...(container.children ?? [])].reverse();
+        while (pendingTextNodes.length > 0) {
+          const node = pendingTextNodes.pop();
+          if (node.type === "text") {
+            parts.push(node.data);
+            continue;
+          }
+
+          if (
+            node.type === "tag" &&
+            node.attribs?.["data-exclude-from-selection"] === "true"
+          ) {
+            continue;
+          }
+          if (node.type === "tag" && node.name === "br") {
+            parts.push("\n");
+            continue;
+          }
+
+          const children = node.children ?? [];
+          for (let index = children.length - 1; index >= 0; index -= 1) {
+            pendingTextNodes.push(children[index]);
+          }
+        }
+        return parts.join("");
       })
-      .get()
       .join("\n")
       .trim();
 

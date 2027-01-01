@@ -2,6 +2,7 @@ import {
   DISPLAY_SETTINGS_DEFAULTS,
   fromLegacyMonitorSettings,
   getApplicableSettingKeys,
+  inheritRenderProfileSettings,
   isDisplayChromeReady,
   normalizeDisplaySettings,
   resolveDisplaySettings,
@@ -177,6 +178,31 @@ describe("resolveDisplaySettings", () => {
     expect(
       resolveDisplaySettings(undefined, { isHeadless: true }).isHeadless,
     ).toBe(true);
+  });
+});
+
+describe("mirrored render settings", () => {
+  it("inherits source visuals while retaining destination audio and screen state", () => {
+    const destination = resolveDisplaySettings(
+      { localVideoAudioEnabled: true, localVideoVolume: 35 },
+      { isHeadless: true },
+      "monitor",
+    );
+    const source = resolveDisplaySettings(
+      { showClock: false, showTimer: false, showBackground: true, transitionDurationMs: 250 },
+      undefined,
+      "projector",
+    );
+
+    expect(inheritRenderProfileSettings(destination, source)).toMatchObject({
+      showClock: false,
+      showTimer: false,
+      showBackground: true,
+      transitionDurationMs: 250,
+      localVideoAudioEnabled: true,
+      localVideoVolume: 35,
+      isHeadless: true,
+    });
   });
 });
 

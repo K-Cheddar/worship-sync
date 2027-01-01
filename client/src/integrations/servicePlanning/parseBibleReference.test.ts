@@ -1,9 +1,18 @@
 import {
   bibleRefToSearchString,
   parseBibleReference,
+  parseBibleReferenceExplicitVersion,
 } from "./parseBibleReference";
 
 describe("parseBibleReference", () => {
+  it("distinguishes an explicit translation from a resolved default", () => {
+    expect(parseBibleReference("Scripture: John 3:16", "NIV")).toMatchObject({ version: "NIV" });
+    expect(parseBibleReferenceExplicitVersion("Scripture: John 3:16")).toBeNull();
+    expect(parseBibleReferenceExplicitVersion("Scripture: John 3:16 (ESV)")).toMatchObject({
+      book: "John", chapter: "3", verseRange: "16", version: "ESV",
+    });
+  });
+
   it("parses space-separated verse ranges with a trailing version", () => {
     expect(parseBibleReference("Psalm 78 40-64 NKJV")).toEqual({
       book: "Psalms",

@@ -9,6 +9,7 @@ import {
   calendarDateInTimeZone,
   logicalOccurrenceIdForGroup,
   logicalOccurrenceIdForService,
+  resolveOccurrenceServiceDate,
   occurrenceIdentityListsMatch,
   occurrenceScheduleDetailsMatch as compareOccurrenceScheduleDetails,
   serviceDateTimeInTimeZone,
@@ -19,6 +20,7 @@ export {
   calendarDateInTimeZone,
   logicalOccurrenceIdForGroup,
   logicalOccurrenceIdForService,
+  resolveOccurrenceServiceDate,
   occurrenceIdentityListsMatch,
   hasOccurrenceIdentityAmbiguity,
   resolveOccurrenceIdentity,
@@ -203,18 +205,12 @@ export const formatOccurrenceRowLabel = (
 };
 
 export const getOccurrenceDate = (
-  occurrence: Pick<TeamScheduleOccurrence, "serviceDate" | "occurrenceId" | "startsAt">,
-  timeZone = "UTC",
-) => {
-  const storedDate =
-    occurrence.serviceDate ||
-    occurrence.occurrenceId.match(/@((?:\d{4}-\d{2}-\d{2}))$/)?.[1];
-  if (storedDate) return storedDate;
-  const startsAt = new Date(occurrence.startsAt);
-  return Number.isNaN(startsAt.getTime())
-    ? ""
-    : calendarDateInTimeZone(startsAt, timeZone);
-};
+  occurrence: Pick<
+    TeamScheduleOccurrence,
+    "serviceDate" | "occurrenceId" | "startsAt" | "logicalOccurrenceId" | "originalServiceDate"
+  >,
+  timeZone?: string,
+) => resolveOccurrenceServiceDate(occurrence, timeZone);
 
 /**
  * True when the occurrence falls on the same calendar day as `referenceDate`
@@ -301,6 +297,7 @@ const mergeGroupedRequirements = (
 const mergeGroupedOccurrences = (
   occurrences: TeamScheduleOccurrence[],
   serviceById: Map<string, TeamService>,
+  timeZone: string,
 ): TeamScheduleOccurrence[] => {
   const standalone: TeamScheduleOccurrence[] = [];
   const buckets = new Map<string, TeamScheduleOccurrence[]>();
@@ -310,7 +307,7 @@ const mergeGroupedOccurrences = (
       standalone.push(occurrence);
       continue;
     }
-    const key = `${groupId}@${getOccurrenceDate(occurrence)}`;
+    const key = `${groupId}@${getOccurrenceDate(occurrence, timeZone)}`;
     const bucket = buckets.get(key) || [];
     bucket.push(occurrence);
     buckets.set(key, bucket);
@@ -336,14 +333,14 @@ const mergeGroupedOccurrences = (
         .filter(Boolean) as TeamService[],
     );
     const combined: TeamScheduleOccurrence = {
-      occurrenceId: logicalOccurrenceIdForGroup(groupId, getOccurrenceDate(first)),
-      logicalOccurrenceId: logicalOccurrenceIdForGroup(groupId, getOccurrenceDate(first)),
+      occurrenceId: logicalOccurrenceIdForGroup(groupId, getOccurrenceDate(first, timeZone)),
+      logicalOccurrenceId: logicalOccurrenceIdForGroup(groupId, getOccurrenceDate(first, timeZone)),
       serviceId: first.serviceId,
       groupId,
       serviceIds,
       name: names.join(" & "),
       startsAt: first.startsAt,
-      serviceDate: getOccurrenceDate(first),
+      serviceDate: getOccurrenceDate(first, timeZone),
       ...(requirements.length ? { positionRequirements: requirements } : {}),
     };
     return [combined];
@@ -477,7 +474,7 @@ export const generateScheduleOccurrences = ({
     }
   }
 
-  return mergeGroupedOccurrences(occurrences, serviceById).sort(
+  return mergeGroupedOccurrences(occurrences, serviceById, timeZone).sort(
     (a, b) =>
       new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime() ||
       a.name.localeCompare(b.name),

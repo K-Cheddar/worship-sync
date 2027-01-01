@@ -1,6 +1,7 @@
 import { isControllerWorkspacePath } from "../../utils/controllerWorkspace";
 import {
   FilePlus2,
+  FolderOpen,
   Image,
   ImageOff,
   Images,
@@ -43,6 +44,7 @@ import {
 import type { OverlayInfo } from "../../types";
 import type { ToastVariant } from "../../components/Toast/Toast";
 import { truncatedMediaToastLabel } from "./mediaLibraryMeta";
+import { getViewMediaInFolderReference } from "./mediaLibraryViewInFolder";
 import {
   isLocalVideoInputMedia,
   mediaHasSendableContent,
@@ -96,6 +98,10 @@ export type MediaLibraryBarAction = {
   label: string;
   icon?: React.ReactNode;
   disabled?: boolean;
+  /** Keep utility actions in the overflow menu even when the toolbar has room. */
+  overflowOnly?: boolean;
+  /** Close the overflow menu after invoking this action. */
+  closeOnSelect?: boolean;
   supportingText?: string;
   variant?: "default" | "destructive";
 } & (
@@ -149,6 +155,8 @@ export function buildMediaLibraryBarActions(args: {
   };
   /** Controller: send selected media live, or add a new custom (free-form) item that uses it. */
   controllerFromSelectedMedia?: ControllerFromSelectedMediaActions;
+  deviceId: string;
+  mediaCacheMap: Record<string, string>;
   /** Success / info toasts after actions complete (omit delete; those use the confirm modal). */
   notify?: (message: string, variant?: ToastVariant) => void;
   /** Item slide apply/clear: no toast — parent shows a brief check + disabled state on the action control. */
@@ -169,6 +177,8 @@ export function buildMediaLibraryBarActions(args: {
     onDeleteMultiple,
     itemSlideContext,
     controllerFromSelectedMedia,
+    deviceId,
+    mediaCacheMap,
     notify,
     onItemSlideBackgroundFeedback,
   } = args;
@@ -550,6 +560,52 @@ export function buildMediaLibraryBarActions(args: {
         onClick: () => {
           void Promise.resolve(onCreateCustomItem());
         },
+    });
+  }
+
+  const electronApi =
+    typeof window === "undefined" ? undefined : window.electronAPI;
+  const viewInFolderReference = getViewMediaInFolderReference(
+    m,
+    deviceId,
+    mediaCacheMap,
+  );
+  if (
+    !hasMultipleSelection &&
+    typeof window !== "undefined" &&
+    window.__ELECTRON__ === true &&
+    typeof electronApi?.showMediaInFolder === "function" &&
+    viewInFolderReference
+  ) {
+    out.push({
+      id: "view-in-folder",
+      label: "View in folder",
+      icon: <FolderOpen className={MEDIA_LIBRARY_MEDIA_ACTION_LUCIDE_SIZE} />,
+      overflowOnly: true,
+      closeOnSelect: true,
+      onClick: () => {
+        void (async () => {
+          try {
+            const result = await electronApi.showMediaInFolder!(
+              viewInFolderReference,
+            );
+            if (result.status === "unavailable") {
+              const relinkHint =
+                m.localVideoFile?.storageMode === "linked"
+                  ? " Open the item to relink it."
+                  : "";
+              toast(
+                `This media file could not be found on this computer.${relinkHint}`,
+                "error",
+              );
+            } else if (result.status !== "revealed") {
+              toast("Could not open this media file's location.", "error");
+            }
+          } catch {
+            toast("Could not open this media file's location.", "error");
+          }
+        })();
+      },
     });
   }
 

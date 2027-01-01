@@ -1,5 +1,17 @@
 import { getBrowserDisplayLabel, getBrowserFamily } from "./browserFamily";
-import { isElectron } from "./environment";
+import { isCapacitorNative, isElectron } from "./environment";
+
+export const getAuthClientType = (): "capacitor" | "electron" | "web" => {
+  if (isCapacitorNative()) return "capacitor";
+  if (isElectron()) return "electron";
+  return "web";
+};
+
+export const getAuthClientPlatform = (): "android" | "ios" | null => {
+  if (!isCapacitorNative()) return null;
+  const platform = window.Capacitor?.getPlatform?.();
+  return platform === "android" || platform === "ios" ? platform : null;
+};
 
 const normalizePlatform = (platform: string, userAgent: string) => {
   if (/android/i.test(userAgent)) return "Android";

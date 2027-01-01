@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MAX_INITIAL_SESSION_RETRIES } from "../constants";
 import { BoardDisplayItem, DBBoardAlias } from "../types";
-import { getBoardAlias, getBoardDisplayItems } from "./api";
+import { BoardRequestError, getBoardAlias, getBoardDisplayItems } from "./api";
 
 export type BoardPresentationConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -35,6 +35,20 @@ export const useBoardPresentationData = (aliasId: string) => {
       retryTimeoutRef.current = null;
     }
   }, []);
+
+  const clearBoard = useCallback((message = "Discussion board not found.") => {
+    requestIdRef.current += 1;
+    clearRetryTimeout();
+    aliasRef.current = null;
+    setAlias(null);
+    setChurchLogoUrl("");
+    setItems([]);
+    hasLoadedOnceRef.current = true;
+    setHasLoadedOnce(true);
+    retryCountRef.current = 0;
+    setError(message);
+    setConnectionStatus({ status: "failed", retryCount: 0 });
+  }, [clearRetryTimeout]);
 
   const runLoad = useCallback(
     async ({ includeAlias }: { includeAlias: boolean }) => {
@@ -93,6 +107,11 @@ export const useBoardPresentationData = (aliasId: string) => {
             : "Could not load presentation.";
         setError(nextMessage);
 
+        if (nextError instanceof BoardRequestError && nextError.status === 404) {
+          clearBoard(nextMessage);
+          return;
+        }
+
         const nextRetryCount = retryCountRef.current + 1;
         retryCountRef.current = nextRetryCount;
 
@@ -113,7 +132,7 @@ export const useBoardPresentationData = (aliasId: string) => {
         }, getRetryDelay(nextRetryCount));
       }
     },
-    [aliasId, clearRetryTimeout],
+    [aliasId, clearBoard, clearRetryTimeout],
   );
 
   const loadBoard = useCallback(async () => {
@@ -190,5 +209,6 @@ export const useBoardPresentationData = (aliasId: string) => {
     loadItems,
     retryNow,
     updateAlias,
+    clearBoard,
   };
 };

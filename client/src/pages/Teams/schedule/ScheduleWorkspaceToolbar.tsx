@@ -72,6 +72,7 @@ export const getScheduleWorkspacePublicationClassName = (
 type ScheduleWorkspaceToolbarProps = {
   staffingSummary: ReactNode;
   membersControl?: ReactNode;
+  compactSummary?: boolean;
   canEdit: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -106,6 +107,7 @@ type ScheduleWorkspaceToolbarProps = {
 const ScheduleWorkspaceToolbar = ({
   staffingSummary,
   membersControl,
+  compactSummary = false,
   canEdit,
   canUndo,
   canRedo,
@@ -180,7 +182,7 @@ const ScheduleWorkspaceToolbar = ({
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      {lifecycleBanner ? (
+      {lifecycleBanner && !compactSummary ? (
         <div
           role="group"
           aria-label="Schedule status banner"
@@ -229,14 +231,25 @@ const ScheduleWorkspaceToolbar = ({
           ) : null}
         </div>
       ) : null}
+      {compactSummary && lifecycleStatus === "published" && notificationStatusMessage ? (
+        <div className="flex min-w-0 flex-col items-start gap-2 rounded-md border border-gray-700 bg-gray-900/70 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <span
+            role="status"
+            aria-label="Schedule notification status"
+            className={`min-w-0 break-words text-sm ${notificationStatusNeedsAttention ? "text-amber-200" : "text-gray-300"}`}
+          >
+            {notificationStatusMessage}
+          </span>
+        </div>
+      ) : null}
       <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">{staffingSummary}</div>
         <div
           role="group"
-          aria-label="Team schedule controls"
+          aria-label={compactSummary ? "Team schedule filters" : "Team schedule controls"}
           className="flex min-w-0 flex-wrap items-center justify-start gap-x-2 gap-y-2 lg:justify-end"
         >
-          {membersControl}
+          {!compactSummary ? membersControl : null}
           <Menu
             align="end"
             contentClassName="min-w-48"
@@ -258,7 +271,7 @@ const ScheduleWorkspaceToolbar = ({
               </Button>
             }
           />
-          {canEdit ? (
+          {canEdit && !compactSummary ? (
             <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Schedule editing history">
               <Button
                 variant="tertiary"
@@ -292,23 +305,25 @@ const ScheduleWorkspaceToolbar = ({
               />
             </div>
           ) : null}
-          {canEdit ? pasteFromExcelControl : null}
-          <Menu
-            align="end"
-            menuItems={[
-              ...(autoFillMenuItem ? [autoFillMenuItem] : []),
-              ...schedulePreferenceItems,
-              ...moreMenuItems,
-            ]}
-            TriggeringButton={
-              <Button
-                variant="tertiary"
-                svg={MoreHorizontal}
-                iconSize="sm"
-                aria-label="More schedule actions"
-              />
-            }
-          />
+          {!compactSummary && canEdit ? pasteFromExcelControl : null}
+          {!compactSummary ? (
+            <Menu
+              align="end"
+              menuItems={[
+                ...(autoFillMenuItem ? [autoFillMenuItem] : []),
+                ...schedulePreferenceItems,
+                ...moreMenuItems,
+              ]}
+              TriggeringButton={
+                <Button
+                  variant="tertiary"
+                  svg={MoreHorizontal}
+                  iconSize="sm"
+                  aria-label="More schedule actions"
+                />
+              }
+            />
+          ) : null}
         </div>
       </div>
     </div>

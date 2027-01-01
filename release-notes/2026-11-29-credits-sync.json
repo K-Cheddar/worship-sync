@@ -3,5 +3,5 @@
   "date": "2026-11-29",
   "type": "improved",
   "title": "More reliable credits syncing",
-  "description": "Credits, overlays, and outline changes stay in sync across controllers, while overlapping saved edits remain available to retry."
+  "description": "Credits, overlays, and outline changes stay in sync across controllers. Large background catch-ups reduce peak memory pressure while established content stays available offline and saved edits remain available to retry."
 }

@@ -1,0 +1,7 @@
+{
+  "id": "bible-setup-recovery-2026-12-14",
+  "date": "2026-12-30",
+  "type": "fixed",
+  "title": "Bible setup and passage selection",
+  "description": "Bible setup stays ready as you move between pages, and failed syncs offer a clear retry. On phones, a four-column selector makes passages easier to choose."
+}

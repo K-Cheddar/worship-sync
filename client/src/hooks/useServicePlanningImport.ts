@@ -69,6 +69,8 @@ import { getChurchResource } from "../api/auth";
 import type { ChurchResource } from "../types/churchResource";
 import { getServicePlanElementContentResources } from "../types/servicePlan";
 import { getServicePlanChurchResourceId } from "../pages/Services/servicePlanResources";
+import { useChurchBibleVersion } from "../context/churchBibleVersion";
+import { DEFAULT_BIBLE_VERSION } from "../utils/bibleVersions";
 
 export type ServicePlanningImportOptions = {
   overlays: boolean;
@@ -156,6 +158,8 @@ export const useServicePlanningImport = () => {
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const { db, bibleDb } = useContext(ControllerInfoContext) || {};
+  const churchBibleVersion = useChurchBibleVersion();
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const { churchIntegrations, churchIntegrationsStatus, churchId } =
     useContext(GlobalInfoContext) || {};
   const isNativeOverlayMappingReady =
@@ -228,6 +232,7 @@ export const useServicePlanningImport = () => {
         elements: [],
       },
     ): Promise<ServiceOutline> => {
+      const defaultBibleVersion = await refreshChurchBibleVersion();
       // A saved WorshipSync plan is native data. Build its controller model
       // even when the optional URL importer is disabled or its settings have
       // not loaded yet. Existing mapping rules are still honored when present.
@@ -310,6 +315,7 @@ export const useServicePlanningImport = () => {
         nativeOverlayCandidates: nativeOverlayMapping.overlayCandidates,
         overlayLibrary,
         nativeOverlaySummary: nativeOverlayMapping.summary,
+        defaultBibleVersion,
       });
       preview.nativeOverlayMappingKey = mappingKey;
       preview.overlayPlan = preview.overlayPlan.map((step) =>
@@ -327,7 +333,7 @@ export const useServicePlanningImport = () => {
         preview,
       };
     },
-    [churchId, currentServicePlanning, db, nativeOverlayMappingKey, store],
+    [refreshChurchBibleVersion, churchId, currentServicePlanning, db, nativeOverlayMappingKey, store],
   );
 
   const applyPersistedOverlayUpdate = useCallback(
@@ -487,6 +493,7 @@ export const useServicePlanningImport = () => {
   const runOutlineInsert = useCallback(
     async (
       outlineCandidates: OutlineItemCandidate[],
+      defaultBibleVersion: string,
     ): Promise<{ inserted: number }> => {
       const currentList = [...store.getState().undoable.present.itemList.list];
       const customDocumentsById = new Map(
@@ -517,6 +524,7 @@ export const useServicePlanningImport = () => {
         defaultBibleMediaInfo: defaultBibleBackground.mediaInfo,
         defaultBibleBackgroundBrightness,
         defaultBibleFontMode,
+        defaultBibleVersion,
       });
 
       if (result.listChanged) {
@@ -640,6 +648,7 @@ export const useServicePlanningImport = () => {
   const executeOutlineSyncStep = useCallback(
     async (
       step: ServicePlanningOutlineSyncStep,
+      defaultBibleVersion = churchBibleVersion.defaultBibleVersion,
     ): Promise<{
       inserted: number;
       activeLabel: string;
@@ -656,6 +665,7 @@ export const useServicePlanningImport = () => {
         defaultBibleMediaInfo: defaultBibleBackground.mediaInfo,
         defaultBibleBackgroundBrightness,
         defaultBibleFontMode,
+        defaultBibleVersion,
       });
 
       if (result.listChanged) {
@@ -690,6 +700,7 @@ export const useServicePlanningImport = () => {
       defaultBibleBackground.mediaInfo,
       defaultBibleBackgroundBrightness,
       defaultBibleFontMode,
+      churchBibleVersion.defaultBibleVersion,
       dispatch,
       store,
     ],
@@ -933,6 +944,11 @@ export const useServicePlanningImport = () => {
         throw new Error(SERVICE_PLANNING_DISABLED_MESSAGE);
       }
 
+      // A run that creates several Bible items uses one church-default snapshot.
+      const defaultBibleVersion = options.outline
+        ? await refreshChurchBibleVersion()
+        : DEFAULT_BIBLE_VERSION;
+
       let overlaysUpdated = 0;
       let overlaysSkipped = 0;
       let outlineInserted = 0;
@@ -971,7 +987,10 @@ export const useServicePlanningImport = () => {
       }
 
       if (options.outline) {
-        const result = await runOutlineInsert(preview.outlineCandidates);
+        const result = await runOutlineInsert(
+          preview.outlineCandidates,
+          defaultBibleVersion,
+        );
         outlineInserted = result.inserted;
       }
 
@@ -980,6 +999,7 @@ export const useServicePlanningImport = () => {
     [
       churchIntegrations,
       churchIntegrationsStatus,
+      refreshChurchBibleVersion,
       runOverlaySync,
       planOverlaySyncSteps,
       executeOverlaySyncStep,

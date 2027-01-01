@@ -1,6 +1,6 @@
 import ControllerItemInitialization from "../Controller/ControllerItemInitialization";
 import { isControllerWorkspacePath } from "../../utils/controllerWorkspace";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef } from "react";
 import {
   DndContext,
 } from "@dnd-kit/core";
@@ -12,9 +12,9 @@ import {
   useLocation,
   useParams,
 } from "react-router-dom";
-import cn from "classnames";
-import { ArrowRightFromLine, ArrowLeftFromLine } from "lucide-react";
 import ControllerPageShell from "../../components/ControllerPageShell/ControllerPageShell";
+import ControllerPanelNavigation from "../../components/ControllerPanelNavigation/ControllerPanelNavigation";
+import { useControllerPanelNavigation } from "../../components/ControllerPanelNavigation/useControllerPanelNavigation";
 import ServiceItems from "../../containers/ServiceItems/ServiceItems";
 import EditorButtons from "../../containers/PanelButtons/PanelButtons";
 import Songs from "../../containers/Songs/Songs";
@@ -30,7 +30,6 @@ import Displays from "../Controller/Displays";
 import Media from "../../containers/Media/Media";
 import TransmitHandler from "../../containers/TransmitHandler/TransmitHandler";
 import LyricsEditor from "../../containers/ItemEditor/LyricsEditor";
-import Button from "../../components/Button/Button";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { useDispatch, useSelector } from "../../hooks";
@@ -47,7 +46,6 @@ import {
   isKnownControllerProfile,
 } from "../../utils/controllerProfiles";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
-import { sidePanelInteractionShouldRemainOpen } from "../../utils/sidePanelDismiss";
 import { useSensors } from "../../utils/dndUtils";
 import {
   presentationCollisionDetection,
@@ -83,9 +81,15 @@ const AuxControllerBody = () => {
   const scrollbarWidth = useSelector(
     (state) => state.undoable.present.preferences.scrollbarWidth,
   );
+  const isLyricsEditorOpen = useSelector(
+    (state) => state.undoable.present.item.isLyricsEditorOpen,
+  );
 
-  const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(false);
-  const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
+  const {
+    activePanel,
+    togglePanel,
+    handleRootClick: handlePanelRootClick,
+  } = useControllerPanelNavigation();
   const leftPanelRef = useRef<HTMLDivElement | null>(null);
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
 
@@ -96,22 +100,20 @@ const AuxControllerBody = () => {
   }, [location.pathname, dispatch]);
 
   const handleElementClick = (element: React.MouseEvent) => {
-    if (
-      !sidePanelInteractionShouldRemainOpen(leftPanelRef, element) &&
-      isLeftPanelOpen
-    ) {
-      setIsLeftPanelOpen(false);
-    }
-    if (
-      !sidePanelInteractionShouldRemainOpen(rightPanelRef, element) &&
-      isRightPanelOpen
-    ) {
-      setIsRightPanelOpen(false);
-    }
+    handlePanelRootClick(element, {
+      left: leftPanelRef,
+      right: rightPanelRef,
+    });
   };
 
   const canDrive = !isViewOnlyAccess(access);
   const sensors = useSensors();
+  const panelNavigationItems = [
+    { side: "left" as const, label: "Outline", panelId: "aux-left-panel" },
+    ...(canDrive
+      ? [{ side: "right" as const, label: "Media", panelId: "aux-right-panel" }]
+      : []),
+  ];
 
   return (
     <ControllerPageShell
@@ -123,32 +125,26 @@ const AuxControllerBody = () => {
       subscribeToStartupActivity={subscribeToStartupActivity}
       scrollbarWidth={scrollbarWidth}
       toolbarVariant="aux"
+      hideToolbar={isLyricsEditorOpen}
       onRootClick={handleElementClick}
       layoutRef={layoutRef}
+      mobilePanelNavigation={
+        <ControllerPanelNavigation
+          activePanel={activePanel}
+          items={panelNavigationItems}
+          onToggle={togglePanel}
+        />
+      }
     >
       <ControllerItemInitialization />
       <ControllerMediaPreparationPublisher />
       <ServicePlanningSyncFloatingWindow allowOverlaySync={false} />
       {(access === "full" || access === "music") && <LyricsEditor />}
-      <Button
-        className="z-10 mr-2 h-1/4 lg:hidden"
-        svg={isLeftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
-        onClick={() => setIsLeftPanelOpen(!isLeftPanelOpen)}
-      />
       <div
-        className={cn(
-          "flex h-full flex-col border-r-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[15%] max-lg:absolute max-lg:left-0",
-          isLeftPanelOpen ? "w-[60%] max-lg:z-10" : "w-0 max-lg:z-[-1]",
-        )}
+        id="aux-left-panel"
         ref={leftPanelRef}
+        className={`flex h-full min-h-0 min-w-0 flex-col border-r-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[15%] max-lg:absolute max-lg:inset-y-0 max-lg:left-0 ${activePanel === "left" ? "w-[60%] max-lg:z-20" : "w-0 max-lg:z-[-1]"}`}
       >
-        <Button
-          className="mb-2 justify-center text-sm lg:hidden"
-          svg={isLeftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
-          onClick={() => setIsLeftPanelOpen(!isLeftPanelOpen)}
-        >
-          Close Panel
-        </Button>
         {/* Custom items first: this controller's content is usually its own,
             but the shared library stays reachable. Overlays are deliberately
             absent — they belong to the stream. */}
@@ -165,7 +161,7 @@ const AuxControllerBody = () => {
           sensors={sensors}
           collisionDetection={presentationCollisionDetection}
         >
-          <div className="relative flex h-full min-h-0 w-[60%] flex-1 flex-col overflow-hidden">
+          <div className="relative flex h-full min-h-0 w-[60%] max-lg:w-full flex-1 flex-col overflow-hidden">
             {!isProfileKnown && (
               <p className="border-b-2 border-gray-500 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
                 Still loading this controller&rsquo;s settings, so it cannot
@@ -194,29 +190,11 @@ const AuxControllerBody = () => {
 
           {canDrive && (
             <>
-              <Button
-                className="z-10 ml-2 h-1/4 justify-center text-sm lg:hidden"
-                svg={isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
-                onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-              />
               <div
-                className={cn(
-                  "flex h-full min-h-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[25%] max-lg:absolute max-lg:right-0",
-                  isRightPanelOpen
-                    ? "w-[65%] max-lg:z-10"
-                    : "w-0 max-lg:z-[-1]",
-                )}
+                id="aux-right-panel"
                 ref={rightPanelRef}
+                className={`flex h-full min-h-0 min-w-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas transition-all lg:w-[25%] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 ${activePanel === "right" ? "w-[65%] max-lg:z-20" : "w-0 max-lg:z-[-1]"}`}
               >
-                <Button
-                  className="mb-2 justify-center text-sm lg:hidden"
-                  svg={
-                    isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine
-                  }
-                  onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-                >
-                  Close Panel
-                </Button>
                 <TransmitHandler maxQuickLinks={4} />
                 <Media variant="panel" />
               </div>

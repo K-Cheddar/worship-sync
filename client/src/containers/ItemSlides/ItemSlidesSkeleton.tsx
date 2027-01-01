@@ -26,7 +26,7 @@ const ItemSlidesSkeleton = ({
       >
         <div className="animate-pulse">
           {/* ItemSlide h4: rounded-t-md, px-2, centered title */}
-          <div className="flex min-h-8 w-full items-center justify-center rounded-t-md bg-white/10 px-2" />
+          <div className="flex min-h-[32px] w-full items-center justify-center rounded-t-md bg-white/10 px-2" />
           {/* DisplayWindow: aspect-video, border-gray-500, dark stage */}
           <div className="aspect-video w-full border border-gray-500 bg-black/50" />
         </div>

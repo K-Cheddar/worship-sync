@@ -111,7 +111,7 @@ export function startPreferencesProjection(
       ),
     };
 
-    if (!hasSamePersistedValue(state.preferences, merged.preferences)) {
+    if (!initialized || !hasSamePersistedValue(state.preferences, merged.preferences)) {
       store.dispatch(preferencesSlice.actions.initiatePreferences({
         preferences: merged.preferences,
         isMusic: options.isMusic,
@@ -148,11 +148,13 @@ export function startPreferencesProjection(
     reading = true;
     dirty = false;
     const generation = ++readGeneration;
+    let readFailed = false;
     try {
       const saved = await readSavedSettings(db);
       if (!current() || generation !== readGeneration) return;
       apply(saved);
     } catch (error) {
+      readFailed = true;
       if (!current()) return;
       options.onError?.(error);
       if (!initialized) {
@@ -161,7 +163,7 @@ export function startPreferencesProjection(
       dirty = true;
     } finally {
       reading = false;
-      if (dirty) schedule(initialized ? 1000 : 0);
+      if (dirty) schedule(readFailed ? 1000 : 0);
     }
   };
 

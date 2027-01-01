@@ -34,6 +34,7 @@ const TeamsSchedulesPage = () => {
     refresh,
     serviceTimeZone,
     availableNavSections,
+    candidateRosterDataReady,
   } = useTeamsPage();
   const { requestNavigation } = useTeamsNavigationGuard();
   const selectedSchedule = pageData.schedules.find(
@@ -111,6 +112,10 @@ const TeamsSchedulesPage = () => {
       })),
     };
   }, [availabilityByMemberId, pageData, scopedScheduleAvailability]);
+  const availableRosterCandidates = canEditTeams
+    ? pageData.members
+    : pageData.teamRosterCandidateDirectory;
+  const rosterCandidates = candidateRosterDataReady ? availableRosterCandidates : [];
   const canEditMember = useCallback(
     (member: TeamRosterMember) =>
       canEditTeams || editableMemberIds.has(member.memberId),
@@ -137,6 +142,8 @@ const TeamsSchedulesPage = () => {
     ) :
     <ScheduleTab
       data={scheduleData}
+      candidateDirectory={rosterCandidates}
+      rosterMembersComplete={candidateRosterDataReady && pageData.rosterMembersComplete}
       serviceTimeZone={serviceTimeZone}
       canEdit={canEditTeams || canEditSelectedSchedule}
       // Drives the default team filter: someone scoped to a single team gets

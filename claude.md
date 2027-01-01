@@ -1,9 +1,7 @@
-# Claude (assistant) context
+# Claude context
 
-**Authoritative guidance for agents in this repository lives in [`AGENTS.md`](./AGENTS.md).**
+AGENTS.md is the authoritative source for repository-wide execution principles, risk classification, verification, completion, and global product safeguards. Read it before substantive work.
 
-Before doing substantive work here, read **`AGENTS.md`** in full. It defines product context, review priorities, non-negotiables (live worship workflow, regression risk, UX, performance), TypeScript and testing expectations, repo-specific client/server notes, and brand voice for user-facing copy.
+Detailed domain guidance belongs to the relevant canonical, versioned skill under .agents/skills/ and its references. Read only the skills whose failure mechanisms reach the task. The brand voice skill owns detailed copy guidance; the overlay-synchronization skill owns overlay state and Firebase guidance.
 
-If anything in other docs or chat conflicts with **`AGENTS.md`**, follow **`AGENTS.md`**.
-
-Workspace rules under `.cursor/rules/` reference **`AGENTS.md`** via `@AGENTS.md` and do not duplicate its content. Update **`AGENTS.md`** when changing standards.
+Workspace rules under .cursor/rules/ point to AGENTS.md. Keep them as routing guidance rather than duplicating global or specialist instructions. Update the document that owns a rule and link to it from other guidance.

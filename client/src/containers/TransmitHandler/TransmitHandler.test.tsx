@@ -102,6 +102,7 @@ describe("TransmitHandler", () => {
 
     expect(screen.queryByText("Clear All")).not.toBeInTheDocument();
     expect(screen.queryByText("Live on All:")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("bulk-control-toolbar")).not.toBeInTheDocument();
     expect(screen.getByTestId("presentation-stream")).toHaveAttribute(
       "data-hide-quick-links",
       "true",
@@ -151,7 +152,11 @@ describe("TransmitHandler", () => {
       </Provider>,
     );
 
-    expect(screen.getByText("Clear All")).toBeInTheDocument();
+    expect(screen.queryByText("Clear All")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: /Live on All/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("bulk-control-toolbar")).not.toBeInTheDocument();
     expect(screen.getByText("Live:")).toBeInTheDocument();
     expect(screen.getByText("Hide Content:")).toBeInTheDocument();
     expect(

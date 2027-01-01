@@ -1,6 +1,7 @@
 type PresenceInventory = {
   token: symbol;
   controllerHostIds: string[] | null;
+  applicationHostIds: string[] | null;
   observedAt: number;
 };
 
@@ -34,15 +35,24 @@ export const getControllerPresenceScope = (churchId: string, database: string) =
  */
 export const beginActiveControllerPresence = (scope: string) => {
   const token = Symbol(scope);
-  inventories.set(scope, { token, controllerHostIds: null, observedAt: 0 });
+  inventories.set(scope, {
+    token,
+    controllerHostIds: null,
+    applicationHostIds: null,
+    observedAt: 0,
+  });
   notifyPresenceChanged();
 
   return {
-    publish: (controllerHostIds: string[] | null) => {
+    publish: (
+      controllerHostIds: string[] | null,
+      applicationHostIds: string[] | null = controllerHostIds,
+    ) => {
       if (inventories.get(scope)?.token !== token) return;
       inventories.set(scope, {
         token,
         controllerHostIds,
+        applicationHostIds,
         observedAt: Date.now(),
       });
       notifyPresenceChanged();
@@ -55,6 +65,55 @@ export const beginActiveControllerPresence = (scope: string) => {
     },
   };
 };
+
+/** True only when a fresh RTDB snapshot shows no other app session for this tenant. */
+export const isOnlyActiveContentDatabaseClient = (
+  scope: string,
+  hostId: string,
+  now = Date.now(),
+): boolean => {
+  return getContentDatabaseClientPresence(scope, hostId, now) === "exclusive";
+};
+
+export const getContentDatabaseClientPresence = (
+  scope: string,
+  hostId: string,
+  now = Date.now(),
+): "unknown" | "exclusive" | "busy" => {
+  const inventory = inventories.get(scope);
+  const hostIds = inventory?.applicationHostIds;
+  if (
+    !inventory ||
+    !hostIds ||
+    !hostId ||
+    now < inventory.observedAt ||
+    now - inventory.observedAt > MAX_PRESENCE_SNAPSHOT_AGE_MS
+  ) return "unknown";
+  if (!hostIds.includes(hostId)) return "unknown";
+  return hostIds.every((id) => id === hostId) ? "exclusive" : "busy";
+};
+
+export const waitForExclusiveContentDatabaseClient = (
+  scope: string,
+  hostId: string,
+  timeoutMs = 10_000,
+) => new Promise<boolean>((resolve) => {
+  let finished = false;
+  const finish = (exclusive: boolean) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timeout);
+    unsubscribe();
+    resolve(exclusive);
+  };
+  const check = () => {
+    const state = getContentDatabaseClientPresence(scope, hostId);
+    if (state === "exclusive") finish(true);
+  };
+  const unsubscribe = subscribeToActiveControllerPresence(check);
+  const timeout = setTimeout(() => finish(false), timeoutMs);
+  check();
+});
 
 /** True only when a complete presence snapshot proves this is the sole Controller. */
 export const isOnlyActiveController = (

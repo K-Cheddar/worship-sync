@@ -43,7 +43,7 @@ import {
   setHumanApiToken,
   setPendingEmailCodeSignInMethod,
 } from "../utils/authStorage";
-import { isPackagedElectronRenderer } from "../utils/environment";
+import { usesHumanBearerAuthentication } from "../utils/environment";
 import {
   getAuthRedirectToFromState,
   setPublicShellAuthReturnPath,
@@ -52,7 +52,11 @@ import {
   assignOperatorAppLocation,
   isPublicPathShell,
 } from "../utils/operatorAppNavigation";
-import { getTrustedDeviceLabel } from "../utils/deviceInfo";
+import {
+  getAuthClientPlatform,
+  getAuthClientType,
+  getTrustedDeviceLabel,
+} from "../utils/deviceInfo";
 import {
   INVALID_EMAIL_FORMAT_MESSAGE,
   isValidEmailFormat,
@@ -65,6 +69,7 @@ import {
 import { createSmsConsentCapabilities } from "../utils/smsConsentCapabilities";
 import { formatUsPhoneInput } from "../utils/phoneNumber";
 import Checkbox from "../components/Checkbox/Checkbox";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 
 const INVITE_TOKEN_STORAGE_KEY = "worshipsync_pending_invite_token";
 const INVITE_RECOVERY_STORAGE_KEY = "worshipsync_invite_recovery";
@@ -160,6 +165,8 @@ const getInviteFlowErrorMessage = (
 };
 
 const InviteAccept = () => {
+  const capabilities = getPlatformCapabilities();
+  const supportsInviteProviderAuthentication = capabilities.externalProviderAuthentication && capabilities.surface !== "capacitor";
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const context = useContext(GlobalInfoContext);
@@ -489,6 +496,8 @@ const InviteAccept = () => {
     const session = await createHumanSession({
       idToken,
       deviceId: getOrCreateDeviceId(),
+      clientType: getAuthClientType(),
+      clientPlatform: getAuthClientPlatform(),
       userAgent: navigator.userAgent,
       platform: navigator.platform,
       deviceLabel: getTrustedDeviceLabel(),
@@ -497,8 +506,8 @@ const InviteAccept = () => {
 
     clearCredentials();
     if (session.bootstrap) {
-      if (isPackagedElectronRenderer() && session.humanApiToken) {
-        setHumanApiToken(session.humanApiToken);
+      if (usesHumanBearerAuthentication() && session.humanApiToken) {
+        await setHumanApiToken(session.humanApiToken);
       }
       await context?.refreshAuthBootstrap();
       const confirmed = await getAuthBootstrap({
@@ -1033,6 +1042,7 @@ const InviteAccept = () => {
   };
 
   const handleProviderSignInAndAccept = async (method: "google" | "microsoft") => {
+    if (!supportsInviteProviderAuthentication) return;
     if (!token) {
       setErrorMessage("This invite link is missing its token.");
       return;
@@ -1314,7 +1324,8 @@ const InviteAccept = () => {
           </div>
         ) : (
           <form onSubmit={handleFormSubmit} noValidate>
-            <div className="mt-4 grid grid-cols-1 gap-2">
+            {supportsInviteProviderAuthentication ? (
+              <div className="mt-4 grid grid-cols-1 gap-2">
               <Button
                 type="button"
                 variant="primary"
@@ -1339,9 +1350,18 @@ const InviteAccept = () => {
               >
                 Continue with Microsoft
               </Button>
-            </div>
+              </div>
+            ) : (
+              <p className="mt-4 text-center text-sm text-gray-400">
+                {capabilities.surface === "capacitor"
+                  ? "For Google or Microsoft, sign in to WorshipSync first, then return to this invite."
+                  : "Google and Microsoft sign-in aren’t available in this app yet."}
+              </p>
+            )}
             <p className="mt-3 text-center text-xs text-gray-400">
-              Or create an email/password account
+              {supportsInviteProviderAuthentication
+                ? "Or create an email/password account"
+                : "Create your account with email and password"}
             </p>
             <div className="mt-4 flex flex-col gap-3">
               <Input

@@ -249,6 +249,12 @@ export const getTwilioServerReadiness = ({ config, env = process.env } = {}) => 
 };
 
 export const createSmsProviderForConfig = ({ config, env = process.env } = {}) => {
+  if (env.WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY === "true") {
+    const error = new Error("External SMS delivery is disabled for this development server.");
+    error.statusCode = 503;
+    error.code = "external_delivery_disabled";
+    throw error;
+  }
   const credentials = resolveTwilioAccountConfiguration({ config, env });
   const senderPhoneNumber = String(config?.senderPhoneNumber || "").trim();
   const messagingServiceId = String(config?.messagingServiceId || "").trim();

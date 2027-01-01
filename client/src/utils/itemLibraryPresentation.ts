@@ -8,6 +8,35 @@ export type ItemLibraryAuditDisplay = {
   updatedBy: string;
 };
 
+export type CompactItemLibraryMetadataOptions = {
+  sortField: ItemLibrarySortField;
+  auditDisplay?: ItemLibraryAuditDisplay;
+  artistName?: string;
+  songKey?: string;
+  arrangementCount?: number;
+};
+
+/** Builds the compact row's single, visible secondary metadata line. */
+export const getCompactItemLibraryMetadata = ({
+  sortField,
+  auditDisplay,
+  artistName,
+  songKey,
+  arrangementCount,
+}: CompactItemLibraryMetadataOptions): string => {
+  const details: string[] = [];
+  if (auditDisplay) details.push(`Updated ${auditDisplay.updatedAt}`);
+  if (sortField === "updatedBy" && auditDisplay) details.push(auditDisplay.updatedBy);
+
+  const artist = artistName?.trim();
+  if (artist) details.push(artist);
+  const key = songKey?.trim();
+  if (key) details.push(`Key ${key}`);
+  if ((arrangementCount ?? 0) > 1) details.push(`${arrangementCount} arrangements`);
+
+  return details.join(" · ");
+};
+
 /** Map displayed result objects back to their first index in the unsorted source list. */
 export const getItemLibrarySourceIndices = <T,>(items: readonly T[]): ReadonlyMap<T, number> => {
   const indices = new Map<T, number>();

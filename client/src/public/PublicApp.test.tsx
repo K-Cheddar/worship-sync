@@ -157,9 +157,12 @@ describe("PublicApp public service route", () => {
     expect(screen.getByText("Lead vocal cue")).toBeInTheDocument();
     expect(screen.getByText("Keyboard cue")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Filter role notes" }));
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    await user.click(await screen.findByRole("menuitem", { name: "Filter by role" }));
     await screen.findByRole("region", { name: "Role options" });
     await user.click(screen.getByRole("button", { name: "Lead vocal" }));
+    await user.keyboard("{Escape}");
 
     expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
     expect(screen.getByText("Lead vocal cue")).toBeInTheDocument();
@@ -167,13 +170,17 @@ describe("PublicApp public service route", () => {
     expect(screen.getByRole("main")).toBeInTheDocument();
     expect(screen.queryByText("This section could not load.")).not.toBeInTheDocument();
 
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("region", { name: "Role options" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Filter role notes: Lead vocal" })).toHaveFocus();
-
-    await user.click(screen.getByRole("button", { name: "Filter role notes: Lead vocal" }));
+    const activeFilter = screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by role: Lead vocal",
+    });
+    expect(activeFilter).toBeInTheDocument();
+    await user.click(activeFilter);
+    await user.click(await screen.findByRole("menuitem", { name: "Filter by role" }));
     expect(await screen.findByRole("region", { name: "Role options" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Lead vocal" })).toHaveAttribute("aria-pressed", "true");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /Clear Notes filter:/i }));
+    expect(screen.getByText("Keyboard cue")).toBeInTheDocument();
     expect(screen.queryByText("This section could not load.")).not.toBeInTheDocument();
   });
 });

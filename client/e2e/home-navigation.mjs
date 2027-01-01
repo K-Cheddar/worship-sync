@@ -28,6 +28,7 @@ const virtualModules = new Map([
   ["\0home-navigation-outlet", `import React, { useEffect } from "react"; import { Outlet } from "react-router-dom"; export default function RouteOutlet(){ useEffect(()=>{ window.__controllerWrapperMounts = (window.__controllerWrapperMounts || 0) + 1; },[]); return React.createElement(Outlet); }`],
   ["\0home-navigation-update", `export default function WebUpdateCoordinator(){ return null; }`],
   ["\0home-navigation-user", `import React from "react"; export default function UserSection(){ return React.createElement("span", null, "Fixture account"); }`],
+  ["\0home-navigation-timezone", `export const useChurchServiceTimeZone=()=>({status:"ready",timeZone:"America/New_York",isConfigured:true,legacyTimeZoneSuggestion:null,refreshIssue:null,refresh:async()=>{},adoptSavedTimeZone:()=>{}});`],
   ["\0home-navigation-install", `export const useAppInstallChrome=()=>({installMenuItems:[],installHelpDialogs:null});`],
   ["\0home-navigation-hooks", `export { useSelector } from "react-redux";`],
   ["\0home-navigation-about", `export const useAboutChangelogMenu=()=>({aboutChangelogMenuItems:[],aboutChangelogModals:null,updateReadyVersion:""});`],
@@ -44,10 +45,12 @@ const fixturePlugin = {
       if (routeLabels.has(source)) return `\0home-navigation-route:${source}`;
     }
     if (normalizedImporter.endsWith("/src/pages/Home.tsx")) {
-      if (source === "../containers/Toolbar/ToolbarElements/UserSection") return "\0home-navigation-user";
       if (source === "../hooks/useAppInstallChrome") return "\0home-navigation-install";
       if (source === "../hooks") return "\0home-navigation-hooks";
+      if (source === "../context/churchServiceTimeZone") return "\0home-navigation-timezone";
     }
+    if (normalizedImporter.endsWith("/src/components/AppToolbar/AppToolbar.tsx") &&
+      source.includes("ToolbarElements/UserSection")) return "\0home-navigation-user";
     if (normalizedImporter.endsWith("/src/components/HomeToolbarMenu/HomeToolbarMenu.tsx")) {
       if (source === "../../hooks/useAboutChangelogMenu") return "\0home-navigation-about";
       if (source === "../../hooks/useInterfaceZoom") return "\0home-navigation-zoom";
@@ -92,6 +95,9 @@ try {
     const page = await context.newPage();
     const pageErrors = [];
     const requests = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") console.error("HOME BROWSER CONSOLE", message.text());
+    });
     page.on("pageerror", (error) => pageErrors.push(error.message));
     page.on("request", (request) => requests.push({
       url: request.url(),
@@ -99,7 +105,13 @@ try {
       method: request.method(),
     }));
     await page.goto(`http://127.0.0.1:3117/e2e/home-navigation-entry.html${query}#/home`);
-    await page.getByRole("heading", { name: "Management" }).waitFor();
+    try {
+      await page.getByRole("heading", { name: "Home" }).waitFor({ timeout: 6000 });
+    } catch (error) {
+      console.error("Home fixture page:", page.url(), await page.locator("body").innerText());
+      console.error("Page errors:", pageErrors);
+      throw error;
+    }
     return { context, page, pageErrors, requests };
   };
 
@@ -224,7 +236,7 @@ try {
     await fixture.page.getByTestId("fixture-route").filter({ hasText: route }).waitFor();
     await fixture.page.getByRole("button", { name: "Open menu" }).click();
     await fixture.page.getByRole("menuitem", { name: /^Home$/ }).click();
-    await fixture.page.getByRole("heading", { name: "Management" }).waitFor();
+    await fixture.page.getByRole("heading", { name: "Home" }).waitFor();
     assert.equal(await fixture.page.evaluate(() => window.location.hash), "#/home", `${session} should remain on the Home route`);
     assert.equal(fixture.pageErrors.length, 0, `${session} browser fixture raised: ${fixture.pageErrors.join("; ")}`);
     await fixture.context.close();

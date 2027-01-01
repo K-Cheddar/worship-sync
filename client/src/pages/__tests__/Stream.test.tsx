@@ -6,7 +6,11 @@ import Stream from "../Stream";
 import {
   fromLegacyPresentationShape,
   presentationSlice,
+  selectOutputSlot,
+  setStreamItemContentBlocked,
+  syncOutputSlots,
   toLegacyPresentationShape,
+  updateOutputsFromRemote,
 } from "../../store/presentationSlice";
 import { timersSlice } from "../../store/timersSlice";
 
@@ -82,5 +86,39 @@ describe("Stream page", () => {
     expect(stage).toHaveAttribute("data-item-blocked", "true");
     expect(stage).toHaveAttribute("data-participant", "Alex");
     expect(stage).toHaveAttribute("data-board-post", "Hello stream");
+  });
+
+  it("uses the source's content-blocked state while preserving the stream destination's own stage", () => {
+    const store = createStore();
+    store.dispatch(
+      syncOutputSlots([
+        { id: "stream", type: "stream" },
+        { id: "out_stream", type: "stream" },
+      ]),
+    );
+    store.dispatch(
+      setStreamItemContentBlocked({ value: false, outputIds: ["out_stream"] }),
+    );
+    store.dispatch(
+      updateOutputsFromRemote({
+        stream: { type: "stream", followingOutputId: "out_stream" },
+      }),
+    );
+
+    render(
+      <MemoryRouter>
+        <Provider store={store}>
+          <Stream />
+        </Provider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("stream-display-window")).toHaveAttribute(
+      "data-item-blocked",
+      "false",
+    );
+    expect(
+      selectOutputSlot(store.getState(), "stream", "stream").itemContentBlocked,
+    ).toBe(true);
   });
 });

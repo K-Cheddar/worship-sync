@@ -52,7 +52,15 @@ describe("classifyBoardControllerChange", () => {
   it("routes non-deleted alias docs to the alias path", () => {
     expect(
       classifyBoardControllerChange(
-        { id: "alias:sunday", doc: { aliasId: "sunday" } },
+        {
+          id: "alias:sunday",
+          doc: {
+            _id: "alias:sunday",
+            type: "alias",
+            docType: "board-alias",
+            aliasId: "sunday",
+          },
+        },
         baseContext(),
       ),
     ).toEqual({ type: "alias-doc" });
@@ -71,6 +79,18 @@ describe("classifyBoardControllerChange", () => {
     expect(
       classifyBoardControllerChange({ id: "alias:sunday" }, baseContext()),
     ).toEqual({ type: "reload-aliases-and-selected" });
+  });
+
+  it("classifies a live retired lifecycle marker as an unavailable alias", () => {
+    expect(classifyBoardControllerChange({
+      id: "alias:sunday",
+      doc: {
+        _id: "alias:sunday",
+        type: "alias-lifecycle",
+        docType: "board-alias-lifecycle",
+        lifecycleState: "retired",
+      },
+    }, baseContext())).toEqual({ type: "retired-alias" });
   });
 
   it("reloads selected view for board docs in the selected alias", () => {

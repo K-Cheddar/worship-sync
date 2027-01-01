@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type TransitionEvent, type UIEvent } from "react";
 import { useLocation } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
-import Icon from "../Icon/Icon";
-import HomeToolbarMenu from "../HomeToolbarMenu/HomeToolbarMenu";
-import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
-import { ChurchLogoImg } from "../ChurchLogoImg";
+import AppToolbar from "../AppToolbar/AppToolbar";
+import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../PrimaryNavigation/primaryNavigationShell";
 import type { MenuItemType } from "../../types";
 import type { ChurchToolbarLogoUrls } from "../../utils/churchBranding";
+import type { ContextualPrimaryNavigation } from "../../utils/primaryNavigation";
 
 type AppWorkspaceShellProps = {
   title: string;
@@ -28,6 +28,9 @@ type AppWorkspaceShellProps = {
   compactMobileToolbar?: boolean;
   /** Hide signed-in account controls on accountless public workspaces. */
   showUserSection?: boolean;
+  showPrimaryNavigation?: boolean;
+  /** Replaces global destinations with the current workspace's authorized groups. */
+  contextualPrimaryNavigation?: ContextualPrimaryNavigation;
   className?: string;
   children: ReactNode;
 };
@@ -42,10 +45,11 @@ type CollapsibleWorkspaceContentProps = {
   pathname: string;
   renderHeader: (collapsed: boolean, transitionHandlers: HeaderTransitionHandlers) => ReactNode;
   children: ReactNode;
+  showPrimaryNavigation: boolean;
 };
 
 /** Owns scroll state and listeners only for shells that opt into header collapse. */
-const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children }: CollapsibleWorkspaceContentProps) => {
+const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children, showPrimaryNavigation }: CollapsibleWorkspaceContentProps) => {
   const [collapsedAtPath, setCollapsedAtPath] = useState<string | null>(null);
   const collapsed = collapsedAtPath === pathname;
   const contentRef = useRef<HTMLDivElement>(null);
@@ -258,7 +262,9 @@ const CollapsibleWorkspaceContent = ({ pathname, renderHeader, children }: Colla
         onTransitionEnd: handleHeaderTransition,
         onTransitionCancel: handleHeaderTransition,
       })}
-      {children}
+      <div className={cn("safe-area-workspace-body flex min-h-0 flex-1 flex-col", showPrimaryNavigation && "safe-area-workspace-body-with-nav")}>
+        {children}
+      </div>
     </div>
   );
 };
@@ -280,23 +286,19 @@ const AppWorkspaceShell = ({
   collapseMobileHeader = false,
   compactMobileToolbar = false,
   showUserSection = true,
+  showPrimaryNavigation = false,
+  contextualPrimaryNavigation,
   className,
   children,
 }: AppWorkspaceShellProps) => {
   const { pathname } = useLocation();
-  const logoAlt = churchName ? churchName + " logo" : "Church logo";
-  const compactLogoUrl = toolbarLogos?.compact?.trim() || "";
-  const expandedLogoUrl = toolbarLogos?.expanded?.trim() || compactLogoUrl;
-  const hasDistinctExpandedLogo =
-    Boolean(compactLogoUrl) && compactLogoUrl !== expandedLogoUrl;
-
   const renderHeader = (
     collapsed: boolean,
     transitionHandlers?: HeaderTransitionHandlers,
   ) => (
-    <header
-      aria-label="Application header"
+    <div
       {...transitionHandlers}
+      data-testid="workspace-header-region"
       className={cn(
         collapseMobileHeader
           ? "grid shrink-0 grid-rows-[1fr] transition-[grid-template-rows] duration-200 motion-reduce:transition-none"
@@ -305,83 +307,49 @@ const AppWorkspaceShell = ({
       )}
     >
       <div className={collapseMobileHeader ? "min-h-0 overflow-hidden" : "contents"}>
-        <div
-          data-app-toolbar
-          data-testid="app-workspace-toolbar"
-          className={cn(
-            "relative grid h-[48px] min-h-[48px] w-full shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center border-b border-gray-700",
-            compactMobileToolbar
-              ? "gap-2 px-2 py-0 text-base lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-4 lg:px-6 lg:text-lg"
-              : "gap-2 px-2 py-0 text-base sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-4 sm:px-4 sm:text-lg lg:px-6",
-          )}
-        >
-          <div className="flex min-w-0 items-center gap-1 justify-self-start sm:gap-3">
-            {toolbarNavigation ?? <HomeToolbarMenu mobileMenuRenderer={mobileNavigation} menuRenderer={workspaceNavigation} />}
-            <h1 aria-label={title} data-testid="app-workspace-title" className={cn(
-              "flex min-w-0 items-center gap-1 truncate text-sm font-semibold sm:gap-2 sm:text-lg",
-              compactMobileToolbar && "hidden lg:flex",
-              centerTitleOnMobile && "max-sm:absolute max-sm:left-1/2 max-sm:max-w-[45vw] max-sm:-translate-x-1/2",
-            )}>
-              <Icon svg={icon} size="sm" className={cn("shrink-0 sm:size-5", iconColorClass)} />
-              <span className="truncate sm:hidden">{mobileTitle ?? title}</span>
-              <span className="hidden truncate sm:inline">{title}</span>
-            </h1>
-          </div>
-          <div className={cn(
-            "hidden max-w-[min(26rem,calc(100vw-10rem))] justify-center justify-self-center px-1",
-            compactMobileToolbar ? "lg:flex" : "sm:flex",
-          )}>
-            {compactLogoUrl ? (
-              hasDistinctExpandedLogo ? (
-                <>
-                  <ChurchLogoImg
-                    src={compactLogoUrl}
-                    alt={logoAlt}
-                    variant="account-header"
-                    className="lg:hidden"
-                  />
-                  <ChurchLogoImg
-                    src={expandedLogoUrl}
-                    alt={logoAlt}
-                    variant="account-header"
-                    className="hidden lg:block"
-                  />
-                </>
-              ) : (
-                <ChurchLogoImg
-                  src={compactLogoUrl}
-                  alt={logoAlt}
-                  variant="account-header"
-                />
-              )
-            ) : null}
-          </div>
-          <div className={cn(
-            "flex min-w-0 flex-nowrap items-center justify-end justify-self-end gap-2 lg:gap-4",
-          )}>
-            {toolbarActions}
-            {showUserSection ? <UserSection variant={compactMobileToolbar ? "responsiveCompact" : "compact"} /> : null}
-          </div>
-        </div>
+        <AppToolbar
+          title={title}
+          mobileTitle={mobileTitle}
+          icon={icon}
+          iconColorClass={iconColorClass}
+          toolbarLogos={toolbarLogos}
+          churchName={churchName}
+          actions={toolbarActions}
+          navigation={toolbarNavigation}
+          mobileNavigation={mobileNavigation}
+          workspaceNavigation={workspaceNavigation}
+          compactOnMobile={compactMobileToolbar}
+          centerTitleOnMobile={centerTitleOnMobile}
+          showAccount={showUserSection}
+        />
       </div>
-    </header>
+    </div>
   );
 
   return (
     <main
-      className={cn("flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white", className)}
+      className={cn(
+        "flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white",
+        showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS,
+        className,
+      )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       {collapseMobileHeader ? (
-        <CollapsibleWorkspaceContent pathname={pathname} renderHeader={renderHeader}>
+        <CollapsibleWorkspaceContent pathname={pathname} renderHeader={renderHeader} showPrimaryNavigation={showPrimaryNavigation}>
           {children}
         </CollapsibleWorkspaceContent>
       ) : (
         <div className="mx-auto flex min-h-0 w-full flex-1 flex-col">
           {renderHeader(false)}
-          {children}
+          <div className={cn("safe-area-workspace-body flex min-h-0 flex-1 flex-col", showPrimaryNavigation && "safe-area-workspace-body-with-nav")}>
+            {children}
+          </div>
         </div>
       )}
+      {showPrimaryNavigation ? (
+        <PrimaryNavigation contextual={contextualPrimaryNavigation} />
+      ) : null}
     </main>
   );
 };

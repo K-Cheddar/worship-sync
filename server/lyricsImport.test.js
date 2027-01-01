@@ -88,6 +88,57 @@ test("getGeniusTrack resolves to null when the lyrics page has no lyrics contain
   );
 });
 
+test("getGeniusTrack extracts lyrics from malformed upstream HTML", async () => {
+  const service = createLyricsImportService({
+    geniusAccessToken: "test-token",
+  });
+
+  await withMockedAxiosGet(
+    async (url) => {
+      if (url.startsWith("https://api.genius.com/search")) {
+        return {
+          data: {
+            response: {
+              hits: [
+                {
+                  type: "song",
+                  result: {
+                    id: 43,
+                    url: "https://genius.com/chris-tomlin-amazing-grace-lyrics",
+                    title: "Amazing Grace",
+                    primary_artist: { name: "Chris Tomlin" },
+                    instrumental: false,
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+
+      return {
+        status: 200,
+        data:
+          '<div id="lyrics-root"><div data-lyrics-container="true">' +
+          '<div data-exclude-from-selection="true">\uDC00\uDC00</div>' +
+          "1 Contributor Amazing Grace Lyrics<br>[Verse 1]<br>" +
+          "Amazing grace<br>How sweet the sound",
+      };
+    },
+    async () => {
+      const track = await service.getGeniusTrack({
+        track_name: "Amazing Grace",
+        artist_name: "Chris Tomlin",
+      });
+
+      assert.equal(
+        track?.plainLyrics,
+        "[Verse 1]\nAmazing grace\nHow sweet the sound",
+      );
+    },
+  );
+});
+
 test("getGeniusTrack preserves chart labels while removing the Genius preamble", async () => {
   const service = createLyricsImportService({
     geniusAccessToken: "test-token",

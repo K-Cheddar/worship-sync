@@ -1,0 +1,7 @@
+{
+  "id": "controller-database-auth-recovery",
+  "date": "2026-12-31",
+  "type": "fixed",
+  "title": "Keep sync recovery controls available",
+  "description": "Database connection alerts no longer cover controller navigation, and authentication failures offer sign-in or an available Electron update."
+}

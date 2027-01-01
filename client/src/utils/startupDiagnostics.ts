@@ -111,10 +111,117 @@ export const resolveStartupDatabasePlan = (
   sequential: mode === "sequential",
 });
 
+export type ReplicationOptions = {
+  batch_size: number;
+  batches_limit: number;
+};
+
+/** Browser and Electron budgets stay at their existing throughput settings. */
 export const REPLICATION_OPTIONS = {
   content: { batch_size: 150, batches_limit: 15 },
+  contentLive: { batch_size: 40, batches_limit: 5 },
+  contentRetry: { batch_size: 50, batches_limit: 10 },
   bible: { batch_size: 1000, batches_limit: 25 },
+  bibleLive: { batch_size: 1000, batches_limit: 25 },
+  board: { batch_size: 100, batches_limit: 10 },
+  boardLive: { batch_size: 40, batches_limit: 5 },
 } as const;
+
+/** Conservative Cordova SQLite budgets sized for the Android bridge. */
+export const NATIVE_REPLICATION_OPTIONS = {
+  content: { batch_size: 20, batches_limit: 2 },
+  contentLive: { batch_size: 16, batches_limit: 1 },
+  contentRetry: { batch_size: 16, batches_limit: 1 },
+  bible: { batch_size: 64, batches_limit: 1 },
+  bibleLive: { batch_size: 64, batches_limit: 1 },
+  board: { batch_size: 16, batches_limit: 1 },
+  boardLive: { batch_size: 16, batches_limit: 1 },
+} as const;
+
+export const getReplicationOptions = (native: boolean) =>
+  native ? NATIVE_REPLICATION_OPTIONS : REPLICATION_OPTIONS;
+
+type NativeSqliteChangePageSample = {
+  rowCount: number;
+  sqlLimit: number;
+  approximateBridgeBytes: number;
+  durationMs: number;
+  filtered: boolean;
+  oversizedDocument?: boolean;
+};
+
+const nativeSqliteChangeStats = {
+  pages: 0,
+  rows: 0,
+  maxRowsPerPage: 0,
+  lastRowsPerPage: 0,
+  maxSqlLimit: 0,
+  lastSqlLimit: 0,
+  approximateBridgeBytes: 0,
+  maxApproximateBridgeBytes: 0,
+  lastApproximateBridgeBytes: 0,
+  maxQueryDurationMs: 0,
+  filteredPages: 0,
+  oversizedDocuments: 0,
+  activeQueries: 0,
+  peakActiveQueries: 0,
+};
+
+export const beginNativeSqliteChangesQuery = () => {
+  nativeSqliteChangeStats.activeQueries += 1;
+  nativeSqliteChangeStats.peakActiveQueries = Math.max(
+    nativeSqliteChangeStats.peakActiveQueries,
+    nativeSqliteChangeStats.activeQueries,
+  );
+  return nativeSqliteChangeStats.activeQueries;
+};
+
+export const endNativeSqliteChangesQuery = (_token: number | null) => {
+  if (_token === null) return;
+  nativeSqliteChangeStats.activeQueries = Math.max(
+    0,
+    nativeSqliteChangeStats.activeQueries - 1,
+  );
+};
+
+export const recordNativeSqliteChangesPage = (sample: NativeSqliteChangePageSample) => {
+  const rowCount = Number.isSafeInteger(sample.rowCount) && sample.rowCount >= 0
+    ? sample.rowCount
+    : 0;
+  const sqlLimit = Number.isSafeInteger(sample.sqlLimit) && sample.sqlLimit > 0
+    ? sample.sqlLimit
+    : 0;
+  const approximateBridgeBytes = Number.isFinite(sample.approximateBridgeBytes)
+    ? Math.max(0, sample.approximateBridgeBytes)
+    : 0;
+  const durationMs = Number.isFinite(sample.durationMs) ? Math.max(0, sample.durationMs) : 0;
+  nativeSqliteChangeStats.pages += 1;
+  nativeSqliteChangeStats.rows += rowCount;
+  nativeSqliteChangeStats.maxRowsPerPage = Math.max(nativeSqliteChangeStats.maxRowsPerPage, rowCount);
+  nativeSqliteChangeStats.lastRowsPerPage = rowCount;
+  nativeSqliteChangeStats.maxSqlLimit = Math.max(nativeSqliteChangeStats.maxSqlLimit, sqlLimit);
+  nativeSqliteChangeStats.lastSqlLimit = sqlLimit;
+  nativeSqliteChangeStats.approximateBridgeBytes += approximateBridgeBytes;
+  nativeSqliteChangeStats.lastApproximateBridgeBytes = approximateBridgeBytes;
+  nativeSqliteChangeStats.maxApproximateBridgeBytes = Math.max(
+    nativeSqliteChangeStats.maxApproximateBridgeBytes,
+    approximateBridgeBytes,
+  );
+  nativeSqliteChangeStats.maxQueryDurationMs = Math.max(
+    nativeSqliteChangeStats.maxQueryDurationMs,
+    durationMs,
+  );
+  if (sample.filtered) nativeSqliteChangeStats.filteredPages += 1;
+  if (sample.oversizedDocument) nativeSqliteChangeStats.oversizedDocuments += 1;
+  if (isStartupDiagnosticsActive()) {
+    recordStartupAggregate("native-sqlite-changes", {
+      pages: 1,
+      rows: rowCount,
+      approximateBridgeBytes,
+      durationMs,
+    });
+  }
+};
 
 export const getSettledHeapUsageMb = (samples: readonly number[]) => {
   if (samples.length < RECENT_HEAP_SAMPLE_COUNT) return null;
@@ -255,6 +362,7 @@ const getSnapshot = () => ({
     maxMs: Math.round(longTaskMaxMs),
   },
   recentEvents: snapshotEvents(),
+  nativeSqliteChanges: { ...nativeSqliteChangeStats },
   ...(() => {
     const replication = getReplicationDiagnosticsSnapshot(currentMode !== "off");
     return {
@@ -295,6 +403,37 @@ export const setStartupDiagnosticMode = (mode: StartupDiagnosticMode) => {
 
 declare global {
   interface Window {
+    __worshipSyncNativeSqliteDiagnostics?: {
+      beginChangesQuery: typeof beginNativeSqliteChangesQuery;
+      endChangesQuery: typeof endNativeSqliteChangesQuery;
+      recordChangesPage: typeof recordNativeSqliteChangesPage;
+      runChangesProbe?: () => Promise<{
+        visibleDocuments: number;
+        excludedDocuments: number;
+        liveUpdatesObserved: number;
+        oversizedDocumentRejected: boolean;
+        pageCount: number;
+        maxRowsPerPage: number;
+        maxSqlLimit: number;
+        maxApproximateBridgeBytes: number;
+        peakActiveQueries: number;
+        activeQueries: number;
+      }>;
+      runExistingDatabaseChangesProbe?: () => Promise<{
+        databaseOpened: boolean;
+        documentCount: number;
+        changesRead: number;
+        pageCount: number;
+        approximateBridgeBytes: number;
+        maxRowsPerPage: number;
+        lastRowsPerPage: number;
+        lastSqlLimit: number;
+        lastApproximateBridgeBytes: number;
+        sqlLimitHonored: boolean;
+        activeQueries: number;
+        errorKind?: string;
+      }>;
+    };
     __worshipSyncStartupDiagnostics?: {
       getMode: () => StartupDiagnosticMode;
       setMode: (mode: StartupDiagnosticMode) => boolean;
@@ -304,6 +443,20 @@ declare global {
 }
 
 if (typeof window !== "undefined") {
+  window.__worshipSyncNativeSqliteDiagnostics = {
+    beginChangesQuery: beginNativeSqliteChangesQuery,
+    endChangesQuery: endNativeSqliteChangesQuery,
+    recordChangesPage: recordNativeSqliteChangesPage,
+  };
+  if (import.meta.env.MODE === "capacitor-development") {
+    void import("./nativeSqliteChangesProbe").then((probe) => {
+      if (window.__worshipSyncNativeSqliteDiagnostics) {
+        window.__worshipSyncNativeSqliteDiagnostics.runChangesProbe = probe.runNativeSqliteChangesProbe;
+        window.__worshipSyncNativeSqliteDiagnostics.runExistingDatabaseChangesProbe =
+          probe.runExistingDatabaseChangesProbe;
+      }
+    });
+  }
   window.__worshipSyncStartupDiagnostics = {
     getMode: getStartupDiagnosticMode,
     setMode: setStartupDiagnosticMode,

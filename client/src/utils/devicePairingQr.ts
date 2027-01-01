@@ -3,11 +3,6 @@ const REQUEST_ID = /^[A-Za-z0-9_-]+$/;
 const TRUSTED_APP_ORIGINS = new Set([
   "https://worshipsync.net",
   "https://www.worshipsync.net",
-  "https://local.worshipsync.net:3000",
-  "http://localhost:3000",
-  "https://localhost:3000",
-  "http://127.0.0.1:3000",
-  "https://127.0.0.1:3000",
 ]);
 
 export type DevicePairingQrParseError =

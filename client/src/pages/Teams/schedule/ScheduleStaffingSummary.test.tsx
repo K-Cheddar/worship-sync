@@ -31,7 +31,7 @@ describe("ScheduleStaffingSummary", () => {
     expect(summary).toHaveTextContent(/1 unassigned\s*·\s*0 declined\s*·\s*12 awaiting response\s*·\s*44 accepted/);
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuenow", "56");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "57");
-    expect(summary).toHaveClass("grid-cols-2", "min-w-0", "sm:flex", "sm:flex-wrap");
+    expect(summary).toHaveClass("grid-cols-3", "min-w-0", "sm:flex", "sm:flex-wrap");
   });
 
   it("makes positive status and open counts activate the shared assignment filter", async () => {

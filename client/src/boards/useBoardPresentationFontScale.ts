@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getBoardAlias, updateBoardPresentationFontScale } from "./api";
+import { BoardRequestError, getBoardAlias, updateBoardPresentationFontScale } from "./api";
 import {
   DEFAULT_BOARD_PRESENTATION_FONT_SCALE,
   normalizeBoardPresentationFontScale,
@@ -53,9 +53,13 @@ export const useBoardPresentationFontScale = (
         );
         setIsReady(true);
       })
-      .catch(() => {
-        // Leave the default in place; a later stream event or reopen corrects it.
-        if (!cancelled) setIsReady(true);
+      .catch((error) => {
+        if (!cancelled) {
+          if (error instanceof BoardRequestError && error.status === 404) {
+            setFontScale(DEFAULT_BOARD_PRESENTATION_FONT_SCALE);
+          }
+          setIsReady(true);
+        }
       });
 
     return () => {
@@ -64,6 +68,11 @@ export const useBoardPresentationFontScale = (
   }, [aliasId, active]);
 
   useBoardEventStream(active ? aliasId : null, (event) => {
+    if (event.type === "alias-deleted") {
+      setFontScale(DEFAULT_BOARD_PRESENTATION_FONT_SCALE);
+      setIsReady(true);
+      return;
+    }
     if (
       event.type === "board-presentation-updated" &&
       typeof event.presentationFontScale === "number"

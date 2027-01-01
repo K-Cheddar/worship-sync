@@ -107,7 +107,7 @@ describe("LyricSectionTools", () => {
     ).not.toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /section tools/i }),
+      screen.getByRole("button", { name: /add section/i }),
     );
 
     fireEvent.click(screen.getByRole("button", { name: /import from song/i }));

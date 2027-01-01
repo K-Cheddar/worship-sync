@@ -754,7 +754,7 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
             onMouseDown={handleTitleMouseDown}
             onTouchStart={handleTitleTouchStart}
             className={cn(
-              "relative z-20 flex shrink-0 cursor-grab items-center justify-between gap-2 bg-gray-700 px-3 py-2 select-none active:cursor-grabbing",
+              "relative z-20 flex shrink-0 cursor-grab items-center justify-between gap-2 bg-gray-700 pl-[max(0.75rem,var(--app-safe-area-left))] pr-[max(0.75rem,var(--app-safe-area-right))] pt-[calc(0.5rem+var(--app-safe-area-top))] pb-2 select-none active:cursor-grabbing",
               isMinimized && minimizedActions && "h-10 py-1",
             )}
           >
@@ -796,7 +796,7 @@ const FloatingWindow = forwardRef<FloatingWindowHandle, FloatingWindowProps>(
           <div style={contentStyle} aria-hidden={contentHidden} inert={contentHidden} className={cn("flex min-h-0 flex-1 flex-col overflow-hidden", contentHidden && "pointer-events-none")}>
             <div
               className={cn(
-                "min-h-0 flex-1 overflow-y-auto p-3 scrollbar-variable",
+                "min-h-0 flex-1 overflow-y-auto pl-[max(0.75rem,var(--app-safe-area-left))] pr-[max(0.75rem,var(--app-safe-area-right))] pt-3 pb-[max(0.75rem,var(--app-safe-area-bottom))] scrollbar-variable",
                 contentClassName,
               )}
             >

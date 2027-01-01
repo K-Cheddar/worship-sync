@@ -139,14 +139,16 @@ const BibleVersesList = ({
               <li
                 key={verse.index}
                 id={`bible-verse-${verse.index}`}
-                className={`${bg} flex gap-2 p-1 border ${
+                className={`${bg} flex min-w-0 gap-2 border p-1 ${
                   selectedVerse === verse.index
                     ? "border-cyan-400"
                     : "border-transparent"
                 }`}
               >
-                <span className="text-lg text-yellow-300">{verse.name}</span>
-                <span className="text-sm mr-auto">{verse.text}</span>
+                <span className="shrink-0 text-lg text-yellow-300">{verse.name}</span>
+                <span className="mr-auto min-w-0 flex-1 break-words whitespace-normal text-sm">
+                  {verse.text}
+                </span>
                 <Button
                   color={canTransmit ? "#22c55e" : "gray"}
                   padding="px-1 h-full"

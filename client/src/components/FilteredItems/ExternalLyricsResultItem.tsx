@@ -23,6 +23,7 @@ type ExternalLyricsResultItemProps = {
   sectionPosition: ExternalSectionPosition | null;
   onCreateSong: (candidate: NormalizedLrclibTrack) => void;
   onViewLyrics: (candidate: NormalizedLrclibTrack) => void;
+  canImport?: boolean;
 };
 
 const ExternalLyricsResultItem = ({
@@ -32,6 +33,7 @@ const ExternalLyricsResultItem = ({
   sectionPosition,
   onCreateSong,
   onViewLyrics,
+  canImport = true,
 }: ExternalLyricsResultItemProps) => {
   const lyricsText = getImportableLyricsFromTrack(candidate);
   const previewText = getLyricsPreviewLines(lyricsText, searchValue, 4);
@@ -88,7 +90,7 @@ const ExternalLyricsResultItem = ({
               View lyrics
             </Button>
           ) : null}
-          <Button
+          {canImport ? <Button
             variant="secondary"
             className="min-h-6 text-sm leading-3"
             padding="py-1 px-2"
@@ -97,7 +99,7 @@ const ExternalLyricsResultItem = ({
             onClick={() => onCreateSong(candidate)}
           >
             Create song
-          </Button>
+          </Button> : null}
         </div>
       </div>
       {previewText ? (

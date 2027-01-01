@@ -36,6 +36,7 @@ export type DesktopAuthProvider = "google" | "microsoft";
 export type DesktopAuthStatus =
   | "pending"
   | "awaiting_exchange"
+  | "exchanging"
   | "requires_email_code"
   | "completed"
   | "expired"
@@ -153,6 +154,7 @@ export type AuthBootstrap = {
     displayName: string;
     primaryEmail?: string;
     linkedMethods?: string[];
+    acknowledgedFeatureHints?: string[];
   } | null;
   device?: {
     deviceId: string | null;
@@ -312,6 +314,12 @@ export type TeamRosterMember = {
   /** Client-only marker on a schedule display person synthesized from a guest. */
   scheduleGuest?: boolean;
 };
+
+/** Minimal active roster identity used by local team candidate pickers. */
+export type TeamRosterCandidate = Pick<
+  TeamRosterMember,
+  "memberId" | "firstName" | "lastName"
+> & Partial<Pick<TeamRosterMember, "title" | "profileImageUrl" | "archivedAt">>;
 
 export type TeamMemberMembership = {
   teamId: string;
@@ -644,6 +652,8 @@ export type TeamScheduleOccurrence = {
   startsAt: string;
   /** Calendar date at the service location, independent of the UTC instant. */
   serviceDate?: string;
+  /** Logical occurrence date retained when this scheduled instance is moved. */
+  originalServiceDate?: string;
   // Optional per-date snapshot of position requirements. In a team schedule,
   // this contains only the selected team's positions even for a combined row.
   positionRequirements?: PositionRequirement[];
@@ -794,6 +804,10 @@ export type TeamsBootstrap = {
   selfMemberId?: string | null;
   success: boolean;
   members: TeamRosterMember[];
+  /** Present only for scoped Team editors; excludes contact and profile details. */
+  teamRosterCandidateDirectory?: TeamRosterCandidate[];
+  /** Whether the canonical member collection was read without hitting its cap. */
+  rosterMembersComplete?: boolean;
   positions: TeamPosition[];
   teams: TeamRecord[];
   teamRoles?: TeamRole[];
@@ -1598,12 +1612,15 @@ export type RedeemDisplayPairingResponse = {
 
 export type DesktopAuthStartResponse = {
   success: boolean;
+  clientType: DesktopAuthClientType;
   desktopAuthId: string;
   desktopAuthSecret: string;
   browserUrl: string;
   expiresAt: string;
   pollIntervalMs: number;
 };
+
+export type DesktopAuthClientType = "electron" | "capacitor";
 
 export type EmailCodeChallengeFields = {
   requiresEmailCode?: boolean;
@@ -1615,6 +1632,7 @@ export type EmailCodeChallengeFields = {
 export type DesktopAuthCompleteResponse = {
   success: boolean;
   status: DesktopAuthStatus;
+  clientType?: DesktopAuthClientType;
   pendingAuthId?: string | null;
   verificationEmail?: string | null;
   exchangeCode?: string | null;
@@ -1623,6 +1641,8 @@ export type DesktopAuthCompleteResponse = {
 export type DesktopAuthStatusResponse = {
   success: boolean;
   status: DesktopAuthStatus;
+  /** Present only after completion, bound to the identity that finished the broker request. */
+  userId?: string | null;
   pendingAuthId?: string | null;
   verificationEmail?: string | null;
   exchangeCode?: string | null;

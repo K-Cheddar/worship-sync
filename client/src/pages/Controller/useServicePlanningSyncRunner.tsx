@@ -3,6 +3,8 @@ import { useStore } from "react-redux";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useDispatch, useSelector } from "../../hooks";
 import { useToast } from "../../context/toastContext";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
+import { DEFAULT_BIBLE_VERSION } from "../../utils/bibleVersions";
 import { useServicePlanningImport } from "../../hooks/useServicePlanningImport";
 import { getBibleImportDisplayName } from "../../utils/servicePlanningBibleImport";
 import { ensureElementInView } from "../../utils/generalUtils";
@@ -116,6 +118,8 @@ export const useServicePlanningSyncRunner = ({
   const controllerBasePath = useControllerBasePath();
   const { showToast, removeToast } = useToast();
   const { db } = useContext(ControllerInfoContext) || {};
+  const churchBibleVersion = useChurchBibleVersion();
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const preview = useSelector((s: RootState) => s.servicePlanningImport.preview);
   const isPlanPreviewStale = useSelector(
     (s: RootState) => s.servicePlanningImport.isPlanPreviewStale,
@@ -131,6 +135,7 @@ export const useServicePlanningSyncRunner = ({
   } = useServicePlanningImport();
 
   const preparedRunRef = useRef<PreparedSyncRun | null>(null);
+  const bibleVersionForRunRef = useRef<{ runId: number; version: string } | null>(null);
   const isExecutingRef = useRef(false);
   const startedRunIdRef = useRef<number | null>(null);
   const startToastIdRef = useRef<string | null>(null);
@@ -243,6 +248,7 @@ export const useServicePlanningSyncRunner = ({
         state.servicePlanningImport.serviceOutline?.planLabel ?? undefined,
       nativeOverlayMappingKey: preview.nativeOverlayMappingKey,
     };
+    bibleVersionForRunRef.current = null;
     overlayAnchorIdRef.current = undefined;
     overlayClaimedIdsRef.current = new Set();
 
@@ -366,7 +372,21 @@ export const useServicePlanningSyncRunner = ({
               activeSublabel: outlineLabel.sublabel,
             }),
           );
-          const result = await executeOutlineSyncStep(step);
+          let defaultBibleVersion = bibleVersionForRunRef.current?.runId === run.runId
+            ? bibleVersionForRunRef.current.version
+            : null;
+          if (!defaultBibleVersion) {
+            defaultBibleVersion = await refreshChurchBibleVersion();
+            if (!isRunActive()) return;
+            bibleVersionForRunRef.current = {
+              runId: run.runId,
+              version: defaultBibleVersion || DEFAULT_BIBLE_VERSION,
+            };
+          }
+          const result = await executeOutlineSyncStep(
+            step,
+            defaultBibleVersion || DEFAULT_BIBLE_VERSION,
+          );
           dispatch(recordServicePlanningSyncResult({ outlineInserted: result.inserted }));
           if (result.activeListId) {
             await ensureElementInView(
@@ -477,6 +497,7 @@ export const useServicePlanningSyncRunner = ({
     db,
     dispatch,
     executeOutlineSyncStep,
+    refreshChurchBibleVersion,
     executeOverlaySyncStep,
     isNativeOverlayPreviewFresh,
     navigate,

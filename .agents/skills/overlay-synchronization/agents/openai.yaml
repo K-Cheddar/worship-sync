@@ -1,0 +1,4 @@
+interface:
+  display_name: "Overlay Synchronization"
+  short_description: "Protect stream overlay ordering and timing"
+  default_prompt: "Use $overlay-synchronization to review overlay state transitions, timing, and Firebase synchronization."

@@ -20,6 +20,7 @@ import {
 } from "../../integrations/servicePlanning/formatSongTitleWithKey";
 import { parseBibleReference } from "../../integrations/servicePlanning/parseBibleReference";
 import { getBibleImportDisplayName } from "../../utils/servicePlanningBibleImport";
+import { resolveBibleVersion } from "../../utils/bibleVersions";
 import generateRandomId from "../../utils/generateRandomId";
 import {
   multilineTextToRichText,
@@ -156,6 +157,7 @@ const buildElementFromRow = <
     knownPeople?: string[];
     sourceKey?: string;
     preserveSourceTitle?: boolean;
+    defaultBibleVersion?: string;
   } = {},
 ): ServicePlanElement => {
   const contentTitle = getImportedContentTitle(row);
@@ -166,6 +168,7 @@ const buildElementFromRow = <
         ledBy: row.ledBy,
         songTitle: row.songTitle,
         knownPeople: options.knownPeople,
+        defaultBibleVersion: options.defaultBibleVersion,
       })
     : undefined;
   const type =
@@ -321,12 +324,33 @@ const buildElementFromRow = <
   if (row.scriptureRefs?.length) {
     // Prefer structured refs from parsers that already extracted Scripture lines
     // (Planning Center), including when the item title is not itself a reference.
-    element.scriptureRefs = row.scriptureRefs;
+    element.scriptureRefs = row.scriptureRefs.map((reference) => {
+      const parsedLabel = parseBibleReference(
+        reference.label,
+        options.defaultBibleVersion,
+      );
+      const version = resolveBibleVersion(
+        reference.version || parsedLabel?.version || options.defaultBibleVersion,
+      ).toUpperCase();
+      return {
+        ...reference,
+        label: reference.label.trim() || getBibleImportDisplayName({
+          book: reference.book,
+          chapter: reference.chapter,
+          verseRange: reference.verseRange,
+          version,
+        }, version),
+        version,
+      };
+    });
   } else if (classification?.scripture || type === "bible") {
     // The source's own row is free text ("Reading: John 3:16"), so only attach
     // when it actually parses as a reference — otherwise it stays a plain item
     // the operator can attach scripture to by hand.
-    const parsed = classification?.scripture || parseBibleReference(contentTitle);
+    const parsed = classification?.scripture || parseBibleReference(
+      contentTitle,
+      options.defaultBibleVersion,
+    );
     if (parsed) {
       element.scriptureRef = {
         id: generateRandomId(),
@@ -386,7 +410,7 @@ const buildElementFromRow = <
           };
         }
         if (part.kind === "scripture" && part.destination === "scripture") {
-          const parsed = parseBibleReference(part.value);
+          const parsed = parseBibleReference(part.value, options.defaultBibleVersion);
           const refs = getServicePlanElementScriptureRefs(element);
           const matches = parsed ? refs.filter((reference) =>
             reference.book.toLocaleLowerCase() === parsed.book.toLocaleLowerCase() &&
@@ -487,6 +511,7 @@ export const buildServicePlanSectionsFromImport = <
     classifyExternalTitle?: boolean;
     knownPeople?: string[];
     preserveSourceTitle?: boolean;
+    defaultBibleVersion?: string;
   } = {},
 ): ServicePlanSection[] => {
   // Service Planning marks its own songs with a music icon. When a plan uses

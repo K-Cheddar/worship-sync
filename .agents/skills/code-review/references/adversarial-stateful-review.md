@@ -54,7 +54,7 @@ Use specific paths and symbols (and lines when useful), not general claims. Expl
 
 ## Bulk and mixed-operation evidence
 
-For destructive or bulk reconciliation, keep a compact set ledger: initial entities, freshly observed, attempted, completed, failed, skipped, and remaining. Name the authoritative read and verify that terminal UI/status agrees with it. For previews and imports, distinguish candidates shown to the operator from rows authorized to mutate; test chosen targets after mixed approved and declined operations. Compare the scenario's environment against the production runtime using the fidelity dimensions in the main skill's step 9.
+For destructive or bulk reconciliation, keep a compact set ledger: initial entities, freshly observed, attempted, completed, failed, skipped, and remaining. Name the authoritative read and verify that terminal UI/status agrees with it. For previews and imports, distinguish candidates shown to the operator from rows authorized to mutate; test chosen targets after mixed approved and declined operations. Compare the scenario with the production/test differences named in the main skill whenever they can affect the result.
 
 ## Domain matrix routing
 

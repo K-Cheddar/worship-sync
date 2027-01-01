@@ -123,10 +123,17 @@ export const useTeamsPageState = (
   const { showToast } = useToast();
   const dispatch = useDispatch();
   const churchId = context?.churchId || "";
+  const permissionScopeKey = JSON.stringify({
+    canEditTeams: Boolean(context?.canEditTeams),
+    teams: context?.permissions?.teams || "none",
+    teamScopes: Object.entries(context?.permissions?.teamScopes || {})
+      .sort(([left], [right]) => left.localeCompare(right)),
+  });
   const identityScopeKey = [
     churchId,
     context?.sessionKind || "",
-    context?.sessionKind === "human" ? context.userId : "",
+    context?.sessionKind === "human" ? context.userId : context?.hostId || "",
+    permissionScopeKey,
   ].join(":");
   const identityScopeRef = useRef(identityScopeKey);
   identityScopeRef.current = identityScopeKey;
@@ -148,6 +155,7 @@ export const useTeamsPageState = (
     (state: RootState) => state.undoable.present.serviceTimes.list,
   );
   const [data, setData] = useState<TeamsData>(emptyData);
+  const [dataScopeKey, setDataScopeKey] = useState("");
   const [loading, setLoading] = useState(true);
   const [membershipAccessGranted, setMembershipAccessGranted] = useState(false);
   const [selfMemberIdentity, setSelfMemberIdentity] = useState<{
@@ -359,6 +367,7 @@ export const useTeamsPageState = (
 
   const updateDataLocal = useCallback(
     (updater: (current: TeamsData) => TeamsData) => {
+      if (!isMountedRef.current || identityScopeRef.current !== identityScopeKey) return;
       // Start the inbound-sync cooldown for genuine local edits (not remote
       // applies). The autosave chip is driven by the real save via
       // `trackTeamsSave`, not by this optimistic apply — so "Syncing…" reflects
@@ -368,7 +377,7 @@ export const useTeamsPageState = (
       }
       setData(updater);
     },
-    [],
+    [identityScopeKey],
   );
 
   // Wrap an in-flight teams save (schedule assignments from the grid,
@@ -500,6 +509,7 @@ export const useTeamsPageState = (
     updateSelfMemberIdentity(null);
     setEditableMemberIds(new Set());
     setTeamProfileReadyMemberIds(new Set());
+    setDataScopeKey("");
     dataRef.current = emptyData;
     setData(emptyData);
     hydratedSchedulesRef.current.clear();
@@ -602,6 +612,7 @@ export const useTeamsPageState = (
             ? selectedScheduleIdRef.current
             : "";
         setData(nextData);
+        setDataScopeKey(identityScopeKey);
         setSelectedScheduleId(nextSelectedScheduleId);
         selectedScheduleIdRef.current = nextSelectedScheduleId;
         // Keep localStorage in step when the bootstrap falls back to a different
@@ -848,13 +859,15 @@ export const useTeamsPageState = (
       (key) => !teamsDataKeyEquals(dataRef.current[key], nextData[key]),
     );
     lastSuccessfulBootstrapAtRef.current = Date.now();
-    if (changedKeys.length === 0) return;
+    const rosterCompletenessChanged = dataRef.current.rosterMembersComplete !== nextData.rosterMembersComplete;
+    setDataScopeKey(identityScopeKey);
+    if (changedKeys.length === 0 && !rosterCompletenessChanged) return;
     setData((current) => {
       let merged = current;
       changedKeys.forEach((key) => {
         merged = { ...merged, [key]: nextData[key] };
       });
-      return merged;
+      return { ...merged, rosterMembersComplete: nextData.rosterMembersComplete };
     });
     if (changedKeys.includes("schedules")) {
       const current = selectedScheduleIdRef.current;
@@ -867,7 +880,7 @@ export const useTeamsPageState = (
       selectedScheduleIdRef.current = nextSelectedScheduleId;
       writeSelectedScheduleId(churchId, nextSelectedScheduleId);
     }
-  }, [churchId, updateSelfMemberIdentity, withRetainedHydration]);
+  }, [churchId, identityScopeKey, updateSelfMemberIdentity, withRetainedHydration]);
 
   const loadTeamsProjection = useCallback(async (ignoreLocalEditCooldown: boolean) => {
     const response = await getTeamsBootstrap(churchId);
@@ -913,15 +926,29 @@ export const useTeamsPageState = (
   // projection even during the ordinary local-edit cooldown. Wait out older
   // bootstrap work first so a pre-mutation response cannot land after this one.
   const reconcileTeamsProjection = useCallback(async () => {
-    if (!churchId || accessDeniedRef.current) return;
+    if (
+      !churchId ||
+      accessDeniedRef.current ||
+      !isMountedRef.current ||
+      identityScopeRef.current !== identityScopeKey
+    ) return;
     await Promise.allSettled([
       refreshInFlightRef.current ? bootstrapLoadRef.current : null,
       backgroundRefreshPromiseRef.current,
     ].filter((pending): pending is Promise<void> => Boolean(pending)));
-    if (!isMountedRef.current || churchIdRef.current !== churchId || accessDeniedRef.current) return;
+    if (
+      !isMountedRef.current ||
+      churchIdRef.current !== churchId ||
+      identityScopeRef.current !== identityScopeKey ||
+      accessDeniedRef.current
+    ) return;
     if (backgroundRefreshInFlightRef.current) {
       await backgroundRefreshPromiseRef.current;
-      if (!isMountedRef.current || churchIdRef.current !== churchId) return;
+      if (
+        !isMountedRef.current ||
+        churchIdRef.current !== churchId ||
+        identityScopeRef.current !== identityScopeKey
+      ) return;
     }
     backgroundRefreshInFlightRef.current = true;
     const load = loadTeamsProjection(true);
@@ -1416,6 +1443,7 @@ export const useTeamsPageState = (
     }),
     [data, sharedServices],
   );
+  const candidateRosterDataReady = dataScopeKey === identityScopeKey;
   const normalizedPageData = useMemo(
     () => normalizeTeamsForSelectors(pageData),
     [pageData],
@@ -1459,6 +1487,8 @@ export const useTeamsPageState = (
     canManageTeamAvailability,
     canManageScheduling,
     pageData,
+    candidateRosterDataReady,
+    candidateRosterScopeKey: identityScopeKey,
     normalizedPageData,
     servicePlansRevision,
     selectedScheduleId,
@@ -1500,6 +1530,8 @@ export const useTeamsPageState = (
     canManageTeamAvailability,
     canManageScheduling,
     pageData,
+    candidateRosterDataReady,
+    identityScopeKey,
     normalizedPageData,
     servicePlansRevision,
     selectedScheduleId,

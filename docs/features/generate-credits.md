@@ -1,10 +1,10 @@
 # Feature Contract: Generate Credits
 
-**Contract status:** The operator workflow, explicit regeneration, overlay source rules, schedule availability, empty assignments, assigned-position creation, and ambiguity handling are confirmed.
+**Contract status:** The operator workflow, explicit regeneration, overlay source rules, schedule availability, empty assignments, assigned-position creation, ambiguity handling, and manual suggestion-history completion boundary are confirmed.
 
-**Approval sources:** Product-owner requests dated October 10, 2026 (feature-contract task); October 11, 2026 (overlay source and concurrent-edit decisions); and October 13, 2026 (schedule-credit creation and generation-run ownership). The dated sources below identify which request approved each decision.
+**Approval sources:** Product-owner requests dated October 10, 2026 (feature-contract task); October 11, 2026 (overlay source and concurrent-edit decisions); October 13, 2026 (schedule-credit creation and generation-run ownership); and December 28, 2026 (manual credit suggestion-history completion boundary). The dated sources below identify which request approved each decision.
 
-**Last reviewed:** October 13, 2026
+**Last reviewed:** December 28, 2026
 
 ## Purpose
 
@@ -50,6 +50,8 @@ The window reports **Updated**, **Created**, **Unchanged**, **Unmatched**, **Ski
 
 Existing generated credits are updated through field-scoped persistence so unrelated heading, visibility, and presentation edits are preserved. A later explicit regeneration may replace their participant text, as approved above.
 
+Manual credit autosaves persist credit rows on the existing 200 ms schedule. Suggestion history is collected only when an edited heading or text field is completed, including navigation away with a pending edit, and only from the successfully saved finalized row. Selecting a suggestion stays within the editing session. Unchanged focus, visibility changes, reordering, remote updates, and incidental lifecycle writes do not add suggestions. Explicitly generated credits continue to use their existing history collection workflow.
+
 ## Scheduled-position matching and grouping
 
 ### Approved requirement
@@ -78,6 +80,7 @@ If one credit matches multiple positions, or one position matches multiple credi
 | Assigned scheduled position has no corresponding credit | Create a visible credit with its heading and assigned names, append after existing credits, report **Created** after row and index are saved, and make retries duplicate-safe. | Product-owner request, October 13, 2026. |
 | Generation run ownership | Progress and results remain scoped to the originating church, database, outline, and run; writes in flight remain scoped to the original database and outline. | Product-owner request, October 13, 2026. |
 | Saved credits and active edits | The local PouchDB winner is the saved record. Incoming updates do not authorize content writes. Active drafts retain their authored fields and offer review for genuine overlaps. Existing losing leaves remain available for separate maintenance. | Credits persistence pilot request, November 29, 2026. |
+| Manual suggestion-history completion | Keep the 200 ms credit autosave, but collect suggestion history only after a changed heading/text session completes and its finalized row is persisted. Ignore autosave pauses, unchanged focus, visibility/reordering, remote writes, and suggestion-dropdown blur; preserve generated-credit history collection. | Product-owner request, December 28, 2026. |
 
 All product decisions for this workflow are confirmed by the approval sources above. The implementation should preserve explicit regeneration and operator edits between runs.
 

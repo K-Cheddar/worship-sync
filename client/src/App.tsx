@@ -6,12 +6,14 @@ import { useGSAP } from "@gsap/react";
 import { ScrollToPlugin } from "gsap/ScrollToPlugin";
 import Home from "./pages/Home";
 import AppEntry from "./pages/AppEntry";
-import { Provider } from "react-redux";
+import { Provider, useSelector } from "react-redux";
 import store from "./store/store";
+import type { RootState } from "./store/store";
 import Login from "./pages/Login";
 import ControllerContextWrapper from "./ControllerContextWrapper";
 import GlobalInfoProvider from "./context/globalInfo";
 import { ChurchServiceTimeZoneProvider } from "./context/churchServiceTimeZone";
+import { ChurchBibleVersionProvider } from "./context/churchBibleVersion";
 import { ToastProvider } from "./context/toastContext";
 import TimerManager from "./components/TimerManager/TimerManager";
 import RoutePersistence from "./components/RoutePersistence/RoutePersistence";
@@ -43,9 +45,14 @@ import { lazyRoute } from "./utils/lazyRoute";
 import { ChatProvider } from "./chat/ChatContext";
 import ChatWindowHost from "./chat/ChatWindowHost";
 import { useDocumentPageTitle } from "./hooks/useDocumentPageTitle";
+import {
+  PendingRouteNavigationProvider,
+  PendingRouteReady,
+} from "./hooks/usePendingRouteNavigation";
 import WebUpdateCoordinator from "./components/WebUpdateCoordinator/WebUpdateCoordinator";
 import { RehearsalPlaybackProvider } from "./components/RehearsalPlayer/RehearsalPlaybackContext";
 import StartupDiagnosticsPanel from "./components/StartupDiagnosticsPanel";
+import PlatformCapabilityRouteGuard from "./components/PlatformCapabilityRouteGuard/PlatformCapabilityRouteGuard";
 import {
   getStartupDiagnosticMode,
   recordStartupDiagnostic,
@@ -53,6 +60,11 @@ import {
 } from "./utils/startupDiagnostics";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
 import { VolunteerNavigationGuardProvider } from "./pages/VolunteerNavigationGuard";
+import {
+  getPlatformCapabilities,
+  shouldKeepTimerMaintenanceForActiveTimer,
+  shouldInitializePresentationRuntime,
+} from "./utils/platformCapabilities";
 
 /**
  * Route-level code splitting.
@@ -70,83 +82,105 @@ import { VolunteerNavigationGuardProvider } from "./pages/VolunteerNavigationGua
  */
 
 // Presentation / operator
-const Controller = lazyRoute(() => import("./pages/Controller/Controller"));
+const Controller = lazyRoute(() => import("./pages/Controller/Controller"), "app:controller");
 const CurrentServiceWorkspace = lazyRoute(
   () => import("./pages/Controller/CurrentServiceWorkspace"),
+  "app:current-service-workspace",
 );
 const CurrentServiceViewer = lazyRoute(
   () => import("./pages/CurrentServiceViewer"),
+  "app:current-service-viewer",
 );
 const OverlayController = lazyRoute(
   () => import("./pages/OverlayController/OverlayController"),
+  "app:overlay-controller",
 );
 const AuxController = lazyRoute(
   () => import("./pages/AuxController/AuxController"),
+  "app:aux-controller",
 );
-const Projector = lazyRoute(() => import("./pages/Projector"));
-const ProjectorFull = lazyRoute(() => import("./pages/ProjectorFull"));
-const Monitor = lazyRoute(() => import("./pages/Monitor"));
-const Stream = lazyRoute(() => import("./pages/Stream"));
-const StreamInfo = lazyRoute(() => import("./pages/StreamInfo"));
-const Credits = lazyRoute(() => import("./pages/Credits"));
+const Projector = lazyRoute(() => import("./pages/Projector"), "app:projector");
+const ProjectorFull = lazyRoute(() => import("./pages/ProjectorFull"), "app:projector-full");
+const Monitor = lazyRoute(() => import("./pages/Monitor"), "app:monitor");
+const Stream = lazyRoute(() => import("./pages/Stream"), "app:stream");
+const StreamInfo = lazyRoute(() => import("./pages/StreamInfo"), "app:stream-info");
+const Credits = lazyRoute(() => import("./pages/Credits"), "app:credits");
 const CreditsEditor = lazyRoute(
   () => import("./pages/CreditsEditor/CreditsEditor"),
+  "app:credits-editor",
 );
-const BoardController = lazyRoute(() => import("./pages/BoardController"));
-const BoardDisplay = lazyRoute(() => import("./pages/BoardDisplay"));
-const BoardPage = lazyRoute(() => import("./pages/BoardPage"));
-const BoardPresent = lazyRoute(() => import("./pages/BoardPresent"));
+const BoardController = lazyRoute(() => import("./pages/BoardController"), "app:board-controller");
+const BoardDisplay = lazyRoute(() => import("./pages/BoardDisplay"), "app:board-display");
+const BoardPage = lazyRoute(() => import("./pages/BoardPage"), "app:board-page");
+const BoardPresent = lazyRoute(() => import("./pages/BoardPresent"), "app:board-present");
 const LocalVideoCaptureHost = lazyRoute(
   () => import("./pages/LocalVideoCaptureHost"),
+  "app:local-video-capture-host",
 );
 const PreparedVideoSurfaces = lazyRoute(
   () => import("./pages/PreparedVideoSurfaces"),
+  "app:prepared-video-surfaces",
 );
+const NativeStorageDiagnostics = lazyRoute(
+  () => import("./pages/NativeStorageDiagnostics"),
+  "app:native-storage-diagnostics",
+);
+const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"), "app:song-library");
 
 // Planning / people
-const MySchedule = lazyRoute(() => import("./pages/MySchedule"));
-const MyAvailability = lazyRoute(() => import("./pages/MyAvailability"));
-const Account = lazyRoute(() => import("./pages/Account"));
-const Resources = lazyRoute(() => import("./pages/Resources"));
+const MySchedule = lazyRoute(() => import("./pages/MySchedule"), "app:my-schedule");
+const MyAvailability = lazyRoute(() => import("./pages/MyAvailability"), "app:my-availability");
+const More = lazyRoute(() => import("./pages/More"), "app:more");
+const Account = lazyRoute(() => import("./pages/Account"), "app:account");
+const Resources = lazyRoute(() => import("./pages/Resources"), "app:resources");
 const TeamsAndServices = lazyRoute(
   () => import("./pages/Teams/TeamsAndServices"),
+  "app:teams-and-services",
 );
 const ScheduleResponsePublic = lazyRoute(
   () => import("./pages/Teams/ScheduleResponsePublic"),
+  "app:schedule-response-public",
 );
 const TeamIntakePublic = lazyRoute(
   () => import("./pages/Teams/TeamIntakePublic"),
+  "app:team-intake-public",
 );
 const TeamSchedulePublic = lazyRoute(
   () => import("./pages/Teams/TeamSchedulePublic"),
+  "app:team-schedule-public",
 );
-const ServicePublic = lazyRoute(() => import("./pages/ServicePublic"));
+const ServicePublic = lazyRoute(() => import("./pages/ServicePublic"), "app:service-public");
 
 // Auth / pairing side trips
-const DesktopSsoComplete = lazyRoute(() => import("./pages/DesktopSsoComplete"));
+const DesktopSsoComplete = lazyRoute(() => import("./pages/DesktopSsoComplete"), "app:desktop-sso-complete");
 const RestreamConnectComplete = lazyRoute(
   () => import("./pages/RestreamConnectComplete"),
+  "app:restream-connect-complete",
 );
 const YouTubeConnectComplete = lazyRoute(
   () => import("./pages/YouTubeConnectComplete"),
+  "app:youtube-connect-complete",
 );
 const CanvaConnectComplete = lazyRoute(
   () => import("./pages/CanvaConnectComplete"),
+  "app:canva-connect-complete",
 );
 const PlanningCenterConnectComplete = lazyRoute(
   () => import("./pages/PlanningCenterConnectComplete"),
+  "app:planning-center-connect-complete",
 );
-const WorkstationPair = lazyRoute(() => import("./pages/WorkstationPair"));
-const DevicePairingApprove = lazyRoute(() => import("./pages/DevicePairingApprove"));
+const WorkstationPair = lazyRoute(() => import("./pages/WorkstationPair"), "app:workstation-pair");
+const DevicePairingApprove = lazyRoute(() => import("./pages/DevicePairingApprove"), "app:device-pairing-approve");
 const WorkstationOperator = lazyRoute(
   () => import("./pages/WorkstationOperator"),
+  "app:workstation-operator",
 );
-const InviteAccept = lazyRoute(() => import("./pages/InviteAccept"));
-const PasswordReset = lazyRoute(() => import("./pages/PasswordReset"));
-const RecoveryConfirm = lazyRoute(() => import("./pages/RecoveryConfirm"));
-const PrivacyPolicy = lazyRoute(() => import("./pages/Legal/PrivacyPolicy"));
-const TermsOfService = lazyRoute(() => import("./pages/Legal/TermsOfService"));
-const Support = lazyRoute(() => import("./pages/Support"));
+const InviteAccept = lazyRoute(() => import("./pages/InviteAccept"), "app:invite-accept");
+const PasswordReset = lazyRoute(() => import("./pages/PasswordReset"), "app:password-reset");
+const RecoveryConfirm = lazyRoute(() => import("./pages/RecoveryConfirm"), "app:recovery-confirm");
+const PrivacyPolicy = lazyRoute(() => import("./pages/Legal/PrivacyPolicy"), "app:privacy-policy");
+const TermsOfService = lazyRoute(() => import("./pages/Legal/TermsOfService"), "app:terms-of-service");
+const Support = lazyRoute(() => import("./pages/Support"), "app:support");
 
 gsap.registerPlugin(useGSAP, ScrollToPlugin);
 gsap.ticker.lagSmoothing(0);
@@ -367,7 +401,8 @@ const AppRoutesContent = () => {
   }
 
   return (
-    <>
+    <PendingRouteNavigationProvider>
+      <PendingRouteReady routePath={location.pathname} />
       <WebUpdateCoordinator
         isTransparentRoute={isTransparentDisplayRoute(location.pathname)}
       />
@@ -385,10 +420,30 @@ const AppRoutesContent = () => {
                 }
               />
               <Route
+                path="/more"
+                element={
+                  <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
+                    <More />
+                  </AuthGate>
+                }
+              />
+              <Route
                 path="/controller/*"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <Controller />
+                    <PlatformCapabilityRouteGuard>
+                      <Controller />
+                    </PlatformCapabilityRouteGuard>
+                  </AuthGate>
+                }
+              />
+              <Route
+                path="/song-library/*"
+                element={
+                  <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
+                    <PlatformCapabilityRouteGuard>
+                      <SongLibrary />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -414,7 +469,9 @@ const AppRoutesContent = () => {
                 path="/overlay-controller"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <OverlayController />
+                    <PlatformCapabilityRouteGuard>
+                      <OverlayController />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -422,7 +479,9 @@ const AppRoutesContent = () => {
                 path="/aux-controller/:profileId/*"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <AuxController />
+                    <PlatformCapabilityRouteGuard>
+                      <AuxController />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -455,11 +514,19 @@ const AppRoutesContent = () => {
               <Route path="/recovery/confirm" element={<RecoveryConfirm />} />
               <Route
                 path="/workstation/pair"
-                element={<WorkstationPair lockedPairType="workstation" />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationPair lockedPairType="workstation" />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/display/pair"
-                element={<WorkstationPair lockedPairType="display" />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationPair lockedPairType="display" />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/device-pairing/approve/:requestId"
@@ -530,13 +597,19 @@ const AppRoutesContent = () => {
               <Route path="/services/:shareId" element={<ServicePublic />} />
               <Route
                 path="/workstation/operator"
-                element={<WorkstationOperator />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationOperator />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/credits-editor"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <CreditsEditor />
+                    <PlatformCapabilityRouteGuard>
+                      <CreditsEditor />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -544,9 +617,11 @@ const AppRoutesContent = () => {
                 path="/boards/controller"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]}>
-                    <ViewAccessBlockedRedirect>
-                      <BoardController />
-                    </ViewAccessBlockedRedirect>
+                    <PlatformCapabilityRouteGuard>
+                      <ViewAccessBlockedRedirect>
+                        <BoardController />
+                      </ViewAccessBlockedRedirect>
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -555,22 +630,33 @@ const AppRoutesContent = () => {
               path="/boards/display"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <BoardDisplay />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <BoardDisplay />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
             {/* Public share links (buildBoardPublicUrl) — no WorshipSync session required */}
             <Route path="/boards/:aliasId" element={<BoardPage />} />
-            <Route path="/boards/present/:aliasId" element={<BoardPresent />} />
+            <Route
+              path="/boards/present/:aliasId"
+              element={
+                <PlatformCapabilityRouteGuard>
+                  <BoardPresent />
+                </PlatformCapabilityRouteGuard>
+              }
+            />
             <Route
               path="/projector"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Projector />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Projector />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -578,9 +664,11 @@ const AppRoutesContent = () => {
               path="/projector-full"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <ProjectorFull />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <ProjectorFull />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -588,9 +676,11 @@ const AppRoutesContent = () => {
               path="/monitor"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Monitor />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Monitor />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -598,9 +688,11 @@ const AppRoutesContent = () => {
               path="/stream"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Stream />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Stream />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -608,9 +700,11 @@ const AppRoutesContent = () => {
               path="/stream-info"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <StreamInfo />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <StreamInfo />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -618,9 +712,11 @@ const AppRoutesContent = () => {
               path="/credits"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Credits />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Credits />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -628,11 +724,75 @@ const AppRoutesContent = () => {
               path="/local-video-capture-host"
               element={<LocalVideoCaptureHost />}
             />
-            <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
+            {import.meta.env.DEV || import.meta.env.MODE === "capacitor-development" ? (
+              <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
+            ) : null}
+            {(import.meta.env.DEV || import.meta.env.MODE === "capacitor-development") && getPlatformCapabilities().nativeAppInfo ? (
+              <Route
+                path="/dev/native-storage"
+                element={<NativeStorageDiagnostics />}
+              />
+            ) : null}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
       </ErrorBoundary>
+    </PendingRouteNavigationProvider>
+  );
+};
+
+const AppGlobalManagers: React.FC<{
+  capabilities: ReturnType<typeof getPlatformCapabilities>;
+}> = ({ capabilities }) => {
+  const location = useLocation();
+  const startsPresentationRuntime = shouldInitializePresentationRuntime(
+    location.pathname,
+    capabilities,
+  );
+  const syncControllerProfiles =
+    capabilities.presentationController ||
+    capabilities.overlayController ||
+    capabilities.auxiliaryControllers;
+  const syncDisplayOutputMetadata = capabilities.displayOutputMetadata;
+  const hasRunningTimer = useSelector((state: RootState) =>
+    state.timers.timers.some(
+      (timer) => timer.isActive && timer.status === "running",
+    ),
+  );
+  const keepTimerManagerForActiveTimer = shouldKeepTimerMaintenanceForActiveTimer(
+    hasRunningTimer,
+    capabilities,
+  );
+
+  useEffect(() => {
+    recordStartupDiagnostic("manager", "app-global-managers.mounted", {
+      chat: true,
+      chatWindowHost: true,
+      routePersistence: true,
+      displayOutputsSync: syncDisplayOutputMetadata,
+      controllerProfilesSync: syncControllerProfiles,
+      timerManager: startsPresentationRuntime || keepTimerManagerForActiveTimer,
+      rehearsalPlaybackProvider: true,
+      rehearsalPlayerHost: capabilities.surface !== "capacitor",
+    });
+  }, [
+    capabilities.surface,
+    startsPresentationRuntime,
+    keepTimerManagerForActiveTimer,
+    syncControllerProfiles,
+    syncDisplayOutputMetadata,
+  ]);
+
+  return (
+    <>
+      <RoutePersistence />
+      {syncDisplayOutputMetadata ? <DisplayOutputsSync /> : null}
+      {syncControllerProfiles ? <ControllerProfilesSync /> : null}
+      {startsPresentationRuntime || keepTimerManagerForActiveTimer ? (
+        <TimerManager />
+      ) : null}
+      <AppRoutes />
+      <ChatWindowHost />
     </>
   );
 };
@@ -651,20 +811,20 @@ const App: React.FC = () => {
     window.location.hash.startsWith("#/local-video-capture-host");
   const skipGlobalManagers =
     isReplicationOnlyDiagnosticMode && !isElectronCaptureHost;
+  const capabilities = getPlatformCapabilities();
 
   useEffect(() => {
+    if (!skipGlobalManagers) return;
     recordStartupDiagnostic(
       "manager",
-      skipGlobalManagers
-        ? "app-global-managers.skipped"
-        : "app-global-managers.mounted",
+      "app-global-managers.skipped",
       {
         chat: !skipGlobalManagers,
         chatWindowHost: !skipGlobalManagers,
         routePersistence: !skipGlobalManagers,
-        displayOutputsSync: !skipGlobalManagers,
-        controllerProfilesSync: !skipGlobalManagers,
-        timerManager: !skipGlobalManagers,
+        displayOutputsSync: false,
+        controllerProfilesSync: false,
+        timerManager: false,
         rehearsalPlaybackProvider: !skipGlobalManagers,
         rehearsalPlayerHost: !skipGlobalManagers,
       },
@@ -683,6 +843,7 @@ const App: React.FC = () => {
       window.history.replaceState({}, document.title, url.toString());
     }
   }, []);
+  const isNativeMobile = capabilities.nativeAppInfo;
   if (skipGlobalManagers) {
     return (
       <Provider store={store}>
@@ -704,6 +865,7 @@ const App: React.FC = () => {
       <Router>
         <GlobalInfoProvider>
           <ChurchServiceTimeZoneProvider>
+          <ChurchBibleVersionProvider>
             {isElectronCaptureHost ? (
               <Suspense fallback={null}>
                 <LocalVideoCaptureHost />
@@ -713,18 +875,14 @@ const App: React.FC = () => {
                 <RehearsalPlaybackProvider>
                   <ToastProvider>
                     <ChatProvider>
-                      <RoutePersistence />
-                      <DisplayOutputsSync />
-                      <ControllerProfilesSync />
-                      <TimerManager />
-                      <AppRoutes />
-                      <ChatWindowHost />
-                      <RehearsalPlayerHost />
+                      <AppGlobalManagers capabilities={capabilities} />
+                      {!isNativeMobile ? <RehearsalPlayerHost /> : null}
                     </ChatProvider>
                   </ToastProvider>
                 </RehearsalPlaybackProvider>
               </FloatingWindowZIndexProvider>
             )}
+          </ChurchBibleVersionProvider>
           </ChurchServiceTimeZoneProvider>
         </GlobalInfoProvider>
       </Router>

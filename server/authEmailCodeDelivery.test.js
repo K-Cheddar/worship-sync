@@ -103,15 +103,27 @@ test("sign-in and resend emails preserve the code, CTA, and server expiry", asyn
     assert.equal(sentEmails.length, 1);
     const firstEmail = sentEmails[0];
     assert.equal(firstEmail.subject, "Your WorshipSync verification code");
+    assert.ok(firstEmail.htmlBody);
+    assert.ok(firstEmail.textBody);
 
     const firstCode = firstEmail.textBody.match(
-      /Your WorshipSync verification code is:\s*(\d{6})/,
+      /^([0-9]{6}) is your WorshipSync verification code\./,
     )?.[1];
     assert.match(firstCode || "", /^\d{6}$/);
+    assert.ok(
+      firstEmail.textBody.startsWith(
+        `${firstCode} is your WorshipSync verification code.`,
+      ),
+    );
     assert.equal(
       firstEmail.htmlBody.match(/<p\b[^>]*>(\d{6})<\/p>/)?.[1],
       firstCode,
     );
+    assert.equal(
+      firstEmail.htmlBody.match(/data-skip-in-text="true">([^<]*)/)?.[1],
+      `${firstCode} is your WorshipSync verification code.`,
+    );
+    assert.doesNotMatch(firstEmail.subject, /\d{6}/);
     assert.ok(
       firstEmail.textBody.includes(
         `#/login?code=${firstCode}&pendingAuthId=${startResponse.payload.pendingAuthId}`,
@@ -122,11 +134,6 @@ test("sign-in and resend emails preserve the code, CTA, and server expiry", asyn
         `#/login?code=${firstCode}&amp;pendingAuthId=${startResponse.payload.pendingAuthId}`,
       ),
     );
-    assert.doesNotMatch(
-      firstEmail.htmlBody.match(/data-skip-in-text="true">([^<]*)/)?.[1] || "",
-      /\d{6}/,
-    );
-
     const firstChallenge = await getDoc(
       COLLECTIONS.emailCodeChallenges,
       startResponse.payload.pendingAuthId,
@@ -169,13 +176,43 @@ test("sign-in and resend emails preserve the code, CTA, and server expiry", asyn
 
     const secondEmail = sentEmails[1];
     const secondCode = secondEmail.textBody.match(
-      /Your WorshipSync verification code is:\s*(\d{6})/,
+      /^([0-9]{6}) is your WorshipSync verification code\./,
     )?.[1];
     assert.match(secondCode || "", /^\d{6}$/);
+    assert.ok(secondEmail.htmlBody);
+    assert.ok(
+      secondEmail.textBody.startsWith(
+        `${secondCode} is your WorshipSync verification code.`,
+      ),
+    );
+    assert.equal(
+      secondEmail.htmlBody.match(/data-skip-in-text="true">([^<]*)/)?.[1],
+      `${secondCode} is your WorshipSync verification code.`,
+    );
+    assert.doesNotMatch(secondEmail.subject, /\d{6}/);
     assert.ok(
       secondEmail.textBody.includes(
         `#/login?code=${secondCode}&pendingAuthId=${resendResponse.payload.pendingAuthId}`,
       ),
+    );
+    assert.ok(
+      secondEmail.htmlBody.includes(
+        `#/login?code=${secondCode}&amp;pendingAuthId=${resendResponse.payload.pendingAuthId}`,
+      ),
+    );
+    const secondChallenge = await getDoc(
+      COLLECTIONS.emailCodeChallenges,
+      resendResponse.payload.pendingAuthId,
+    );
+    const secondTtlMs =
+      new Date(secondChallenge.expiresAt).getTime() -
+      new Date(secondChallenge.createdAt).getTime();
+    assert.ok(secondTtlMs > 0);
+    assert.ok(
+      Math.abs(
+        durationSecondsFromMessage(secondEmail.textBody) * 1000 - secondTtlMs,
+      ) < 1000,
+      "the resend expiry should match the new challenge TTL to the nearest second",
     );
 
     const verifyResponse = createRes();

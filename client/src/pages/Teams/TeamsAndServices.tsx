@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ChevronLeft, ChevronRight, ListChecks } from "lucide-react";
+import { ChevronLeft, ChevronRight, Home as HomeIcon, ListChecks } from "lucide-react";
 import {
   Navigate,
   Outlet,
@@ -31,6 +31,7 @@ import { TeamsPageProvider, useTeamsPage } from "./TeamsPageContext";
 import {
   TeamsNavigationGuardProvider,
   usePendingTeamsNavigation,
+  useTeamsNavigationGuard,
 } from "./TeamsNavigationGuardContext";
 import { getTeamsSectionSkeleton } from "./teamsPageSkeletons";
 import { teamsSectionScrollClassName } from "./teamsStyles";
@@ -40,6 +41,7 @@ import { getPageTitle } from "../../utils/pageTitles";
 import {
   getActiveTeamsNavSection,
   getFirstAvailableTeamsNavPath,
+  getAvailableTeamsNavGroups,
   isTeamsNavPathAvailable,
 } from "./teamsNavSections";
 import {
@@ -47,19 +49,19 @@ import {
   saveTeamsAndServicesRoute,
 } from "./teamsRoutePersistence";
 
-const TeamsSchedulesPage = lazyRoute(() => import("./pages/TeamsSchedulesPage"));
-const SchedulingSettingsPage = lazyRoute(() => import("./pages/SchedulingSettingsPage"));
-const TeamsMessagesPage = lazyRoute(() => import("./pages/TeamsMessagesPage"));
-const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"));
-const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"));
-const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"));
-const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"));
-const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"));
-const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"));
-const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"));
-const TeamsTemplatesPage = lazyRoute(() => import("./pages/TeamsTemplatesPage"));
-const TeamsMicrophonesPage = lazyRoute(() => import("./pages/TeamsMicrophonesPage"));
-const TeamsServiceSettingsPage = lazyRoute(() => import("./pages/TeamsServiceSettingsPage"));
+const TeamsSchedulesPage = lazyRoute(() => import("./pages/TeamsSchedulesPage"), "teams:schedules");
+const SchedulingSettingsPage = lazyRoute(() => import("./pages/SchedulingSettingsPage"), "teams:scheduling-settings");
+const TeamsMessagesPage = lazyRoute(() => import("./pages/TeamsMessagesPage"), "teams:messages");
+const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"), "teams:forms");
+const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"), "teams:members");
+const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"), "teams:positions");
+const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"), "teams:groups");
+const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"), "teams:roles");
+const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"), "teams:qualifications");
+const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"), "teams:plans");
+const TeamsTemplatesPage = lazyRoute(() => import("./pages/TeamsTemplatesPage"), "teams:templates");
+const TeamsMicrophonesPage = lazyRoute(() => import("./pages/TeamsMicrophonesPage"), "teams:microphones");
+const TeamsServiceSettingsPage = lazyRoute(() => import("./pages/TeamsServiceSettingsPage"), "teams:service-settings");
 
 const TeamsSectionLoadingFallback = () => {
   const location = useLocation();
@@ -146,6 +148,7 @@ const TeamsAndServicesLayout = () => {
   const { loading, toolbarLogos, churchName, availableNavSections } = useTeamsPage();
   const location = useLocation();
   const pendingNavigation = usePendingTeamsNavigation();
+  const { requestNavigation } = useTeamsNavigationGuard();
   useTeamsAbandonedReturnCleanup();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const storedRoute = getStoredTeamsAndServicesRoute();
@@ -164,6 +167,35 @@ const TeamsAndServicesLayout = () => {
     () => getActiveTeamsNavSection(activePath),
     [activePath],
   );
+  const contextualPrimaryNavigation = useMemo(() => {
+    const groups = getAvailableTeamsNavGroups(availableNavSections);
+    return {
+      destinations: [
+        {
+          id: "home",
+          label: "Home",
+          path: "/home",
+          activePaths: ["/home"],
+          icon: HomeIcon,
+        },
+        ...groups.map((group) => ({
+          id: group.label.toLowerCase().replace(/\s+/g, "-"),
+          label: group.label,
+          path: group.sections[0].path,
+          activePaths: group.sections.flatMap((section) => [
+            section.path,
+            ...(section.routePath === "services"
+              ? ["/teams-and-services/plans"]
+              : []),
+          ]),
+          icon: group.icon,
+        })),
+      ],
+      activePath,
+      pendingPath: pendingPath,
+      onNavigate: requestNavigation,
+    };
+  }, [activePath, availableNavSections, pendingPath, requestNavigation]);
 
   useLayoutEffect(() => {
     if (pendingPath) {
@@ -190,7 +222,8 @@ const TeamsAndServicesLayout = () => {
       toolbarLogos={toolbarLogos}
       churchName={churchName}
       compactMobileToolbar
-      className="[--teams-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)] lg:[--teams-bottom-navigation-height:0px]"
+      showPrimaryNavigation
+      contextualPrimaryNavigation={contextualPrimaryNavigation}
       workspaceNavigation={
         (menuItems, updateReady) => <TeamsMobileNavigation menuItems={menuItems} updateReady={updateReady} />
       }
@@ -225,7 +258,10 @@ const TeamsAndServicesLayout = () => {
         </Sidebar>
 
         <div
-          className={teamsSectionScrollClassName}
+          className={cn(
+            teamsSectionScrollClassName,
+            activeSection.routePath === "schedules" && "pt-0 sm:pt-0 lg:pt-5",
+          )}
           data-mobile-header-scroll-owner="workspace"
         >
           <div className="flex min-h-0 flex-1 flex-col">
@@ -251,7 +287,6 @@ const TeamsAndServicesLayout = () => {
         </div>
       </section>
       </TeamsMobileShortcuts>
-      <TeamsMobileShortcuts />
     </AppWorkspaceShell>
   );
 };

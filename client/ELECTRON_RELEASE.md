@@ -39,8 +39,13 @@ To build the Electron app locally:
 
 ### Prerequisites
 
-- Node.js 20.x
+- Node.js 24.x
 - All dependencies installed (`npm ci` in root and `client` directories)
+
+### Desktop Platform Requirements
+
+- Electron 45 requires macOS 13 (Ventura) or later.
+- Electron 44 and later are published for 64-bit x64 and arm64 only.
 
 ### Build Commands
 

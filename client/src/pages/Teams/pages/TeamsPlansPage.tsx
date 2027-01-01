@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   CalendarDays,
   Check,
@@ -1900,7 +1900,9 @@ const SavedServicePlansDuringTimeZoneLoad = ({
         <div>
           <h2 className="text-lg font-semibold text-white">Saved plans</h2>
           <p className="mt-1 text-sm text-gray-300">
-            You can review saved plans while date-based service navigation is unavailable.
+            {selectedPlanKey
+              ? "Opening this service plan..."
+              : "You can review saved plans while date-based service navigation is unavailable."}
           </p>
         </div>
         {loading ? <p role="status" className="text-sm text-gray-300">Loading saved plans…</p> : null}
@@ -1956,10 +1958,25 @@ const TeamsPlansPage = () => {
   const { churchId } = useContext(GlobalInfoContext) || {};
   const { timeZone, isConfigured } = useChurchServiceTimeZone();
   const serviceTimeZone = isConfigured ? timeZone : null;
+  const location = useLocation();
+  const navigate = useNavigate();
   const [selectedSavedPlan, setSelectedSavedPlan] = useState<{
     churchId: string;
     planKey: string;
   } | null>(null);
+  const requestedPlan = (location.state as {
+    openServicePlan?: { churchId?: unknown; planKey?: unknown };
+  } | null)?.openServicePlan;
+  useEffect(() => {
+    if (!churchId || !requestedPlan || typeof requestedPlan.planKey !== "string") return;
+    if (requestedPlan.churchId === churchId) {
+      setSelectedSavedPlan({ churchId, planKey: requestedPlan.planKey });
+    }
+    navigate(`${location.pathname}${location.search}${location.hash}`, {
+      replace: true,
+      state: null,
+    });
+  }, [churchId, location.hash, location.key, location.pathname, location.search, navigate, requestedPlan]);
   const selectedPlanKey = churchId && selectedSavedPlan?.churchId === churchId
     ? selectedSavedPlan.planKey
     : null;

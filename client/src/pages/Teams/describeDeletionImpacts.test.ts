@@ -73,6 +73,8 @@ const schedule = (
 
 const buildData = (overrides: Partial<TeamsData>): TeamsData => ({
   members: [],
+  teamRosterCandidateDirectory: [],
+  rosterMembersComplete: false,
   positions: [],
   teams: [],
   teamRoles: [],

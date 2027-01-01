@@ -1,15 +1,24 @@
 import type PouchDB from "pouchdb-browser";
 import type { PreferenceMutationValues } from "./persistPreferenceMutation";
 
-export type PreferenceMutationSection = "preferences" | "quickLinks" | "monitorSettings";
+export type PreferenceMutationSection =
+  | "preferences"
+  | "quickLinks"
+  | "monitorSettings"
+  | "monitorSettingsFirebase";
 
 export type PendingPreferenceMutation = {
   sequence: number;
   values: PreferenceMutationValues;
+  pendingSections: readonly PreferenceMutationSection[];
+  firebasePublicationSequence?: number;
 };
 
-type QueuedMutation = PendingPreferenceMutation & {
+type QueuedMutation = {
+  sequence: number;
+  values: PreferenceMutationValues;
   remaining: Set<PreferenceMutationSection>;
+  firebasePublicationSequence?: number;
 };
 
 type ChurchMutations = Map<string, QueuedMutation[]>;
@@ -73,13 +82,32 @@ export function getPendingPreferenceMutations(
   churchId: string | undefined,
 ): PendingPreferenceMutation[] {
   return (getChurchQueue(database, sessionToken, churchId, false) ?? []).map(
-    ({ sequence, values, remaining }) => ({
+    ({ sequence, values, remaining, firebasePublicationSequence }) => ({
       sequence,
       values: Object.fromEntries(
         [...remaining].map((section) => [section, values[section]]),
       ) as PreferenceMutationValues,
+      pendingSections: [...remaining],
+      ...(remaining.has("monitorSettingsFirebase") && firebasePublicationSequence !== undefined
+        ? { firebasePublicationSequence }
+        : {}),
     }),
   );
+}
+
+/** Attach the Firebase ordering ticket to the authored mutation it protects. */
+export function setPreferenceFirebasePublicationSequence(
+  database: PouchDB.Database,
+  sessionToken: symbol | null,
+  churchId: string | undefined,
+  mutationSequence: number,
+  publicationSequence: number,
+): void {
+  const mutation = getChurchQueue(database, sessionToken, churchId, false)
+    ?.find((entry) => entry.sequence === mutationSequence);
+  if (mutation?.remaining.has("monitorSettingsFirebase")) {
+    mutation.firebasePublicationSequence = publicationSequence;
+  }
 }
 
 /** Acknowledge one settings document without discarding newer or failed work. */
@@ -102,6 +130,19 @@ export function acknowledgePreferenceMutations(
   const key = churchKey(churchId);
   if (retained.length) churches?.set(key, retained);
   else churches?.delete(key);
+  if (churches?.size === 0) sessions?.delete(sessionToken);
+  if (sessions?.size === 0) pendingByDatabase.delete(database);
+}
+
+/** Retire all intent from a database session that no longer owns writes. */
+export function retirePreferenceMutations(
+  database: PouchDB.Database,
+  sessionToken: symbol | null,
+  churchId: string | undefined,
+): void {
+  const sessions = pendingByDatabase.get(database);
+  const churches = sessions?.get(sessionToken);
+  churches?.delete(churchKey(churchId));
   if (churches?.size === 0) sessions?.delete(sessionToken);
   if (sessions?.size === 0) pendingByDatabase.delete(database);
 }

@@ -107,4 +107,32 @@ describe("native WorshipSync plan transfer", () => {
     expect(sections[0].elements[0].scriptureRefs?.[0].book).toBe("John");
     expect(sections[0].elements[0].resources?.[0].url).toBe("https://example.test");
   });
+
+  it("uses the church default for unversioned references in native and public transfers", () => {
+    const section: ServicePlanSection = {
+      id: "section-scripture", name: "Reading", elements: [{
+        id: "item-scripture", type: "free", title: { blocks: [] },
+        scriptureRefs: [
+          { id: "ref-unversioned", label: "John 3:16", book: "John", chapter: "3", verseRange: "16", version: "" },
+          { id: "ref-versioned", label: "John 3:16 (ESV)", book: "John", chapter: "3", verseRange: "16", version: "" },
+        ],
+      }],
+    };
+    const transferred = importWorshipSyncPlan(
+      exportWorshipSyncPlan([section], "church-1"),
+      { defaultBibleVersion: "NIV" },
+    )[0].elements[0].scriptureRefs;
+
+    expect(transferred?.map(({ version }) => version)).toEqual(["NIV", "ESV"]);
+
+    const publicSections = publicServiceFlowToSections({
+      shareId: "share", title: "Public", startsAt: "2026-10-25T10:00:00Z", timezone: "UTC", revision: 4,
+      sections: [{ id: "source", title: "Reading", items: [{
+        id: "public-item", title: "Scripture", durationSeconds: 0,
+        scriptureRefs: ["John 3:16", "John 3:16 (ESV)"], notes: { blocks: [] },
+      }] }],
+      live: { mode: "schedule" },
+    }, [], "NIV");
+    expect(publicSections[0].elements[0].scriptureRefs?.map(({ version }) => version)).toEqual(["NIV", "ESV"]);
+  });
 });

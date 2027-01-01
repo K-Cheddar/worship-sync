@@ -310,6 +310,7 @@ type RenderEditorProps = {
   teams?: TeamRecord[];
   canEdit?: boolean;
   initialEditing?: boolean;
+  hideIdleViewFooter?: boolean;
   onBack?: () => void;
   planNavigation?: {
     onPrevious?: () => void;
@@ -348,6 +349,7 @@ const editorTree = ({
   teams = [],
   canEdit = true,
   initialEditing = false,
+  hideIdleViewFooter = false,
   onBack,
   planNavigation,
   occurrenceSwitcher,
@@ -389,6 +391,7 @@ const editorTree = ({
             teams={teams}
             canEdit={canEdit}
             initialEditing={initialEditing}
+            hideIdleViewFooter={hideIdleViewFooter}
             onBack={onBack}
             planNavigation={planNavigation}
             occurrenceSwitcher={occurrenceSwitcher}
@@ -406,6 +409,33 @@ const editorTree = ({
 
 const renderEditor = (props: RenderEditorProps = {}) =>
   render(editorTree(props));
+
+const setViewportMediaQueryWidth = (width: number) => {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: width,
+  });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: (query: string) => ({
+      matches: query === "(min-width: 1024px)" && width >= 1024,
+      media: query,
+      onchange: null,
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+      dispatchEvent: jest.fn(),
+    }),
+  });
+};
+
+const getShareSubmenuTrigger = () => {
+  const items = screen.getAllByRole("menuitem");
+  const trigger = items.find((item) => item.textContent?.trim().startsWith("Share"));
+  if (!trigger) throw new Error("The compact Share menu item was not rendered.");
+  return trigger;
+};
 
 const renderEditorWithDb = (
   db: PouchDB.Database,
@@ -555,6 +585,11 @@ describe("ServicePlanEditor", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1024,
+    });
+    Reflect.deleteProperty(window, "matchMedia");
     flushServicePlanRecoveryDraftWrites();
     sessionStorage.clear();
     for (const key of Array.from({ length: localStorage.length }, (_, index) =>
@@ -1801,8 +1836,7 @@ describe("ServicePlanEditor", () => {
     ).not.toBeInTheDocument();
   });
 
-  // Role notes uses a drill-in panel (not a side submenu) so the picker stays
-  // fully visible when the plan actions menu is flush against the viewport edge.
+  // Notes uses a drill-in panel so filters stay fully visible at the viewport edge.
   it("opens role notes as a drill-in panel in the plan actions menu", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
@@ -1862,7 +1896,10 @@ describe("ServicePlanEditor", () => {
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
-      await screen.findByRole("menuitem", { name: /Role notes/i }),
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Filter by role/i }),
     );
 
     expect(
@@ -1879,6 +1916,31 @@ describe("ServicePlanEditor", () => {
     expect(
       await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
     ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("menuitem", { name: /Filter by role/i }));
+    await user.click(
+      within(screen.getByRole("region", { name: "Role options" })).getByRole("button", {
+        name: "Camera",
+      }),
+    );
+    const roleIndicator = await screen.findByRole("button", {
+      name: "Open Notes filters: Notes filtered by role: Camera",
+    });
+    expect(roleIndicator).toHaveAttribute(
+      "title",
+      "Notes filtered by role: Camera",
+    );
+    await user.click(roleIndicator);
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by role: Camera",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
   });
 
   it("shows previous and next plan controls in the chrome when navigation is provided", async () => {
@@ -1903,6 +1965,69 @@ describe("ServicePlanEditor", () => {
     await user.click(screen.getByRole("button", { name: /Next plan/i }));
     expect(onPrevious).toHaveBeenCalledTimes(1);
     expect(onNext).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([320, 375, 390, 430, 768, 900])(
+    "hides plan navigation in mobile edit mode at %ipx and restores it on Done",
+    async (width) => {
+      setViewportMediaQueryWidth(width);
+      mockGetServicePlan.mockResolvedValue({
+        success: true,
+        servicePlan: planWithTwoSections,
+      });
+      const user = userEvent.setup();
+      renderEditor({
+        onBack: jest.fn(),
+        planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+      });
+
+      expect(await screen.findByRole("group", { name: "Plan navigation" }))
+        .toBeInTheDocument();
+      await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+      expect(screen.queryByRole("group", { name: "Plan navigation" }))
+        .not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Previous plan" }))
+        .not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Done" }));
+      expect(await screen.findByRole("group", { name: "Plan navigation" }))
+        .toBeInTheDocument();
+    },
+  );
+
+  it("hides navigation when a mobile entry point opens directly in edit mode", async () => {
+    setViewportMediaQueryWidth(390);
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    renderEditor({
+      initialEditing: true,
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
+
+    expect(await screen.findByRole("button", { name: "Done" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Plan navigation" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("preserves plan navigation while editing on desktop", async () => {
+    setViewportMediaQueryWidth(1024);
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    const user = userEvent.setup();
+    renderEditor({
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("group", { name: "Plan navigation" }))
+      .toBeInTheDocument();
   });
 
   it("disables a missing previous or next plan neighbor in the chrome", async () => {
@@ -2461,7 +2586,7 @@ describe("ServicePlanEditor", () => {
     });
   });
 
-  it("applies a saved template to an empty plan", async () => {
+  it("applies a template associated with another service to an empty plan", async () => {
     mockListServicePlanTemplates.mockResolvedValue({
       success: true,
       templates: [
@@ -2469,7 +2594,7 @@ describe("ServicePlanEditor", () => {
           templateId: "tpl-1",
           churchId: "church-1",
           name: "Standard Sabbath",
-          serviceId: "service-1",
+          serviceId: "service-2",
           sections: [
             {
               id: "tpl-section",
@@ -2564,7 +2689,7 @@ describe("ServicePlanEditor", () => {
           templateId: "tpl-default",
           churchId: "church-1",
           name: "Standard Sabbath",
-          serviceId: "service-1",
+          serviceId: "service-2",
           sections: [
             {
               id: "tpl-section",
@@ -4311,10 +4436,90 @@ SMC Worship Experience
     expect(screen.getByRole("region", { name: "Service plan" })).toBe(planList);
     expect(planList.scrollTop).toBe(80);
 
+    await user.click(screen.getByRole("button", { name: /Plan actions/i }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }));
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(80);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", {
+      name: "Open Notes filters: Notes hidden",
+    }));
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toHaveAttribute("data-state", "checked");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes hidden",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(80);
+
     await user.click(showDetails);
     expect(screen.getByLabelText("Service summary")).toBeInTheDocument();
     expect(screen.getByText("Jul 26, 2026")).toBeVisible();
     expect(planList.scrollTop).toBe(80);
+  });
+
+  it("keeps the mobile header compact through upward scroll and edit mode until the plan returns to the top", async () => {
+    setViewportMediaQueryWidth(390);
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    const user = userEvent.setup();
+    renderEditor({
+      onBack: jest.fn(),
+      planNavigation: { onPrevious: jest.fn(), onNext: jest.fn() },
+    });
+
+    const planList = await screen.findByRole("region", {
+      name: "Service plan",
+    });
+    expect(screen.getByText("Jul 26, 2026")).toBeVisible();
+
+    planList.scrollTop = 80;
+    fireEvent.wheel(planList, { deltaY: 80 });
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Plan navigation" })).toBeInTheDocument();
+
+    planList.scrollTop = 160;
+    fireEvent.scroll(planList);
+    planList.scrollTop = 100;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+
+    planList.scrollTop = 180;
+    fireEvent.scroll(planList);
+    planList.scrollTop = 110;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("button", { name: /^Done$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Plan navigation" })).not.toBeInTheDocument();
+    expect(planList.scrollTop).toBe(110);
+
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    expect(screen.getByRole("button", { name: /^Edit$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Plan navigation" })).toBeInTheDocument();
+    expect(planList.scrollTop).toBe(110);
+
+    planList.scrollTop = 3;
+    fireEvent.scroll(planList);
+    expect(screen.getByRole("button", { name: "Show service details" })).toBeInTheDocument();
+    planList.scrollTop = 1;
+    fireEvent.scroll(planList);
+
+    expect(screen.queryByRole("button", { name: "Show service details" })).not.toBeInTheDocument();
+    expect(screen.getByText("Jul 26, 2026")).toBeVisible();
+    expect(planList.scrollTop).toBe(1);
   });
 
   it("opens in edit mode when the entry point requests it", async () => {
@@ -4330,6 +4535,49 @@ SMC Worship Experience
     expect(
       screen.queryByRole("button", { name: /^Edit$/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("reclaims the idle workspace footer and keeps edit and pending-save controls available", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: planWithTwoSections,
+    });
+    let finishSave!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+    mockSaveServicePlan.mockImplementationOnce(async (_churchId, planKey, body) => {
+      await gate;
+      return {
+        success: true,
+        servicePlan: { ...planWithTwoSections, planKey, ...body },
+      };
+    });
+
+    const user = userEvent.setup();
+    renderEditor({ hideIdleViewFooter: true });
+    const planList = await screen.findByRole("region", { name: "Service plan" });
+    expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getByRole("button", { name: "Add section" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add section" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Plan controls" })).toHaveTextContent(/Saving/),
+    );
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+
+    try {
+      await waitFor(() => expect(mockSaveServicePlan).toHaveBeenCalled(), { timeout: 5_000 });
+      expect(screen.getByRole("group", { name: "Plan controls" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Add section" })).not.toBeInTheDocument();
+    } finally {
+      await act(async () => finishSave());
+    }
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("region", { name: "Service plan" })).toBe(planList);
   });
 
   it("undoes and redoes a structural edit, and autosaves the restored plan", async () => {
@@ -4406,6 +4654,47 @@ SMC Worship Experience
     await user.click(screen.getByRole("button", { name: /^Edit$/i }));
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Redo" })).toBeDisabled();
+  });
+
+  it("does not record or autosave unchanged timing fields during an edit session", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        ...planWithTwoSections,
+        sections: [{
+          id: "section-1",
+          name: "Worship",
+          elements: [{
+            id: "timed-item",
+            type: "free",
+            title: plainTextToRichText("Welcome"),
+            startTime: "09:03",
+            durationMinutes: 3,
+            durationSeconds: 185,
+          }],
+        }],
+      },
+    });
+    const user = userEvent.setup();
+    renderEditor();
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    const time = await screen.findByLabelText(/^Time/i);
+    fireEvent.focus(time);
+    fireEvent.blur(time);
+    const duration = screen.getByLabelText(/^Duration/i);
+    fireEvent.focus(duration);
+    fireEvent.blur(duration);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 1_300));
+    });
+    expect(mockSaveServicePlan).not.toHaveBeenCalled();
   });
 
   it("collapses a typing burst on one field into a single undo step", async () => {
@@ -4756,6 +5045,153 @@ SMC Worship Experience
     expect(screen.getByRole("button", { name: /^Edit$/i })).toBeInTheDocument();
   });
 
+  it("resets shared, team, and role note editors across edit sessions without losing edits", async () => {
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: "church-1::service-1@2026-07-26",
+        churchId: "church-1",
+        planKey: "service-1@2026-07-26",
+        serviceId: "service-1",
+        date: "2026-07-26",
+        name: "Easter Sunday",
+        sections: [
+          {
+            id: "section-1",
+            name: "Worship",
+            elements: [
+              {
+                id: "opening",
+                type: "free",
+                title: plainTextToRichText("Opening"),
+                notes: plainTextToRichText("Shared opening note"),
+                teamNotes: [
+                  {
+                    id: "band-note",
+                    label: "Band",
+                    note: plainTextToRichText("Band cue"),
+                  },
+                  {
+                    id: "camera-note",
+                    scope: "role",
+                    positionId: "camera",
+                    label: "Camera",
+                    note: plainTextToRichText("Camera cue"),
+                  },
+                ],
+              },
+              {
+                id: "message",
+                type: "free",
+                title: plainTextToRichText("Message"),
+                notes: plainTextToRichText("Shared message note"),
+              },
+            ],
+          },
+          {
+            id: "section-2",
+            name: "Post-service",
+            elements: [
+              {
+                id: "closing",
+                type: "free",
+                title: plainTextToRichText("Closing"),
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const user = userEvent.setup();
+    renderEditor({
+      teams: [
+        {
+          teamId: "team-media",
+          churchId: "church-1",
+          name: "Media Team",
+          memberIds: [],
+        },
+      ],
+      positions: [
+        {
+          positionId: "camera",
+          churchId: "church-1",
+          teamId: "team-media",
+          name: "Camera",
+        },
+      ],
+    });
+
+    await user.click(await screen.findByRole("button", { name: /^Edit$/i }));
+    for (const trigger of screen.getAllByRole("button", { name: /Expand notes/i })) {
+      await user.click(trigger);
+    }
+    await user.click(screen.getByRole("button", { name: /Expand Band/i }));
+    await user.click(screen.getByRole("button", { name: /Expand Camera/i }));
+    await user.click(screen.getAllByRole("button", { name: "Collapse section" })[1]);
+
+    mockSaveServicePlan.mockClear();
+    const sharedNotes = screen.getAllByRole("textbox", { name: "Notes" });
+    expect(sharedNotes).toHaveLength(2);
+    await user.click(sharedNotes[0]);
+    await user.keyboard(" Revised");
+    await user.click(screen.getByRole("textbox", { name: "Band note" }));
+    await user.keyboard(" Revised");
+    const cameraNote = screen.getByRole("textbox", { name: /Camera note/i });
+    await user.click(cameraNote);
+    await user.keyboard(" Revised");
+
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2),
+    );
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand section" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })[0]).toHaveTextContent("Revised");
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toHaveTextContent("Revised");
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toHaveTextContent("Revised");
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Band note" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Camera note/i })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(mockSaveServicePlan).toHaveBeenCalled(), {
+      timeout: 2_500,
+    });
+    const saved = mockSaveServicePlan.mock.calls.at(-1)![2];
+    expect(richTextToPlainText(saved.sections[0].elements[0].notes)).toContain("Revised");
+    expect(
+      richTextToPlainText(
+        saved.sections[0].elements[0].teamNotes?.find((note) => note.id === "band-note")?.note,
+      ),
+    ).toContain("Revised");
+    expect(
+      richTextToPlainText(
+        saved.sections[0].elements[0].teamNotes?.find((note) => note.id === "camera-note")?.note,
+      ),
+    ).toContain("Revised");
+
+    await user.click(screen.getByRole("button", { name: /^Edit$/i }));
+    expect(screen.getAllByRole("button", { name: /Expand notes/i })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Expand Band/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Expand Camera/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand section" })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Notes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Band note" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Camera note/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /Expand notes/i })[0]);
+    expect(await screen.findByRole("textbox", { name: "Notes" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+    await user.click(screen.getAllByRole("button", { name: /Expand notes/i })[0]);
+    expect(await screen.findByRole("textbox", { name: "Notes" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
   it("autosaves note typing without requiring the editor to blur", async () => {
     mockGetServicePlan.mockResolvedValue({
       success: true,
@@ -4851,6 +5287,9 @@ SMC Worship Experience
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
       await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
     );
     await waitFor(() => {
@@ -4866,6 +5305,7 @@ SMC Worship Experience
 
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: /Plan actions/i }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Notes:/i }));
     const hideNotesMenuItem = await screen.findByRole("menuitemcheckbox", {
       name: /^Hide notes$/i,
     });
@@ -4932,6 +5372,9 @@ SMC Worship Experience
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
     await user.click(
+      await screen.findByRole("menuitem", { name: /^Notes:/i }),
+    );
+    await user.click(
       await screen.findByRole("menuitemradio", { name: /^Band$/i }),
     );
 
@@ -4944,6 +5387,26 @@ SMC Worship Experience
     expect(
       screen.getByRole("button", { name: /Expand notes/i }),
     ).toBeInTheDocument();
+
+    const teamIndicator = screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by team: Band",
+    });
+    expect(teamIndicator).toHaveAttribute(
+      "title",
+      "Notes filtered by team: Band",
+    );
+    await user.click(teamIndicator);
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: /^Hide notes$/i }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by team: Band",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/i }))
+      .not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
+    expect(screen.getByRole("button", { name: /Expand Media Team/i })).toBeInTheDocument();
   });
 
   it("keeps the plan-level Add item control available while sections collapse", async () => {
@@ -5302,6 +5765,10 @@ SMC Worship Experience
   });
 
   it("shares from plan actions on narrow layouts and lets an editor make an item live from its row", async () => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 390,
+    });
     // Make live only appears on the service's calendar day — pin this
     // occurrence to "today" in the mocked church timezone so the control is available.
     const timeZone = "America/New_York";
@@ -5392,12 +5859,31 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor({ occurrence: todayOccurrence });
+    await screen.findByText("Welcome");
+    const cancelEmailDialog = async () => {
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("heading", { name: "Email service plan" }),
+        ).not.toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(document.body).not.toHaveAttribute("data-scroll-locked"),
+      );
+      await waitFor(() =>
+        expect(document.body).not.toHaveStyle({ pointerEvents: "none" }),
+      );
+    };
 
     // Header Share is md+ only (`hidden md:inline-flex`); below that (and in
     // jsdom, where the base `hidden` rule wins) share stays in Plan actions.
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    expect(
+      await screen.findByRole("menuitem", { name: /Save as template/i }),
+    ).toBeInTheDocument();
+    await user.click(getShareSubmenuTrigger());
     const planActionsMenu = screen.getByRole("menu");
     expect(planActionsMenu).toHaveClass(
       "w-80",
@@ -5444,9 +5930,6 @@ SMC Worship Experience
       screen.queryByRole("menuitem", { name: /^Email$/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("menuitem", { name: /Save as template/i }),
-    ).toBeInTheDocument();
-    expect(
       screen.getByRole("menuitem", { name: /Disable shared links/i }),
     ).toBeInTheDocument();
     // The pair is symmetric now: a published plan says so instead of only
@@ -5473,21 +5956,21 @@ SMC Worship Experience
     expect(
       screen.getByText(/current detailed service plan link/i),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await cancelEmailDialog();
 
     await user.keyboard("{Escape}");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       screen.getByRole("button", { name: /Email simple view/i }),
     );
     expect(
       await screen.findByText(/current simple service plan link/i),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-
+    await cancelEmailDialog();
     await user.keyboard("{Escape}");
 
     await user.click(
@@ -5563,6 +6046,60 @@ SMC Worship Experience
     });
   });
 
+  it("refreshes live controls at midnight when a manual item stays selected", async () => {
+    const startOfDay = Date.parse("2026-07-27T03:59:30.000Z");
+    const occurrenceDate = "2026-07-26";
+    const startsAt = `${occurrenceDate}T14:00:00.000Z`;
+    const dayOccurrence: TeamScheduleOccurrence = {
+      occurrenceId: `service-1@${startsAt}`,
+      serviceId: "service-1",
+      name: "Sunday Service",
+      startsAt,
+    };
+    const planKey = `service-1@${occurrenceDate}`;
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: `church-1::${planKey}`,
+        churchId: "church-1",
+        planKey,
+        serviceId: "service-1",
+        date: occurrenceDate,
+        name: "Sunday Service",
+        startsAt,
+        published: true,
+        publicLive: { mode: "manual", currentElementId: "welcome" },
+        sections: [{
+          id: "section-1",
+          name: "Worship",
+          elements: [
+            { id: "welcome", type: "free", title: plainTextToRichText("Welcome") },
+            { id: "message", type: "free", title: plainTextToRichText("Message") },
+          ],
+        }],
+      },
+    });
+
+    jest.useFakeTimers();
+    jest.setSystemTime(startOfDay);
+    const view = renderEditor({ occurrence: dayOccurrence });
+    try {
+      expect(
+        await screen.findByRole("button", { name: /Make Message live/i }),
+      ).toBeInTheDocument();
+      await act(async () => {
+        jest.setSystemTime(Date.parse("2026-07-27T04:00:00.000Z"));
+        jest.advanceTimersByTime(1_000);
+      });
+      expect(
+        screen.queryByRole("button", { name: /Make Message live/i }),
+      ).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+      jest.useRealTimers();
+    }
+  });
+
   it("offers an explicit publish for an unpublished plan", async () => {
     const timeZone = "America/New_York";
     const todayDate = calendarDateInTimeZone(new Date(), timeZone);
@@ -5609,10 +6146,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor({ occurrence: todayOccurrence });
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
 
     // Previously the only way to publish was to copy a link you did not want.
     // Worded as enable/disable because many plans can be published at once —
@@ -5881,7 +6420,7 @@ SMC Worship Experience
     const layout = mockPlanLayout();
     const user = userEvent.setup();
 
-    renderEditor({ occurrence: todayOccurrence });
+    renderEditor({ occurrence: todayOccurrence, hideIdleViewFooter: true });
     await waitFor(() => expect(keepInView).toHaveBeenCalled());
     expect(keepInView.mock.calls[0][0].parent).toHaveAttribute(
       "id",
@@ -5903,6 +6442,8 @@ SMC Worship Experience
     expect(
       screen.queryByRole("button", { name: /Follow live/i }),
     ).not.toBeInTheDocument();
+
+    expect(screen.queryByRole("group", { name: "Plan controls" })).not.toBeInTheDocument();
 
     const resumedCallCount = keepInView.mock.calls.length;
     await user.click(screen.getByRole("button", { name: /^Edit$/i }));
@@ -6374,10 +6915,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor();
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /Copy detailed view link/i }),
     );
@@ -6432,10 +6975,12 @@ SMC Worship Experience
 
     const user = userEvent.setup();
     renderEditor();
+    await screen.findByText("Welcome");
 
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /View simple view/i }),
     );
@@ -6496,6 +7041,7 @@ SMC Worship Experience
     await user.click(
       await screen.findByRole("button", { name: /Plan actions/i }),
     );
+    await user.click(getShareSubmenuTrigger());
     await user.click(
       await screen.findByRole("button", { name: /Email detailed view/i }),
     );

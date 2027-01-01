@@ -26,6 +26,7 @@ import type { ServicePlan } from "../../types/servicePlan";
 import type { ServiceItem } from "../../types";
 import type { RootState } from "../../store/store";
 import { trackBibleDocumentActivity } from "../../utils/contentReplicationActivity";
+import { useChurchBibleVersion } from "../../context/churchBibleVersion";
 
 const OUTLINE_STEP_DELAY_MS = 300;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -38,6 +39,8 @@ export const useServicePlanOutlinePush = () => {
   }, []);
   const { db, bibleDb } = useContext(ControllerInfoContext) || {};
   const globalInfo = useContext(GlobalInfoContext);
+  const churchBibleVersion = useChurchBibleVersion();
+  const refreshChurchBibleVersion = churchBibleVersion.refresh;
   const sectionRules = globalInfo?.churchIntegrations?.servicePlanning?.sectionRules;
   const dispatch = useDispatch();
   const store = useStore<RootState>();
@@ -63,6 +66,7 @@ export const useServicePlanOutlinePush = () => {
         ? trackBibleDocumentActivity(db.name)
         : null;
       try {
+        const defaultBibleVersion = await refreshChurchBibleVersion();
         const stateAtStart = store.getState().undoable.present;
         const selectedListAtStart = stateAtStart.itemLists.selectedList;
         const {
@@ -111,6 +115,7 @@ export const useServicePlanOutlinePush = () => {
           songs,
           customDocuments,
           sectionRules: sectionRulesSnapshot,
+          defaultBibleVersion,
         });
         assertCurrent();
         const items: ServiceItem[] = [];
@@ -140,6 +145,7 @@ export const useServicePlanOutlinePush = () => {
             mediaInfo: defaultBibleBackground.mediaInfo,
             brightness: defaultBibleBackgroundBrightness,
             fontMode: defaultBibleFontMode,
+            defaultBibleVersion,
           });
           const currentEntry = selectItemEntries(store.getState()).find((entry) => entry._id === builtItem._id);
           let item = currentEntry ? { ...currentEntry, listId: builtItem.listId } : builtItem;
@@ -179,7 +185,17 @@ export const useServicePlanOutlinePush = () => {
         endBibleDocumentActivity?.();
       }
     },
-    [db, bibleDb, customDocuments, dispatch, selectedList, songs, store, sectionRules],
+    [
+      db,
+      bibleDb,
+      refreshChurchBibleVersion,
+      customDocuments,
+      dispatch,
+      selectedList,
+      songs,
+      store,
+      sectionRules,
+    ],
   );
 
   return { pushPlanToOutline, selectedListName: selectedList?.name };

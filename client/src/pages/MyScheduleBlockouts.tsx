@@ -239,10 +239,10 @@ const MyScheduleBlockouts = ({
         ? saveBlockouts(draft, baseline.updatedAt)
         : updateMyBlockoutDates(churchId, draft, baseline.updatedAt));
       if (!mounted.current) return;
-      if (!result?.success || !result.memberSnapshot) {
+      const savedMember = result?.memberSnapshot || result?.member;
+      if (!result?.success || !savedMember) {
         throw new Error("Could not confirm your time off was saved.");
       }
-      const savedMember = result.memberSnapshot;
       const saved = savedMember.blockoutDates || [];
       // Re-seed from the server so its normalization is what stays on screen.
       // Seeding also moves the baseline, leaving the editor clean after save.
@@ -355,7 +355,7 @@ const MyScheduleBlockouts = ({
                   type="button"
                   variant="tertiary"
                   aria-expanded={showEnded}
-                  className="h-auto min-h-[40px] px-1 py-1 text-xs text-gray-400 underline underline-offset-2 hover:text-gray-200 max-md:min-h-[44px]"
+                  className="h-auto px-1 py-1 text-xs text-gray-400 underline underline-offset-2 hover:text-gray-200 max-md:min-h-[44px]"
                   onClick={() => setShowEnded((current) => !current)}
                 >
                   {showEnded ? "Hide past dates" : "Show past dates"}

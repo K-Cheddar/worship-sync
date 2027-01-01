@@ -43,6 +43,20 @@ describe("RichTextEditor", () => {
     );
   });
 
+  it("keeps spellcheck and autocorrect enabled for service notes", () => {
+    render(
+      <RichTextEditor
+        label="Notes"
+        value={{ blocks: [] }}
+        onChange={jest.fn()}
+      />,
+    );
+
+    const editable = screen.getByRole("textbox", { name: "Notes" });
+    expect(editable).toHaveAttribute("spellcheck", "true");
+    expect(editable).toHaveAttribute("autocorrect", "on");
+  });
+
   it("shows a placeholder when empty and not focused", () => {
     render(
       <RichTextEditor

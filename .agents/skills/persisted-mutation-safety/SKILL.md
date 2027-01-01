@@ -51,4 +51,4 @@ Resume A.
 Assert no read/write/broadcast/state commit targets B.
 ```
 
-Run focused tests plus the relevant lint/type/build checks. For schedule-specific work, also use `$schedule-mutation-safety`.
+Choose focused client, server, or integration evidence for the writer and race under change. Follow AGENTS.md for general lint, type, build, and CI selection. For schedule-specific work, also use `$schedule-mutation-safety`.

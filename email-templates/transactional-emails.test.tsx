@@ -13,16 +13,16 @@ test("renders a continuous leading-zero sign-in code in both message formats", a
 
   const htmlCode = html.match(/<p\b[^>]*>(\d{6})<\/p>/)?.[1];
   const textCode = text.match(
-    /Your WorshipSync verification code is:\s*(\d{6})/,
+    /^([0-9]{6}) is your WorshipSync verification code\./,
   )?.[1];
   const previewText = html.match(/data-skip-in-text="true">([^<]*)/)?.[1];
 
   assert.match(html, /<h1\b[^>]*>Your verification code<\/h1>/);
-  assert.equal(previewText, "Use this code to sign in to WorshipSync.");
-  assert.doesNotMatch(previewText || "", /\d{6}/);
+  assert.equal(previewText, `${code} is your WorshipSync verification code.`);
   assert.equal(htmlCode, code);
   assert.equal(textCode, code);
-  assert.ok(text.indexOf(code) < 120, "the code should appear near the start of the text body");
+  assert.ok(text.startsWith(`${code} is your WorshipSync verification code.`));
+  assert.match(html, /Your WorshipSync verification code is:/);
   assert.match(text, /This code expires in 2 minutes and 30 seconds\./);
   assert.match(html, /user-select:all/);
   assert.match(html, /-webkit-user-select:all/);

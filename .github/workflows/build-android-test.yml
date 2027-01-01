@@ -1,0 +1,132 @@
+name: Build Android Test APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-apk:
+    name: Internal test APK (temporary signing key)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out selected commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;35.0.0
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Verify maintained native PouchDB patches
+        run: npm run android:patches:check
+        working-directory: client
+
+      - name: Verify production client configuration
+        run: node scripts/verify-android-build-config.mjs
+        working-directory: client
+        env:
+          VITE_CAPACITOR_API_URL: ${{ vars.ANDROID_TEST_API_URL }}
+          VITE_CAPACITOR_WEB_URL: ${{ vars.ANDROID_TEST_WEB_URL }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
+          VITE_COUCHDB_HOST: ${{ vars.ANDROID_TEST_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.ANDROID_TEST_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.ANDROID_TEST_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.ANDROID_TEST_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.ANDROID_TEST_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.ANDROID_TEST_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.ANDROID_TEST_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.ANDROID_TEST_FIREBASE_APP_ID }}
+
+      - name: Build production Capacitor assets
+        run: npm run build:capacitor
+        working-directory: client
+        env:
+          VITE_CAPACITOR_API_URL: ${{ vars.ANDROID_TEST_API_URL }}
+          VITE_CAPACITOR_WEB_URL: ${{ vars.ANDROID_TEST_WEB_URL }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
+          VITE_COUCHDB_HOST: ${{ vars.ANDROID_TEST_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.ANDROID_TEST_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.ANDROID_TEST_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.ANDROID_TEST_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.ANDROID_TEST_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.ANDROID_TEST_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.ANDROID_TEST_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.ANDROID_TEST_FIREBASE_APP_ID }}
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Audit production web assets
+        run: |
+          node scripts/audit-android-production-assets.mjs dist-capacitor
+          node scripts/security/scan-build-artifacts.mjs --artifact dist-capacitor
+        working-directory: client
+
+      - name: Synchronize Capacitor Android project
+        run: npx cap sync android
+        working-directory: client
+
+      - name: Generate one-run test signing identity
+        run: |
+          export ANDROID_TEST_STORE_PASSWORD="$(openssl rand -hex 32)"
+          export ANDROID_TEST_KEY_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$ANDROID_TEST_STORE_PASSWORD"
+          echo "::add-mask::$ANDROID_TEST_KEY_PASSWORD"
+          printf 'ANDROID_TEST_STORE_PASSWORD=%s\n' "$ANDROID_TEST_STORE_PASSWORD" >> "$GITHUB_ENV"
+          printf 'ANDROID_TEST_KEY_PASSWORD=%s\n' "$ANDROID_TEST_KEY_PASSWORD" >> "$GITHUB_ENV"
+          keytool -genkeypair -noprompt \
+            -keystore "$RUNNER_TEMP/worshipsync-test-release.jks" \
+            -storetype JKS \
+            -storepass:env ANDROID_TEST_STORE_PASSWORD \
+            -keypass:env ANDROID_TEST_KEY_PASSWORD \
+            -alias worshipsync-test \
+            -keyalg RSA -keysize 3072 -validity 3650 \
+            -dname "CN=WorshipSync Internal Test, O=WorshipSync, C=US"
+
+      - name: Assemble and verify test APK
+        run: node scripts/build-android-release.mjs --test-artifact
+        working-directory: client
+        env:
+          WORSHIPSYNC_ANDROID_KEYSTORE: ${{ runner.temp }}/worshipsync-test-release.jks
+          WORSHIPSYNC_ANDROID_STORE_PASSWORD: ${{ env.ANDROID_TEST_STORE_PASSWORD }}
+          WORSHIPSYNC_ANDROID_KEY_ALIAS: worshipsync-test
+          WORSHIPSYNC_ANDROID_KEY_PASSWORD: ${{ env.ANDROID_TEST_KEY_PASSWORD }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
+
+      - name: Upload internal test artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-${{ github.run_number }}
+          path: client/dist-android/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove temporary test signing file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/worshipsync-test-release.jks"

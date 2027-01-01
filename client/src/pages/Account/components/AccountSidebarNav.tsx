@@ -1,7 +1,10 @@
 import { Link, useLocation } from "react-router-dom";
 import Icon from "../../../components/Icon/Icon";
 import { cn } from "@/utils/cnHelper";
-import { ACCOUNT_NAV_GROUPS, getActiveAccountSection } from "../accountConstants";
+import {
+  getActiveAccountSection,
+  getVisibleAccountNavGroups,
+} from "../accountConstants";
 import {
   isUnmodifiedLeftClick,
   usePendingRouteNavigation,
@@ -16,8 +19,10 @@ type AccountSidebarNavProps = {
 const AccountSidebarNav = ({ onNavigate, className }: AccountSidebarNavProps) => {
   const location = useLocation();
   const { pathname: pendingPathname, request } = usePendingRouteNavigation();
+  const groups = getVisibleAccountNavGroups();
   const selectedSection = getActiveAccountSection(
     pendingPathname || location.pathname,
+    groups,
   );
 
   return (
@@ -25,7 +30,7 @@ const AccountSidebarNav = ({ onNavigate, className }: AccountSidebarNavProps) =>
       className={cn("flex flex-col gap-3", className)}
       aria-label="Church administration sections"
     >
-      {ACCOUNT_NAV_GROUPS.map((group) => (
+      {groups.map((group) => (
         <div key={group.id} className="flex flex-col gap-0.5">
           <h2 className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
             {group.label}

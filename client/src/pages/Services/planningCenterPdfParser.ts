@@ -84,14 +84,20 @@ type DraftRow = {
   scriptureRaw?: string;
 };
 
-const flushDraft = (draft: DraftRow | null): EventData | null => {
+const flushDraft = (
+  draft: DraftRow | null,
+  defaultBibleVersion?: string,
+): EventData | null => {
   if (!draft) return null;
   const { rawTitle: title, songTitle } = normalizePlanningCenterPdfTitle(draft.title);
   const ledBy = draft.assigneeLabels.join(", ");
   const note = draft.noteLines.join("\n").trim();
   const scriptureRefs = (() => {
     if (!draft.scriptureRaw) return undefined;
-    const parsed = parseBibleReference(`Scripture: ${draft.scriptureRaw}`);
+    const parsed = parseBibleReference(
+      `Scripture: ${draft.scriptureRaw}`,
+      defaultBibleVersion,
+    );
     if (!parsed) return undefined;
     return [
       {
@@ -124,6 +130,7 @@ const flushDraft = (draft: DraftRow | null): EventData | null => {
  */
 export const parsePlanningCenterPdfText = (
   text: string,
+  defaultBibleVersion?: string,
 ): ServicePlanningImportData => {
   const lines = text
     .split(/\r?\n/)
@@ -138,7 +145,7 @@ export const parsePlanningCenterPdfText = (
   let seenFirstItem = false;
 
   const pushDraft = () => {
-    const row = flushDraft(draft);
+    const row = flushDraft(draft, defaultBibleVersion);
     if (row) rows.push(row);
     draft = null;
   };

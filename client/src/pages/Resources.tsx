@@ -286,7 +286,7 @@ const ResourcesPage = () => {
   };
 
   return (
-    <AppWorkspaceShell title="Resources" mobileTitle="Resources" {...PAGE_APPEARANCES.resources} churchName={churchName} scrollbarWidth={scrollbarWidth}>
+    <AppWorkspaceShell title="Resources" mobileTitle="Resources" {...PAGE_APPEARANCES.resources} churchName={churchName} scrollbarWidth={scrollbarWidth} showPrimaryNavigation>
       <section ref={containerRef} className="mx-auto flex min-h-0 min-w-0 w-full max-w-6xl flex-1 flex-col overflow-hidden border border-gray-700 bg-gray-900/40">
         {!canBrowse ? (
           <div className="m-4 rounded border border-amber-700/50 bg-amber-950/20 p-4 text-sm text-amber-100" role="alert">Resource browsing is not available for this session.</div>

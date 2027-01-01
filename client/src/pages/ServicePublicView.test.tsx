@@ -131,7 +131,7 @@ describe("ServicePublicView equipment assignments", () => {
     render(<ServicePublicView snapshot={detailedSnapshot} />);
 
     const toggle = screen.getByRole("button", { name: "Switch to light mode" });
-    expect(screen.getByRole("button", { name: /fullscreen/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Service options" })).toBeInTheDocument();
     expect(screen.getByRole("main")).toHaveClass("bg-neutral-950");
 
     await user.click(toggle);
@@ -139,6 +139,93 @@ describe("ServicePublicView equipment assignments", () => {
     expect(screen.getByRole("button", { name: "Switch to dark mode" })).toBeInTheDocument();
     expect(screen.getByRole("main")).toHaveClass("bg-slate-50");
     expect(localStorage.getItem("worshipsyncServicePublicTheme")).toBe("light");
+  });
+
+  it("keeps a strong, layout-stable live accent around long item content in both themes", async () => {
+    const nowMs = Date.parse("2026-09-25T18:01:00.000Z");
+    jest.spyOn(Date, "now").mockReturnValue(nowMs);
+    const longTitle = "Opening song with a deliberately long title that wraps on narrow screens";
+    const snapshotFor = (currentItemId: string): PublicServiceFlowSnapshot => ({
+      ...detailedSnapshot,
+      churchPrimaryColor: "#f59e0b",
+      serverNowMs: nowMs,
+      service: {
+        ...detailedSnapshot.service,
+        startsAt: "2026-09-25T18:00:00.000Z",
+        timelineStartsAt: "2026-09-25T18:00:00.000Z",
+        timezone: "UTC",
+        sections: [{
+          id: "worship",
+          title: "Worship",
+          items: [
+            {
+              ...detailedSnapshot.service.sections[0].items[0],
+              title: longTitle,
+              notes: {
+                blocks: [{ type: "paragraph", spans: [{ text: "Keep the intro brief." }] }],
+              },
+              resources: [
+                { type: "song", title: "Opening Song" },
+                { type: "scripture", title: "Psalm 100:1–5" },
+                { type: "text", title: "Call sheet", detail: "Bring the spare cable." },
+              ],
+            },
+            { id: "closing-song", title: "Closing song", durationSeconds: 180, notes: { blocks: [] } },
+          ],
+        }],
+        live: { mode: "manual", currentItemId },
+      },
+    });
+    const user = userEvent.setup();
+    const { rerender } = render(<ServicePublicView snapshot={snapshotFor("opening-song")} />);
+    const findServiceItem = (title: string) => {
+      const serviceList = screen.getAllByRole("list").find((list) =>
+        within(list).queryByRole("heading", { name: title }),
+      );
+      expect(serviceList).toBeDefined();
+      return within(serviceList!).getAllByRole("listitem").find((item) =>
+        within(item).queryByRole("heading", { name: title }),
+      )!;
+    };
+    const openingItem = findServiceItem(longTitle);
+
+    expect(openingItem).toHaveClass(
+      "border-l-2",
+      "border-l-transparent",
+      "bg-emerald-500/15",
+      "ring-emerald-400/40",
+      "before:w-[5px]",
+      "before:bg-emerald-400",
+    );
+    expect(within(openingItem).getByText("Opening Song")).toBeInTheDocument();
+    expect(within(openingItem).getByText("Psalm 100:1–5")).toBeInTheDocument();
+    expect(within(openingItem).getByRole("button", { name: "View Notes: Call sheet" })).toBeInTheDocument();
+    expect(within(openingItem).getByText("Keep the intro brief.")).toBeInTheDocument();
+    const liveBadge = within(openingItem).getByText("LIVE");
+    expect(liveBadge).toHaveClass("text-xs", "font-semibold", "leading-none");
+    expect(liveBadge).toContainHTML(
+      'class="size-1.5 shrink-0 rounded-full bg-emerald-300" aria-hidden="true"',
+    );
+
+    await user.click(screen.getByRole("button", { name: "Switch to light mode" }));
+    expect(openingItem).toHaveClass(
+      "border-l-2",
+      "bg-emerald-100/70",
+      "ring-emerald-600/40",
+      "before:w-[5px]",
+      "before:bg-emerald-700",
+    );
+    expect(within(openingItem).getByText("LIVE")).toHaveClass("bg-emerald-100", "text-emerald-800");
+    expect(within(openingItem).getByText("LIVE")).toContainHTML(
+      'class="size-1.5 shrink-0 rounded-full bg-emerald-700" aria-hidden="true"',
+    );
+
+    rerender(<ServicePublicView snapshot={snapshotFor("closing-song")} />);
+    const closingItem = findServiceItem("Closing song");
+    expect(within(closingItem).getByText("LIVE")).toBeInTheDocument();
+    expect(closingItem).toHaveClass("border-l-2", "bg-emerald-100/70", "before:w-[5px]");
+    expect(openingItem).not.toHaveClass("before:w-[5px]", "bg-emerald-100/70");
+    expect(openingItem).toHaveStyle({ borderLeftColor: "#f59e0b" });
   });
 
   it("shows remote live-adjusted times in both themes and keeps planned times neutral", async () => {
@@ -309,7 +396,7 @@ describe("ServicePublicView equipment assignments", () => {
     expect(equipmentPanel.parentElement).toHaveClass("lg:top-4");
   });
 
-  it("restores the selected role-note filter from local storage", () => {
+  it("restores the selected role-note filter from local storage", async () => {
     localStorage.setItem("worshipsyncServicePublicNotesRole", "lead");
     render(
       <ServicePublicView
@@ -335,8 +422,144 @@ describe("ServicePublicView equipment assignments", () => {
       />,
     );
 
-    expect(screen.getByRole("button", { name: /Filter role notes/i })).toHaveTextContent("Lead vocal");
+    const user = userEvent.setup();
+    const filterIndicator = screen.getByRole("button", {
+      name: "Open Notes filters: Notes filtered by role: Lead vocal",
+    });
+    expect(filterIndicator).toHaveAttribute("title", "Notes filtered by role: Lead vocal");
+    await user.click(filterIndicator);
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: "Hide notes" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    expect(screen.getByRole("menuitem", { name: "Notes: Lead vocal" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by role: Lead vocal",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/ })).not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesRole")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    expect(screen.getByRole("menuitem", { name: "Notes: All" })).toBeInTheDocument();
     expect(screen.getByText("Check the monitor mix.")).toBeInTheDocument();
+  });
+
+  it("does not show an active chip for stale persisted team or role filters", async () => {
+    localStorage.setItem("worshipsyncServicePublicNotesTeam", "Archived Team");
+    localStorage.setItem("worshipsyncServicePublicNotesRole", "archived-role");
+    render(
+      <ServicePublicView
+        snapshot={{
+          ...detailedSnapshot,
+          roles: [{ positionId: "lead", label: "Lead vocal", teamId: "worship", teamName: "Worship Team" }],
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/ })).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(localStorage.getItem("worshipsyncServicePublicNotesRole")).toBeNull();
+    });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Service options" }));
+    expect(screen.getByRole("menuitem", { name: "Notes: All" })).toBeInTheDocument();
+  });
+
+  it("shows the selected team, opens Notes from its chip, and clears the persisted preference", async () => {
+    const user = userEvent.setup();
+    render(
+      <ServicePublicView
+        snapshot={{
+          ...detailedSnapshot,
+          roles: [{ positionId: "lead", label: "Lead vocal", teamId: "worship", teamName: "Worship Team" }],
+          service: {
+            ...detailedSnapshot.service,
+            sections: [{
+              ...detailedSnapshot.service.sections[0],
+              items: [{
+                ...detailedSnapshot.service.sections[0].items[0],
+                notes: { blocks: [{ type: "paragraph", spans: [{ text: "Shared cue" }] }] },
+                teamNotes: [{
+                  teamId: "worship",
+                  label: "Worship Team",
+                  notes: { blocks: [{ type: "paragraph", spans: [{ text: "Team cue" }] }] },
+                }],
+              }],
+            }],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(screen.getByRole("menuitem", { name: "Notes: All" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Worship Team" }));
+
+    const indicator = await screen.findByRole("button", {
+      name: "Open Notes filters: Notes filtered by team: Worship Team",
+    });
+    expect(indicator).toHaveTextContent("Notes: Worship Team");
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBe("Worship Team");
+    await user.click(indicator);
+    expect(await screen.findByRole("menuitemcheckbox", { name: "Hide notes" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    expect(screen.getByRole("menuitem", { name: "Notes: Worship Team" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", {
+      name: "Clear Notes filter: Notes filtered by team: Worship Team",
+    }));
+    expect(screen.queryByRole("button", { name: /^Open Notes filters:/ })).not.toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePublicNotesTeam")).toBeNull();
+    expect(screen.getByText("Shared cue")).toBeInTheDocument();
+    expect(screen.getByText("Team cue")).toBeInTheDocument();
+  });
+
+  it("keeps team microphones and equipment visible when notes are hidden", async () => {
+    const user = userEvent.setup();
+    render(
+      <ServicePublicView
+        snapshot={{
+          ...detailedSnapshot,
+          roles: [{ positionId: "lead", label: "Lead vocal", teamId: "worship", teamName: "Worship Team" }],
+          service: {
+            ...detailedSnapshot.service,
+            sections: [{
+              ...detailedSnapshot.service.sections[0],
+              items: [{
+                ...detailedSnapshot.service.sections[0].items[0],
+                notes: { blocks: [{ type: "paragraph", spans: [{ text: "Shared cue" }] }] },
+                teamNotes: [{
+                  teamId: "worship",
+                  label: "Worship Team",
+                  notes: { blocks: [{ type: "paragraph", spans: [{ text: "Team cue" }] }] },
+                }],
+              }],
+            }],
+          },
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Service options" }));
+    await user.click(screen.getByRole("menuitem", { name: "Notes: All" }));
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "Hide notes" }));
+
+    expect(screen.queryByText("Shared cue")).not.toBeInTheDocument();
+    expect(screen.queryByText("Team cue")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Blue").length).toBeGreaterThan(0);
+    expect(screen.getByText("Red")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Notes filters: Notes hidden" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear Notes filter: Notes hidden" }));
+    expect(screen.getByText("Shared cue")).toBeInTheDocument();
+    expect(screen.getByText("Team cue")).toBeInTheDocument();
+    expect(localStorage.getItem("worshipsyncServicePlanHideNotes")).toBeNull();
   });
 
   it("shows scheduled team equipment beside the detailed plan", () => {
@@ -360,6 +583,21 @@ describe("ServicePublicView equipment assignments", () => {
     expect(within(panel).getByText("Lead vocal")).toBeInTheDocument();
     expect(within(panel).getByText("Blue")).toBeInTheDocument();
     expect(within(panel).getByText("Red")).toBeInTheDocument();
+  });
+
+  it("centers embedded reading widths and can defer service identity to its parent", () => {
+    render(
+      <ServicePublicView
+        snapshot={detailedSnapshot}
+        embedded
+        hideServiceIdentity
+      />,
+    );
+
+    expect(screen.queryByRole("heading", { name: detailedSnapshot.service.title })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /switch to/i })).toBeInTheDocument();
+    // eslint-disable-next-line testing-library/no-node-access
+    expect(screen.getByRole("complementary", { name: "Equipment assignments" }).parentElement?.parentElement?.parentElement).toHaveClass("mx-auto", "w-full", "max-w-6xl");
   });
 
   it("shows songs and scripture beneath the item title", () => {

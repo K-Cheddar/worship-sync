@@ -40,7 +40,7 @@ const Toggle = ({
   const labelEl = label ? (
     <label
       className={cn(
-        "text-sm font-semibold transition-colors duration-150 ease-out",
+        "flex min-h-[32px] items-center text-sm font-semibold transition-colors duration-150 ease-out max-md:min-h-[44px]",
         disabled
           ? "cursor-not-allowed text-gray-500"
           : "cursor-pointer group-hover/toggle:text-white",

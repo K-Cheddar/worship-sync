@@ -1,5 +1,6 @@
 import { configureStore } from "@reduxjs/toolkit";
 import {
+  clearAll,
   clearOutput,
   presentationSlice,
   RemoteOutputState,
@@ -7,6 +8,9 @@ import {
   toggleOutputTransmitting,
   updateOutputsFromRemote,
   updatePresentation,
+  selectResolvedOutputSlot,
+  selectOutputMirrorPending,
+  setOutputMirrorPending,
   toLegacyPresentationShape,
 } from "./presentationSlice";
 import { Presentation } from "../types";
@@ -119,6 +123,281 @@ describe("per-output transmit", () => {
     expect(
       Object.values(outputs(store)).every((slot) => !slot.isTransmitting),
     ).toBe(true);
+  });
+});
+
+describe("scoped clear all", () => {
+  it("keeps an empty scoped clear empty while preserving genuinely unscoped clear behavior", () => {
+    const store = withExtraOutputs();
+    for (const outputId of [
+      "projector",
+      "monitor",
+      "stream",
+      "out_lobby",
+      "out_foyer_stream",
+    ]) store.dispatch(toggleOutputTransmitting(outputId));
+    store.dispatch(
+      updatePresentation({
+        ...presentation("Live", "Welcome"),
+        outputIds: ["projector", "monitor", "stream", "out_lobby", "out_foyer_stream"],
+      } as Presentation),
+    );
+
+    store.dispatch(clearAll({ outputIds: [] }));
+    expect(Object.values(outputs(store)).every((slot) => slot.info.name === "Live")).toBe(true);
+
+    store.dispatch(clearAll());
+    expect(Object.values(outputs(store)).every((slot) => slot.info.name === "")).toBe(true);
+  });
+});
+
+describe("mirror save progress", () => {
+  it("tracks pending state locally and clears it when the request settles", () => {
+    const store = createStore();
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(false);
+
+    store.dispatch(setOutputMirrorPending({ outputId: "out_lobby", pending: true }));
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(true);
+
+    store.dispatch(setOutputMirrorPending({ outputId: "out_lobby", pending: false }));
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(false);
+    expect(store.getState().presentation.pendingMirrorChanges).toEqual({});
+  });
+});
+
+describe("held mirror snapshots", () => {
+  it("keeps built-in staged state behind a held source frame and restores it on stop", () => {
+    const store = withExtraOutputs();
+    store.dispatch(toggleOutputTransmitting("stream"));
+    store.dispatch(
+      presentationSlice.actions.updateStream({
+        ...presentation("Lobby stage", "Welcome"),
+        outputIds: ["stream"],
+      } as Presentation),
+    );
+    const staged = outputs(store).stream.info;
+    const snapshot = {
+      id: "out_foyer_stream",
+      type: "stream" as const,
+      info: { ...presentation("Sanctuary", "Hymn"), displayType: "stream" as const, time: 500 },
+      prevInfo: { ...presentation("Previous sanctuary", "Verse"), displayType: "stream" as const, time: 400 },
+      itemContentBlocked: false,
+      boardAliasId: "",
+    };
+
+    store.dispatch(updateOutputsFromRemote({
+      stream: {
+        type: "stream",
+        followingOutputId: "out_foyer_stream",
+        followingOutputName: "Foyer Stream",
+      },
+    }));
+    store.dispatch(
+      updateOutputsFromRemote({
+        out_foyer_stream: {
+          type: "stream",
+          info: snapshot.info,
+        },
+      }),
+    );
+    store.dispatch(
+      presentationSlice.actions.updateStreamFromRemote(
+        presentation("Sanctuary update", "Source changed"),
+      ),
+    );
+    expect(outputs(store).stream.info).toEqual(staged);
+    expect(
+      selectResolvedOutputSlot(store.getState(), "stream", "stream").info,
+    ).toMatchObject(snapshot.info);
+
+    store.dispatch(
+      presentationSlice.actions.captureOutputMirrorHold({
+        outputId: "stream",
+        followingOutputId: "out_foyer_stream",
+        followingOutputName: "Foyer Stream",
+        snapshot,
+      }),
+    );
+    store.dispatch(updateOutputsFromRemote({
+      stream: {
+        type: "stream",
+        followingOutputId: "out_foyer_stream",
+        followingOutputName: "Foyer Stream",
+      },
+    }));
+    expect(outputs(store).stream.followingSnapshot).toEqual(snapshot);
+
+    // The flat keys are the held source frame for older clients. A new client
+    // with a snapshot must leave the destination's own stage untouched.
+    store.dispatch(
+      presentationSlice.actions.updateStreamFromRemote(
+        presentation("New sanctuary item", "Source update"),
+      ),
+    );
+    store.dispatch(
+      presentationSlice.actions.setStreamItemContentBlockedFromRemote(true),
+    );
+    expect(outputs(store).stream.info).toEqual(staged);
+    expect(outputs(store).stream.itemContentBlocked).toBe(false);
+    expect(selectResolvedOutputSlot(store.getState(), "stream", "stream").info).toEqual(
+      snapshot.info,
+    );
+
+    // The sidecar carries changes to the destination's independently staged
+    // overlay lanes, even when the slide timestamp itself has not changed.
+    const nextStaged = {
+      ...staged,
+      formattedTextDisplayInfo: {
+        text: "Lobby announcement",
+        time: (staged.formattedTextDisplayInfo?.time ?? 0) + 100,
+      },
+    } as Presentation;
+    store.dispatch(
+      updateOutputsFromRemote({
+        stream: {
+          type: "stream",
+          followingOutputId: "out_foyer_stream",
+          followingOutputName: "Foyer Stream",
+          followingSnapshot: snapshot,
+          stagedInfo: nextStaged,
+          stagedPrevInfo: outputs(store).stream.prevInfo,
+        },
+      }),
+    );
+    expect(outputs(store).stream.info.formattedTextDisplayInfo).toEqual(
+      nextStaged.formattedTextDisplayInfo,
+    );
+    expect(outputs(store).stream.followingSnapshot?.info).toEqual(snapshot.info);
+
+    store.dispatch(updateOutputsFromRemote({
+      stream: { type: "stream", followingOutputId: "" },
+    }));
+    expect(outputs(store).stream.info.formattedTextDisplayInfo).toEqual(
+      nextStaged.formattedTextDisplayInfo,
+    );
+    expect(outputs(store).stream.prevInfo.name).toBe("Sanctuary");
+    expect(selectResolvedOutputSlot(store.getState(), "stream", "stream")).toBe(
+      outputs(store).stream,
+    );
+  });
+});
+
+describe("remote mirror graph reconciliation", () => {
+  it.each(["A before B", "B before A"] as const)(
+    "applies a final B-to-none and A-to-B transition with %s iteration order",
+    (order) => {
+      const store = withExtraOutputs();
+      store.dispatch(updateOutputsFromRemote({
+        out_lobby: { type: "projector", followingOutputId: "projector" },
+      }));
+
+      const finalEntries = [
+        ["projector", { type: "projector", followingOutputId: "out_lobby" }],
+        ["out_lobby", { type: "projector", followingOutputId: "" }],
+      ] as const;
+      const orderedEntries = order === "A before B"
+        ? finalEntries
+        : [...finalEntries].reverse();
+      store.dispatch(updateOutputsFromRemote({
+        outputs: Object.fromEntries(orderedEntries),
+        completeSnapshot: true,
+      }));
+
+      expect(outputs(store).projector.followingOutputId).toBe("out_lobby");
+      expect(outputs(store).out_lobby.followingOutputId).toBe("");
+    },
+  );
+
+  it("preserves omitted relationships in partial updates and accepts ordered relationship changes", () => {
+    const store = withExtraOutputs();
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: { type: "projector", followingOutputId: "projector" },
+    }));
+
+    store.dispatch(updateOutputsFromRemote({
+      projector: {
+        type: "projector",
+        info: presentation("Main update", "New source content"),
+      },
+    }));
+    expect(outputs(store).out_lobby.followingOutputId).toBe("projector");
+
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: { type: "projector", followingOutputId: "" },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("out_lobby");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+  });
+
+  it("rejects cyclic and chained candidate graphs before applying any relationship", () => {
+    const store = withExtraOutputs();
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+      out_lobby: { type: "projector", followingOutputId: "projector" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+
+    store.dispatch(updateOutputsFromRemote({
+      projector: { type: "projector", followingOutputId: "out_lobby" },
+      out_lobby: { type: "projector", followingOutputId: "monitor" },
+    }));
+    expect(outputs(store).projector.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+  });
+
+  it("keeps a newer local destination stage when a remote stop carries older staged content", () => {
+    const store = withExtraOutputs();
+    const stageTime = Date.now() + 20_000;
+    const latestStage = {
+      ...presentation("Latest lobby stage", "Latest lobby words"),
+      displayType: "projector" as const,
+      time: stageTime,
+    };
+    store.dispatch(updateOutputsFromRemote({
+      projector: {
+        type: "projector",
+        info: {
+          ...presentation("Main source", "Source words"),
+          displayType: "projector",
+          time: stageTime + 10_000,
+        },
+      },
+      out_lobby: {
+        type: "projector",
+        info: {
+          ...presentation("Main source", "Source words"),
+          displayType: "projector",
+          time: stageTime + 10_000,
+        },
+        stagedInfo: latestStage,
+        followingOutputId: "projector",
+      },
+    }));
+    expect(outputs(store).out_lobby.info.name).toBe("Latest lobby stage");
+
+    store.dispatch(updateOutputsFromRemote({
+      out_lobby: {
+        type: "projector",
+        info: {
+          ...presentation("Newer source", "Newer source words"),
+          displayType: "projector",
+          time: stageTime + 30_000,
+        },
+        stagedInfo: {
+          ...presentation("Old lobby stage", "Old lobby words"),
+          displayType: "projector",
+          time: stageTime - 1_000,
+        },
+        followingOutputId: "",
+      },
+    }));
+
+    expect(outputs(store).out_lobby.followingOutputId).toBe("");
+    expect(outputs(store).out_lobby.info.name).toBe("Latest lobby stage");
   });
 });
 

@@ -83,6 +83,11 @@ const applyPositionCountDrafts = (
   return [...byPositionId].map(([positionId, count]) => ({ positionId, count }));
 };
 
+const normalizePositionRequirements = (value: unknown): unknown =>
+  value == null || (Array.isArray(value) && value.length === 0)
+    ? undefined
+    : value;
+
 type ServiceManagerProps = {
   services: TeamService[];
   positions: TeamPosition[];
@@ -153,7 +158,7 @@ const ServiceManager = ({
   const [planningCenterServiceTypesError, setPlanningCenterServiceTypesError] = useState(false);
   const savingEditorKeysRef = useRef(new Set<string>());
   const pendingSavesRef = useRef(new Map<string, {
-    expectedService: ServiceTime;
+    expectedService: Partial<ServiceTime>;
     partnerUpdates: { id: string; serviceGroupId?: string | null }[];
     pendingObserved: boolean;
   }>());
@@ -256,6 +261,9 @@ const ServiceManager = ({
       currentGroupId: editing?.serviceGroupId,
       partnerIds: combineWith,
     });
+    const currentService = editing
+      ? services.find((service) => service.serviceId === editing.serviceId) || editing
+      : undefined;
     const saved = buildServiceTimeUpdate(
       {
         ...draft,
@@ -265,7 +273,7 @@ const ServiceManager = ({
         ),
         serviceGroupId: groupId,
       },
-      editing,
+      currentService,
     );
     const editorKey = editing?.serviceId || saved.id;
     if (
@@ -277,22 +285,28 @@ const ServiceManager = ({
       failedEditorKeys.has(editorKey) &&
       !services.some((service) => service.serviceId === editorKey),
     );
+    const isExistingUpdate = Boolean(editing && !retryingFailedCreate);
+    const { color: _color, background: _background, position: _position,
+      nameFontSize: _nameFontSize, timeFontSize: _timeFontSize,
+      shouldShowName: _shouldShowName, ...metadataUpdate } = saved;
+    const serviceToWrite = isExistingUpdate ? metadataUpdate : saved;
     setFailedEditorKeys((current) => {
       if (!current.has(editorKey)) return current;
       const next = new Set(current);
       next.delete(editorKey);
       return next;
     });
-    const primaryMode = editing && !retryingFailedCreate ? "update" : "add";
     if (partnerUpdates.length || saved.serviceGroupId || (editing && editing.serviceGroupId !== groupId)) {
       dispatch(applyServiceGroupMutation({
-        primary: { mode: primaryMode, service: saved },
+        primary: isExistingUpdate
+          ? { mode: "update", service: metadataUpdate }
+          : { mode: "add", service: saved },
         // The store listener sends membership changes through one Firebase transaction.
         partnerUpdates,
         requiredPartnerIds: combineWith,
       }));
-    } else if (editing && !retryingFailedCreate) {
-      dispatch(updateService({ id: editing.id, changes: saved }));
+    } else if (isExistingUpdate) {
+      dispatch(updateService({ id: editing!.id, changes: serviceToWrite }));
     } else {
       dispatch(addService(saved));
     }
@@ -313,7 +327,7 @@ const ServiceManager = ({
     } else {
       savingEditorKeysRef.current.add(nextEditing.serviceId);
       pendingSavesRef.current.set(nextEditing.serviceId, {
-        expectedService: saved,
+        expectedService: isExistingUpdate ? metadataUpdate : saved,
         partnerUpdates,
         pendingObserved: serviceTimesSavePending === true,
       });
@@ -342,6 +356,7 @@ const ServiceManager = ({
   const normalizeServiceDraft = (value: typeof draft) => ({
     ...value,
     daysOfWeek: [...(value.daysOfWeek || [])].sort((a, b) => a.day - b.day),
+    positionRequirements: normalizePositionRequirements(value.positionRequirements),
   });
   const hasPendingChanges =
     failedEditorKeys.has(editorKey) ||
@@ -380,11 +395,20 @@ const ServiceManager = ({
       }
       return value;
     };
-    const matchesExpectedService = (actual: ServiceTime | undefined, expected: ServiceTime) =>
+    const matchesExpectedService = (
+      actual: ServiceTime | undefined,
+      expected: Partial<ServiceTime>,
+    ) =>
       Boolean(actual) && Object.entries(expected).every(([key, value]) =>
         key === "updatedAt" || _.isEqual(
-          normalizePersistedValue(actual?.[key as keyof ServiceTime]),
-          normalizePersistedValue(value),
+          normalizePersistedValue(
+            key === "positionRequirements"
+              ? normalizePositionRequirements(actual?.[key as keyof ServiceTime])
+              : actual?.[key as keyof ServiceTime],
+          ),
+          normalizePersistedValue(
+            key === "positionRequirements" ? normalizePositionRequirements(value) : value,
+          ),
         ),
       );
     const completedKeys: string[] = [];
@@ -462,20 +486,16 @@ const ServiceManager = ({
     !listQuery.trim() && !listFilters.includeArchived
       ? "Archived services are hidden. Open Filter to show them."
       : "No matches.";
-  const eligiblePlanTemplates = planTemplates.filter(
-    (template) =>
-      !template.serviceId || template.serviceId === editing?.serviceId,
-  );
   const selectedDefaultTemplateId = draft.defaultPlanTemplateId || "";
   const selectedDefaultTemplateIsMissing = Boolean(
     selectedDefaultTemplateId &&
-    !eligiblePlanTemplates.some(
+    !planTemplates.some(
       (template) => template.templateId === selectedDefaultTemplateId,
     ),
   );
   const defaultPlanTemplateOptions = [
     { label: "No default template", value: "" },
-    ...eligiblePlanTemplates.map((template) => ({
+    ...planTemplates.map((template) => ({
       label: template.name,
       value: template.templateId,
     })),
@@ -953,7 +973,7 @@ const ServiceManager = ({
                   return (
                     <div
                       key={position.positionId}
-                      className="grid min-h-11 grid-cols-[1fr_7rem] items-center gap-3 rounded-md px-1 py-1 transition-colors hover:bg-white/[0.04]"
+                      className="grid min-h-[32px] max-md:min-h-[44px] grid-cols-[1fr_7rem] items-center gap-3 rounded-md px-1 py-1 transition-colors hover:bg-white/[0.04]"
                     >
                       <Checkbox
                         checked={needed}

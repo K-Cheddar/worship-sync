@@ -1,6 +1,8 @@
 import { useDispatch, useSelector } from "../../hooks";
 import {
   clearOutput,
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
   updateProjector,
   updateMonitor,
   updateStream,
@@ -20,6 +22,8 @@ import { mergeStoredPresentationWithLiveOverlay } from "../../utils/quickLinkOve
 type QuickLinkProps = QuickLinkType & {
   /** Display this link acts on; the tile that renders it supplies this. */
   outputId?: string;
+  /** Quick-link content is staged on the destination, so it uses its own render profile. */
+  renderIdentity?: DisplayRenderIdentity;
   timers: TimerInfo[];
   isMobile?: boolean;
   /** Called after the link keeps its existing dispatch behavior. */
@@ -44,6 +48,7 @@ const QuickLink = ({
   presentationInfo,
   displayType,
   outputId,
+  renderIdentity,
   action,
   timers,
   onAction,
@@ -53,6 +58,20 @@ const QuickLink = ({
   const overlaysList = useSelector(
     (state) => state.undoable.present.overlays.list,
   );
+  const fallbackOutputType = displayType === "monitor" || displayType === "stream"
+    ? displayType
+    : "projector";
+  const selectedRenderIdentity = useSelector((state) =>
+    outputId
+      ? selectDisplayRenderIdentity(
+          state,
+          outputId,
+          "independent",
+          fallbackOutputType,
+        )
+      : undefined,
+  );
+  const effectiveRenderIdentity = renderIdentity ?? selectedRenderIdentity;
 
   const resolvedPresentation = useMemo(
     () =>
@@ -156,6 +175,8 @@ const QuickLink = ({
             boxes={resolvedPresentation.slide?.boxes || []}
             className="w-full"
             displayType={displayType}
+            outputId={outputId}
+            renderIdentity={effectiveRenderIdentity}
             participantOverlayInfo={resolvedPresentation.participantOverlayInfo}
             stbOverlayInfo={resolvedPresentation.stbOverlayInfo}
             qrCodeOverlayInfo={resolvedPresentation.qrCodeOverlayInfo}

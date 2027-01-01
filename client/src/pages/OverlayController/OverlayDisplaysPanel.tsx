@@ -11,12 +11,9 @@ import { isPushOutputType } from "../../utils/displayOutputs";
 const EMPTY_TARGETS: string[] = [];
 
 /**
- * Displays tab for the overlay controller.
- *
- * Two things, in the order an operator needs them: which displays overlays and
- * board posts go to, then the church-wide display configuration itself — the
- * same panel the presentation controller shows, editing the same registry, so
- * the two controllers can never disagree about what displays exist.
+ * Overlay target selection remains church-wide. Display settings below stay
+ * scoped to displays assigned to the Overlay controller, with a separate
+ * registry-management route for unassigned and pull displays.
  */
 const OverlayDisplaysPanel = () => {
   const dispatch = useDispatch();

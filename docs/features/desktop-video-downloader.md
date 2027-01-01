@@ -60,6 +60,12 @@ computer.
   dialog and a failed local preview recheck the source, while cloud fallback and
   saved thumbnails remain available. The check is scoped to the modal so it does
   not disturb active display playback.
+- In Electron, an item's overflow menu offers **View in folder** when a
+  current-device local file or cached cloud copy is known. Prefer the registered
+  local asset, reveal its existing file, and report if it is no longer available;
+  do not download, copy, upload, or change the media item. Browser, PWA,
+  Capacitor, older Electron builds, and cloud-only items without a local copy do
+  not show the action.
 - Linking and relinking show an accessible, indeterminate status from file
   selection through validation and Media Library persistence. Canceling,
   failing, changing church, or leaving the route clears the status.
@@ -89,6 +95,19 @@ computer.
 - **Material alternative rejected:** Keep a separate Link local video menu
   action, or ask every browser and image import to choose a video storage mode.
 - **Approval source/date:** Current user request, November 18, 2026.
+
+- **Question/problem:** How can an operator locate a Media Library item's
+  existing file without changing or downloading it?
+- **Approved behavior:** Add **View in folder** to individual media overflow
+  menus in capable Electron builds when a local asset or cached cloud copy is
+  known. Prefer a current-device registered local asset; otherwise reveal the
+  cached cloud file. Recheck availability on selection and keep linked-video
+  relinking in its existing Media dialog workflow.
+- **Why:** Operators can find the file already used by WorshipSync while local
+  storage and relinking remain owned by their existing workflows.
+- **Material alternative rejected:** Starting a download or making a new copy
+  when the file is not currently available.
+- **Approval source/date:** Current user request, December 28, 2026.
 
 ## Behavioral boundaries
 

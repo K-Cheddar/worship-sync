@@ -27,6 +27,12 @@ const activeTeam: TeamRecord = {
   name: "Worship",
   memberIds: [],
 };
+const avTeam: TeamRecord = {
+  churchId: "church-1",
+  teamId: "team-av",
+  name: "AV",
+  memberIds: [],
+};
 
 const NavigationProbe = () => {
   const { requestNavigation } = useTeamsNavigationGuard();
@@ -48,6 +54,46 @@ const LocationProbe = () => {
 };
 
 describe("QualificationManager navigation guard", () => {
+  it("creates a qualification area for the team specified by the management route", async () => {
+    const user = userEvent.setup();
+    jest.mocked(createTeamQualificationArea).mockClear();
+    jest.mocked(createTeamQualificationArea).mockResolvedValue({
+      success: true,
+      area: { churchId: "church-1", areaId: "area-camera", teamId: avTeam.teamId, name: "Camera", description: "" },
+    } as never);
+
+    render(
+      <MemoryRouter initialEntries={[`${TEAMS_SECTION_PATHS.qualifications}?teamId=${avTeam.teamId}`]}>
+        <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
+          <ToastProvider>
+            <TeamsNavigationGuardProvider>
+            <QualificationManager
+              areas={[]}
+              levels={[]}
+              teams={[activeTeam, avTeam]}
+              canEditTeam={() => true}
+              onAreaSaved={jest.fn()}
+              onLevelSaved={jest.fn()}
+              onArchived={jest.fn()}
+              onAreaRemoved={jest.fn()}
+            />
+            </TeamsNavigationGuardProvider>
+          </ToastProvider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getAllByRole("button", { name: "Create area" })[0]);
+    expect(screen.getByRole("combobox", { name: "Team:" })).toHaveTextContent("AV");
+    await user.type(screen.getByLabelText(/^Area name:?$/), "Camera");
+    await user.click(screen.getAllByRole("button", { name: "Create qualification area" }).at(-1)!);
+
+    await waitFor(() => expect(createTeamQualificationArea).toHaveBeenCalledWith(
+      "church-1",
+      expect.objectContaining({ teamId: avTeam.teamId, name: "Camera" }),
+    ));
+  });
+
   it("closes an individual qualification editor without leaving the Qualifications page", async () => {
     const user = userEvent.setup();
     const returnTo = {
@@ -116,6 +162,7 @@ describe("QualificationManager navigation guard", () => {
 
   it("keeps a new cross-section entity open after saves and returns with restore state only on Back", async () => {
     const user = userEvent.setup();
+    jest.mocked(createTeamQualificationArea).mockClear();
     const createdArea: TeamQualificationArea = {
       churchId: "church-1",
       areaId: "area-saved",

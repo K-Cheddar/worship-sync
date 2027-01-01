@@ -1798,6 +1798,15 @@ const ElectronMediaSurfacePool = ({
         ? current
         : next;
     });
+    setRetrySignals((current) => {
+      const candidateSet = new Set(candidateKeysRef.current);
+      const next = Object.fromEntries(
+        Object.entries(current).filter(([mediaKey]) => candidateSet.has(mediaKey)),
+      );
+      return Object.keys(next).length === Object.keys(current).length
+        ? current
+        : next;
+    });
   }, [candidateDiagnostics, candidateKeySignature, discovery]);
 
   useEffect(() => {

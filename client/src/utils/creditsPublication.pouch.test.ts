@@ -7,7 +7,12 @@ import {
   beginContentDatabaseSession,
   getLiveContentReplicationFence,
   isLiveContentReplicationFenceCurrent,
+  hasSuccessfulLiveContentReplication,
 } from "./contentReplicationActivity";
+import {
+  getFirebaseWriteSessionRevision,
+  notifyFirebaseWriteSessionChanged,
+} from "./firebaseWriteSession";
 import {
   creditsPublicationSequenceTransactionValue,
   creditsPublicationTransactionValue,
@@ -147,6 +152,42 @@ it("rejects a Firebase transaction callback retained across disconnect and synch
   session.invalidateLiveReplication();
   session.markLiveReplicationComplete();
   expect(update({ publishedSequence: 1 })).toBeUndefined();
+  session.release();
+});
+
+it("fences a credits write across Firebase reconnect while preserving CouchDB readiness", () => {
+  const databaseName = "credits-firebase-session-reconnect";
+  const session = beginContentDatabaseSession(databaseName);
+  session.markLiveReplicationComplete();
+  const couchFence = getLiveContentReplicationFence(databaseName, session.token)!;
+  let activeOutline = "service-a";
+  const oldOutline = activeOutline;
+  const oldFirebaseRevision = getFirebaseWriteSessionRevision();
+  const oldIsCurrent = () => activeOutline === oldOutline &&
+    getFirebaseWriteSessionRevision() === oldFirebaseRevision &&
+    isLiveContentReplicationFenceCurrent(databaseName, couchFence);
+  const oldList = [{ id: "band", heading: "Band", text: "Old outline" }];
+
+  expect(creditsPublicationSequenceTransactionValue(undefined, oldIsCurrent))
+    .toEqual({ publicationSequence: 1 });
+  notifyFirebaseWriteSessionChanged(); // disconnect
+  notifyFirebaseWriteSessionChanged(); // reconnect
+
+  expect(hasSuccessfulLiveContentReplication(databaseName, session.token)).toBe(true);
+  expect(isLiveContentReplicationFenceCurrent(databaseName, couchFence)).toBe(true);
+  expect(creditsPublicationTransactionValue({ publicationSequence: 1 }, oldList, 1, oldIsCurrent))
+    .toBeUndefined();
+
+  activeOutline = "service-b";
+  const newFirebaseRevision = getFirebaseWriteSessionRevision();
+  const newList = [{ id: "praise", heading: "Praise", text: "New outline" }];
+  const newIsCurrent = () => activeOutline === "service-b" &&
+    getFirebaseWriteSessionRevision() === newFirebaseRevision &&
+    isLiveContentReplicationFenceCurrent(databaseName, couchFence);
+  const freshTicket = creditsPublicationSequenceTransactionValue({ publicationSequence: 1 }, newIsCurrent);
+  expect(freshTicket).toEqual({ publicationSequence: 2 });
+  expect(creditsPublicationTransactionValue(freshTicket, newList, 2, newIsCurrent))
+    .toMatchObject({ publishedSequence: 2, publishedList: newList });
   session.release();
 });
 

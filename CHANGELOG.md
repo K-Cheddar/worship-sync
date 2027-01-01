@@ -1,3 +1,91 @@
+# [2.58.0](https://github.com/K-Cheddar/worship-sync/compare/v2.57.2...v2.58.0) (2026-12-18)
+
+
+### Features
+
+* add full screen to the shared menu ([fd4d220](https://github.com/K-Cheddar/worship-sync/commit/fd4d220ff6d95b781a72d933b2facff1ad999cb1))
+
+## [2.57.2](https://github.com/K-Cheddar/worship-sync/compare/v2.57.1...v2.57.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* review fixes ([a42a6be](https://github.com/K-Cheddar/worship-sync/commit/a42a6befec37d00d4b66a8138f7429e2aadf024e))
+
+
+### Performance Improvements
+
+* reduce service plan render fan-out ([6969665](https://github.com/K-Cheddar/worship-sync/commit/696966560ffd5c80c1c74973a54e4c601f6a6842))
+
+## [2.57.1](https://github.com/K-Cheddar/worship-sync/compare/v2.57.0...v2.57.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* restore overlay stream quick links ([eb4bace](https://github.com/K-Cheddar/worship-sync/commit/eb4bacef56761333f26d92d1c0a5b709114e406d))
+* toast once when sync recovery completes ([aa96a6d](https://github.com/K-Cheddar/worship-sync/commit/aa96a6d9940048cd4edc3b3d15432960af0dca8e))
+
+# [2.57.0](https://github.com/K-Cheddar/worship-sync/compare/v2.56.0...v2.57.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **client:** persist default display preferences transactionally ([3082403](https://github.com/K-Cheddar/worship-sync/commit/3082403e35c73c46c3fe54bce21f94f615bc294d))
+* Improve mirroring and display board ([2af74dc](https://github.com/K-Cheddar/worship-sync/commit/2af74dc4a5cc008a535e7f5be927f5c602c54b83))
+* prevent controller resurrection and verify previews ([6560700](https://github.com/K-Cheddar/worship-sync/commit/6560700bdbe970d0bbe6f8614b1064a8fc13e5ba))
+* resolve PR 464 CI failures ([88d6211](https://github.com/K-Cheddar/worship-sync/commit/88d6211a396bda80846e932659b605743e13440c))
+* resolve staging release blockers ([94b0b1d](https://github.com/K-Cheddar/worship-sync/commit/94b0b1d623639948485dac5a5b86bc7d5185e960))
+
+
+### Features
+
+* **client:** refine display configuration and mirror previews ([e050707](https://github.com/K-Cheddar/worship-sync/commit/e050707e94e4dd891c3a83247de426f8680a1e9d))
+* **client:** refine mirror rendering and display setup ([d3208ff](https://github.com/K-Cheddar/worship-sync/commit/d3208ffb4d15a7adbbe052b80fa1362e29910473))
+* improve multi-display controls and mirroring ([7c879a5](https://github.com/K-Cheddar/worship-sync/commit/7c879a51b0c3fad5bd7d554df51b73e55fbdd48f))
+* support projector-monitor cross-profile mirroring ([7f9f1f6](https://github.com/K-Cheddar/worship-sync/commit/7f9f1f68366263ed83bbb2b6a0f9862c07016edb))
+
+# [2.56.0](https://github.com/K-Cheddar/worship-sync/compare/v2.55.0...v2.56.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* correct content database recovery generations ([fe5b235](https://github.com/K-Cheddar/worship-sync/commit/fe5b2353b0abfab0ebfc5e0c9a42535f7764dacc))
+* gate deferred recovery on saved content readiness ([4f39a49](https://github.com/K-Cheddar/worship-sync/commit/4f39a49c6da5808960e771d69b7d329322003bd4))
+* show recovery prerequisites while blocked ([5c27be5](https://github.com/K-Cheddar/worship-sync/commit/5c27be5bf765d75d3dd61348fb2c3babb1d4380d))
+
+
+### Features
+
+* refine content recovery health and progress ([95d2ffb](https://github.com/K-Cheddar/worship-sync/commit/95d2ffb34dd2c92f7d43e1ffcf66306a7b220eb8))
+
+# [2.55.0](https://github.com/K-Cheddar/worship-sync/compare/v2.54.1...v2.55.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* verify recovery cutover synchronization ([4a95160](https://github.com/K-Cheddar/worship-sync/commit/4a951606c4e1936167bdf448922ae6947ba06512))
+
+
+### Features
+
+* make local content recovery reusable ([044987f](https://github.com/K-Cheddar/worship-sync/commit/044987f6b8e249f80d5d71c8c186ddf321fec5fd))
+* make local database recovery universal ([dbfe645](https://github.com/K-Cheddar/worship-sync/commit/dbfe645cbd1f2db7e4d25a4aecf67cee58fa8ed8))
+* recover pathological local content databases ([719590e](https://github.com/K-Cheddar/worship-sync/commit/719590e51e0d09f6ea283acf4f9d3310bb9a291d))
+
+## [2.54.1](https://github.com/K-Cheddar/worship-sync/compare/v2.54.0...v2.54.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* bound established device revision writes ([0604439](https://github.com/K-Cheddar/worship-sync/commit/0604439c2b37859a128bada0eb095c80ff1a0c81))
+* consolidate initial sync database lifecycle ([e538280](https://github.com/K-Cheddar/worship-sync/commit/e538280da5ac3c852049392589c2262f428459e1))
+* harden abandoned cleanup and provider lifecycle ([b7b983a](https://github.com/K-Cheddar/worship-sync/commit/b7b983a3ee470c76bf627f26d4fce7382d83c54a))
+* harden initial sync ownership and recovery ([ee9897b](https://github.com/K-Cheddar/worship-sync/commit/ee9897bd799c7b59fa1db3669da38c560a87e48e))
+* improve established-device replication resilience ([2c3098c](https://github.com/K-Cheddar/worship-sync/commit/2c3098ce6c684991cc39740dce74fbffc378df50))
+* improve initial sync reliability and performance ([17798ff](https://github.com/K-Cheddar/worship-sync/commit/17798ff254b70a8589155db1422e96ec4f885ee5))
+* refresh superseded preference projections promptly ([41a10a2](https://github.com/K-Cheddar/worship-sync/commit/41a10a2d4f20e2a3793763638262ab684622fb19))
+* retain ownership through recovery finalization ([d62c223](https://github.com/K-Cheddar/worship-sync/commit/d62c22386a80a7d8e7009e6c5aa2d4ad3e3768c1))
+
 ## [2.41.2](https://github.com/K-Cheddar/worship-sync/compare/v2.41.1...v2.41.2) (2026-10-02)
 
 

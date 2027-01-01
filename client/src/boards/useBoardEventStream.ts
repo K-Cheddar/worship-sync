@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { getApiBasePath } from "../utils/environment";
+import { getApiUrl } from "../utils/environment";
 
 export type BoardStreamEvent = {
   type: string;
@@ -22,7 +22,7 @@ export const useBoardEventStream = (
     if (!aliasId) return;
 
     const source = new EventSource(
-      `${getApiBasePath()}api/boards/stream/${encodeURIComponent(aliasId)}`,
+      getApiUrl(`api/boards/stream/${encodeURIComponent(aliasId)}`),
     );
 
     source.onmessage = (event) => {

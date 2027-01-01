@@ -114,7 +114,7 @@ const BibleSection = ({
 
   return (
     <div
-      className={"flex h-full min-h-0 flex-col gap-2"}
+      className="flex h-full min-h-0 min-w-0 flex-col gap-1"
       role="group"
       aria-label={label || type}
       tabIndex={0}
@@ -152,11 +152,11 @@ const BibleSection = ({
         }
       }}
     >
-      <p className="text-sm font-semibold text-center capitalize bg-gray-800 px-2 py-1 rounded-md">
+      <p className="rounded-md bg-gray-800 px-1 py-1 text-center text-xs font-semibold capitalize leading-tight sm:text-sm">
         {label || type}
       </p>
       <ul
-        className="scrollbar-variable overflow-y-auto pr-2 pl-1 pb-2 overflow-x-visible flex-1 min-h-0"
+        className="scrollbar-variable flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain px-0 pb-2"
         id={`bible-section-${label || type}`}
         tabIndex={-1}
       >
@@ -167,13 +167,14 @@ const BibleSection = ({
               <Button
                 tabIndex={-1}
                 variant="none"
-                truncate
+                controlSize="compact"
+                wrap
                 id={`bible-section-${label || type}-${index}`}
                 onClick={() => {
                   setValue(index);
                   onSelect?.(index);
                 }}
-                className={`w-full items-center justify-center ${
+                className={`w-full min-w-0 items-center justify-center px-1 py-1 text-sm leading-tight ${
                   isSelected ? "bg-gray-900" : "hover:bg-gray-500"
                 }`}
               >

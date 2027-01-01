@@ -6,6 +6,7 @@ import type {
   TeamService,
 } from "../../api/authTypes";
 import {
+  buildServiceTimeUpdate,
   buildTeamsDataFromBootstrap,
   buildIntakeAvailabilityServiceOptions,
   filterBlockoutDatesForScheduleRange,
@@ -16,9 +17,62 @@ import {
   isServiceActive,
   isServicePastEnd,
   memberName,
+  resolveTeamCreationSelection,
   serviceDateBlockedOut,
   sortTeamRosterMembersAlphabetically,
 } from "./teamsUtils";
+
+describe("buildServiceTimeUpdate countdown appearance", () => {
+  it("initializes a new service with the Service Times appearance defaults", () => {
+    expect(buildServiceTimeUpdate({ name: "Sunday Worship" })).toMatchObject({
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+
+  it("preserves the existing appearance values when updating service metadata", () => {
+    const existing = {
+      id: "service-1",
+      name: "Sunday Worship",
+      timerType: "countdown" as const,
+      reccurence: "weekly" as const,
+      color: "#123456",
+      background: "transparent",
+      position: "center" as const,
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    };
+
+    expect(buildServiceTimeUpdate({ name: "Updated Worship" }, existing)).toMatchObject({
+      color: "#123456",
+      background: "transparent",
+      position: "center",
+      nameFontSize: 18,
+      timeFontSize: 42,
+      shouldShowName: false,
+    });
+  });
+
+  it("retains initialized appearance when a failed new service is retried", () => {
+    const firstAttempt = buildServiceTimeUpdate({ name: "Retry Service" });
+    const retry = buildServiceTimeUpdate({ name: "Retry Service" }, firstAttempt);
+
+    expect(retry).toMatchObject({
+      id: firstAttempt.id,
+      color: "#ffffff",
+      background: "#000000a1",
+      position: "top-right",
+      nameFontSize: 12,
+      timeFontSize: 35,
+      shouldShowName: true,
+    });
+  });
+});
 
 describe("Teams bootstrap normalization", () => {
   it("preserves a truncated marker for fail-closed member assignment labels", () => {
@@ -356,5 +410,34 @@ describe("findBlockoutRangeForDate", () => {
     expect(serviceDateBlockedOut({ blockoutDates: [] }, "2026-09-06")).toBe(
       false,
     );
+  });
+});
+describe("resolveTeamCreationSelection", () => {
+  const editable = ["worship", "av"];
+
+  it("prefers an explicitly scoped editable team", () => {
+    expect(resolveTeamCreationSelection("av", ["worship"], editable)).toBe("av");
+  });
+
+  it("uses a single editable team from the list filter", () => {
+    expect(resolveTeamCreationSelection("", ["av"], editable)).toBe("av");
+  });
+
+  it("does not choose from multiple filtered teams", () => {
+    expect(resolveTeamCreationSelection("", ["worship", "av"], editable)).toBe("");
+  });
+
+  it("uses the only editable team when there is no stronger context", () => {
+    expect(resolveTeamCreationSelection("", [], ["worship"])).toBe("worship");
+  });
+
+  it("rejects archived or unauthorized scoped and filtered teams", () => {
+    expect(resolveTeamCreationSelection("archived", [], editable)).toBe("");
+    expect(resolveTeamCreationSelection("unauthorized", [], editable)).toBe("");
+    expect(resolveTeamCreationSelection("", ["unauthorized"], editable)).toBe("");
+  });
+
+  it("requires an explicit choice when no editable teams exist", () => {
+    expect(resolveTeamCreationSelection("", ["worship"], [])).toBe("");
   });
 });

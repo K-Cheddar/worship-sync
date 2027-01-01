@@ -3,6 +3,8 @@ import type { DBItem } from "../../../types";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import LyricsEditor from "../LyricsEditor";
 import * as persistence from "../../../utils/songPersistence";
+import { setActiveContentDatabase } from "../../../store/deferredItemMutations";
+import type { ItemContentOwner } from "../../../types";
 
 jest.mock("../../../hooks", () => ({
   useDispatch: () => jest.fn(),
@@ -10,12 +12,17 @@ jest.mock("../../../hooks", () => ({
 }));
 jest.mock("../LyricsEditorPanel", () => ({
   __esModule: true,
-  default: ({ song, onSaveLyrics }: { song: DBItem; onSaveLyrics?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void> }) => (
-    <div>
-      <span>{song.name}: {song.arrangements[0].slides.length} authored slides</span>
-      <button onClick={() => { void onSaveLyrics?.({ baselineSong: song, arrangements: song.arrangements, selectedArrangement: 0 }).catch(() => undefined); }}>Save hydrated lyrics</button>
-    </div>
-  ),
+  default: function MockLyricsEditorPanel({ song, onSaveLyrics }: { song: DBItem; onSaveLyrics?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void> }) {
+    const React = jest.requireActual<typeof import("react")>("react");
+    const [draft, setDraft] = React.useState("");
+    return (
+      <div>
+        <span>{song.name}: {song.arrangements[0].slides.length} authored slides</span>
+        <textarea aria-label="Unsaved editor draft" value={draft} onChange={(event) => setDraft(event.target.value)} />
+        <button onClick={() => { void onSaveLyrics?.({ baselineSong: song, arrangements: song.arrangements, selectedArrangement: 0 }).catch(() => undefined); }}>Save hydrated lyrics</button>
+      </div>
+    );
+  },
 }));
 const fullSong = (id = "song-1"): DBItem => ({
   _id: id, type: "song", name: id, selectedArrangement: 0, slides: [],
@@ -28,14 +35,33 @@ const projection = (id = "song-1") => {
   const docs = persistence.serializeSongToV2Documents(fullSong(id));
   return persistence.buildSongV2LibraryProjection(docs.root, docs.arrangements);
 };
-const editor = (db: PouchDB.Database, song: DBItem, save?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void>) => (
+const testOwner: ItemContentOwner = { scopeId: "lyrics-test/account-a", databaseKey: "lyrics-test", churchId: "church-test", accountId: "account-a" };
+const ownerFor = (accountId: string): ItemContentOwner => ({ ...testOwner, scopeId: `lyrics-test/${accountId}`, accountId });
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
+};
+const editor = (
+  db: PouchDB.Database,
+  song: DBItem,
+  save?: (payload: { baselineSong: DBItem; arrangements: DBItem["arrangements"]; selectedArrangement: number }) => Promise<void>,
+  owner = testOwner,
+  onClose = jest.fn(),
+) => {
+  setActiveContentDatabase(owner, db);
+  return (
   <ControllerInfoContext.Provider value={{ db } as never}>
-    <LyricsEditor song={song} isOpen onClose={jest.fn()} onSaveLyrics={save} />
+    <LyricsEditor song={song} isOpen onClose={onClose} onSaveLyrics={save} />
   </ControllerInfoContext.Provider>
-);
+  );
+};
 
 describe("library lyrics editor exact v2 hydration", () => {
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    setActiveContentDatabase(null);
+    jest.restoreAllMocks();
+  });
 
   it("loads slides before initializing the draft and passes that exact song as the save baseline", async () => {
     const docs = persistence.serializeSongToV2Documents(fullSong());
@@ -59,6 +85,131 @@ describe("library lyrics editor exact v2 hydration", () => {
     expect(documents.get(docs.slides[0]._id)).toEqual(docs.slides[0]);
   });
 
+  it("rehydrates changed child documents when the root revision is unchanged", async () => {
+    let onChange: ((change: { id: string }) => void) | undefined;
+    const feed: { on: jest.Mock; cancel: jest.Mock } = {
+      on: jest.fn(),
+      cancel: jest.fn(),
+    };
+    feed.on = jest.fn((event: string, callback: (change: { id: string }) => void) => {
+        if (event === "change") onChange = callback;
+        return feed;
+      });
+    const db = { changes: jest.fn(() => feed) } as unknown as PouchDB.Database;
+    const first = { ...fullSong(), _rev: "5-root", docType: "song-v2-root" as const };
+    const updated = {
+      ...first,
+      arrangements: [{
+        ...first.arrangements[0],
+        slides: [...first.arrangements[0].slides, {
+          id: "second-slide",
+          type: "Chorus",
+          name: "Chorus",
+          boxes: [{ id: "second-box", words: "New child text", width: 1920, height: 1080 }],
+        }],
+      }],
+    };
+    const loadSong = jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(updated as DBItem);
+    const owner = ownerFor("same-revision-child-update");
+    render(editor(db, { ...projection(), _rev: "5-root" }, undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+    expect(loadSong).toHaveBeenCalledTimes(1);
+    expect(onChange).toEqual(expect.any(Function));
+
+    await act(async () => {
+      onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "second-slide") });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("song-1: 2 authored slides")).toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(2);
+    expect(db.changes).toHaveBeenCalledWith({ since: "now", live: true, include_docs: false });
+  });
+
+  it("keeps the active editor and unsaved draft when a background prop hydration fails", async () => {
+    const feed: { on: jest.Mock; cancel: jest.Mock } = {
+      on: jest.fn(),
+      cancel: jest.fn(),
+    };
+    feed.on.mockReturnValue(feed);
+    const db = { changes: jest.fn(() => feed) } as unknown as PouchDB.Database;
+    jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(fullSong())
+      .mockRejectedValueOnce(new Error("Temporary background read failure"));
+    const owner = ownerFor("background-read-failure");
+    const view = render(editor(db, projection(), undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+    fireEvent.change(screen.getByRole("textbox", { name: "Unsaved editor draft" }), {
+      target: { value: "Local unsaved words" },
+    });
+
+    view.rerender(editor(db, { ...projection(), _rev: "6-root" }, undefined, owner));
+    await waitFor(() => expect(persistence.loadSong).toHaveBeenCalledTimes(2));
+
+    expect(screen.getByText("song-1: 1 authored slides")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Unsaved editor draft" })).toHaveValue("Local unsaved words");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("coalesces prop and child refreshes and ignores a stale response from the previous hydration lifecycle", async () => {
+    let onChange: ((change: { id: string }) => void) | undefined;
+    const feeds: Array<{ on: jest.Mock; cancel: jest.Mock }> = [];
+    const db = {
+      changes: jest.fn(() => {
+        const feed: { on: jest.Mock; cancel: jest.Mock } = {
+          on: jest.fn((event: string, callback: (change: { id: string }) => void) => {
+            if (event === "change") onChange = callback;
+            return feed;
+          }),
+          cancel: jest.fn(),
+        };
+        feeds.push(feed);
+        return feed;
+      }),
+    } as unknown as PouchDB.Database;
+    const staleChildRead = deferred<DBItem>();
+    const stalePropRead = deferred<DBItem>();
+    const latestRead = deferred<DBItem>();
+    const baseSong = { ...fullSong(), docType: "song-v2-root" as const };
+    const latestSong = { ...baseSong, name: "Newest saved song", _rev: "7-root" };
+    const loadSong = jest.spyOn(persistence, "loadSong")
+      .mockResolvedValueOnce(baseSong)
+      .mockReturnValueOnce(staleChildRead.promise)
+      .mockReturnValueOnce(stalePropRead.promise)
+      .mockReturnValueOnce(latestRead.promise);
+    const owner = ownerFor("overlapping-refreshes");
+    const view = render(editor(db, projection(), undefined, owner));
+    await screen.findByText("song-1: 1 authored slides");
+
+    act(() => onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "old-child") }));
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(2));
+
+    const refreshedProjection = { ...projection(), _rev: "6-root" };
+    view.rerender(editor(db, refreshedProjection, undefined, owner));
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      staleChildRead.resolve({ ...baseSong, name: "Stale child result" });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Stale child result: 1 authored slides")).not.toBeInTheDocument();
+
+    act(() => onChange?.({ id: persistence.getSongV2SlideDocId("song-1", "a", "new-child") }));
+    await act(async () => {
+      stalePropRead.resolve({ ...baseSong, name: "Older prop result" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(loadSong).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      latestRead.resolve(latestSong);
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Newest saved song: 1 authored slides")).toBeInTheDocument();
+    expect(screen.queryByText("Older prop result: 1 authored slides")).not.toBeInTheDocument();
+    expect(feeds[0].cancel).toHaveBeenCalled();
+  });
+
   it("ignores a stale hydration after switching songs", async () => {
     let resolveOld!: (song: DBItem) => void;
     const oldLoad = new Promise<DBItem>((resolve) => { resolveOld = resolve; });
@@ -73,6 +224,36 @@ describe("library lyrics editor exact v2 hydration", () => {
     expect(screen.getByText("new: 1 authored slides")).toBeInTheDocument();
   });
 
+  it("does not carry a loaded editor across database owners for the same song id", async () => {
+    const dbA = {} as PouchDB.Database;
+    const dbB = {} as PouchDB.Database;
+    const songA = { ...fullSong("shared-song"), name: "Account A version", docType: "song-v2-root" as const };
+    const songB = { ...fullSong("shared-song"), name: "Account B version", docType: "song-v2-root" as const };
+    const loadSong = jest.spyOn(persistence, "loadSong").mockImplementation(async (db) => db === dbA ? songA : songB);
+    const save = jest.fn().mockResolvedValue(undefined);
+    const view = render(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    await screen.findByText("Account A version: 1 authored slides");
+
+    view.rerender(editor(dbB, projection("shared-song"), save, ownerFor("account-b")));
+    expect(await screen.findByRole("alert")).toHaveTextContent("song library changed while this editor was open");
+    expect(screen.queryByText("Account B version: 1 authored slides")).not.toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+
+    view.rerender(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    expect(await screen.findByText("Account A version: 1 authored slides")).toBeInTheDocument();
+
+    const ownerChurchB = { ...ownerFor("account-a"), churchId: "church-b", scopeId: "lyrics-test/church-b/account-a" };
+    view.rerender(editor(dbB, projection("shared-song"), save, ownerChurchB));
+    expect(await screen.findByRole("alert")).toHaveTextContent("song library changed while this editor was open");
+    expect(loadSong).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+
+    view.rerender(editor(dbA, projection("shared-song"), save, ownerFor("account-a")));
+    expect(await screen.findByText("Account A version: 1 authored slides")).toBeInTheDocument();
+    expect(loadSong).toHaveBeenCalledTimes(3);
+  });
+
   it("can close during loading and ignores that request after reopening the same song", async () => {
     let resolveOld!: (song: DBItem) => void;
     const pending = new Promise<DBItem>((resolve) => { resolveOld = resolve; });
@@ -81,7 +262,7 @@ describe("library lyrics editor exact v2 hydration", () => {
     const db = {} as PouchDB.Database;
     const librarySong = projection();
     const onClose = jest.fn();
-    const view = render(<ControllerInfoContext.Provider value={{ db } as never}><LyricsEditor song={librarySong} isOpen onClose={onClose} /></ControllerInfoContext.Provider>);
+    const view = render(editor(db, librarySong, undefined, testOwner, onClose));
     expect(screen.getByRole("status")).toHaveTextContent("Loading lyrics editor");
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);

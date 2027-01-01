@@ -41,6 +41,16 @@ const section = (
   sourcePlanningManaged = true,
 ): ServicePlanSection => ({ id, name, elements, sourcePlanningManaged });
 
+const buildScriptureElement = (title: string, defaultBibleVersion: string) =>
+  buildServicePlanSectionsFromImport({
+    planLabel: "Sunday Service",
+    sections: [{
+      sectionName: "Reading",
+      rows: [{ elementType: "Reading the Word", title, ledBy: "" }],
+    }],
+    teamAssignments: [],
+  }, [], { classifyExternalTitle: true, defaultBibleVersion })[0].elements[0];
+
 describe("getNewServicePlanImportAmbiguityIds", () => {
   it("does not queue an empty-title-only ambiguity", () => {
     const informational = {
@@ -2720,6 +2730,118 @@ describe("remaining Service Planning import reconciliation defects", () => {
     expect(applied.importAmbiguity?.parts[0].managed?.kind).toBe("scripture");
   });
 
+  it.each([
+    ["no existing attachments", []],
+    ["an unrelated NIV attachment", [{
+      id: "manual-niv",
+      label: "Romans 8 NIV",
+      book: "Romans",
+      chapter: "8",
+      verseRange: "",
+      version: "NIV",
+    }]],
+  ])("installs the incoming ESV translation with %s", (_description, existingScriptures) => {
+    const incoming = buildScriptureElement("John 3:16", "ESV");
+    const current = element("same", "Reading", {
+      sourcePlanningManaged: true,
+      scriptureRefs: existingScriptures,
+    });
+
+    const reconciled = reconcileReviewedServicePlanParts(
+      current,
+      incoming,
+      new Set(["title"]),
+    );
+
+    expect(incoming.scriptureRef?.version).toBe("ESV");
+    expect(current.scriptureRefs).toEqual(existingScriptures);
+    expect(reconciled.element.scriptureRefs).toEqual([
+      ...existingScriptures,
+      expect.objectContaining({
+        book: "John",
+        chapter: "3",
+        verseRange: "16",
+        version: "ESV",
+      }),
+    ]);
+  });
+
+  it("keeps a resolved Scripture attachment stable across repeated refreshes", () => {
+    const incoming = buildScriptureElement("John 3:16", "ESV");
+    const first = reconcileReviewedServicePlanParts(
+      element("same", "Reading", { sourcePlanningManaged: true }),
+      incoming,
+      new Set(["title"]),
+    );
+    const saved = { ...first.element, importAmbiguity: first.ambiguity };
+    const repeated = reconcileReviewedServicePlanParts(
+      saved,
+      incoming,
+      new Set(["title"]),
+    );
+
+    expect(repeated.element.scriptureRefs).toEqual(first.element.scriptureRefs);
+    expect(repeated.element.scriptureRefs).toHaveLength(1);
+    expect(repeated.ambiguity?.parts[0].managed).toEqual(
+      first.ambiguity?.parts[0].managed,
+    );
+  });
+
+  it("keeps explicit incoming translations and previously saved Scripture authoritative", () => {
+    const explicitIncoming = buildScriptureElement("John 3:16 (NIV)", "ESV");
+    const explicitResult = reconcileReviewedServicePlanParts(
+      element("explicit", "Reading", { sourcePlanningManaged: true }),
+      explicitIncoming,
+      new Set(["title"]),
+    );
+
+    const savedReference = {
+      id: "saved-esv",
+      label: "John 3:16 ESV",
+      book: "John",
+      chapter: "3",
+      verseRange: "16",
+      version: "ESV",
+    };
+    const savedPart = {
+      kind: "scripture" as const,
+      value: "John 3:16",
+      destination: "scripture" as const,
+      sourceField: "title" as const,
+      managed: {
+        kind: "scripture" as const,
+        id: savedReference.id,
+        fingerprint: JSON.stringify(savedReference),
+      },
+    };
+    const current = element("saved", "Reading", {
+      sourcePlanningManaged: true,
+      scriptureRefs: [savedReference],
+      importAmbiguity: {
+        source: "servicePlanning",
+        sourceKey: "Reading:0",
+        sourceElementType: "Reading the Word",
+        sourceTitle: "John 3:16",
+        sourceLedBy: "",
+        parts: [savedPart],
+        reasons: [],
+        status: "confirmed",
+        sourceFingerprint: "saved-reference",
+      },
+    });
+    const refreshedWithNewDefault = reconcileReviewedServicePlanParts(
+      current,
+      buildScriptureElement("John 3:16", "NLT"),
+      new Set(["title"]),
+    );
+
+    expect(explicitResult.element.scriptureRefs).toEqual([
+      expect.objectContaining({ version: "NIV" }),
+    ]);
+    expect(refreshedWithNewDefault.element.scriptureRefs).toEqual([savedReference]);
+    expect(refreshedWithNewDefault.element.scriptureRefs?.[0].id).toBe("saved-esv");
+  });
+
   it("keeps legacy Title attachments when ownership provenance is incomplete", () => {
     const legacyDescription = createServicePlanTextResource({ title: "Imported description", text: plainTextToRichText("Walking With Jesus") });
     const current = element("same", "Special", {
@@ -4951,7 +5073,7 @@ describe("refreshing reviewed source-owned occurrences", () => {
     );
 
     expect(applied[0].elements[0].scriptureRefs).toEqual([
-      { ...nextRef, id: "source-psalm", label: "Psalms 97" }, manualRef,
+      { ...nextRef, id: "source-psalm", label: "Psalms 97 NKJV", version: "nkjv" }, manualRef,
     ]);
   });
 

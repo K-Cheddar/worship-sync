@@ -6,6 +6,7 @@ import { CreditDraftConflict, putCreditDoc } from "../../../utils/dbUtils";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import { broadcastCreditsUpdate } from "../../../store/store";
 import { getCreditsDocId } from "../../../types";
+import { flushCreditsHistoryFromSavedRow } from "../../../utils/creditsHistoryFlush";
 
 jest.mock("../../../store/store", () => ({
   __esModule: true,
@@ -20,10 +21,11 @@ jest.mock("../../../utils/dbUtils", () => ({
 
 jest.mock("../../../utils/creditsHistoryFlush", () => ({
   flushCreditsHistoryFromLatestList: jest.fn().mockResolvedValue(undefined),
+  flushCreditsHistoryFromSavedRow: jest.fn().mockResolvedValue(undefined),
 }));
 
 const mockDispatch = jest.fn();
-const mockDatabase = { name: "editing-church", get: jest.fn(), put: jest.fn() };
+let mockDatabase: { name: string; get: jest.Mock; put: jest.Mock };
 let mockGlobalDb: PouchDB.Database | undefined;
 jest.mock("../../../hooks", () => ({
   useDispatch: () => mockDispatch,
@@ -127,13 +129,23 @@ const renderCredit = (overrides: Partial<React.ComponentProps<typeof Credit>> = 
 describe("Credit row sync guards", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockDatabase = {
+      name: `editing-church-${Date.now()}-${Math.random()}`,
+      get: jest.fn(),
+      put: jest.fn(),
+    };
     mockGlobalDb = mockDatabase as unknown as PouchDB.Database;
-    (putCreditDoc as jest.Mock).mockResolvedValue({
-      _id: "credits-outline-1-credit-credit-1",
-      id: "credit-1",
-      heading: "Band",
-      text: "Typed by operator",
-      updatedAt: "2026-08-18T10:00:05.000Z",
+    jest.mocked(putCreditDoc).mockImplementation(async (_db, _outlineId, patch, options) => {
+      options?.onWritten?.();
+      return {
+        _id: "credits-outline-1-credit-credit-1",
+        outlineId: "outline-1",
+        heading: "Band",
+        text: "Original",
+        hidden: false,
+        updatedAt: "2026-08-18T10:00:05.000Z",
+        ...patch,
+      };
     });
   });
 
@@ -212,6 +224,262 @@ describe("Credit row sync guards", () => {
     await waitFor(() => expect(putCreditDoc).toHaveBeenCalled());
     const [, , payload] = (putCreditDoc as jest.Mock).mock.calls.at(-1);
     expect(payload).toMatchObject({ id: "credit-1", text: "Typed by operator" });
+    await waitFor(() => expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ outlineId: "outline-1", text: "Typed by operator" }),
+      expect.any(Function),
+    ));
+  });
+
+  it("autosaves through multiple pauses without history, then records only the completed name", async () => {
+    jest.useFakeTimers();
+    try {
+      renderCredit();
+      const field = screen.getByLabelText("Text");
+      fireEvent.focus(field);
+      fireEvent.change(field, { target: { value: "Alex" } });
+      await act(async () => {
+        jest.advanceTimersByTime(201);
+        await Promise.resolve();
+      });
+
+      expect(putCreditDoc).toHaveBeenCalledTimes(1);
+      expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+
+      fireEvent.change(field, { target: { value: "Alex Morgan" } });
+      await act(async () => {
+        jest.advanceTimersByTime(201);
+        await Promise.resolve();
+      });
+
+      expect(putCreditDoc).toHaveBeenCalledTimes(2);
+      expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+      fireEvent.blur(field);
+
+      expect(putCreditDoc).toHaveBeenCalledTimes(2);
+      expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledTimes(1);
+      expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+        mockDispatch,
+        expect.any(Function),
+        mockDatabase,
+        "outline-1",
+        expect.objectContaining({ text: "Alex Morgan" }),
+        expect.any(Function),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("waits for the in-flight credit save when the edited field blurs", async () => {
+    let completeSave!: () => void;
+    jest.mocked(putCreditDoc).mockImplementation((_db, _outlineId, patch, options) =>
+      new Promise((resolve) => {
+        completeSave = () => {
+          options?.onWritten?.();
+          resolve({
+            _id: "credits-outline-1-credit-credit-1",
+            outlineId: "outline-1",
+            heading: "Band",
+            text: "Completed name",
+            hidden: false,
+            ...patch,
+          });
+        };
+      }),
+    );
+    renderCredit();
+    const field = screen.getByLabelText("Text");
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: "Completed name" } });
+    fireEvent.blur(field);
+
+    expect(putCreditDoc).toHaveBeenCalledTimes(1);
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+    await act(async () => {
+      completeSave();
+      await Promise.resolve();
+    });
+
+    expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ text: "Completed name" }),
+      expect.any(Function),
+    );
+  });
+
+  it("does not append an older in-flight draft after a newer edit completes", async () => {
+    const completes: Array<() => void> = [];
+    jest.mocked(putCreditDoc).mockImplementation((_db, _outlineId, patch, options) =>
+      new Promise((resolve) => {
+        completes.push(() => {
+          options?.onWritten?.();
+          resolve({
+            _id: "credits-outline-1-credit-credit-1",
+            outlineId: "outline-1",
+            heading: "Band",
+            text: "",
+            hidden: false,
+            ...patch,
+          });
+        });
+      }),
+    );
+    renderCredit();
+    const field = screen.getByLabelText("Text");
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: "Alex" } });
+    fireEvent.blur(field);
+    expect(completes).toHaveLength(1);
+
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: "Alex Morgan" } });
+    fireEvent.blur(field);
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      completes[0]();
+      await Promise.resolve();
+    });
+    expect(completes).toHaveLength(2);
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      completes[1]();
+      await Promise.resolve();
+    });
+    expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledTimes(1);
+    expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ text: "Alex Morgan" }),
+      expect.any(Function),
+    );
+  });
+
+  it("does not write or collect history when an unchanged field loses focus", () => {
+    renderCredit();
+    const field = screen.getByLabelText("Text");
+    fireEvent.focus(field);
+    fireEvent.blur(field);
+
+    expect(putCreditDoc).not.toHaveBeenCalled();
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+  });
+
+  it("does not create suggestions from a visibility-only save", async () => {
+    jest.useFakeTimers();
+    try {
+      renderCredit();
+      fireEvent.click(screen.getAllByRole("button")[1]);
+      await act(async () => {
+        jest.advanceTimersByTime(201);
+        await Promise.resolve();
+      });
+
+      expect(putCreditDoc).toHaveBeenCalledWith(
+        mockDatabase,
+        "outline-1",
+        { id: "credit-1", hidden: true },
+        expect.any(Object),
+      );
+      expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps read-only changes from committing an in-progress edit", async () => {
+    jest.useFakeTimers();
+    try {
+      const view = renderCredit();
+      const field = screen.getByLabelText("Text");
+      fireEvent.focus(field);
+      fireEvent.change(field, { target: { value: "Not saved" } });
+      view.rerender(
+        <Credit {...baseProps} heading="Band" text="Original" readOnly />,
+      );
+      await act(async () => {
+        jest.advanceTimersByTime(201);
+        await Promise.resolve();
+      });
+      fireEvent.blur(field);
+
+      expect(putCreditDoc).not.toHaveBeenCalled();
+      expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("flushes a committed credit edit when navigation unmounts the row during save", async () => {
+    const user = userEvent.setup();
+    let releaseSave!: (row: ReturnType<typeof savedCredit>) => void;
+    let markWritten!: () => void;
+    const savedCredit = () => ({
+      _id: "credits-outline-1-credit-credit-1",
+      outlineId: "outline-1",
+      id: "credit-1",
+      heading: "Band",
+      text: "Saved singers",
+      hidden: false,
+    });
+    jest.mocked(putCreditDoc).mockImplementation((_db, _outlineId, _patch, options) => new Promise((resolve) => {
+      markWritten = options?.onWritten ?? (() => undefined);
+      releaseSave = resolve;
+    }));
+    const view = renderCredit();
+    await user.clear(screen.getByLabelText("Text"));
+    await user.type(screen.getByLabelText("Text"), "Saved singers");
+    view.unmount();
+    await waitFor(() => expect(releaseSave).toBeDefined());
+
+    await act(async () => {
+      markWritten();
+      releaseSave(savedCredit());
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ heading: "Band", text: "Saved singers" }),
+      expect.any(Function),
+    ));
+  });
+
+  it("does not add history after a failed save and retries only the finalized value", async () => {
+    const user = userEvent.setup();
+    jest.mocked(putCreditDoc).mockRejectedValueOnce(new Error("temporary Pouch failure"));
+    renderCredit();
+    await user.clear(screen.getByLabelText("Text"));
+    await user.type(screen.getByLabelText("Text"), "Unsaved singers");
+    await user.tab();
+
+    await screen.findByText("Could not save this credit. Your edit is still here.");
+    expect(putCreditDoc).toHaveBeenCalledTimes(1);
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ text: "Unsaved singers" }),
+      expect.any(Function),
+    ));
+    expect(putCreditDoc).toHaveBeenCalledTimes(2);
   });
 
   it("saves a concurrent heading edit without writing its stale text draft", async () => {

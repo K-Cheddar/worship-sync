@@ -19,6 +19,11 @@ import {
   supportsBoardTakeover,
 } from "../utils/displayOutputs";
 import { normalizeLocalVideoInput } from "../utils/localVideoInput";
+import { isSupportedDisplayMirrorTypePair } from "../utils/displayMirrorCompatibility";
+import {
+  MirrorRenderSettings,
+  normalizeMirrorRenderSettings,
+} from "../utils/displaySettings";
 import type { LocalImageReferencePatch } from "../utils/localImageAssets";
 import {
   replaceMediaReferencesInPresentation as replaceMediaReferencesInPresentationData,
@@ -53,6 +58,63 @@ export type RemoteOutputState = {
   boardAliasId?: string;
   /** Display this one is mirroring; empty when it shows its own content. */
   followingOutputId?: string;
+  /** Last known source name, retained after its display registry entry is removed. */
+  followingOutputName?: string;
+  /** Held source frame used when configuration changes invalidate an active mirror. */
+  followingSnapshot?: MirrorOutputSnapshot;
+  /** Destination's independent stage while an old client renders the held frame in `info`. */
+  stagedInfo?: Presentation;
+  stagedPrevInfo?: Presentation;
+  stagedBoardAliasId?: string;
+  stagedItemContentBlocked?: boolean;
+  stagedItemContentBlockedTime?: number;
+  /** Local-only marker: output/config registries had not hydrated on receipt. */
+  mirrorValidationPending?: boolean;
+};
+
+export type RemoteOutputsUpdate =
+  | Record<string, RemoteOutputState>
+  | {
+      outputs: Record<string, RemoteOutputState>;
+      completeSnapshot: boolean;
+    };
+
+export type OutputMirrorStartBlockReason =
+  | "missing-destination"
+  | "missing-source"
+  | "self"
+  | "unsupported-type"
+  | "source-is-following"
+  | "destination-has-followers";
+
+/** Shared local graph rules used by both the mirror reducer and its control. */
+export const getOutputMirrorStartBlockReason = (
+  outputs: Record<string, Pick<OutputSlot, "id" | "type" | "followingOutputId">>,
+  destinationId: string,
+  sourceId: string,
+): OutputMirrorStartBlockReason | null => {
+  const destination = outputs[destinationId];
+  if (!destination) return "missing-destination";
+  const source = outputs[sourceId];
+  if (!source) return "missing-source";
+  if (destinationId === sourceId) return "self";
+  if (!isSupportedDisplayMirrorTypePair(destination.type, source.type)) {
+    return "unsupported-type";
+  }
+  if (source.followingOutputId) return "source-is-following";
+  if (Object.values(outputs).some((other) => other.followingOutputId === destinationId)) {
+    return "destination-has-followers";
+  }
+  return null;
+};
+
+/** Valid relationship graphs are independent one-hop stars. */
+const isValidOutputMirrorGraph = (followingByOutputId: Record<string, string>) => {
+  for (const [outputId, sourceId] of Object.entries(followingByOutputId)) {
+    if (!sourceId) continue;
+    if (sourceId === outputId || followingByOutputId[sourceId]) return false;
+  }
+  return true;
 };
 
 const copySlideBox = (box: ItemSlideType["boxes"][number]) => ({
@@ -121,11 +183,41 @@ export type OutputSlot = {
    * pointing their own display at it.
    */
   followingOutputId: string;
+  followingOutputName: string;
+  followingSnapshot?: MirrorOutputSnapshot;
+};
+
+export type MirrorOutputSnapshot = {
+  id: string;
+  type: PushOutputType;
+  info: Presentation;
+  prevInfo: Presentation;
+  itemContentBlocked: boolean;
+  itemContentBlockedTime?: number;
+  boardAliasId: string;
+  /** Source's church-wide visual settings at the time this frame was held. */
+  renderSettings?: MirrorRenderSettings;
+  /** Orders hold captures so an older delayed write cannot replace a newer frame. */
+  capturedAt?: number;
+};
+
+/** Which presentation identity a rendered surface should use. */
+export type DisplayRenderMode = "effective" | "independent";
+
+/** Destination stays physical; rendering identity follows content or its staged slot. */
+export type DisplayRenderIdentity = {
+  destinationOutputId: string;
+  renderingOutputId: string;
+  mode: DisplayRenderMode;
+  isHoldingSnapshot: boolean;
+  heldRenderSettings?: MirrorRenderSettings;
 };
 
 export type PresentationState = {
   /** Keyed by display output id; see `utils/displayOutputs`. */
   outputs: Record<string, OutputSlot>;
+  /** Local request state only; never included in presentation sync payloads. */
+  pendingMirrorChanges: Record<string, string>;
 };
 
 /** Blank presentation for a surface. Stream carries its overlay lane slots. */
@@ -200,7 +292,45 @@ export const createOutputSlot = (
   itemContentBlockedTime: 0,
   boardAliasId: "",
   followingOutputId: "",
+  followingOutputName: "",
+  followingSnapshot: undefined,
 });
+
+const normalizeRemoteMirrorSnapshot = (
+  value: unknown,
+  sourceId: string,
+  destinationType: PushOutputType,
+): MirrorOutputSnapshot | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const snapshotInfo = raw.info as Record<string, unknown> | undefined;
+  const sourceType = raw.type;
+  if (
+    raw.id !== sourceId ||
+    (sourceType !== "projector" && sourceType !== "monitor" && sourceType !== "stream") ||
+    !isSupportedDisplayMirrorTypePair(destinationType, sourceType) ||
+    !snapshotInfo ||
+    typeof snapshotInfo !== "object" ||
+    Array.isArray(snapshotInfo) ||
+    (snapshotInfo.displayType !== undefined &&
+      snapshotInfo.displayType !== sourceType)
+  ) return undefined;
+  return {
+    id: sourceId,
+    type: sourceType,
+    info: raw.info as Presentation,
+    prevInfo:
+      raw.prevInfo && typeof raw.prevInfo === "object" && !Array.isArray(raw.prevInfo)
+        ? (raw.prevInfo as Presentation)
+        : (raw.info as Presentation),
+    itemContentBlocked: raw.itemContentBlocked === true,
+    itemContentBlockedTime:
+      typeof raw.itemContentBlockedTime === "number" ? raw.itemContentBlockedTime : 0,
+    boardAliasId: typeof raw.boardAliasId === "string" ? raw.boardAliasId : "",
+    renderSettings: normalizeMirrorRenderSettings(raw.renderSettings, sourceType),
+    capturedAt: typeof raw.capturedAt === "number" ? raw.capturedAt : undefined,
+  };
+};
 
 /**
  * Stage `shown` as this slot's outgoing frame, so the next render crossfades
@@ -411,6 +541,7 @@ const withoutTargeting = <T extends object>(payload: T): T => {
 };
 
 const initialState: PresentationState = {
+  pendingMirrorChanges: {},
   outputs: {
     projector: createOutputSlot("projector", "projector"),
     monitor: createOutputSlot("monitor", "monitor"),
@@ -1069,50 +1200,97 @@ export const presentationSlice = createSlice({
      * a chain or spin on a cycle:
      *
      * - a display cannot follow itself;
-     * - it can only follow a display of the same render profile, since a
-     *   projector payload has nothing sensible to put on a stream;
+     * - the shared render-profile policy must allow the destination and source;
      * - it cannot follow a display that is itself following;
      * - a display that others are following cannot start following.
      *
-     * Stopping copies what the room is *actually* seeing into `prevInfo` before
-     * handing control back. Fading out of this slot's own last slide would
-     * animate away content that was never on screen.
+     * The store listener commits this request after the authoritative graph
+     * transaction succeeds, so pending intent cannot publish source content.
      */
     setOutputFollowing: (
+      state,
+      action: PayloadAction<{
+        outputId: string;
+        followingOutputId: string;
+        followingOutputName?: string;
+        controllerId?: string;
+      }>,
+    ) => {
+      const slot = state.outputs[action.payload.outputId];
+      if (
+        !slot ||
+        state.pendingMirrorChanges[slot.id] ||
+        slot.followingOutputId === action.payload.followingOutputId ||
+        (action.payload.followingOutputId &&
+          getOutputMirrorStartBlockReason(
+            state.outputs,
+            slot.id,
+            action.payload.followingOutputId,
+          ))
+      ) return;
+      // This action records intent only. The store listener commits the
+      // relationship after Firebase confirms its graph transaction, so an
+      // ordinary presentation update cannot publish an optimistic source frame.
+      state.pendingMirrorChanges[slot.id] = "requested";
+    },
+    restoreOutputFollowing: (
+      state,
+      action: PayloadAction<{
+        outputId: string;
+        followingOutputId: string;
+        followingOutputName: string;
+        followingSnapshot?: MirrorOutputSnapshot;
+      }>,
+    ) => {
+      const slot = state.outputs[action.payload.outputId];
+      if (!slot) return;
+      slot.followingOutputId = action.payload.followingOutputId;
+      slot.followingOutputName = action.payload.followingOutputName;
+      slot.followingSnapshot = action.payload.followingSnapshot;
+    },
+    setOutputMirrorPending: (
+      state,
+      action: PayloadAction<{
+        outputId: string;
+        pending: boolean;
+        operationId?: string;
+      }>,
+    ) => {
+      if (action.payload.pending) {
+        state.pendingMirrorChanges[action.payload.outputId] =
+          action.payload.operationId ?? "pending";
+      } else {
+        const current = state.pendingMirrorChanges[action.payload.outputId];
+        if (!action.payload.operationId || current === action.payload.operationId) {
+          delete state.pendingMirrorChanges[action.payload.outputId];
+        }
+      }
+    },
+    captureOutputMirrorHold: (
+      state,
+      action: PayloadAction<{
+        outputId: string;
+        followingOutputId: string;
+        followingOutputName: string;
+        snapshot: MirrorOutputSnapshot;
+      }>,
+    ) => {
+      const slot = state.outputs[action.payload.outputId];
+      if (
+        !slot ||
+        slot.followingOutputId !== action.payload.followingOutputId ||
+        !isSupportedDisplayMirrorTypePair(slot.type, action.payload.snapshot.type)
+      ) return;
+      slot.followingOutputName = action.payload.followingOutputName;
+      slot.followingSnapshot = action.payload.snapshot;
+    },
+    clearOutputMirrorHold: (
       state,
       action: PayloadAction<{ outputId: string; followingOutputId: string }>,
     ) => {
       const slot = state.outputs[action.payload.outputId];
-      if (!slot) return;
-      const sourceId = action.payload.followingOutputId;
-
-      if (!sourceId) {
-        if (!slot.followingOutputId) return;
-        const shown = state.outputs[slot.followingOutputId];
-        if (shown) captureAsPrev(slot, shown.info);
-        slot.followingOutputId = "";
-        // A jump, not a slide: the outgoing frame is unrelated to the incoming
-        // one, so directional motion would read as navigation that did not
-        // happen.
-        slot.info.transitionDirection = "jump";
-        slot.info.time = serverNow();
-        return;
-      }
-
-      if (sourceId === slot.id) return;
-      const source = state.outputs[sourceId];
-      if (!source) return;
-      if (source.type !== slot.type) return;
-      if (source.followingOutputId) return;
-      if (
-        Object.values(state.outputs).some(
-          (other) => other.followingOutputId === slot.id,
-        )
-      ) {
-        return;
-      }
-      if (slot.followingOutputId === sourceId) return;
-      slot.followingOutputId = sourceId;
+      if (slot?.followingOutputId !== action.payload.followingOutputId) return;
+      slot.followingSnapshot = undefined;
     },
     /** Take one named output live or off air, independent of its siblings. */
     toggleOutputTransmitting: (state, action: PayloadAction<string>) => {
@@ -1151,13 +1329,21 @@ export const presentationSlice = createSlice({
           state.outputs[id] = createOutputSlot(id, type);
         }
       }
+      const retainedSourceIds = new Set(
+        Object.values(state.outputs)
+          .map((slot) => slot.followingOutputId)
+          .filter(Boolean),
+      );
       for (const id of Object.keys(state.outputs)) {
         // Built-ins keep their slot even when retired. They cannot be deleted,
         // their state still travels in the legacy Firebase keys, and dropping
         // the slot would blank the physical screen and publish empty
         // projectorInfo / monitorInfo / streamInfo church-wide.
         if (isBuiltInOutputId(id)) continue;
-        if (!wanted.has(id)) delete state.outputs[id];
+        // If a source is retired while a destination is following it, retain
+        // its last frame until the operator stops mirroring. Otherwise the
+        // destination would silently expose its independently staged content.
+        if (!wanted.has(id) && !retainedSourceIds.has(id)) delete state.outputs[id];
       }
     },
     /** Clear one named output, keeping its outgoing content for the fade-out. */
@@ -1250,6 +1436,10 @@ export const presentationSlice = createSlice({
       const value = typeof payload === "boolean" ? payload : payload.value;
       const time = typeof payload === "boolean" ? undefined : payload.time;
       for (const stream of builtInSlots(state, "stream")) {
+        // While this destination is holding an invalidated mirror, its own
+        // staged state travels in `presentation/outputs`. The legacy flat key
+        // below is the source's visible state and must not replace that stage.
+        if (stream.followingOutputId) continue;
         // An untimed payload comes from a client that predates the stamp;
         // accept it rather than stranding that controller.
         if (!shouldApplyBlockedFromRemote(stream, time)) continue;
@@ -1276,6 +1466,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<string>,
     ) => {
       for (const monitor of builtInSlots(state, "monitor")) {
+        if (monitor.followingOutputId) continue;
         monitor.boardAliasId = action.payload;
       }
     },
@@ -1289,6 +1480,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<string>,
     ) => {
       for (const projector of builtInSlots(state, "projector")) {
+        if (projector.followingOutputId) continue;
         projector.boardAliasId = action.payload;
       }
     },
@@ -1448,6 +1640,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<OverlayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const next = action.payload;
         const t = next.time ?? serverNow();
         const transitionSequence = next.transitionSequence;
@@ -1490,6 +1683,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<OverlayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const next = action.payload;
         const t = next.time ?? serverNow();
         const transitionSequence = next.transitionSequence;
@@ -1538,6 +1732,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<OverlayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const next = action.payload;
         const t = next.time ?? serverNow();
         const transitionSequence = next.transitionSequence;
@@ -1580,6 +1775,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<OverlayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const next = action.payload;
         const t = next.time ?? serverNow();
         const transitionSequence = next.transitionSequence;
@@ -1662,6 +1858,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<BibleDisplayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const t = action.payload.time ?? serverNow();
         const cur = stream.info.bibleDisplayInfo;
         const curHasData = Boolean(cur?.title?.trim() || cur?.text?.trim());
@@ -1755,6 +1952,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<FormattedTextDisplayInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         // Per-key Firebase: cleared formatted arrives after bible; do not treat as
         // "switch to formatted" or we wipe scripture from streamInfo. Only a verse
         // that is actually live needs that protection — a controller on an older
@@ -1857,6 +2055,7 @@ export const presentationSlice = createSlice({
       action: PayloadAction<BoardPostStreamInfo>,
     ) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const t = action.payload.time ?? serverNow();
         stream.prevInfo.boardPostStreamInfo = stream.info.boardPostStreamInfo;
         stream.info.boardPostStreamInfo = {
@@ -1993,8 +2192,9 @@ export const presentationSlice = createSlice({
       action: PayloadAction<{ outputIds?: string[] } | undefined>,
     ) => {
       const wanted = action?.payload?.outputIds;
+      const isScoped = Array.isArray(wanted);
       const inScope = (slot: OutputSlot) =>
-        !wanted?.length || wanted.includes(slot.id);
+        !isScoped || wanted.includes(slot.id);
       // set previous info for fading out
       for (const projector of slotsOfType(state, "projector").filter(inScope)) {
         // Board mode goes with it — see clearProjector.
@@ -2093,16 +2293,189 @@ export const presentationSlice = createSlice({
      */
     updateOutputsFromRemote: (
       state,
-      action: PayloadAction<
-        Record<string, RemoteOutputState> | null | undefined
-      >,
+      action: PayloadAction<RemoteOutputsUpdate | null | undefined>,
     ) => {
-      const remote = action.payload;
+      const payload = action.payload;
+      const isWrappedUpdate = Boolean(
+        payload && typeof payload === "object" &&
+        "outputs" in payload && "completeSnapshot" in payload,
+      );
+      const remote = isWrappedUpdate
+        ? (payload as { outputs: Record<string, RemoteOutputState> }).outputs
+        : payload;
       if (!remote || typeof remote !== "object") return;
 
+      // Validate every explicit relationship against the final merged graph
+      // before processing any output. This keeps input property order from
+      // changing a valid multi-output transition such as B -> none, A -> B.
+      const candidateFollowingById = Object.fromEntries(
+        Object.values(state.outputs).map((slot) => [slot.id, slot.followingOutputId]),
+      ) as Record<string, string>;
       for (const [id, data] of Object.entries(remote)) {
-        if (isBuiltInOutputId(id)) continue;
+        if (data && typeof data.followingOutputId === "string") {
+          candidateFollowingById[id] = data.followingOutputId;
+        }
+      }
+      const candidateGraphValid = isValidOutputMirrorGraph(candidateFollowingById);
+      const effectiveFollowingById = candidateGraphValid
+        ? candidateFollowingById
+        : Object.fromEntries(
+            Object.values(state.outputs).map((slot) => [slot.id, slot.followingOutputId]),
+          ) as Record<string, string>;
+      const hasFollowersInFinalGraph = (outputId: string) =>
+        Object.entries(effectiveFollowingById).some(
+          ([candidateId, followingOutputId]) =>
+            candidateId !== outputId && followingOutputId === outputId,
+        );
+      const reconciledRemote = candidateGraphValid
+        ? remote
+        : Object.fromEntries(
+            Object.entries(remote).map(([id, data]) => {
+              if (
+                !data ||
+                typeof data.followingOutputId !== "string" ||
+                data.followingOutputId === state.outputs[id]?.followingOutputId
+              ) return [id, data];
+              const {
+                followingOutputId: _followingOutputId,
+                followingOutputName: _followingOutputName,
+                followingSnapshot: _followingSnapshot,
+                mirrorValidationPending: _mirrorValidationPending,
+                ...content
+              } = data;
+              return [id, content];
+            }),
+          );
+
+      for (const [id, data] of Object.entries(reconciledRemote)) {
         if (!data) continue;
+        if (isBuiltInOutputId(id)) {
+          const builtIn = state.outputs[id];
+          const nextFollowingOutputId =
+            typeof data.followingOutputId === "string"
+              ? data.followingOutputId
+              : builtIn.followingOutputId;
+          const hadMirrorRelation = Boolean(builtIn.followingOutputId);
+          const mirrorRelationChanged = Boolean(
+            nextFollowingOutputId && nextFollowingOutputId !== builtIn.followingOutputId,
+          );
+          const hasMirrorRelation = Boolean(nextFollowingOutputId);
+          if (
+            (hasMirrorRelation || hadMirrorRelation) &&
+            data.stagedInfo &&
+            typeof data.stagedInfo === "object"
+          ) {
+            const staged = data.stagedInfo as Presentation;
+            if (
+              mirrorRelationChanged ||
+              !hadMirrorRelation ||
+              (staged.time ?? 0) > (builtIn.info.time ?? 0)
+            ) {
+              builtIn.info = staged;
+              if (data.stagedPrevInfo && typeof data.stagedPrevInfo === "object") {
+                builtIn.prevInfo = data.stagedPrevInfo as Presentation;
+              }
+            } else {
+              // Stage overlays and video playback have clocks independent of
+              // the slide timestamp. Keep them current while this output holds
+              // a frozen source frame.
+              if (builtIn.type === "stream") {
+                const stagedPrev = data.stagedPrevInfo as Presentation | undefined;
+                const previousLanes = builtIn.prevInfo as unknown as Record<
+                  StreamOverlayLane,
+                  unknown
+                >;
+                const currentLanes = builtIn.info as unknown as Record<
+                  StreamOverlayLane,
+                  unknown
+                >;
+                for (const lane of STREAM_OVERLAY_LANES) {
+                  const incoming = staged[lane] as Presentation[typeof lane] | undefined;
+                  const current = builtIn.info[lane] as Presentation[typeof lane] | undefined;
+                  if (!incoming || !isNewerLanePayload(current, incoming)) continue;
+                  previousLanes[lane] = stagedPrev?.[lane] ?? current;
+                  currentLanes[lane] = incoming;
+                }
+              }
+              const incomingPlayback = staged.videoPlayback;
+              const currentGeneration = builtIn.info.videoPlayback?.generation ?? 0;
+              if (
+                incomingPlayback &&
+                (incomingPlayback.generation ?? 0) > currentGeneration
+              ) {
+                builtIn.info.videoPlayback = incomingPlayback;
+              }
+            }
+          }
+          if (
+            hasMirrorRelation &&
+            supportsBoardTakeover(builtIn.type) &&
+            typeof data.stagedBoardAliasId === "string"
+          ) {
+            builtIn.boardAliasId = data.stagedBoardAliasId;
+          }
+          if (
+            hasMirrorRelation &&
+            builtIn.type === "stream" &&
+            typeof data.stagedItemContentBlocked === "boolean"
+          ) {
+            builtIn.itemContentBlocked = data.stagedItemContentBlocked;
+            builtIn.itemContentBlockedTime = data.stagedItemContentBlockedTime ?? 0;
+          }
+          if (typeof data.followingOutputId === "string") {
+            const next = data.followingOutputId;
+            if (!next) {
+              if (builtIn.followingOutputId) {
+                const shown = state.outputs[builtIn.followingOutputId];
+                const shownInfo = builtIn.followingSnapshot?.info ?? shown?.info;
+                if (shownInfo) captureAsPrev(builtIn, shownInfo);
+                builtIn.followingOutputId = "";
+                builtIn.followingOutputName = "";
+                builtIn.followingSnapshot = undefined;
+                builtIn.info.transitionDirection = "jump";
+                builtIn.info.time = serverNow();
+              }
+              builtIn.followingOutputName = "";
+              builtIn.followingSnapshot = undefined;
+            } else if (next !== id) {
+              const source = state.outputs[next];
+              const hasFollowers = hasFollowersInFinalGraph(id);
+              // Sparse updates preserve an existing hold; an own property with
+              // undefined is the middleware's explicit clear after validation.
+              const snapshot =
+                !Object.prototype.hasOwnProperty.call(data, "followingSnapshot") &&
+                next === builtIn.followingOutputId
+                  ? builtIn.followingSnapshot
+                  : normalizeRemoteMirrorSnapshot(
+                      data.followingSnapshot,
+                      next,
+                      builtIn.type,
+                    );
+              if (
+                source &&
+                isSupportedDisplayMirrorTypePair(builtIn.type, source.type)
+              ) {
+                builtIn.followingOutputId = next;
+                builtIn.followingOutputName = data.followingOutputName ?? source.info.name ?? source.id;
+                builtIn.followingSnapshot = snapshot;
+              } else if (!source && snapshot && !hasFollowers) {
+                builtIn.followingOutputId = next;
+                builtIn.followingOutputName = data.followingOutputName ?? snapshot.info.name ?? next;
+                builtIn.followingSnapshot = snapshot;
+              } else if (
+                !source &&
+                data.mirrorValidationPending &&
+                next !== id &&
+                !hasFollowers
+              ) {
+                builtIn.followingOutputId = next;
+                builtIn.followingOutputName = data.followingOutputName ?? next;
+                builtIn.followingSnapshot = undefined;
+              }
+            }
+          }
+          continue;
+        }
 
         // Create the slot on demand rather than waiting for the registry. These
         // updates are one-shot, so dropping one because the registry has not
@@ -2114,7 +2487,22 @@ export const presentationSlice = createSlice({
           slot = state.outputs[id];
         }
 
-        const info = data.info;
+        const nextFollowingOutputId =
+          typeof data.followingOutputId === "string"
+            ? data.followingOutputId
+            : slot.followingOutputId;
+        const mirrorRelationChanged = Boolean(
+          nextFollowingOutputId && nextFollowingOutputId !== slot.followingOutputId,
+        );
+        const hasMirrorRelation = Boolean(nextFollowingOutputId);
+        const mirrorRelationRemoved = Boolean(
+          slot.followingOutputId && !nextFollowingOutputId,
+        );
+        const info = hasMirrorRelation
+          ? data.stagedInfo ?? data.info
+          : mirrorRelationRemoved
+            ? data.stagedInfo
+            : data.info;
         if (info) {
           // Gated on the slide's own time, not the max across every lane. The
           // old max meant a newer slide from a machine missing the live overlay
@@ -2124,7 +2512,14 @@ export const presentationSlice = createSlice({
           // Apply only genuinely newer content. An incoming payload with no
           // timestamp is bookkeeping (e.g. a freshly reconciled blank slot) and
           // must never clear what is live.
-          if (incoming > 0 && (current === 0 || incoming > current)) {
+          if (
+            incoming > 0 &&
+            (
+              current === 0 ||
+              incoming > current ||
+              mirrorRelationChanged
+            )
+          ) {
             // Always snapshot prev on a newer transmit — including re-clicks of
             // the same slide.id. Skipping that left remote displays without
             // prevBoxes, so matching text replayed its fade instead of holding.
@@ -2163,7 +2558,11 @@ export const presentationSlice = createSlice({
         // client written before the split, so accept either position.
         if (slot.type === "stream") {
           const applyLane = <K extends StreamOverlayLane>(lane: K) => {
-            const incomingLane = (data[lane] ?? info?.[lane]) as
+            const incomingLane = (
+              data.stagedInfo && hasMirrorRelation
+                ? data.stagedInfo[lane]
+                : data[lane] ?? info?.[lane]
+            ) as
               | Presentation[K]
               | undefined;
             if (!incomingLane) return;
@@ -2177,23 +2576,40 @@ export const presentationSlice = createSlice({
 
         if (
           slot.type === "stream" &&
-          typeof data.itemContentBlocked === "boolean"
+          typeof (
+            data.stagedInfo && hasMirrorRelation
+              ? data.stagedItemContentBlocked
+              : data.itemContentBlocked
+          ) === "boolean"
         ) {
           // Same stamp gate as the built-in stream legacy key: dual controllers
           // can republish a stale Hide Content flag; ignore older stamps.
-          if (shouldApplyBlockedFromRemote(slot, data.itemContentBlockedTime)) {
+          const incomingBlocked = data.stagedInfo && hasMirrorRelation
+            ? data.stagedItemContentBlocked
+            : data.itemContentBlocked;
+          const incomingBlockedTime = data.stagedInfo && hasMirrorRelation
+            ? data.stagedItemContentBlockedTime
+            : data.itemContentBlockedTime;
+          if (shouldApplyBlockedFromRemote(slot, incomingBlockedTime)) {
             applyStreamOverlayOnlyToggle(
               slot,
-              data.itemContentBlocked,
-              data.itemContentBlockedTime,
+              incomingBlocked!,
+              incomingBlockedTime,
             );
           }
         }
         if (
           supportsBoardTakeover(slot.type) &&
-          typeof data.boardAliasId === "string"
+          typeof (
+            data.stagedInfo && hasMirrorRelation
+              ? data.stagedBoardAliasId
+              : data.boardAliasId
+          ) === "string"
         ) {
-          slot.boardAliasId = data.boardAliasId;
+          slot.boardAliasId =
+            data.stagedInfo && hasMirrorRelation
+              ? data.stagedBoardAliasId!
+              : data.boardAliasId!;
         }
         if (typeof data.followingOutputId === "string") {
           const next = data.followingOutputId;
@@ -2203,21 +2619,46 @@ export const presentationSlice = createSlice({
           if (!next) {
             if (slot.followingOutputId) {
               const shown = state.outputs[slot.followingOutputId];
-              if (shown) captureAsPrev(slot, shown.info);
+              const shownInfo = slot.followingSnapshot?.info ?? shown?.info;
+              if (shownInfo) captureAsPrev(slot, shownInfo);
               slot.followingOutputId = "";
+              slot.followingOutputName = "";
+              slot.followingSnapshot = undefined;
+              slot.info.transitionDirection = "jump";
+              slot.info.time = serverNow();
             }
           } else if (next !== slot.id) {
             const source = state.outputs[next];
-            const hasFollowers = Object.values(state.outputs).some(
-              (other) => other.followingOutputId === slot.id,
-            );
+            const hasFollowers = hasFollowersInFinalGraph(id);
+            const snapshot =
+              !Object.prototype.hasOwnProperty.call(data, "followingSnapshot") &&
+              next === slot.followingOutputId
+                ? slot.followingSnapshot
+                : normalizeRemoteMirrorSnapshot(
+                    data.followingSnapshot,
+                    next,
+                    slot.type,
+                  );
             if (
               source &&
-              source.type === slot.type &&
-              !source.followingOutputId &&
+              isSupportedDisplayMirrorTypePair(slot.type, source.type)
+            ) {
+              slot.followingOutputId = next;
+              slot.followingOutputName = data.followingOutputName ?? source.info.name ?? source.id;
+              slot.followingSnapshot = snapshot;
+            } else if (!source && snapshot && !hasFollowers) {
+              slot.followingOutputId = next;
+              slot.followingOutputName = data.followingOutputName ?? snapshot.info.name ?? next;
+              slot.followingSnapshot = snapshot;
+            } else if (
+              !source &&
+              data.mirrorValidationPending &&
+              next !== slot.id &&
               !hasFollowers
             ) {
               slot.followingOutputId = next;
+              slot.followingOutputName = data.followingOutputName ?? next;
+              slot.followingSnapshot = undefined;
             }
           }
         }
@@ -2255,6 +2696,7 @@ export const presentationSlice = createSlice({
       if (!cue) return;
       const incomingGen = cue.generation ?? 0;
       for (const slot of builtInSlots(state, action.payload.outputType)) {
+        if (slot.followingOutputId) continue;
         const currentGen = slot.info.videoPlayback?.generation ?? 0;
         if (incomingGen > currentGen) {
           slot.info.videoPlayback = cue;
@@ -2298,6 +2740,7 @@ export const presentationSlice = createSlice({
     },
     updateProjectorFromRemote: (state, action: PayloadAction<Presentation>) => {
       for (const projector of builtInSlots(state, "projector")) {
+        if (projector.followingOutputId) continue;
         projector.boardAliasId = "";
         // Newer remote transmits always snapshot prev (listeners already require
         // a newer time). Same slide.id re-clicks still need prevBoxes so matching
@@ -2371,6 +2814,7 @@ export const presentationSlice = createSlice({
     },
     updateMonitorFromRemote: (state, action: PayloadAction<Presentation>) => {
       for (const monitor of builtInSlots(state, "monitor")) {
+        if (monitor.followingOutputId) continue;
         monitor.boardAliasId = "";
         monitor.prevInfo.slide = monitor.info.slide;
         monitor.prevInfo.name = monitor.info.name;
@@ -2452,6 +2896,7 @@ export const presentationSlice = createSlice({
     },
     updateStreamFromRemote: (state, action: PayloadAction<Presentation>) => {
       for (const stream of builtInSlots(state, "stream")) {
+        if (stream.followingOutputId) continue;
         const t = action.payload.time || serverNow();
         const isStreamSlideType =
           Boolean(action.payload.localVideoInput) ||
@@ -2540,6 +2985,7 @@ export const {
   updateBoardPostStreamInfoFromRemote,
   toggleOutputTransmitting,
   setOutputFollowing,
+  setOutputMirrorPending,
   setOutputTransmitting,
   syncOutputSlots,
   clearOutput,
@@ -2611,6 +3057,7 @@ export const fromLegacyPresentationShape = (
   legacy: Partial<LegacyPresentationShape> | null | undefined,
 ): PresentationState => {
   const state: PresentationState = {
+    pendingMirrorChanges: {},
     outputs: {
       projector: createOutputSlot("projector", "projector"),
       monitor: createOutputSlot("monitor", "monitor"),
@@ -2681,20 +3128,106 @@ export const selectResolvedOutputSlot = (
   const slot = state?.presentation?.outputs?.[outputId];
   if (!slot) return EMPTY_SLOTS[fallbackType];
   if (!slot.followingOutputId) return slot;
+  if (slot.followingSnapshot) return slot.followingSnapshot as OutputSlot;
   const source = state.presentation.outputs[slot.followingOutputId];
   // A source that vanished or changed profile falls back to this display's own
   // content, which is still current — see the OutputSlot docs.
-  if (!source || source.id === slot.id || source.type !== slot.type) {
+  if (
+    !source ||
+    source.id === slot.id ||
+    !isSupportedDisplayMirrorTypePair(slot.type, source.type)
+  ) {
     return slot;
   }
   return source;
 };
+
+type RenderIdentityCacheEntry = {
+  destination: OutputSlot;
+  rendering: OutputSlot;
+  hasDestinationSlot: boolean;
+  heldRenderSettings?: MirrorRenderSettings;
+  identity: DisplayRenderIdentity;
+};
+
+const DISPLAY_RENDER_IDENTITY_CACHE_LIMIT = 128;
+const displayRenderIdentityCache = new Map<string, RenderIdentityCacheEntry>();
+
+/** Resolve the destination and content owner once so every renderer uses the same identity. */
+export const selectDisplayRenderIdentity = (
+  state: WithPresentation,
+  destinationOutputId: string,
+  mode: DisplayRenderMode = "effective",
+  fallbackType: PushOutputType = "projector",
+): DisplayRenderIdentity => {
+  const destination = selectOutputSlot(state, destinationOutputId, fallbackType);
+  const rendering = mode === "independent"
+    ? destination
+    : selectResolvedOutputSlot(state, destinationOutputId, fallbackType);
+  const hasDestinationSlot = Boolean(
+    state?.presentation?.outputs?.[destinationOutputId],
+  );
+  const heldRenderSettings = mode === "effective"
+    ? destination.followingSnapshot?.renderSettings
+    : undefined;
+  const cacheKey = `${destinationOutputId}\u0000${mode}\u0000${fallbackType}`;
+  const cached = displayRenderIdentityCache.get(cacheKey);
+  if (
+    cached &&
+    cached.destination === destination &&
+    cached.rendering === rendering &&
+    cached.hasDestinationSlot === hasDestinationSlot &&
+    cached.heldRenderSettings === heldRenderSettings
+  ) {
+    displayRenderIdentityCache.delete(cacheKey);
+    displayRenderIdentityCache.set(cacheKey, cached);
+    return cached.identity;
+  }
+  const identity: DisplayRenderIdentity = {
+    destinationOutputId,
+    renderingOutputId: hasDestinationSlot ? rendering.id : destinationOutputId,
+    mode,
+    isHoldingSnapshot: mode === "effective" && Boolean(destination.followingSnapshot),
+    ...(heldRenderSettings ? { heldRenderSettings } : {}),
+  };
+  displayRenderIdentityCache.set(cacheKey, {
+    destination,
+    rendering,
+    hasDestinationSlot,
+    heldRenderSettings,
+    identity,
+  });
+  if (displayRenderIdentityCache.size > DISPLAY_RENDER_IDENTITY_CACHE_LIMIT) {
+    const oldestKey = displayRenderIdentityCache.keys().next().value;
+    if (oldestKey) displayRenderIdentityCache.delete(oldestKey);
+  }
+  return identity;
+};
+
+/** Select the same content slot represented by a display render identity. */
+export const selectDisplayRenderSlot = (
+  state: WithPresentation,
+  identity: DisplayRenderIdentity,
+  fallbackType: PushOutputType = "projector",
+): OutputSlot => identity.mode === "independent"
+  ? selectOutputSlot(state, identity.destinationOutputId, fallbackType)
+  : selectResolvedOutputSlot(state, identity.destinationOutputId, fallbackType);
 
 /** Display this one is mirroring, or "" — for follower operator chrome. */
 export const selectOutputFollowing = (
   state: WithPresentation,
   outputId: string,
 ): string => state?.presentation?.outputs?.[outputId]?.followingOutputId ?? "";
+
+export const selectOutputMirrorPending = (
+  state: WithPresentation,
+  outputId: string,
+): boolean => Boolean(state?.presentation?.pendingMirrorChanges?.[outputId]);
+
+export const selectOutputFollowingName = (
+  state: WithPresentation,
+  outputId: string,
+): string => state?.presentation?.outputs?.[outputId]?.followingOutputName ?? "";
 
 const EMPTY_FOLLOWER_OUTPUT_IDS: readonly string[] = [];
 

@@ -45,7 +45,13 @@ import {
   subscribeToCreditAddRequest,
 } from "../../utils/creditAdd";
 
-const CreditsEditor = ({ className }: { className?: string }) => {
+const CreditsEditor = ({
+  className,
+  isMobile: isMobileOverride,
+}: {
+  className?: string;
+  isMobile?: boolean;
+}) => {
   const { list, initialList, isLoading, selectedCreditId, creditsHistory, orderSaveFailed, undoRedoSaveStatus } =
     useSelector((state: RootState) => state.undoable.present.credits);
   /** Pouch / UI: edit whichever outline is selected in Outlines; fall back to active. */
@@ -55,9 +61,8 @@ const CreditsEditor = ({ className }: { className?: string }) => {
       state.undoable.present.itemLists.activeList?._id,
   );
   const dispatch = useDispatch();
-  const { db, isMobile } = useContext(ControllerInfoContext) ?? {
-    isMobile: false,
-  };
+  const { db, isMobile: contextIsMobile } = useContext(ControllerInfoContext) ?? {};
+  const isMobile = isMobileOverride ?? contextIsMobile ?? false;
   const { access } = useContext(GlobalInfoContext) ?? {};
   const readOnly = isViewOnlyAccess(access);
 

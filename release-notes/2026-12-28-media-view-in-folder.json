@@ -1,0 +1,7 @@
+{
+  "id": "media-view-in-folder",
+  "date": "2026-12-30",
+  "type": "improved",
+  "title": "Find media files on this computer",
+  "description": "Open a media item's existing file location in File Explorer or Finder, including local files and media already cached on this computer."
+}

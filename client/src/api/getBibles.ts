@@ -1,4 +1,4 @@
-import { getApiBasePath } from "../utils/environment";
+import { getApiUrl } from "../utils/environment";
 
 type getBiblesType = {
   version: string;
@@ -9,7 +9,7 @@ export const getBibles = async ({ version }: getBiblesType) => {
 
   try {
     const response = await fetch(
-      `${getApiBasePath()}bible/?version=${version}`
+      getApiUrl(`bible/?version=${version}`)
     );
     data = await response.json();
   } catch (error) {

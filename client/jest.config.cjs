@@ -2,6 +2,11 @@ module.exports = {
   preset: "ts-jest",
   testEnvironment: "jsdom",
   setupFiles: ["<rootDir>/jest.domPolyfills.cjs"],
+  testPathIgnorePatterns: [
+    "/node_modules/",
+    "<rootDir>/mobile-poc/",
+    "<rootDir>/e2e/critical/",
+  ],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/src/$1",
     "\\.(css|less|scss|sass)$": "identity-obj-proxy",
@@ -10,6 +15,8 @@ module.exports = {
       "<rootDir>/src/__mocks__/context/controllerInfo.tsx",
     "^.+[\\\\/]utils[\\\\/]environment(\\.ts)?$":
       "<rootDir>/src/__mocks__/utils/environment.ts",
+    "^.+[\\\\/]utils[\\\\/]contentDatabaseRecovery(\\.ts)?$":
+      "<rootDir>/src/__mocks__/utils/contentDatabaseRecovery.ts",
   },
   transform: {
     "^.+\\.(ts|tsx)$": "<rootDir>/jestImportMetaTransform.cjs",
@@ -17,6 +24,7 @@ module.exports = {
   },
   transformIgnorePatterns: ["node_modules/(?!(gsap|@gsap|@cloudinary)/)"],
   setupFilesAfterEnv: ["<rootDir>/src/setupTests.ts"],
+  // Critical browser journeys are Playwright specs and must stay out of Jest.
   // `npm run checks` runs server tests, lint, and typecheck beside Jest.
   // Interaction tests need more than the 5s default while the machine is shared.
   testTimeout: 20000,

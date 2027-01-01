@@ -5,6 +5,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { URL } from "node:url";
 import { safeHttpGet } from "./safeHttp";
+import { MEDIA_CACHE_MAX_URLS_PER_REQUEST } from "../src/utils/mediaCacheRequestPolicy";
 
 interface MediaCacheEntry {
   url: string;
@@ -33,8 +34,8 @@ export const MEDIA_CACHE_WARM_CONCURRENCY = 3;
 /** Maximum size of one cached media file. Video backgrounds need a large limit. */
 export const MEDIA_CACHE_MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024 * 1024;
 
-/** Bound one renderer cache-warming request before it reaches the download queue. */
-export const MEDIA_CACHE_MAX_URLS_PER_REQUEST = 50;
+/** Re-export the shared IPC request bound for the Electron main process. */
+export { MEDIA_CACHE_MAX_URLS_PER_REQUEST };
 
 export type MediaCacheManagerOptions = {
   maxFileSizeBytes?: number;
@@ -69,6 +70,8 @@ export class MediaCacheManager {
   private cacheIndex: Map<string, MediaCacheEntry>;
   private readonly maxFileSizeBytes: number;
   private inFlightDownloads = new Map<string, Promise<string | null>>();
+  private activeDownloads = 0;
+  private readonly downloadWaiters: Array<() => void> = [];
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: MediaCacheManagerOptions = {}) {
@@ -120,6 +123,27 @@ export class MediaCacheManager {
       this.saveCacheIndex();
     }, 5000);
   }
+
+  private createDownloadSlotRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.downloadWaiters.shift();
+      if (next) next();
+      else this.activeDownloads = Math.max(0, this.activeDownloads - 1);
+    };
+  };
+
+  private acquireDownloadSlot = (): (() => void) | Promise<(() => void)> => {
+    if (this.activeDownloads < MEDIA_CACHE_WARM_CONCURRENCY) {
+      this.activeDownloads += 1;
+      return this.createDownloadSlotRelease();
+    }
+    return new Promise((resolve) => this.downloadWaiters.push(() => {
+      resolve(this.createDownloadSlotRelease());
+    }));
+  };
 
   /** Immediate save — used after downloads and cleanups where persistence matters */
   private flushSaveIndex(): void {
@@ -221,7 +245,18 @@ export class MediaCacheManager {
       return inFlightDownload;
     }
 
-    const downloadPromise = this.downloadMediaInternal(url);
+    const runWithSlot = (release: () => void) => {
+      try {
+        return Promise.resolve(this.downloadMediaInternal(url)).finally(release);
+      } catch (error) {
+        release();
+        return Promise.reject(error);
+      }
+    };
+    const slot = this.acquireDownloadSlot();
+    const downloadPromise = typeof slot === "function"
+      ? runWithSlot(slot)
+      : slot.then(runWithSlot);
     this.inFlightDownloads.set(cacheKey, downloadPromise);
     try {
       return await downloadPromise;

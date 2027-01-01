@@ -1,6 +1,9 @@
 import { useSelector } from "../hooks";
 import { useOutputForSurface } from "../hooks/useOutputForSurface";
-import { selectResolvedOutputSlot } from "../store/presentationSlice";
+import {
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+} from "../store/presentationSlice";
 import FullscreenPresentation from "../containers/FullscreenPresentation";
 import { useWakeLock } from "../hooks/useWakeLock";
 import { useHideProjectorCursor } from "../hooks/useHideProjectorCursor";
@@ -19,15 +22,15 @@ import DisplayBoardTakeover from "../components/DisplayWindow/DisplayBoardTakeov
 const Projector = () => {
   const output = useOutputForSurface("projector");
   const { isHeadless } = useResolvedDisplaySettings(output.id);
-  const boardAliasId = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").boardAliasId,
+  const renderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, output.id, "effective", "projector"),
   );
-  const projectorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").info,
+  const renderSlot = useSelector((state) =>
+    selectDisplayRenderSlot(state, renderIdentity, "projector"),
   );
-  const prevProjectorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").prevInfo,
-  );
+  const boardAliasId = renderSlot.boardAliasId;
+  const projectorInfo = renderSlot.info;
+  const prevProjectorInfo = renderSlot.prevInfo;
   const projectorTimer = useSelector((state) =>
     state.timers.timers.find((timer) => timer.id === projectorInfo.timerId),
   );
@@ -44,12 +47,13 @@ const Projector = () => {
   // A board sent to this projector replaces its presentation content, the same
   // swap the monitor does.
   if (boardAliasId) {
-    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} />;
+    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} renderIdentity={renderIdentity} />;
   }
 
   return (
     <FullscreenPresentation
       outputId={output.id}
+      renderIdentity={renderIdentity}
       isHeadless={isHeadless}
       displayInfo={projectorInfo}
       prevDisplayInfo={prevProjectorInfo}
