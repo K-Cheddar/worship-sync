@@ -151,7 +151,7 @@ import {
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
   retryCount: number;
-  failureReason?: "push-too-large" | "replication" | "auth-mode";
+  failureReason?: "push-too-large" | "replication" | "auth-mode" | "authentication" | "server-connection";
   message?: string;
 };
 
@@ -169,6 +169,7 @@ export type StartupFailure = {
 type CouchSessionResult = {
   success: boolean;
   failureKind?: "server-connection" | "authentication";
+  status?: number;
   diagnostic?: string;
 };
 
@@ -295,6 +296,7 @@ type ControllerInfoContextType = {
     password: string;
   }) => Promise<void>;
   pullFromRemote: () => void;
+  recoverContentReplication: () => Promise<void>;
 };
 
 export const ControllerInfoContext =
@@ -588,6 +590,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   const [initialPullRestartVersion, setInitialPullRestartVersion] = useState(0);
   const [biblePullRestartVersion, setBiblePullRestartVersion] = useState(0);
   const [hasCouchSession, setHasCouchSession] = useState(false);
+  const hasCouchSessionRef = useRef(hasCouchSession);
+  hasCouchSessionRef.current = hasCouchSession;
   const [hasCheckedSession, setHasCheckedSession] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>({
     status: "connecting",
@@ -1275,6 +1279,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   const manualContentPullActivityRef =
     useRef<ContentReplicationActivity | null>(null);
   const syncGenerationRef = useRef(0);
+  const contentReconnectRequestRef = useRef<Promise<void> | null>(null);
+  const lastContentReconnectAtRef = useRef(0);
   const syncBatchSizeRef = useRef<number>(
     getReplicationOptions(isCapacitorNative()).contentLive.batch_size,
   );
@@ -1414,6 +1420,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           return {
             success: false,
             failureKind: authenticationFailure ? "authentication" : "server-connection",
+            status: (error as { status?: number })?.status,
             diagnostic: sanitizeStartupDiagnostic(error),
           } satisfies CouchSessionResult;
         }
@@ -1447,6 +1454,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               response.status === 401 || response.status === 403
                 ? "authentication"
                 : "server-connection",
+            status: response.status,
             diagnostic: sanitizeStartupDiagnostic({
               status: response.status,
               name: "SessionRequestError",
@@ -1471,6 +1479,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             response.status === 403
               ? "authentication"
               : "server-connection",
+          status: response.status,
           diagnostic: sanitizeStartupDiagnostic({
             status: response.status,
             name: "SessionRequestError",
@@ -1767,7 +1776,7 @@ const cancelInitialContentReplication = useCallback(async () => {
                 setConnectionStatus({
                   status: "failed",
                   retryCount,
-                  failureReason: "replication",
+                  failureReason: "authentication",
                   message: "Sign in again before your saved changes can sync.",
                 });
                 syncActivity.release();
@@ -1993,7 +2002,7 @@ const cancelInitialContentReplication = useCallback(async () => {
                 setConnectionStatus({
                   status: "failed",
                   retryCount,
-                  failureReason: "replication",
+                  failureReason: "authentication",
                   message: "Sign in again before your saved changes can sync.",
                 });
                 syncActivity.release();
@@ -2105,7 +2114,7 @@ const cancelInitialContentReplication = useCallback(async () => {
                 setConnectionStatus({
                   status: "failed",
                   retryCount,
-                  failureReason: "replication",
+                  failureReason: "authentication",
                   message,
                 });
                 syncActivity.release();
@@ -2216,6 +2225,110 @@ const cancelInitialContentReplication = useCallback(async () => {
       });
     manualContentPullRef.current = pull;
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
+
+  const recoverContentReplication = useCallback(() => {
+    if (contentReconnectRequestRef.current) return contentReconnectRequestRef.current;
+    const now = Date.now();
+
+    const localDb = db;
+    const sessionKey = databaseSessionKey;
+    const churchKey = activeDatabaseKey;
+    const generation = syncGenerationRef.current;
+    const isCurrentRequest = () =>
+      Boolean(
+        localDb &&
+        isAuthenticatedSession &&
+        !isGuestSession &&
+        databaseSessionRef.current === sessionKey &&
+        dbSessionRef.current === sessionKey &&
+        activeDatabaseKeyRef.current === churchKey &&
+        syncGenerationRef.current === generation &&
+        db === localDb,
+      );
+    const recoveryBlocked =
+      !localDb ||
+      !isCurrentRequest() ||
+      (isContentDatabaseRecoveryEnabled &&
+        (activeContentRecovery.status === "disabled" ||
+          activeContentRecovery.status === "inspecting")) ||
+      activeContentRecovery.status === "optimizing" ||
+      activeContentRecovery.status === "deferred";
+    if (recoveryBlocked) return Promise.resolve();
+    if (now - lastContentReconnectAtRef.current < 1000) return Promise.resolve();
+    lastContentReconnectAtRef.current = now;
+
+    setConnectionStatus({ status: "retrying", retryCount: syncRetryRef.current });
+    contentDatabaseSessionRef.current?.invalidateLiveReplication();
+    manualContentPullRef.current?.cancel();
+    manualContentPullRef.current = null;
+    manualContentPullActivityRef.current?.release();
+    manualContentPullActivityRef.current = null;
+
+    const request = (async () => {
+      if (!hasCouchSessionRef.current) {
+        const session = await getCouchSession(isCurrentRequest);
+        if (!isCurrentRequest()) return;
+        if (!session.success) {
+          const permissionDenied = session.status === 403;
+          setConnectionStatus({
+            status: "failed",
+            retryCount: syncRetryRef.current,
+            failureReason: permissionDenied
+              ? "replication"
+              : session.failureKind ?? "server-connection",
+            message: permissionDenied
+              ? CONTENT_ACCESS_DENIED_MESSAGE
+              : session.failureKind === "authentication"
+                ? "WorshipSync needs you to sign in again before your changes can sync."
+                : "WorshipSync couldn't reconnect to the server for database sync. Check your connection, then try again.",
+          });
+          return;
+        }
+      }
+      if (!isCurrentRequest()) return;
+
+      const remoteDb = remoteDbRef.current;
+      if (!remoteDb || initialRemoteDatabaseRef.current !== localDb) {
+        setInitialPullRestartVersion((current) => current + 1);
+        return;
+      }
+      syncDb(localDb, remoteDb, churchKey);
+    })()
+      .catch((error: unknown) => {
+        if (!isCurrentRequest()) return;
+        setConnectionStatus({
+          status: "failed",
+          retryCount: syncRetryRef.current,
+          failureReason: "replication",
+          message: "WorshipSync couldn't reconnect your saved content. Check your connection, then try again.",
+        });
+        console.error("Could not restart content replication:", sanitizeStartupDiagnostic(error));
+      })
+      .finally(() => {
+        if (contentReconnectRequestRef.current === request) {
+          contentReconnectRequestRef.current = null;
+        }
+      });
+    contentReconnectRequestRef.current = request;
+    return request;
+  }, [
+    db,
+    databaseSessionKey,
+    activeDatabaseKey,
+    isAuthenticatedSession,
+    isGuestSession,
+    isContentDatabaseRecoveryEnabled,
+    activeContentRecovery.status,
+    getCouchSession,
+    syncDb,
+  ]);
+
+  useEffect(() => {
+    if (!isAuthenticatedSession || isGuestSession) return;
+    return subscribeToNativeRecovery(() => {
+      void recoverContentReplication();
+    });
+  }, [isAuthenticatedSession, isGuestSession, recoverContentReplication]);
 
   const retryCurrentContentDatabaseRecovery = useCallback(async (
     safetyPrerequisiteAcknowledged = false,
@@ -2432,6 +2545,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             setConnectionStatus({ status: "connected", retryCount: 0 });
             noteStartupActivity(databaseSessionKey, true);
             setHasCheckedSession(true);
+            setInitialPullRestartVersion((current) => current + 1);
             return;
           }
 
@@ -2463,6 +2577,7 @@ const cancelInitialContentReplication = useCallback(async () => {
         setConnectionStatus({
           status: "failed",
           retryCount: MAX_INITIAL_SESSION_RETRIES,
+          failureReason: failureKind,
           message: failureMessage,
         });
         setStartupFailure(databaseSessionKey, {
@@ -2991,19 +3106,6 @@ const cancelInitialContentReplication = useCallback(async () => {
   ]);
 
   const initialRemoteDatabaseRef = useRef<PouchDB.Database | null>(null);
-  useEffect(
-    () =>
-      subscribeToNativeRecovery(() => {
-        if (!isAuthenticatedSession || isGuestSession) return;
-        initialRemoteDatabaseRef.current = null;
-        syncRef.current?.cancel();
-        syncRef.current = null;
-        replicateRef.current?.cancel();
-        setHasCheckedSession(false);
-        setHasCouchSession(false);
-      }),
-    [isAuthenticatedSession, isGuestSession],
-  );
   const contentDatabaseSessionRef = useRef<ReturnType<
     typeof beginContentDatabaseSession
   > | null>(null);
@@ -3274,7 +3376,7 @@ const cancelInitialContentReplication = useCallback(async () => {
     if (
       !shouldInitializeContentDatabase ||
       !db ||
-      !hasCouchSession ||
+      !hasCouchSessionRef.current ||
       !isAuthenticatedSession ||
       (isContentDatabaseRecoveryEnabled &&
         (activeContentRecovery.status === "disabled" ||
@@ -3388,6 +3490,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           setConnectionStatus({
             status: "failed",
             retryCount: MAX_REPLICATION_AUTH_RETRIES,
+            failureReason: lastFailureKind,
             message,
           });
           setStartupFailure(sessionAtStart, {
@@ -4130,14 +4233,23 @@ const cancelInitialContentReplication = useCallback(async () => {
     void connectRemote();
     return () => {
       cancelled = true;
+      syncGenerationRef.current += 1;
+      contentReconnectRequestRef.current = null;
+      lastContentReconnectAtRef.current = 0;
+      contentDatabaseSession.invalidateLiveReplication();
       contentLiveSyncDiagnosticRunRef.current?.finish("cancelled");
       contentLiveSyncDiagnosticRunRef.current = null;
       initialPullDiagnosticRun?.finish("cancelled");
       syncRef.current?.cancel();
       syncRef.current = null;
+      contentSyncActivityRef.current?.release();
+      contentSyncActivityRef.current = null;
       void cancelInitialContentReplication();
       const remoteDb = remoteDbRef.current;
       remoteDbRef.current = null;
+      if (initialRemoteDatabaseRef.current === localDb) {
+        initialRemoteDatabaseRef.current = null;
+      }
       if (globalRemoteContentDb === remoteDb) {
         globalRemoteContentDb = undefined;
       }
@@ -4149,7 +4261,6 @@ const cancelInitialContentReplication = useCallback(async () => {
     };
   }, [
     db,
-    hasCouchSession,
     isAuthenticatedSession,
     databaseSessionKey,
     activeDatabaseKey,
@@ -4792,6 +4903,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       subscribeToStartupActivity,
       login: _login,
       pullFromRemote,
+      recoverContentReplication,
     }),
     [
       db,
@@ -4816,6 +4928,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       _logout,
       _login,
       pullFromRemote,
+      recoverContentReplication,
     ],
   );
 

@@ -1,0 +1,118 @@
+import { act } from "@testing-library/react";
+import { App } from "@capacitor/app";
+import { isCapacitorNative } from "./environment";
+import { subscribeToNativeRecovery } from "./nativeLifecycle";
+
+jest.mock("./environment", () => ({ isCapacitorNative: jest.fn(() => false) }));
+jest.mock("@capacitor/app", () => ({ App: { addListener: jest.fn() } }));
+
+describe("subscribeToNativeRecovery", () => {
+  let visibility: DocumentVisibilityState;
+  let originalOnline: boolean;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    originalOnline = navigator.onLine;
+    visibility = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => true,
+    });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    jest.mocked(App.addListener).mockReset();
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => originalOnline,
+    });
+  });
+
+  it("recovers browser and PWA sessions after backgrounding or a network outage", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      window.dispatchEvent(new Event("offline"));
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pagehide"));
+      jest.advanceTimersByTime(10_000);
+      window.dispatchEvent(new Event("online"));
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pageshow"));
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(recover).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses pagehide and pageshow when visibility events are not delivered", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      jest.advanceTimersByTime(10_000);
+      window.dispatchEvent(new Event("pageshow"));
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("coalesces native resume with page restoration and focus events", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    let nativeStateListener: ((state: { isActive: boolean }) => void) | undefined;
+    const remove = jest.fn();
+    jest.mocked(App.addListener).mockImplementation(((_event, listener) => {
+      nativeStateListener = listener as (state: { isActive: boolean }) => void;
+      return Promise.resolve({ remove } as never);
+    }) as typeof App.addListener);
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    act(() => {
+      nativeStateListener?.({ isActive: false });
+      window.dispatchEvent(new Event("pagehide"));
+      jest.advanceTimersByTime(10_000);
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pageshow"));
+      window.dispatchEvent(new Event("focus"));
+      nativeStateListener?.({ isActive: true });
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers immediately when connectivity is restored", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+});
