@@ -19,11 +19,15 @@ type AppWorkspaceShellProps = {
   churchName?: string | null;
   scrollbarWidth?: string | number;
   toolbarActions?: ReactNode;
+  /** A lightweight navigation control for public workspaces without app menus. */
+  toolbarNavigation?: ReactNode;
   /** Replaces the standard dropdown menu on narrow screens. */
   mobileNavigation?: (menuItems: MenuItemType[]) => ReactNode;
   workspaceNavigation?: (menuItems: MenuItemType[], updateReady: boolean) => ReactNode;
   collapseMobileHeader?: boolean;
   compactMobileToolbar?: boolean;
+  /** Hide signed-in account controls on accountless public workspaces. */
+  showUserSection?: boolean;
   showPrimaryNavigation?: boolean;
   /** Replaces global destinations with the current workspace's authorized groups. */
   contextualPrimaryNavigation?: ContextualPrimaryNavigation;
@@ -276,10 +280,12 @@ const AppWorkspaceShell = ({
   churchName,
   scrollbarWidth,
   toolbarActions,
+  toolbarNavigation,
   mobileNavigation,
   workspaceNavigation,
   collapseMobileHeader = false,
   compactMobileToolbar = false,
+  showUserSection = true,
   showPrimaryNavigation = false,
   contextualPrimaryNavigation,
   className,
@@ -309,10 +315,12 @@ const AppWorkspaceShell = ({
           toolbarLogos={toolbarLogos}
           churchName={churchName}
           actions={toolbarActions}
+          navigation={toolbarNavigation}
           mobileNavigation={mobileNavigation}
           workspaceNavigation={workspaceNavigation}
           compactOnMobile={compactMobileToolbar}
           centerTitleOnMobile={centerTitleOnMobile}
+          showAccount={showUserSection}
         />
       </div>
     </div>

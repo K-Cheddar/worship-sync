@@ -1,0 +1,7 @@
+{
+  "id": "church-texting-setup-status",
+  "date": "2026-12-03",
+  "type": "new",
+  "title": "Church text message setup status",
+  "description": "Church administrators can review provider registration, manual texting, automatic schedule authorization, and volunteer consent readiness from Teams → Schedules."
+}

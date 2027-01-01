@@ -139,6 +139,20 @@ describe("ScheduleInitialSmsSendFlow", () => {
     expect(screen.queryByText("Alice, You are assigned for Sunday Service.")).not.toBeInTheDocument();
   });
 
+  it("shows provider availability before recipients review while keeping send disabled", async () => {
+    const user = userEvent.setup();
+    renderFlow(schedule({}));
+
+    expect(await screen.findByText("Schedule text messages aren't available yet. Check back later.")).toHaveAttribute("role", "status");
+    await user.click(screen.getByRole("checkbox", { name: "Bob Baker" }));
+    expect(screen.getByRole("button", { name: "Review 2 messages" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Send 2 messages" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Review 2 messages" }));
+    expect(await screen.findByRole("button", { name: "Sending unavailable" })).toBeDisabled();
+    expect(mockedDispatchBatch).not.toHaveBeenCalled();
+  });
+
   it("keeps excluded service previews clear in the SMS confirmation", async () => {
     const user = userEvent.setup();
     const sendScope: ScheduleSendScope = {

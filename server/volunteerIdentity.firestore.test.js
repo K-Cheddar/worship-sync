@@ -15,7 +15,7 @@ import {
   volunteerIdentityClaimId,
 } from "./volunteerIdentity.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const httpError = (statusCode, message) =>
   Object.assign(new Error(message), { statusCode });
 

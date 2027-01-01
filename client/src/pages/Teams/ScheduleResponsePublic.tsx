@@ -7,9 +7,12 @@ import ButtonGroup from "../../components/Button/ButtonGroup";
 import ButtonGroupItem from "../../components/Button/ButtonGroupItem";
 import {
   getAssignmentResponseContext,
+  getReplacementInvitationResponseContext,
   requestAccountFromAssignmentToken,
+  respondToReplacementInvitationByToken,
   respondToAssignmentByToken,
   type AssignmentResponseSlot,
+  type ReplacementInvitationResponseContext,
 } from "../../api/auth";
 import { getApiErrorMessage } from "../../utils/apiErrorToast";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -52,6 +55,10 @@ const STATE_LABEL: Record<string, { text: string; className: string }> = {
 const ScheduleResponsePublic = () => {
   const { token = "" } = useParams();
   const [searchParams] = useSearchParams();
+  const isReplacementInvitation = token.startsWith("ri.");
+  const requestedChoiceValue = searchParams.get("choice");
+  const requestedChoice = requestedChoiceValue === "accepted" || requestedChoiceValue === "declined"
+    ? requestedChoiceValue : null;
   /**
    * Someone already signed in has a strictly better surface than this one:
    * `/my-schedule` shows the order of service, who else is on, and their own
@@ -87,9 +94,17 @@ const ScheduleResponsePublic = () => {
   );
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteError, setInviteError] = useState("");
+  const [replacementInvitation, setReplacementInvitation] = useState<ReplacementInvitationResponseContext | null>(null);
 
   const load = useCallback(async () => {
     try {
+      if (isReplacementInvitation) {
+        const result = await getReplacementInvitationResponseContext(token);
+        setReplacementInvitation(result);
+        setFirstName(result.firstName || "");
+        setStatus("ready");
+        return;
+      }
       // One click in the email is the answer. Apply it straight away and show
       // the result, rather than making the reader choose the same thing twice.
       const result = clickedResponse
@@ -117,7 +132,7 @@ const ScheduleResponsePublic = () => {
       );
       setStatus("error");
     }
-  }, [clickedResponse, token]);
+  }, [clickedResponse, isReplacementInvitation, token]);
 
   useEffect(() => {
     void load();
@@ -127,6 +142,28 @@ const ScheduleResponsePublic = () => {
     response: "accepted" | "declined",
     slot?: AssignmentResponseSlot,
   ) => {
+    if (isReplacementInvitation) {
+      setBusy(response);
+      setError("");
+      try {
+        const saved = await respondToReplacementInvitationByToken({ token, response });
+        setReplacementInvitation((current) => current ? {
+          ...current,
+          state: saved.state as ReplacementInvitationResponseContext["state"],
+          response: saved.response,
+        } : current);
+      } catch (caught) {
+        setError(getApiErrorMessage(caught, "Could not save your response. Try again or contact your team lead."));
+        try {
+          setReplacementInvitation(await getReplacementInvitationResponseContext(token));
+        } catch {
+          // Keep the current invitation details visible if the refresh also fails.
+        }
+      } finally {
+        setBusy("");
+      }
+      return;
+    }
     setBusy(slot ? `${slot.occurrenceId}|${slot.cellKey}` : "all");
     setError("");
     try {
@@ -196,7 +233,56 @@ const ScheduleResponsePublic = () => {
           </>
         ) : null}
 
-        {status === "ready" ? (
+        {status === "ready" ? isReplacementInvitation ? (
+          <>
+            <h1 className="text-lg font-semibold text-white">
+              {replacementInvitation?.state === "awaiting_response" ? "Invitation to serve" :
+                replacementInvitation?.state === "accepted" ? "Invitation accepted" :
+                replacementInvitation?.state === "declined" ? "Invitation declined" :
+                replacementInvitation?.state === "expired" ? "This invitation expired" :
+                replacementInvitation?.state === "canceled" ? "This invitation was canceled" :
+                replacementInvitation?.state === "obsolete" ? "This invitation is no longer available" :
+                replacementInvitation?.state === "delivery_review_required" ? "Your team is checking delivery" :
+                "This invitation is not ready"}
+            </h1>
+            <p className="mt-2 text-sm text-gray-300">{greeting} {replacementInvitation?.churchName || "Your church"} invited you to serve with {replacementInvitation?.teamName || "your team"}. This is an invitation, not an assignment.</p>
+            {replacementInvitation?.serviceName ? (
+              <div className="mt-4 rounded-lg border border-gray-700/80 bg-gray-950/50 p-3">
+                <p className="text-sm font-semibold text-gray-50">{replacementInvitation.serviceName}</p>
+                <p className="mt-0.5 text-xs text-gray-400">{formatWhen(replacementInvitation.startsAt, replacementInvitation.serviceTimeZone || "UTC")}</p>
+                {replacementInvitation.positionName ? <p className="mt-0.5 text-xs text-orange-300">{replacementInvitation.positionName}</p> : null}
+              </div>
+            ) : null}
+            {replacementInvitation?.expiresAt && replacementInvitation.state === "awaiting_response" ? (
+              <p className="mt-3 text-xs text-gray-400">Please respond by {formatWhen(replacementInvitation.expiresAt, replacementInvitation.serviceTimeZone || "UTC")}.</p>
+            ) : null}
+            {requestedChoice && replacementInvitation?.state === "awaiting_response" ? (
+              <p className="mt-3 text-sm text-gray-200">You chose to {requestedChoice === "accepted" ? "accept" : "decline"}. Confirm below to send your response.</p>
+            ) : null}
+            {replacementInvitation?.state === "accepted" || replacementInvitation?.state === "declined" ? (
+              <p className="mt-3 text-sm text-emerald-300">{replacementInvitation.response === "accepted"
+                ? "Your acceptance is recorded and the schedule has been updated."
+                : "Your decline is recorded. The schedule assignment has not changed."}</p>
+            ) : null}
+            {replacementInvitation?.state === "expired" ? <p className="mt-3 text-sm text-gray-300">Ask your team lead to send a new invitation if you are available.</p> : null}
+            {replacementInvitation?.state === "canceled" || replacementInvitation?.state === "obsolete" ? <p className="mt-3 text-sm text-gray-300">This invitation can no longer change the schedule. Contact your team lead if you still need to respond.</p> : null}
+            {replacementInvitation?.state === "delivery_review_required" ? <p className="mt-3 text-sm text-gray-300">Please contact your team lead before responding.</p> : null}
+            {replacementInvitation?.state === "not_sent" || replacementInvitation?.state === "preparation" ? <p className="mt-3 text-sm text-gray-300">This invitation has not been sent. Contact your team lead for an update.</p> : null}
+            {error ? <p role="alert" className="mt-3 text-sm text-red-400">{error}</p> : null}
+            {replacementInvitation?.state === "awaiting_response" ? (
+              <div className="mt-5 flex flex-wrap gap-2 border-t border-gray-800 pt-4">
+                <Button type="button" variant="cta" disabled={Boolean(busy)} isLoading={busy === "accepted"}
+                  onClick={() => void respond("accepted")}>
+                  {requestedChoice === "accepted" ? "Confirm acceptance" : "Accept invitation"}
+                </Button>
+                <Button type="button" variant="secondary" disabled={Boolean(busy)} isLoading={busy === "declined"}
+                  onClick={() => void respond("declined")}>
+                  {requestedChoice === "declined" ? "Confirm decline" : "Decline invitation"}
+                </Button>
+              </div>
+            ) : null}
+          </>
+        ) : (
           <>
             <h1 className="text-lg font-semibold text-white">
               {answered

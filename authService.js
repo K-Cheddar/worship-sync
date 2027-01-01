@@ -3,16 +3,21 @@ import { serializeAuthError } from "./server/authErrorResponse.js";
 import { getDeviceFingerprintCandidates } from "./server/deviceFingerprint.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
-import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
+import { changesVolunteerContactOwnership, volunteerContactIndexFields, createVolunteerContactIndex } from "./server/volunteerContactIndex.js";
 import { FieldPath, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { Resend } from "resend";
 import {
   renderAccountRestoredEmail,
+  renderAvailabilityRequestEmail,
+  renderAvailabilityReminderEmail,
+  renderAvailabilitySummaryEmail,
+  renderDraftReadyNotificationEmail,
   renderAdminRecoveryRequestEmail,
   renderInviteAcceptedAdminEmail,
   renderInviteEmail,
   renderIntakeSubmissionsDigestEmail,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
   renderScheduleResponsesDigestEmail,
   renderServicePlanShareEmail,
   renderPairingSetupCodeEmail,
@@ -86,6 +91,8 @@ import {
   scheduleDigestSubject,
 } from "./server/scheduleDigestEntries.js";
 import { readAssignmentCellHolderId } from "./server/scheduleResponses.js";
+import { acceptLateReplacementInvitationEmailReceipt } from "./server/scheduleAssignmentEmailDelivery.js";
+import { isValidPortableTimeZone } from "./server/dataTransfer/time.js";
 import {
   getChurchBrandingPath,
   normalizeChurchBrandingForStorage,
@@ -104,6 +111,7 @@ import {
   normalizeCurrentServiceWorkspacePatch,
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
+import { createSchedulingAutomationProcessor } from "./server/schedulingAutomationProcessor.js";
 import { createSmsStatusWebhookHandler } from "./server/smsStatusWebhook.js";
 import { createNotificationIntentHandlers } from "./server/notificationIntents.js";
 import {
@@ -112,11 +120,16 @@ import {
 } from "./server/smsInboundWebhook.js";
 import {
   getSmsProviderForConfig,
+  getTwilioServerReadiness,
   normalizeTwilioStatus,
+  resolveTwilioWebhookAuthTokens,
   resolveTwilioStatusCallbackUrl,
   twilioStatusCallbackUrlForRequest,
   validateTwilioWebhookSignature,
 } from "./server/smsProvider.js";
+import { getChurchMessagingStatusProjection } from "./server/churchMessagingAdmin.js";
+import { resolveScheduleSmsDispatchConfig } from "./server/scheduleSmsDispatchConfig.js";
+import { schedulingSettingsIdFor } from "./server/schedulingCycles.js";
 
 let churchContentDatabaseProvisionersForServerTests = null;
 const ensureChurchContentDatabase = (...args) =>
@@ -214,12 +227,18 @@ export const COLLECTIONS = {
   teamQualificationAreas: "teamQualificationAreas",
   teamQualificationLevels: "teamQualificationLevels",
   teamSchedules: "teamSchedules",
+  teamSchedulingAutomationSettings: "teamSchedulingAutomationSettings",
+  teamSchedulingCycles: "teamSchedulingCycles",
+  teamSchedulingActions: "teamSchedulingActions",
+  teamSchedulingProcessorState: "teamSchedulingProcessorState",
   teamScheduleAssignmentIndexCoverage: "teamScheduleAssignmentIndexCoverage",
   teamScheduleAssignmentBatchReceipts: "teamScheduleAssignmentBatchReceipts",
   teamSchedulePublicationEvents: "teamSchedulePublicationEvents",
+  teamScheduleChangeBaselines: "teamScheduleChangeBaselines",
   teamScheduleOccurrenceOwners: "teamScheduleOccurrenceOwners",
   portableImportCreates: "portableImportCreates",
   teamIntakeForms: "teamIntakeForms",
+  teamAvailabilityFormCreationGuards: "teamAvailabilityFormCreationGuards",
   teamIntakeSubmissions: "teamIntakeSubmissions",
   teamIntakeRecipients: "teamIntakeRecipients",
   servicePlans: "servicePlans",
@@ -232,6 +251,7 @@ export const COLLECTIONS = {
   notificationDeliveries: "notificationDeliveries",
   notificationIntents: "notificationIntents",
   notificationBatches: "notificationBatches",
+  notificationDeliveryFences: "notificationDeliveryFences",
   smsInboundCommands: "smsInboundCommands",
   smsConsents: "smsConsents",
   churchMessagingConfigs: "churchMessagingConfigs",
@@ -605,6 +625,33 @@ export const authRuntimeInfo = {
   hasResend: Boolean(resendClient),
 };
 
+// Test fixtures may use the real Firestore SDK only when the server test runner
+// has explicitly selected its isolated loopback emulator project. This keeps
+// the auth/provider test seams closed for real Firebase configurations while
+// allowing emulator integration tests to seed their own demo-project records.
+const isIsolatedFirestoreServerTestMode = () => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1" ||
+      process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator") return false;
+  let host = "";
+  try {
+    const parsed = new URL(`http://${String(process.env.FIRESTORE_EMULATOR_HOST || "")}`);
+    const port = Number(parsed.port);
+    if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsed.hostname) &&
+        Number.isInteger(port) && port > 0 && port <= 65535) host = parsed.hostname;
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  const configuredProject = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.FIREBASE_PROJECT_ID;
+  if (configuredProject === "demo-worshipsync") return true;
+  try {
+    return JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId === "demo-worshipsync";
+  } catch {
+    return false;
+  }
+};
+
 /** Logo URL for public board attendee / presentation views (RTDB branding by church id). */
 export const readChurchPublicBoardHeaderLogoUrl = async (churchId) => {
   const chrome = await readChurchPublicBrandingChrome(churchId);
@@ -657,12 +704,18 @@ const memoryState = {
   teamQualificationAreas: new Map(),
   teamQualificationLevels: new Map(),
   teamSchedules: new Map(),
+  teamSchedulingAutomationSettings: new Map(),
+  teamSchedulingCycles: new Map(),
+  teamSchedulingActions: new Map(),
+  teamSchedulingProcessorState: new Map(),
   teamScheduleAssignmentIndexCoverage: new Map(),
   teamScheduleAssignmentBatchReceipts: new Map(),
   teamSchedulePublicationEvents: new Map(),
+  teamScheduleChangeBaselines: new Map(),
   teamScheduleOccurrenceOwners: new Map(),
   portableImportCreates: new Map(),
   teamIntakeForms: new Map(),
+  teamAvailabilityFormCreationGuards: new Map(),
   teamIntakeSubmissions: new Map(),
   teamIntakeRecipients: new Map(),
   churchServiceTimes: new Map(),
@@ -675,6 +728,7 @@ const memoryState = {
   notificationDeliveries: new Map(),
   notificationIntents: new Map(),
   notificationBatches: new Map(),
+  notificationDeliveryFences: new Map(),
   smsInboundCommands: new Map(),
   smsConsents: new Map(),
   churchMessagingConfigs: new Map(),
@@ -766,12 +820,18 @@ const collectionMap = {
   [COLLECTIONS.teamQualificationAreas]: memoryState.teamQualificationAreas,
   [COLLECTIONS.teamQualificationLevels]: memoryState.teamQualificationLevels,
   [COLLECTIONS.teamSchedules]: memoryState.teamSchedules,
+  [COLLECTIONS.teamSchedulingAutomationSettings]: memoryState.teamSchedulingAutomationSettings,
+  [COLLECTIONS.teamSchedulingCycles]: memoryState.teamSchedulingCycles,
+  [COLLECTIONS.teamSchedulingActions]: memoryState.teamSchedulingActions,
+  [COLLECTIONS.teamSchedulingProcessorState]: memoryState.teamSchedulingProcessorState,
   [COLLECTIONS.teamScheduleAssignmentIndexCoverage]: memoryState.teamScheduleAssignmentIndexCoverage,
   [COLLECTIONS.teamScheduleAssignmentBatchReceipts]: memoryState.teamScheduleAssignmentBatchReceipts,
   [COLLECTIONS.teamSchedulePublicationEvents]: memoryState.teamSchedulePublicationEvents,
+  [COLLECTIONS.teamScheduleChangeBaselines]: memoryState.teamScheduleChangeBaselines,
   [COLLECTIONS.teamScheduleOccurrenceOwners]: memoryState.teamScheduleOccurrenceOwners,
   [COLLECTIONS.portableImportCreates]: memoryState.portableImportCreates,
   [COLLECTIONS.teamIntakeForms]: memoryState.teamIntakeForms,
+  [COLLECTIONS.teamAvailabilityFormCreationGuards]: memoryState.teamAvailabilityFormCreationGuards,
   [COLLECTIONS.teamIntakeSubmissions]: memoryState.teamIntakeSubmissions,
   [COLLECTIONS.teamIntakeRecipients]: memoryState.teamIntakeRecipients,
   [COLLECTIONS.servicePlans]: memoryState.servicePlans,
@@ -784,6 +844,7 @@ const collectionMap = {
   [COLLECTIONS.notificationDeliveries]: memoryState.notificationDeliveries,
   [COLLECTIONS.notificationIntents]: memoryState.notificationIntents,
   [COLLECTIONS.notificationBatches]: memoryState.notificationBatches,
+  [COLLECTIONS.notificationDeliveryFences]: memoryState.notificationDeliveryFences,
   [COLLECTIONS.smsInboundCommands]: memoryState.smsInboundCommands,
   [COLLECTIONS.smsConsents]: memoryState.smsConsents,
   [COLLECTIONS.churchMessagingConfigs]: memoryState.churchMessagingConfigs,
@@ -1150,7 +1211,11 @@ const sendEmail = async (payload = {}) => {
           : undefined,
       );
       if (response.error) {
-        throw new Error(response.error.message || "Could not send email.");
+        const providerError = new Error(response.error.message || "Could not send email.");
+        providerError.name = response.error.name || "ResendError";
+        if (Number.isInteger(response.error.statusCode)) providerError.statusCode = response.error.statusCode;
+        providerError.code = response.error.name || "resend_error";
+        throw providerError;
       }
       if (requireProviderAcceptance && !response.data?.id) {
         throw new Error("Email provider did not confirm acceptance.");
@@ -1759,33 +1824,35 @@ export const queryDocs = async (
     startAfterId = "",
     startAfterValues = null,
     includeDocumentId = false,
+    select = [],
   } = {},
 ) => {
   authReadObserverForServerTests?.({
     type: "queryDocs",
     collectionName,
     filters,
+    select,
   });
   const db = requireFirestore();
   if (db) {
     let query = db.collection(collectionName);
     for (const filter of filters) {
-      query = query.where(
-        filter.field === "__name__" ? FieldPath.documentId() : filter.field,
-        filter.op || "==",
-        filter.value,
-      );
+      const field = filter.field === "__name__"
+        ? FieldPath.documentId()
+        : filter.field;
+      query = query.where(field, filter.op || "==", filter.value);
     }
     for (const field of orderByFields) {
       query = query.orderBy(field);
     }
-    if (orderById) {
-      query = query.orderBy(FieldPath.documentId());
-      if (Array.isArray(startAfterValues) && startAfterValues.length) {
-        query = query.startAfter(...startAfterValues);
-      } else if (startAfterId) {
-        query = query.startAfter(startAfterId);
-      }
+    if (Array.isArray(select) && select.length) {
+      query = query.select(...select);
+    }
+    if (orderById) query = query.orderBy(FieldPath.documentId());
+    if (Array.isArray(startAfterValues) && startAfterValues.length) {
+      query = query.startAfter(...startAfterValues);
+    } else if (orderById && startAfterId) {
+      query = query.startAfter(startAfterId);
     }
     if (limit) {
       query = query.limit(limit);
@@ -1845,24 +1912,39 @@ export const queryDocs = async (
             filter.value.some((value) => item[filter.field].includes(value));
         }
         if (operator === ">") {
-          return item[filter.field] > filter.value;
+          return fieldValue > filter.value;
         }
-        if (operator === ">=") return item[filter.field] >= filter.value;
-        if (operator === "<") return item[filter.field] < filter.value;
-        if (operator === "<=") return item[filter.field] <= filter.value;
+        if (operator === ">=") {
+          return fieldValue >= filter.value;
+        }
+        if (operator === "<") return fieldValue < filter.value;
+        if (operator === "<=") return fieldValue <= filter.value;
         return false;
       }),
     )
     .filter((item) => {
-      if (!cursorValues || !orderById) return true;
+      if (!cursorValues || (!orderById && !orderByFields.length)) return true;
       for (let index = 0; index < orderByFields.length; index += 1) {
         const compared = compareValues(item[orderByFields[index]], cursorValues[index]);
         if (compared) return compared > 0;
       }
-      return compareIds(item.id, cursorValues[orderByFields.length] ?? cursorValues[0]) > 0;
+      if (!orderById) return false;
+      const cursorId = cursorValues[orderByFields.length] ??
+        (orderByFields.length ? undefined : cursorValues[0]);
+      return cursorId === undefined || compareIds(item.id, cursorId) > 0;
     })
     .sort(compareItems)
-    .slice(0, limit || undefined);
+    .slice(0, limit || undefined)
+    .map((item) => {
+      if (!Array.isArray(select) || !select.length) return item;
+      return {
+        id: item.id,
+        ...Object.fromEntries(select
+          .filter((field) => Object.hasOwn(item, field))
+          .map((field) => [field, item[field]])),
+        ...(includeDocumentId ? { documentId: item.documentId } : {}),
+      };
+    });
 };
 
 const encryptPendingInviteToken = (token) => {
@@ -3281,8 +3363,31 @@ const addWebhookDeliveryEvent = async (deliveryId, event) => {
   return payload;
 };
 
-const getUserByUid = async (uid) => {
-  const user = await getDoc(COLLECTIONS.users, uid);
+const acceptReplacementEmailProviderReceipt = async ({ tags, providerMessageId }) => {
+  const churchId = String(tags?.churchId || "").trim();
+  const intentId = String(tags?.intentId || "").trim();
+  if (!churchId || !intentId || !providerMessageId) return false;
+  const db = requireFirestore();
+  if (!db) return false;
+  const ref = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
+  const snapshot = await ref.get();
+  if (!snapshot.exists) return false;
+  const intent = snapshot.data();
+  if (intent.churchId !== churchId || intent.intentType !== "replacement_request" || intent.channel !== "email") return false;
+
+  const coverageRows = (intent.assignmentCoverage || []).map((coverage) => ({
+    ...coverage,
+    ref: db.collection(COLLECTIONS.notificationDeliveries).doc(coverage.id),
+    event: "schedule.replacement_invited",
+  }));
+  return acceptLateReplacementInvitationEmailReceipt({
+    db, ref, coverageRows, recipientId: intent.memberId, providerMessageId, timestamp: nowIso,
+    collections: COLLECTIONS, hashValue,
+  });
+};
+
+const getUserByUid = async (uid, read = getDoc) => {
+  const user = await read(COLLECTIONS.users, uid);
   return user ? { uid: user.id || uid, ...user } : null;
 };
 
@@ -3365,9 +3470,9 @@ const getChurchById = async (churchId) => {
   return church ? { churchId: church.id || churchId, ...church } : null;
 };
 
-const getMembershipForUser = async (userId, churchId) => {
+const getMembershipForUser = async (userId, churchId, read = getDoc) => {
   if (churchId) {
-    const membership = await getDoc(
+    const membership = await read(
       COLLECTIONS.memberships,
       membershipIdFor({ churchId, userId }),
     );
@@ -4264,7 +4369,7 @@ const redeemDevicePairingRequestFirestore = async ({
   });
 };
 
-/** Test-only override for Firebase Auth verifyIdToken (invite accept happy paths). */
+/** Test-only override for Firebase Auth verifyIdToken (in-memory and isolated emulator suites). */
 let verifyIdTokenForServerTests = null;
 
 const verifyIdToken = async (idToken) => {
@@ -4279,8 +4384,8 @@ const verifyIdToken = async (idToken) => {
 };
 
 /**
- * Injects a verifyIdToken stand-in for in-memory server tests.
- * Pass null to clear. Refuses when Firestore is configured.
+ * Injects a verifyIdToken stand-in for server tests.
+ * Pass null to clear. Firestore-backed use is limited to the isolated local demo emulator.
  */
 export const setVerifyIdTokenForServerTests = (fn) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
@@ -4288,7 +4393,7 @@ export const setVerifyIdTokenForServerTests = (fn) => {
       "setVerifyIdTokenForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setVerifyIdTokenForServerTests refuses to run while Firestore is configured",
     );
@@ -4300,7 +4405,7 @@ export const setFirebaseAuthForServerTests = (auth) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error("setFirebaseAuthForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
   }
-  if (authRuntimeInfo.hasFirebaseAdmin) {
+  if (authRuntimeInfo.hasFirebaseAdmin && !isIsolatedFirestoreServerTestMode()) {
     throw new Error("setFirebaseAuthForServerTests refuses to run with Firebase Admin configured");
   }
   if (auth !== null && auth !== undefined && typeof auth !== "object") {
@@ -4313,7 +4418,7 @@ export const setChurchContentDatabaseProvisionersForServerTests = (provisioners)
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error("setChurchContentDatabaseProvisionersForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error("setChurchContentDatabaseProvisionersForServerTests refuses to run with Firebase configured");
   }
   if (provisioners !== null && provisioners !== undefined &&
@@ -4325,8 +4430,8 @@ export const setChurchContentDatabaseProvisionersForServerTests = (provisioners)
 };
 
 /**
- * Injects a sendEmail stand-in for in-memory server tests.
- * Pass null to clear. Refuses when Firestore is configured.
+ * Injects a sendEmail stand-in for server tests.
+ * Pass null to clear. Firestore-backed use is limited to the isolated local demo emulator.
  */
 export const setSendEmailForServerTests = (fn) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
@@ -4334,9 +4439,9 @@ export const setSendEmailForServerTests = (fn) => {
       "setSendEmailForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
-      "setSendEmailForServerTests refuses to run while Firestore is configured",
+      "setSendEmailForServerTests refuses to run against production Firestore",
     );
   }
   sendEmailForServerTests = typeof fn === "function" ? fn : null;
@@ -4358,7 +4463,7 @@ export const setIntakeNotifyRecipientsForServerTests = (recipients) => {
       "setIntakeNotifyRecipientsForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setIntakeNotifyRecipientsForServerTests refuses to run while Firestore is configured",
     );
@@ -6401,15 +6506,16 @@ export const requireTeamsEditForTeamActor = async ({ actorUid, churchId, teamId 
   return actor;
 };
 
-export const authorizeScheduleInitialSmsActor = async ({ actorUid, churchId, scheduleId }) => {
+export const authorizeScheduleInitialSmsActor = async ({ actorUid, churchId, scheduleId, cellKeys = [] }) => {
   const schedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
   if (!schedule || schedule.churchId !== churchId) throw httpError(404, "Schedule not found.");
   const admin = await requireTeamsEditForTeamActor({ actorUid, churchId, teamId: schedule.teamId });
   const scoped = admin.role !== "admin" && admin.permissions?.teams !== "edit";
   if (scoped) {
-    const positionIds = new Set(Object.values(schedule.assignments || {}).flatMap((cells) =>
-      Object.keys(cells || {}).map((key) => String(key).split("::")[0]),
-    ));
+    const scopedCellKeys = Array.isArray(cellKeys) && cellKeys.length
+      ? cellKeys
+      : Object.values(schedule.assignments || {}).flatMap((cells) => Object.keys(cells || {}));
+    const positionIds = new Set(scopedCellKeys.map((key) => String(key).split("::")[0]));
     for (const positionId of positionIds) {
       const position = await getDoc(COLLECTIONS.teamPositions, positionId);
       if (!position || position.churchId !== churchId || position.teamId !== schedule.teamId) {
@@ -6480,18 +6586,12 @@ const resolveAuthenticatedWorkstation = async (req) => {
   return { deviceId: workstation.id, ...workstation };
 };
 
-/**
- * True when server tests may seed human API credentials into the in-memory Maps.
- * Refuses Firestore-backed mode so automated tests never write auth docs to a real project.
- */
+/** True when server tests may seed human bearer auth into the in-memory store. */
 export const canSeedHumanBearerAuthForServerTests = () =>
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
   !authRuntimeInfo.hasFirestore;
 
-/**
- * Seeds churches/users/memberships in the dev in-memory store and issues a human API token.
- * Only for server/humanApiBearerAuth.test.js (set WORSHIPSYNC_SERVER_TEST_SUPPORT=1 before importing authService).
- */
+/** Seeds test churches/users/memberships and issues a human API token in test storage. */
 export const seedActiveHumanBearerForServerTests = async ({
   req,
   userId,
@@ -6509,7 +6609,7 @@ export const seedActiveHumanBearerForServerTests = async ({
       "seedActiveHumanBearerForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedActiveHumanBearerForServerTests refuses to run while Firestore is configured",
     );
@@ -6627,7 +6727,7 @@ export const seedPendingInviteForServerTests = async ({
       "seedPendingInviteForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedPendingInviteForServerTests refuses to run while Firestore is configured",
     );
@@ -6685,7 +6785,7 @@ export const seedRosterMemberForServerTests = async ({
       "seedRosterMemberForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedRosterMemberForServerTests refuses to run while Firestore is configured",
     );
@@ -6718,7 +6818,7 @@ export const getSmsConsentForServerTests = async (churchId, phoneNumber) => {
       "getSmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "getSmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6740,7 +6840,7 @@ export const seedSmsConsentForServerTests = async ({
       "seedSmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedSmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6774,7 +6874,7 @@ export const seedLegacySmsConsentForServerTests = async ({
       "seedLegacySmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedLegacySmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6812,7 +6912,7 @@ export const seedEmailCodeChallengeForServerTests = async ({
       "seedEmailCodeChallengeForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedEmailCodeChallengeForServerTests refuses to run while Firestore is configured",
     );
@@ -7797,6 +7897,8 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
       readHolder: readAssignmentCellHolderId,
     },
   );
+  const church = await getChurchById(schedule.churchId);
+  const serviceTimeZone = church?.serviceTimeZone;
   const entries = buildScheduleDigestEntries({
     schedule: { ...schedule, responses: Object.fromEntries(
       Object.entries(schedule.responses || {}).map(([id, row]) => [id,
@@ -7807,6 +7909,7 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
     blockoutConflicts,
     nameById,
     positionNameById,
+    serviceTimeZone,
   });
 
   if (entries.length === 0) {
@@ -7815,11 +7918,17 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
     return deliverResponseDigest(scheduleId, batch);
   }
 
-  const church = await getChurchById(schedule.churchId);
+  if (!isValidPortableTimeZone(serviceTimeZone)) {
+    logAuthEvent("warn", "schedule.responses.digest.invalid_timezone", {
+      scheduleId,
+    });
+    return;
+  }
+
   const { html, text } = await renderScheduleResponsesDigestEmail({
     churchName: church?.name || "",
     scheduleName: schedule.name || "",
-    reviewUrl: `${APP_BASE_URL}/#/teams`,
+    reviewUrl: `${APP_BASE_URL}/#/teams-and-services/schedules?scheduleId=${encodeURIComponent(scheduleId)}&teamId=${encodeURIComponent(schedule.teamId || "")}`,
     responses: entries,
   });
   const subject = scheduleDigestSubject(entries, schedule.name);
@@ -7946,13 +8055,22 @@ export const startScheduleResponseDigestRecovery = () => {
 
 let scheduleAssignmentResponseDigestForHandlers = scheduleAssignmentResponseDigest;
 
+const isUniqueSmsMemberPhone = async ({ churchId, memberId, phoneNumber, transaction } = {}) => {
+  const db = requireFirestore();
+  const secret = process.env.AUTH_VOLUNTEER_PORTAL_SECRET;
+  if (!db || !secret || !churchId || !memberId || !phoneNumber) return false;
+  return createVolunteerContactIndex({
+    db, memberCollection: COLLECTIONS.teamRosterMembers, secret,
+  }).hasUniqueOwner({ churchId, memberId }, "sms", normalizeUsPhoneNumber(phoneNumber), transaction);
+};
+
 export const setScheduleAssignmentResponseDigestForServerTests = (handler = null) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error(
       "setScheduleAssignmentResponseDigestForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setScheduleAssignmentResponseDigestForServerTests refuses to run while Firestore is configured",
     );
@@ -8002,6 +8120,7 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   requireServicePlansViewSession,
   requireTeamsEditSession,
   requireTeamsEditForTeamSession,
+  authorizeScheduleActor: authorizeScheduleInitialSmsActor,
   linkVolunteerRosterMember: volunteerIdentityOperations.linkRosterMember,
   unlinkVolunteerRosterMember: volunteerIdentityOperations.unlinkRosterMember,
   deleteVolunteerRosterMember: volunteerIdentityOperations.deleteRosterMember,
@@ -8011,8 +8130,15 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   resolveRequestBootstrap,
   getSessionActorUid,
   requireFirestore,
+  smsServerReadiness: (config) => getTwilioServerReadiness({ config }),
   saveNotificationEventIntents: (...args) =>
     notificationIntentHandlers.saveEventIntents(...args),
+  dispatchAutomaticScheduleSms: (...args) =>
+    notificationIntentHandlers.dispatchAutomatically(...args),
+  dispatchSchedulingAssignmentSms: (...args) =>
+    notificationIntentHandlers.dispatchSchedulingAssignmentSms(...args),
+  prepareScheduleChangeSmsOperation: (...args) =>
+    notificationIntentHandlers.prepareScheduleChangeSmsOperation(...args),
   sendTeamIntakeNotificationIntent: (...args) =>
     notificationIntentHandlers.sendTeamIntakeIntent(...args),
   prepareTeamIntakeNotificationIntent: (...args) =>
@@ -8022,17 +8148,25 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   updateDocMapKeys,
   // Assignment notifications need the same primitives the intake digest uses.
   getUserByUid,
+  getMembershipForUser,
   getChurchById,
   getSmsConsentForChurchPhone: (churchId, phoneNumber) =>
     getDoc(
       COLLECTIONS.smsConsents,
       smsConsentIdForChurchPhone(churchId, String(phoneNumber || "").trim()),
     ),
+  isUniqueSmsMemberPhone,
   smsProviderFactory: getSmsProviderForConfig,
   sendEmail,
   servicePlanFromEmail: resendServicePlanFromEmail,
-  emailDeliveryConfigured: Boolean(resendClient),
+  emailDeliveryConfigured: () => Boolean(resendClient || (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && sendEmailForServerTests)),
+  automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
+  renderAvailabilityRequestEmail,
+  renderAvailabilityReminderEmail,
+  renderAvailabilitySummaryEmail,
+  renderDraftReadyNotificationEmail,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
   renderScheduleResponsesDigestEmail,
   renderServicePlanShareEmail,
   // Takes the member record rather than an address, so the public endpoint that
@@ -8046,16 +8180,28 @@ export const recoverPendingTeamSchedulePublicationEvents = () =>
 export const startTeamSchedulePublicationEventRecovery = () =>
   teamsAuthHandlers.startTeamSchedulePublicationEventRecovery();
 
-const smsStatusWebhookHandler = createSmsStatusWebhookHandler({
-  COLLECTIONS, getDoc, requireFirestore,
-  queryDocs,
-  setDoc,
-  nowIso,
-  validateSignature: validateTwilioWebhookSignature,
-  normalizeStatus: normalizeTwilioStatus,
-  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
-  getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(resolveTwilioStatusCallbackUrl(), req),
-});
+export const runSchedulingAutomationProcessor = (options = {}) => {
+  const firestore = requireFirestore();
+  if (!firestore) throw new Error("Firebase Admin Firestore is not configured.");
+  return createSchedulingAutomationProcessor({
+    firestore,
+    collections: COLLECTIONS,
+    createAvailabilityRequest: teamsAuthHandlers.createAutomatedAvailabilityRequest,
+    prepareScheduleDraft: teamsAuthHandlers.prepareAutomatedDraftSchedule,
+    deliverAvailabilityEmails: teamsAuthHandlers.deliverAutomatedAvailabilityEmails,
+    deliverAvailabilitySms: (options = {}) => notificationIntentHandlers.dispatchAvailabilityAutomatically(options),
+    deliverDraftReadyNotification: teamsAuthHandlers.deliverAutomatedDraftReadyNotification,
+    deliverPublishedScheduleNotification: teamsAuthHandlers.deliverAutomatedPublishedScheduleNotification,
+      deliverManualScheduleEmailOperation: teamsAuthHandlers.deliverManualScheduleEmailOperation,
+    createSmsRunContext: notificationIntentHandlers.createAutomaticScheduleSmsRunContext,
+    deliverAssignmentConfirmationFollowUp: teamsAuthHandlers.deliverAutomatedAssignmentConfirmationFollowUp,
+    deliverUpcomingServiceReminder: teamsAuthHandlers.deliverAutomatedUpcomingServiceReminder,
+    previewAvailabilityEmails: teamsAuthHandlers.previewAutomatedAvailabilityEmails,
+    automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
+    emailDeliveryConfigured: Boolean(resendClient || (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && sendEmailForServerTests)),
+    ...options,
+  }).run(options);
+};
 
 const smsInboundWebhookHandler = createSmsInboundWebhookHandler({
   COLLECTIONS,
@@ -8066,7 +8212,15 @@ const smsInboundWebhookHandler = createSmsInboundWebhookHandler({
   requireFirestore,
   setDoc,
   validateSignature: validateTwilioWebhookSignature,
-  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
+  getAuthTokensForAccount: async (accountSid) => {
+    const [current, legacy] = await Promise.all([
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "twilioAccountSid", value: accountSid }], { limit: 3 }),
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "providerAccountId", value: accountSid }], { limit: 3 }),
+    ]);
+    if (![...current, ...legacy].some((config) => config?.id && config.churchId === config.id &&
+        (config.twilioAccountSid || config.providerAccountId) === accountSid)) return "";
+    return resolveTwilioWebhookAuthTokens({ accountSid });
+  },
   getCallbackUrl: () => resolveTwilioInboundCallbackUrl(),
 });
 
@@ -8100,18 +8254,48 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
       smsConsentIdForChurchPhone(churchId, phoneNumber),
     ),
   smsProviderFactory: getSmsProviderForConfig,
+  smsServerReadiness: (config) => getTwilioServerReadiness({ config }),
   validateTwilioStatusCallbackUrl: () => resolveTwilioStatusCallbackUrl(),
   setDoc,
+  automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
+  automaticEmailProviderReady: Boolean(resendClient || (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && sendEmailForServerTests)),
   prepareAvailabilityNotificationRecipients: (...args) =>
     teamsAuthHandlers.prepareAvailabilityNotificationRecipients(...args),
   resolveAvailabilityNotificationContext: (...args) =>
     teamsAuthHandlers.resolveAvailabilityNotificationContext(...args),
+  getAvailabilityEmailInitialAcceptance: (...args) =>
+    teamsAuthHandlers.getAutomatedAvailabilityEmailInitialAcceptance(...args),
   resolveScheduleNotificationContext: (...args) =>
     teamsAuthHandlers.resolveScheduleNotificationContext(...args),
+  revalidateScheduleChangeRecipient: (...args) =>
+    teamsAuthHandlers.revalidateScheduleChangeRecipient(...args),
   prepareScheduleInitialSmsRecipients: (...args) =>
     teamsAuthHandlers.prepareScheduleInitialSmsRecipients(...args),
+  isUniqueSmsMemberPhone,
+  isNotificationEnabled,
+  normalizeNotificationPreferences,
   validateReplacementCandidate: (...args) =>
     teamsAuthHandlers.validateReplacementCandidate(...args),
+});
+
+const smsStatusWebhookHandler = createSmsStatusWebhookHandler({
+  COLLECTIONS, getDoc, requireFirestore,
+  queryDocs,
+  setDoc,
+  nowIso,
+  validateSignature: validateTwilioWebhookSignature,
+  normalizeStatus: normalizeTwilioStatus,
+  getAuthTokensForAccount: async (accountSid) => {
+    const [current, legacy] = await Promise.all([
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "twilioAccountSid", value: accountSid }], { limit: 3 }),
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "providerAccountId", value: accountSid }], { limit: 3 }),
+    ]);
+    if (![...current, ...legacy].some((config) => config?.id && config.churchId === config.id &&
+        (config.twilioAccountSid || config.providerAccountId) === accountSid)) return "";
+    return resolveTwilioWebhookAuthTokens({ accountSid });
+  },
+  getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(resolveTwilioStatusCallbackUrl(), req),
+  onAccepted: (...args) => notificationIntentHandlers.reconcileAcceptedSmsDelivery(...args),
 });
 
 export const startScheduleInitialSmsBatchDispatcher = () =>
@@ -8173,6 +8357,42 @@ const getAcceptedInviteSmsContext = async ({ inviteToken, idToken }) => {
 export const authHandlers = {
   handleSmsStatusWebhook: smsStatusWebhookHandler,
   handleSmsInboundWebhook: smsInboundWebhookHandler,
+  async getChurchSmsMessagingStatus(req, res) {
+    try {
+      const churchId = String(req.params.churchId || "").trim();
+      if (!churchId) throw httpError(400, "Church ID is required.");
+      await requireAdminSession(req, churchId);
+      const [config, defaults] = await Promise.all([
+        getDoc(COLLECTIONS.churchMessagingConfigs, churchId),
+        getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
+      ]);
+      const smsDispatchConfig = resolveScheduleSmsDispatchConfig();
+      const automaticSmsServerGateEnabled = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED === "true" && smsDispatchConfig.enabled;
+      const automaticSmsServerGateReadinessMessage = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED !== "true"
+        ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
+        : !smsDispatchConfig.enabled
+          ? smsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server."
+          : "";
+      const messaging = getChurchMessagingStatusProjection({
+        config,
+        churchId,
+        automaticSmsAuthorized: defaults?.automaticSmsDeliveryEnabled === true,
+        automaticSmsServerGateEnabled,
+        automaticSmsServerGateReadinessMessage,
+        serverReadiness: config ? getTwilioServerReadiness({ config }) : {
+          ready: false,
+          problems: ["Server messaging credentials or callback setup is incomplete."],
+        },
+      });
+      return res.json({ success: true, messaging });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json(serializeAuthError(error, {
+        errorMessage: error.statusCode && error.statusCode < 500
+          ? error.message
+          : "Could not load church text message setup.",
+      }));
+    }
+  },
   ...notificationIntentHandlers,
   async getAuthMe(req, res) {
     try {
@@ -8229,7 +8449,16 @@ export const authHandlers = {
       const recipient = Array.isArray(event.data?.to)
         ? event.data.to[0] || ""
         : "";
-      const tags = event.data?.tags || {};
+      const rawTags = event.data?.tags || {};
+      const tags = Array.isArray(rawTags)
+        ? Object.fromEntries(rawTags.filter((tag) => tag?.name).map((tag) => [tag.name, tag.value]))
+        : rawTags;
+      if (["email.sent", "email.delivered"].includes(event.type)) {
+        await acceptReplacementEmailProviderReceipt({
+          tags,
+          providerMessageId: String(event.data?.email_id || "").trim(),
+        });
+      }
 
       const recordedEvent = await addWebhookDeliveryEvent(deliveryId, {
         type: "email_webhook_received",

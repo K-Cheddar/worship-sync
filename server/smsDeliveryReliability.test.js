@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import twilio from "twilio";
 import { createSmsDeliveryReconciler } from "./smsDeliveryAttempts.js";
 import { createSmsStatusWebhookHandler } from "./smsStatusWebhook.js";
 import { normalizeTwilioStatus, validateTwilioWebhookSignature, twilioStatusCallbackUrlForRequest } from "./smsProvider.js";
+import { replacementVacancyClaimId, replacementVacancyGeneration } from "./replacementInvitationIdentity.js";
 
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const copy = (value) => value ? structuredClone(value) : null;
 const fixture = (transactional) => {
   const intent = { intentId: "i", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", batchId: "b", attemptId: "a", status: "sending", sendStartedAt: "2020-01-01", approvedByUid: "operator", approvalSnapshot: { approvalVersion: "approval-v1", expiresAt: Date.now() + 60_000 } };
-  const attempt = { attemptId: "a", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", notificationIntentId: "i", phoneNumberSnapshot: "+14155550123", providerAccountId: "AC1", callbackToken: "a".repeat(64), status: "pending", providerCallStarted: true };
+  const attempt = { attemptId: "a", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", notificationIntentId: "i", phoneNumberSnapshot: "+14155550123", senderPhoneNumberSnapshot: "+14155550999", providerAccountId: `AC${"1".repeat(32)}`, callbackToken: "a".repeat(64), status: "pending", providerCallStarted: true };
   const docs = new Map([["notificationIntents/i", copy(intent)], ["smsDeliveryAttempts/a", copy(attempt)]]);
   const versions = new Map();
   const hooks = { beforeCommit: null, beforeWrite: null, beforeRead: null, retries: 0 };
@@ -60,10 +62,12 @@ const fixture = (transactional) => {
   const handler = createSmsStatusWebhookHandler({ ...deps,
     queryDocs: async (_collection, filters) => [...docs.values()].filter((v) => filters.every((f) => v[f.field] === f.value)),
     validateSignature: validateTwilioWebhookSignature, normalizeStatus: normalizeTwilioStatus,
-    getAuthToken: () => "secret", getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(base, req),
+    getAuthTokenForAccount: (accountSid) => accountSid === attempt.providerAccountId ? "secret" : "",
+    getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(base, req),
   });
   const callback = async (status, { callbackUrl = url, body = {}, signature } = {}) => {
-    const params = { MessageSid: "SM1", MessageStatus: status, To: attempt.phoneNumberSnapshot, AccountSid: "AC1", ...body };
+    const params = { MessageSid: "SM1", MessageStatus: status, To: attempt.phoneNumberSnapshot,
+      From: attempt.senderPhoneNumberSnapshot, AccountSid: attempt.providerAccountId, ...body };
     const res = response();
     await handler({ originalUrl: new URL(callbackUrl).pathname + new URL(callbackUrl).search, headers: { "x-twilio-signature": signature || twilio.getExpectedTwilioSignature("secret", callbackUrl, params) }, body: params }, res);
     return res;
@@ -73,6 +77,69 @@ const fixture = (transactional) => {
 
 for (const transactional of [false, true]) {
   const mode = transactional ? "optimistic transactions" : "memory";
+  test(`accepted availability SMS reconciliation updates its durable purpose fence (${mode})`, async () => {
+    const h = fixture(transactional);
+    h.put("notificationIntents/i", { ...h.intent, sourceType: "team_intake_recipient",
+      intentType: "availability_request", sourceId: "recipient-a", formId: "form-a", recipientId: "recipient-a", channel: "sms" });
+    h.put("smsDeliveryAttempts/a", { ...h.attempt, sourceId: "recipient-a", sourceType: "team_intake_recipient",
+      intentType: "availability_request", formId: "form-a", recipientId: "recipient-a" });
+    await h.accepted();
+    const fenceId = createHash("sha256").update("c|availability-sms-fence|form-a|recipient-a|availability_request").digest("hex");
+    assert.equal(h.docs.get(`notificationDeliveryFences/${fenceId}`)?.status, "accepted", JSON.stringify([...h.docs.entries()]));
+    assert.equal(h.docs.get(`notificationDeliveryFences/${fenceId}`).attemptId, "a");
+  });
+
+  test(`late SMS receipts preserve expired and canceled replacement invitation states (${mode})`, async () => {
+    const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
+    const makeReplacement = (replacementState, expiresAt) => {
+      const h = fixture(transactional);
+      const scheduleId = "replacement-schedule";
+      const occurrenceId = "replacement-occurrence";
+      const cellKey = "position::0";
+      const schedule = {
+        scheduleId, churchId: "c", published: true,
+        occurrences: [{ occurrenceId, startsAt: "2027-01-01T12:00:00.000Z" }],
+        assignments: { [occurrenceId]: { [cellKey]: { primaryMemberId: "original-member" } } },
+        responses: { [occurrenceId]: { [cellKey]: {
+          memberId: "original-member", response: "declined", respondedAt: "2026-10-01T12:00:00.000Z",
+        } } },
+      };
+      const vacancyGeneration = replacementVacancyGeneration({ schedule, occurrenceId, cellKey, hashValue });
+      const claimId = replacementVacancyClaimId({ churchId: "c", scheduleId, occurrenceId, cellKey, hashValue });
+      const intent = {
+        ...h.intent, intentType: "replacement_request", sourceId: scheduleId,
+        occurrenceId, cellKey, originalMemberId: "original-member", vacancyGeneration,
+        vacancyClaimId: claimId, expiresAt, replacementState,
+      };
+      h.put("notificationIntents/i", intent);
+      h.put("smsDeliveryAttempts/a", { ...h.attempt, sourceId: scheduleId,
+        scheduleId, occurrenceId, cellKey, intentType: "replacement_request" });
+      h.put(`teamSchedules/${scheduleId}`, schedule);
+      h.put(`notificationBatches/${claimId}`, {
+        churchId: "c", scheduleId, occurrenceId, cellKey, memberId: "m", intentId: "i",
+        vacancyGeneration, status: "active",
+      });
+      return { h, claimId };
+    };
+
+    const expired = makeReplacement("preparation", "2026-10-12T11:59:00.000Z");
+    assert.equal((await expired.h.callback("delivered")).statusCode, 200);
+    assert.equal(expired.h.docs.get("notificationIntents/i").status, "sent",
+      "the provider receipt remains durable even after the invitation expires");
+    assert.equal(expired.h.docs.get("notificationIntents/i").replacementState, "expired");
+    assert.equal(expired.h.docs.get("notificationIntents/i").replacementStateReason, "sms_provider_receipt_after_expiry");
+    assert.equal(expired.h.docs.get(`notificationBatches/${expired.claimId}`).status, "released");
+
+    const canceled = makeReplacement("canceled", "2026-10-13T12:00:00.000Z");
+    canceled.h.put(`notificationBatches/${canceled.claimId}`, {
+      ...canceled.h.docs.get(`notificationBatches/${canceled.claimId}`), status: "released", releasedAt: "2026-10-12T11:59:00.000Z",
+    });
+    assert.equal((await canceled.h.callback("delivered")).statusCode, 200);
+    assert.equal(canceled.h.docs.get("notificationIntents/i").status, "sent");
+    assert.equal(canceled.h.docs.get("notificationIntents/i").replacementState, "canceled",
+      "a late provider receipt cannot reopen a leader-canceled invitation");
+  });
+
   test(`confirmed evidence repairs intent and survives later exceptions (${mode})`, async () => {
     const h = fixture(transactional);
     h.put("smsDeliveryAttempts/a", { ...h.attempt, providerMessageId: "SM1", outcome: "confirmed", status: "delivered", deliveredAt: "earlier" });
@@ -156,7 +223,7 @@ for (const transactional of [false, true]) {
     assert.equal((await h.callback("sent", { signature: "forged" })).statusCode, 403);
     assert.equal((await h.callback("sent", { callbackUrl: h.url.replace("correlation=" + "a".repeat(64), "correlation=" + "b".repeat(64)) })).payload.ignored, true);
     assert.equal((await h.callback("sent", { body: { To: "+14155550999" } })).payload.ignored, true);
-    assert.equal((await h.callback("sent", { body: { AccountSid: "AC2" } })).payload.ignored, true);
+    assert.equal((await h.callback("sent", { body: { AccountSid: `AC${"2".repeat(32)}` } })).statusCode, 403);
     assert.equal((await h.callback("mystery")).payload.ignored, true);
     assert.equal(h.docs.get("smsDeliveryAttempts/a").status, "pending");
     await h.accepted();

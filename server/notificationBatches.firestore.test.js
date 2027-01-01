@@ -9,7 +9,7 @@ import {
   createScheduleBatchStoreOperations,
 } from "./notificationBatches.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const projectId = "demo-worshipsync";
 const coordinatorId = "internal-schedule-sms-dispatch-coordinator";
 const reservedCoordinatorId = "__schedule_sms_dispatch_coordinator__";
@@ -386,7 +386,10 @@ test("Firestore emulator fences a slow provider result after lease transfer and 
   });
 });
 
-test("Firestore emulator restarts a 100-recipient batch, skips accepted and uncertain intents, and pauses on permission loss", { skip: !enabled }, async () => {
+test("Firestore emulator restarts a 100-recipient batch, skips accepted and uncertain intents, and pauses on permission loss", {
+  skip: !enabled,
+  timeout: 180_000,
+}, async () => {
   await withFirestore(async (db) => {
     const batchId = `batch-${randomUUID()}`;
     const savedStates = new Map();

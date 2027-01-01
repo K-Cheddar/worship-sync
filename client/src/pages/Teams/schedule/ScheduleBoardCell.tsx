@@ -52,6 +52,7 @@ type ScheduleBoardCellProps = {
   isActiveSlot: boolean;
   isAdditionalPosition: boolean;
   justFilled?: boolean;
+  isAssignmentFilterMatch?: boolean;
   allMembers: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   canEdit: boolean;
@@ -92,6 +93,7 @@ const ScheduleBoardCell = memo(({
   isActiveSlot,
   isAdditionalPosition,
   justFilled = false,
+  isAssignmentFilterMatch = false,
   allMembers,
   duplicateFirstNames,
   canEdit,
@@ -189,9 +191,11 @@ const ScheduleBoardCell = memo(({
           isMemberHighlighted && "bg-amber-400/15",
           isActiveSlot && "bg-cyan-400/10 ring-1 ring-cyan-400/40",
           justFilled && "bg-cyan-400/15",
+          isAssignmentFilterMatch && "outline outline-2 outline-offset-[-2px] outline-cyan-300/90",
           canEdit && !isMemberHighlighted && !isActiveSlot && !justFilled && "hover:bg-gray-900/50",
           canEdit ? "cursor-pointer" : "cursor-default",
         )}
+        data-assignment-filter-match={isAssignmentFilterMatch ? "true" : undefined}
         onClick={handleActivate}
       >
         {avatarMember ? (

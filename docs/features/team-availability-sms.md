@@ -1,8 +1,12 @@
 # Feature Contract: Availability form text messages
 
-**Contract status:** Confirmed product intent
+**Schedule email boundary:** Phase 5A adds opt-in automatic email after manual schedule publication through the existing scheduling automation processor and shared durable manual/automatic email claims. Reachable schedule guests remain supported by manual email; automatic guest email stays excluded. This email work does not enable automatic SMS, change consent or STOP handling, or replace the manual schedule SMS workflow. See [Team Scheduling](team-scheduling.md#phase-5a-published-schedule-email) and the [Phase 5A verification report](../testing/phase5a-published-notifications.md).
+
+**Contract status:** Manual availability SMS, automatic availability email, and separately authorized automatic initial-request/nonresponder-follow-up SMS are implemented. Broader team messaging and other automatic SMS purposes remain outside this contract.
 
 **Approval source:** Current task request dated 2026-11-24; it updates dedicated availability form responses while retaining the SMS decisions confirmed on 2026-10-22.
+
+**Phase 7A.3A approval:** Product-owner request, “WorshipSync — Phase 7A.3A: Automated Availability SMS,” supplied 2026-12-02.
 
 **Last reviewed:** 2026-11-24
 
@@ -114,3 +118,79 @@ Dispatch remains synchronous and request-bound in this phase. The extraction doe
 ## Delivery reliability decision (Phase 2, 2026-10-12)
 
 The current Phase 2 request authorizes shared monotonic reconciliation of send results, recovery and authenticated callbacks. Confirmed provider evidence is retained after persistence failure and used to repair the intent; accepted and uncertain sends stay blocked from another claim within that same notification intent. Recovery rechecks current claim ownership transactionally. New sends bind signed callbacks to an opaque persisted attempt token, allowing acceptance evidence before SID persistence; old data requires no migration and unattributable outcomes remain blocked. An older accepted attempt permanently fences further claims for that intent. Any separately reviewed new availability operation creates a separate intent and does not reset the prior fence. Consent, message text, private links, current permissions and history remain preserved. See [the authoritative delivery lifecycle](../sms-foundation-architecture.md#phase-2-delivery-reliability-contract-authoritative).
+
+## Reusable availability wording (Phase 2A, 2026-11-11)
+
+The existing editor exposes welcome and availability instructions for
+`team_availability` forms. New manual and suggested forms copy church defaults;
+updates retain their own wording and issued-request protections. Only broad
+Teams editors can save church defaults; scoped editors can use them. This action
+never sends messages or changes issued forms, links, recipients or responses.
+See [the defaults contract](personalized-team-intake.md#reusable-form-defaults-phase-2a).
+
+## Editable availability responses (Phase 2B-1, 2026-11-16)
+
+The existing response endpoints now expose the volunteer's form-scoped saved
+answers and per-occurrence revision, and accept revision-aware edits through the
+existing recipient and response records. Saving an answer does not send SMS or
+email, create a reminder, activate a provider, or change consent. The initial
+separate My Availability interface read and edited those answers in Phase 2B-2;
+that availability editor now lives inside My Schedule.
+
+## Historical grouped-occurrence projection (Phase 2B-4, 2026-11-20)
+
+Some already-issued forms contain both a grouped service occurrence and a
+standalone occurrence for the same date. The volunteer read model combines
+those rows only when the issued form contains the exact expected IDs, the
+current service catalog proves the standalone belongs to that active group,
+and a saved schedule snapshot in the form's Team scope proves an unambiguous
+matching group membership on the same church-local date. Missing, capped,
+ambiguous or conflicting evidence leaves the original rows separate. Same-day
+independent services remain separate.
+
+Projection does not rewrite the issued form, recipient scope or response
+records. The displayed group retains all raw occurrence IDs and revision
+counters; saving one answer writes through to each ID using every original
+revision. Different saved answers require explicit three-state reconciliation
+while the request is open; a closed request directs the volunteer to an
+administrator. The November 7, 14, 21 and 28 reported pairs are resolved only
+when each pair passes these checks. Unproven or conflicting records remain
+available for administrative review. Auto-fill recognizes an explicit
+unavailable answer on a historical individual ID only for its proven
+group/date; unanswered values remain neutral.
+
+## Automatic availability email (Phase 3C, 2026-11-24)
+
+Church administrators can independently control the church automation master, automatic availability form creation, initial availability email, and automatic SMS authorization. Existing churches and newly saved timing settings remain disabled. Enabling email requires deliberate confirmation and `SCHEDULING_AUTOMATION_EMAIL_ENABLED=true` plus configured Resend credentials. Team overrides cannot bypass the church master switch. Automatic SMS for availability is covered by Phase 7A.3A below; the existing manual SMS workflow, consent checks, and A2P requirements are unchanged.
+
+Form preparation and email delivery use separate durable cycle actions. `--execute` may create or safely reuse the form and personalized recipients but does not create dispatchable email intents or call a provider. `--live` also ensures the separate delivery action and may send initial availability email when both gates remain enabled. Re-discovered completed form actions do not rerun, and a completed email action is not replayed. Existing Phase 3A/3B cycles receive a deterministic email action when rediscovered; a completed request with a saved form is linked to that action without repeating form creation.
+
+Email recipients are selected from current, active form recipients. Eligibility for a request is independent of whether email is reachable or preferred: volunteers without an email address keep their personalized response link and My Schedule access. At dispatch the server rechecks current church membership for linked accounts, active team/position scope, revocation/response state, email preference and address. The `availabilityRequests` member preference defaults on. SMS consent is not used as email consent.
+
+An email intent has a deterministic identity derived from church, cycle, form, recipient, request type, and channel. It stores the destination hash and provider receipt, not the raw personalized URL or complete contact address. Resend receives a stable provider idempotency key. A definitive rejection is recorded; a 429 may retry at most three times while the first-attempt idempotency window remains valid. An interrupted provider call or timeout with an unknown outcome is held for review and is never blindly resent. **Provider accepted** means Resend returned an acceptance ID; it does not prove inbox delivery.
+
+Manual SMS history screens continue to read SMS intents only. Email uses the existing Resend send wrapper, notification-intent collection, personalized response credential, and React Email template. The Scheduling timeline reports durable provider acceptance and no-contact counts. Phase 3D adds automatic nonresponder reminders and leader summaries through the same durable lifecycle. Auto-fill, schedule drafts and publication are not implemented.
+
+The shared church/team form-creation guard protects manual/automatic overlap. The automatic transaction reuses one exact matching manual form; competing or ambiguous active form scopes are held for review. It does not modify manual forms, existing answer mappings, or historical occurrence IDs. The processor checks due actions before cycle discovery, reserves a bounded discovery window, and rechecks all delivery gates immediately before each provider call.
+
+Required Firestore indexes include the existing `(churchId, formId)` indexes for `teamIntakeRecipients` and `notificationIntents`, the active same-team form overlap index `(churchId, purpose, active, teamIds CONTAINS, endDate)`, and the processor's existing due-action indexes. Definitions are in `firestore.indexes.json`; no production index deploy or Heroku Scheduler configuration is part of this work.
+
+For exact scoped dry-run, execute, live and emergency-disable commands, see the [Scheduling Cycles contract](scheduling-cycles.md#operations-and-deployment-preparation), the [Phase 3C handoff](../automatic-availability-email-phase-3c.md), and the [Phase 3D handoff](../automatic-availability-notifications-phase-3d.md). The controlled-provider integration test uses the actual auth service, form/recipient operations, Firestore persistence and processor: `server/schedulingAvailabilityEmailIntegration.firestore.test.js`. It is included in the server test runner and CI emulator job. Report emulator results only after running the focused suite; skipped tests are not integration evidence.
+
+## Automated availability SMS (Phase 7A.3A, 2026-12-02)
+
+Church defaults and team overrides select request and follow-up delivery independently: Off, Email, SMS, or Both. Existing email settings continue to map to Email for legacy configurations; missing/disabled email configurations resolve to Off. Selecting SMS does not authorize it. A church administrator must separately authorize automatic SMS, and the server-side `SCHEDULING_AUTOMATION_SMS_ENABLED` gate, church master, applicable cycle/team selection, form state, and current recipient eligibility must all pass. Team settings cannot grant church authorization or bypass environment gates. SMS authorization and each purpose's selected channel remain independent; availability channel selection does not activate any other SMS purpose.
+
+The initial request keeps the existing personalized `team_availability` response link and form/recipient identities. A follow-up is limited to current nonresponders with an accepted initial email or SMS for that same form, recipient, request purpose, and channel history. Follow-up delay uses the saved cycle timing; sends must fit before the form/cycle response deadline. Responded, revoked, out-of-scope, inactive, opted-out, no-consent, invalid-mobile, account-preference-disabled, ambiguous shared-number, or otherwise ineligible recipients are excluded. Consent and current roster/contact/preferences are rechecked immediately before provider dispatch. SMS contains the service period, response deadline, personalized link, and STOP language.
+
+Email and SMS retain independent notification intents, history, attempts, acceptance, retry, callback, and reconciliation evidence. When Both is selected, one eligible message per selected channel is intentional. An accepted initial message on either channel may establish the initial contact needed for a separately selected follow-up, but acceptance never crosses between channel histories. An uncertain automatic send is held for review and is not automatically retried. Automatic sends use the shared ten-recipient and thirty-estimated-segment run budget with other automatic SMS work. Dry-run is read-only; execute prepares durable work without a provider call; live rechecks every gate before sending. A setting or authorization change does not backfill prior cycles/forms or replay accepted sends. Manual initial and follow-up SMS continue through the existing reviewed workflow and identity/consent safeguards.
+
+Assignment-confirmation SMS, upcoming-service reminder SMS, schedule replacement SMS, and other automatic SMS purposes remain disabled. The Phase 7A.3A verification record is [here](../testing/phase7a3a-automated-availability-sms.md).
+
+## Automatic reminders and leader summaries (Phase 3D, 2026-11-27)
+
+The saved `availability_follow_up` and `leader_summary` actions now send branded email through the same deterministic intents, transactional claims, provider idempotency keys, retry limits, and uncertainty protections as initial requests. Reminder timing starts at the initial provider-acceptance timestamp; responders, revoked or out-of-scope recipients, and requests without a confirmed accepted initial email are excluded. A late initial acceptance is skipped when the full configured interval cannot fit before the response deadline. Applied submissions count as responses even if every answer is unavailable, and the response is rechecked before dispatch.
+
+Summaries report unique eligible volunteers requested, unique applied responses received, and the remaining outstanding count, with the response and preparation deadlines. Active church administrators and active accounts with explicit edit scope for the team are deduplicated and checked against the `scheduleResponses` preference. Links open the authenticated Teams workspace; no volunteer bearer URL is included. Routine response digests continue to use the separate Team Lead recipient contract.
+
+Email intents are queried by church, cycle, form, purpose, channel and status with bounded pagination. Channel-less historical SMS rows remain untouched. A one-time catch-up authorization is available for a specific open historical action after an administrator confirms it; expired forms and accepted sends cannot be replayed. See the [Phase 3D handoff](../automatic-availability-notifications-phase-3d.md) for the complete policy, index, integration coverage, and demo commands.

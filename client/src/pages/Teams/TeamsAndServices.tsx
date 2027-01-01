@@ -50,6 +50,7 @@ import {
 } from "./teamsRoutePersistence";
 
 const TeamsSchedulesPage = lazyRoute(() => import("./pages/TeamsSchedulesPage"), "teams:schedules");
+const SchedulingSettingsPage = lazyRoute(() => import("./pages/SchedulingSettingsPage"), "teams:scheduling-settings");
 const TeamsMessagesPage = lazyRoute(() => import("./pages/TeamsMessagesPage"), "teams:messages");
 const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"), "teams:forms");
 const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"), "teams:members");
@@ -310,6 +311,14 @@ const TeamsAndServicesRoutes = () => (
             <ChurchServiceTimeZoneGate area="Schedules">
               <TeamsSchedulesPage />
             </ChurchServiceTimeZoneGate>
+          </TeamsSectionRoute>
+        }
+      />
+      <Route
+        path="scheduling"
+        element={
+          <TeamsSectionRoute routePath="scheduling">
+            <SchedulingSettingsPage />
           </TeamsSectionRoute>
         }
       />

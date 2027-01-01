@@ -178,6 +178,15 @@ describe("ScheduleBoardCell", () => {
     );
   });
 
+  it("marks a filtered match without disabling assignment editing", () => {
+    const { activateSlot } = renderCell({ isAssignmentFilterMatch: true });
+    const button = screen.getByRole("button", { name: /Sunday Service Front Of House Audio/i });
+    expect(button).toHaveAttribute("data-assignment-filter-match", "true");
+    expect(button).toHaveClass("outline-2");
+    fireEvent.click(button);
+    expect(activateSlot).toHaveBeenCalledTimes(1);
+  });
+
   it("does not activate a slot when editing is disabled", () => {
     const { activateSlot } = renderCell({ canEdit: false });
     fireEvent.click(screen.getByRole("button"));

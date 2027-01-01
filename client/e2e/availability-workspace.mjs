@@ -120,7 +120,7 @@ try {
       assert(mobileLayout, "Mobile Teams scroll containers are present");
       assert(mobileLayout.listScrollHeight <= mobileLayout.listClientHeight + 1, "Mobile volunteer rows do not create a nested vertical scroll area");
       assert(mobileLayout.scrollHeight > mobileLayout.clientHeight, "The Teams page scroll container owns vertical scrolling");
-      assert(mobileLayout.scrollBottom <= mobileLayout.navigationTop, "The page scroll area ends above the bottom navigation");
+      assert(mobileLayout.scrollBottom <= mobileLayout.navigationTop, `The page scroll area ends above the bottom navigation: ${JSON.stringify(mobileLayout)}`);
     } else {
       const desktopTable = page.getByRole("table", { name: "Availability volunteers" });
       const desktopScrollArea = desktopTable.locator("xpath=../..");

@@ -6,6 +6,7 @@ import TeamsSchedulesPage from "./TeamsSchedulesPage";
 
 jest.mock("../../../api/auth", () => ({ getTeamAvailabilityManagementData: jest.fn() }));
 jest.mock("../TeamsPageContext", () => ({ useTeamsPage: jest.fn() }));
+jest.mock("../TeamsNavigationGuardContext", () => ({ useTeamsNavigationGuard: () => ({ requestNavigation: jest.fn() }) }));
 jest.mock("../schedule/ScheduleTab", () => ({
   __esModule: true,
   default: ({ data, canEdit }: { canEdit: boolean; data: { members: { memberId: string; serviceAvailability?: Record<string, string> }[] } }) => (
@@ -45,6 +46,7 @@ test("loads scoped service-date answers into the existing schedule assignment vi
     editableMemberIds: new Set(["member-1"]),
     refresh: jest.fn(),
     serviceTimeZone: "UTC",
+    availableNavSections: [],
   } as unknown as ReturnType<typeof useTeamsPage>);
   mockGetTeamAvailabilityManagementData.mockResolvedValue({
     success: true,
@@ -79,6 +81,7 @@ test.each([
     canEditTeam: (id: string) => id === "worship",
     editableMemberIds: new Set(),
     serviceTimeZone: "UTC",
+    availableNavSections: [],
   } as unknown as ReturnType<typeof useTeamsPage>);
   render(<MemoryRouter><TeamsSchedulesPage /></MemoryRouter>);
   expect(screen.getByTestId("schedule-member-availability")).toHaveAttribute("data-can-edit", expected);

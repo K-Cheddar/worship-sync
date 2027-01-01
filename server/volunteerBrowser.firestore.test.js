@@ -20,7 +20,7 @@ import { createVolunteerRecovery } from "./volunteerRecovery.js";
 import { setSmsConsentSenderForServerTests, smsConsentIdForChurchPhone } from "./smsConsent.js";
 
 test("built public My Schedule works on mobile HTTPS with actual routes, Firestore and verified recovery", {
-  skip: !process.env.FIRESTORE_EMULATOR_HOST,
+  skip: (process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST),
   timeout: 180_000,
 }, async () => {
   const fixtureNow = new Date("2099-11-01T12:00:00.000Z");
@@ -32,6 +32,29 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const server = createServer({ key: readFileSync("client/local.worshipsync.net-key.pem"), cert: readFileSync("client/local.worshipsync.net.pem") }, application);
   await new Promise((yes) => server.listen(0, "127.0.0.1", yes));
   const base = `https://127.0.0.1:${server.address().port}`;
+  const testOrigin = new URL(base).origin;
+  application.use((req, res, next) => {
+    if (req.headers.origin === testOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", testOrigin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Access-Control-Allow-Headers", "authorization, content-type, x-csrf-token, x-workstation-token, x-display-token");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      res.setHeader("Vary", "Origin");
+    }
+    if (req.method === "OPTIONS" && req.headers.origin === testOrigin) {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
+  const localApiOrigin = "https://local.worshipsync.net:5000";
+  const routeRequestsToTestServer = (route) => {
+    const requestUrl = new URL(route.request().url());
+    if (requestUrl.origin === localApiOrigin) {
+      return route.continue({ url: new URL(`${requestUrl.pathname}${requestUrl.search}`, base).toString() });
+    }
+    if (requestUrl.origin === testOrigin) return route.continue();
+    return route.abort();
+  };
   process.env.AUTH_APP_BASE_URL = base;
   const secret = `synthetic-local-browser-portal-test-${randomUUID()}`;
   process.env.AUTH_VOLUNTEER_PORTAL_SECRET = secret;
@@ -139,15 +162,32 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     browser = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors"] });
     const adminContext = await browser.newContext({ ignoreHTTPSErrors: true, extraHTTPHeaders: headers,
       permissions: ["clipboard-read", "clipboard-write"], viewport: { width: 1440, height: 1000 } });
-    await adminContext.clock.install({ time: fixtureNow });
-    await adminContext.route("**/*", (route) => route.request().url().startsWith(base) ? route.continue() : route.abort());
+    await adminContext.route("**/*", routeRequestsToTestServer);
     const adminPage = await adminContext.newPage();
+    const operatorPageErrors = [];
+    const operatorFailedRequests = [];
+    adminPage.on("pageerror", (error) => operatorPageErrors.push(error.message));
+    adminPage.on("console", (message) => {
+      if (message.type() === "error") operatorPageErrors.push(message.text());
+    });
+    adminPage.on("requestfailed", (request) => {
+      const url = new URL(request.url());
+      operatorFailedRequests.push(`${url.origin}${url.pathname}: ${request.failure()?.errorText || "failed"}`);
+    });
     adminPage.setDefaultTimeout(15_000);
     await adminPage.goto(`${base}/#/teams-and-services/members`);
     await adminPage.getByRole("button", { name: /Alex Volunteer/ }).click().catch(async (error) => {
       // This is before any credential is prepared; diagnostics contain no link.
       console.error("Synthetic operator entry:", await adminPage.locator("body").innerText());
-      console.error("Synthetic operator paths:", requestPaths);
+      console.error("Synthetic operator API paths:", requestPaths.filter((path) => path.startsWith("/api/")).slice(-30));
+      console.error("Synthetic operator browser errors:", operatorPageErrors);
+      console.error("Synthetic operator failed requests:", operatorFailedRequests);
+      console.error("Synthetic operator platform flags:", await adminPage.evaluate(() => ({
+        protocol: window.location.protocol,
+        electronFlag: window.__ELECTRON__,
+        electronApiType: typeof window.electronAPI,
+        electronApiFlag: window.electronAPI?.isElectron,
+      })));
       throw error;
     });
     await adminPage.getByText("Personal My Schedule access", { exact: true }).click();
@@ -172,6 +212,30 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       headers: { "x-volunteer-csrf": desktopSession.csrfToken },
     })).json();
     assert.doesNotMatch(JSON.stringify(desktopData), /PRIVATE-|recipientToken|phoneNumber|email/);
+    const portalAvailability = await (await adminContext.request.get(`${base}/api/volunteer/availability`, {
+      headers: { "x-volunteer-csrf": desktopSession.csrfToken },
+    })).json();
+    assert.equal(portalAvailability.serviceTimeZone, "America/New_York");
+    assert.equal(portalAvailability.requests.length, 1);
+    assert.deepEqual(portalAvailability.requests[0].availability, {});
+    assert.deepEqual(portalAvailability.requests[0].unansweredOccurrenceIds, [
+      occurrenceId,
+      "service@2099-12-01",
+    ]);
+    assert.deepEqual(portalAvailability.requests[0].availabilityRevision, {
+      [occurrenceId]: 0,
+      "service@2099-12-01": 0,
+    });
+    const humanHeaders = { authorization: `Bearer ${admin.humanApiToken}` };
+    const humanSession = await (await adminContext.request.get(`${base}/api/auth/me`, {
+      headers: humanHeaders,
+    })).json();
+    const humanAvailability = await (await adminContext.request.get(
+      `${base}/api/churches/${churchId}/my-availability`,
+      { headers: { ...humanHeaders, "x-csrf-token": humanSession.csrfToken } },
+    )).json();
+    assert.deepEqual(humanAvailability.requests, portalAvailability.requests);
+    assert.equal(humanAvailability.serviceTimeZone, portalAvailability.serviceTimeZone);
     await desktopVolunteer.getByRole("button", { name: /Open Sunday Gathering/i }).click();
     await desktopVolunteer.getByRole("tab", { name: /Service plan/i }).click();
     await desktopVolunteer.getByText("Welcome everyone", { exact: true }).waitFor();
@@ -197,7 +261,12 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     const unexpectedRequests = [];
     await context.route("**/*", (route) => {
       const url = route.request().url();
-      if (!url.startsWith(base) && !url.startsWith("blob:")) { unexpectedRequests.push(url); return route.abort(); }
+      if (url.startsWith("blob:")) return route.continue();
+      const requestUrl = new URL(url);
+      if (requestUrl.origin === localApiOrigin) {
+        return route.continue({ url: new URL(`${requestUrl.pathname}${requestUrl.search}`, base).toString() });
+      }
+      if (requestUrl.origin !== testOrigin) { unexpectedRequests.push(requestUrl.origin + requestUrl.pathname); return route.abort(); }
       return route.continue();
     });
     const page = await context.newPage();
@@ -242,6 +311,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     assert.equal(new URL(page.url()).hash, "");
     assert.equal(await page.getByRole("button", { name: /Open December service/i }).count(), 0,
       "An availability form occurrence without an assignment is not shown as a My Schedule card");
+    await page.getByRole("button", { name: "Filters and organize" }).click();
     await page.getByRole("textbox", { name: /^Search/ }).fill("Evening");
     await page.getByRole("button", { name: /Open Evening Gathering/i }).waitFor();
     assert.equal(await page.getByRole("button", { name: /Open Sunday Gathering/i }).count(), 0);
@@ -350,6 +420,28 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     const availabilitySubmission = (await db.collection(COLLECTIONS.teamIntakeSubmissions).doc(submissionId).get()).data();
     assert.deepEqual(availabilitySubmission.occurrenceAvailability, { "historical@2099-10-01": "available" });
     assert.deepEqual(availabilitySubmission.answers, { notes: "Keep this answer" });
+    const portalSave = await adminContext.request.post(`${base}/api/volunteer/availability`, {
+      headers: { "origin": base, "x-volunteer-csrf": desktopSession.csrfToken },
+      data: {
+        recipientId,
+        occurrenceAvailability: { [occurrenceId]: "unavailable" },
+        availabilityRevision: portalAvailability.requests[0].availabilityRevision,
+      },
+    });
+    assert.equal(portalSave.status(), 200, await portalSave.text());
+    const savedPersonalAvailability = await portalSave.json();
+    assert.equal(savedPersonalAvailability.success, true);
+    const humanAvailabilityAfterPortalSave = await (await adminContext.request.get(
+      `${base}/api/churches/${churchId}/my-availability`,
+      { headers: { ...humanHeaders, "x-csrf-token": humanSession.csrfToken } },
+    )).json();
+    assert.deepEqual(humanAvailabilityAfterPortalSave.requests[0].availability, {
+      [occurrenceId]: "unavailable",
+    });
+    assert.deepEqual(humanAvailabilityAfterPortalSave.requests[0].availabilityRevision, {
+      [occurrenceId]: 1,
+      "service@2099-12-01": 0,
+    });
     const signedInPage = await adminContext.newPage();
     await signedInPage.goto(`${base}/#/my-schedule`);
     await signedInPage.getByRole("button", { name: /Open Sunday Gathering.*service plan available/i }).click();

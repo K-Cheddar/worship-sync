@@ -137,7 +137,7 @@ describe("UserSection", () => {
     );
 
     const accountButton = screen.getByRole("button", { name: /Account: Alex Operator/i });
-    expect(accountButton).toHaveClass("min-h-[44px]!", "max-lg:min-h-[44px]!", "lg:min-h-0!");
+    expect(accountButton).toHaveClass("min-h-[44px]!", "max-lg:min-h-[44px]!", "lg:min-h-0!", "lg:p-0!");
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
@@ -527,7 +527,7 @@ describe("UserSection", () => {
     expect(
       screen.getByRole("button", { name: /email notifications/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText("2 of 4 on")).toBeInTheDocument();
+    expect(screen.getByText("3 of 5 on")).toBeInTheDocument();
     expect(
       screen.queryByRole("switch", { name: /email me when i am scheduled/i }),
     ).not.toBeInTheDocument();

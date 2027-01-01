@@ -9,7 +9,7 @@ import { getFirestore } from "firebase-admin/firestore";
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 import { createVolunteerPortalHandlers, VOLUNTEER_SESSION_COOKIE } from "./volunteerPortalHandlers.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 test("synthetic HTTPS redemption keeps authority isolated, bounds cookies, rejects previews/CSRF and never echoes secrets", { skip: !enabled }, async () => {
   const app = initializeApp({ projectId: "demo-worshipsync" }, `http-access-${randomUUID()}`);
   const db = getFirestore(app); const prefix = `http_access_${randomUUID()}`;

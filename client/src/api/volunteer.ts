@@ -1,4 +1,14 @@
-import type { MyScheduleOperations, PersonalScheduleAccess } from "../pages/myScheduleOperations";
+import type {
+  MyScheduleOperations,
+  PersonalScheduleAccess,
+  VolunteerAvailabilityOperations,
+  VolunteerAvailabilityRead,
+  VolunteerAvailabilityReadOptions,
+  VolunteerAvailabilitySave,
+  VolunteerAvailabilitySaveResult,
+  VolunteerSchedulingPreferences,
+  MyScheduleMember,
+} from "../pages/myScheduleOperations";
 import { clearVolunteerIngress, readVolunteerIngress } from "../public/volunteerIngress";
 import { getApiUrl } from "../utils/environment";
 
@@ -106,7 +116,17 @@ export const openVolunteerSession = async (): Promise<VolunteerSession> => {
 
 export const personalScheduleAccess = (session: VolunteerSession): PersonalScheduleAccess => {
   const request = <T>(path: string, body?: unknown) => volunteerRequest<T>(path, body, session.csrfToken);
-  const operations: MyScheduleOperations = {
+  const availabilityPath = (options: VolunteerAvailabilityReadOptions = {}) => {
+    const query = new URLSearchParams();
+    if (options.summary) query.set("summary", "1");
+    if (options.includeMemberSnapshot) query.set("includeMemberSnapshot", "1");
+    if (options.history) query.set("history", "1");
+    if (options.recipientId) query.set("recipientId", options.recipientId);
+    const search = query.toString();
+    const suffix = search ? `?${search}` : "";
+    return `availability${suffix}`;
+  };
+  const operations: MyScheduleOperations & VolunteerAvailabilityOperations = {
     load: (range, occurrenceId, options) => {
       const query = new URLSearchParams();
       if (range?.start) query.set("start", range.start);
@@ -121,14 +141,60 @@ export const personalScheduleAccess = (session: VolunteerSession): PersonalSched
       if (options?.search?.trim()) query.set("search", options.search.trim().slice(0, 120));
       return request<Awaited<ReturnType<MyScheduleOperations["load"]>>>(`schedule${query.size ? `?${query.toString()}` : ""}`);
     }, respond: (body) => request<{ success: boolean; response: "accepted" | "declined" }>("respond", body),
-    saveBlockouts: (blockoutDates, expectedUpdatedAt) => request("blockouts", { blockoutDates, expectedUpdatedAt }),
+    saveBlockouts: (blockoutDates, expectedUpdatedAt) => request<
+      Awaited<ReturnType<MyScheduleOperations["saveBlockouts"]>>
+    >("blockouts", { blockoutDates, expectedUpdatedAt }),
     acceptUnanswered: (afterScheduleId, dateRange) => request("accept-unanswered", {
       ...(afterScheduleId ? { afterScheduleId } : {}),
       ...(dateRange ? { dateRange } : {}),
     }),
+    loadAvailability: (options) => request<VolunteerAvailabilityRead>(availabilityPath(options)),
+    saveAvailability: (payload) => request<VolunteerAvailabilitySaveResult>("availability", {
+      recipientId: payload.recipientId,
+      occurrenceAvailability: payload.availability,
+      availabilityRevision: payload.availabilityRevision,
+      clearOccurrenceIds: payload.clearOccurrenceIds || [],
+    }),
+    saveSchedulingPreferences: (payload) => request<{
+      success: boolean;
+      schedulingPreferences: VolunteerSchedulingPreferences;
+      memberSnapshot: MyScheduleMember;
+    }>("preferences", payload),
   };
-  return { churchId: session.churchId, memberId: session.memberId, operations };
+  return { churchId: session.churchId, memberId: session.memberId, sessionKey: session.csrfToken, operations };
 };
+
+export const getVolunteerAvailability = (
+  session: VolunteerSession,
+  options: VolunteerAvailabilityReadOptions = {},
+) => {
+  const query = new URLSearchParams();
+  if (options.summary) query.set("summary", "1");
+  if (options.includeMemberSnapshot) query.set("includeMemberSnapshot", "1");
+  if (options.history) query.set("history", "1");
+  if (options.recipientId) query.set("recipientId", options.recipientId);
+  const search = query.toString();
+  const suffix = search ? `?${search}` : "";
+  return volunteerRequest<VolunteerAvailabilityRead>(
+    `availability${suffix}`,
+    undefined,
+    session.csrfToken,
+  );
+};
+
+export const submitVolunteerAvailability = (
+  session: VolunteerSession,
+  request: VolunteerAvailabilitySave,
+) => volunteerRequest<VolunteerAvailabilitySaveResult>(
+  "availability",
+  {
+    recipientId: request.recipientId,
+    occurrenceAvailability: request.availability,
+    availabilityRevision: request.availabilityRevision,
+    clearOccurrenceIds: request.clearOccurrenceIds || [],
+  },
+  session.csrfToken,
+);
 
 export const volunteerRequestKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)))
   .map((value) => value.toString(16).padStart(2, "0")).join("");

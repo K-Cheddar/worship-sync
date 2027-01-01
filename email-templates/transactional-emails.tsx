@@ -478,10 +478,15 @@ type ScheduleAssignmentEmailProps = {
     when: string;
     positionName: string;
     teamName: string;
+    responseStatus?: "accepted" | "pending";
   }[];
   /** One click = the answer. Both cover every service listed. */
   acceptUrl: string;
   declineUrl: string;
+  /** A single response-page action for a confirmation follow-up. */
+  reviewUrl?: string;
+  confirmationFollowUp?: boolean;
+  serviceReminder?: boolean;
   /** Where to see everything, for anyone who does have an account. */
   scheduleUrl: string;
 };
@@ -509,28 +514,41 @@ export function ScheduleAssignmentEmail({
   assignments,
   acceptUrl,
   declineUrl,
+  reviewUrl,
+  confirmationFollowUp = false,
+  serviceReminder = false,
   scheduleUrl,
 }: ScheduleAssignmentEmailProps) {
   const churchDisplay = churchName.trim() || "your church";
   const greeting = memberFirstName.trim() ? `Hi ${memberFirstName.trim()},` : "Hi,";
   const count = assignments.length;
-  const summary =
-    count === 1
+  const hasPendingReminderAssignments = serviceReminder && assignments.some((assignment) => assignment.responseStatus === "pending");
+  const summary = serviceReminder
+    ? hasPendingReminderAssignments
+      ? `Some assignments below still need your confirmation for the upcoming service at ${churchDisplay}.`
+      : `A reminder for your upcoming service at ${churchDisplay}.`
+    : confirmationFollowUp
+    ? "Your confirmation is still needed for the assignments below."
+    : count === 1
       ? "You are scheduled for one service."
       : `You are scheduled for ${count} services.`;
 
   return (
     <WorshipSyncEmailLayout
       previewText={summary}
-      title="You are on the schedule"
+      title={serviceReminder ? "Upcoming service reminder" : confirmationFollowUp ? "Please confirm your assignments" : "You are on the schedule"}
     >
       <Text style={bodyText}>{greeting}</Text>
       <Text style={bodyText}>
-        {summary} Let{" "}
-        <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>
+        {serviceReminder ? summary : confirmationFollowUp ? summary : <>{summary} Let{" "}</>}{" "}
+        {!serviceReminder ? <><strong style={{ color: worshipSyncEmailBrand.textPrimary }}>
           {churchDisplay}
-        </strong>{" "}
-        know if you can make it.
+        </strong>{" "}</> : null}
+        {serviceReminder
+          ? "Review the service details and your response status below."
+          : confirmationFollowUp
+          ? " needs to know whether you can serve. Review the current assignments and respond below."
+          : "know if you can make it."}
       </Text>
       {assignments.map((assignment, index) => (
         <Section
@@ -555,30 +573,102 @@ export function ScheduleAssignmentEmail({
               .filter(Boolean)
               .join(" · ")}
           </Text>
+          {serviceReminder ? (
+            <Text style={{ ...digestListItemStyle, margin: "0 0 10px" }}>
+              {assignment.responseStatus === "accepted" ? "Confirmed" : "Confirmation needed"}
+            </Text>
+          ) : null}
         </Section>
       ))}
       <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
-        <Button href={acceptUrl} style={ctaButtonStyle}>
-          {count === 1 ? "Accept" : "Accept all"}
-        </Button>
-        <Button
-          href={declineUrl}
-          style={{ ...ctaButtonStyle, ...declineButtonStyle }}
-        >
-          {count === 1 ? "Decline" : "Decline all"}
-        </Button>
+        {serviceReminder ? (
+          <Button href={reviewUrl || scheduleUrl} style={ctaButtonStyle}>
+            {hasPendingReminderAssignments ? "Review & Respond" : "View Assignment"}
+          </Button>
+        ) : confirmationFollowUp ? (
+          <Button href={reviewUrl || scheduleUrl} style={ctaButtonStyle}>Review &amp; Respond</Button>
+        ) : <>
+          <Button href={acceptUrl} style={ctaButtonStyle}>
+            {count === 1 ? "Accept" : "Accept all"}
+          </Button>
+          <Button
+            href={declineUrl}
+            style={{ ...ctaButtonStyle, ...declineButtonStyle }}
+          >
+            {count === 1 ? "Decline" : "Decline all"}
+          </Button>
+        </>}
       </Section>
-      {count > 1 ? (
+      {!confirmationFollowUp && !serviceReminder && count > 1 ? (
         <Text style={{ ...finePrint, margin: "0 0 8px", textAlign: "center" }}>
           You can answer services separately on the next page.
         </Text>
       ) : null}
       <Text style={finePrint}>
-        You can also see everything at{" "}
+        {serviceReminder ? "See your schedule at " : "You can also see everything at "}
         <Link href={scheduleUrl} style={{ color: worshipSyncEmailBrand.accent }}>
           My schedule
         </Link>
-        . Turn these emails off anytime from your account menu in WorshipSync.
+        .{serviceReminder ? "" : " Turn these emails off anytime from your account menu in WorshipSync."}
+      </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type ReplacementInvitationEmailProps = {
+  churchName: string;
+  teamName: string;
+  memberFirstName: string;
+  serviceName: string;
+  when: string;
+  positionName: string;
+  acceptUrl: string;
+  declineUrl: string;
+};
+
+/** A leader-approved invitation that does not add the recipient to the schedule. */
+export function ReplacementInvitationEmail({
+  churchName,
+  teamName,
+  memberFirstName,
+  serviceName,
+  when,
+  positionName,
+  acceptUrl,
+  declineUrl,
+}: ReplacementInvitationEmailProps) {
+  const churchDisplay = churchName.trim() || "your church";
+  const greeting = memberFirstName.trim() ? `Hi ${memberFirstName.trim()},` : "Hi,";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`A replacement invitation for ${serviceName} at ${churchDisplay}`}
+      title="Invitation to serve"
+    >
+      <Text style={bodyText}>{greeting}</Text>
+      <Text style={bodyText}>
+        {churchDisplay} is inviting you to serve with {teamName.trim() || "a team"}.
+        This is an invitation, not an assignment. Your schedule will change only
+        if you accept and the invitation is still available.
+      </Text>
+      <Section style={{ margin: "0 0 20px" }}>
+        <Text style={{ ...bodyText, color: worshipSyncEmailBrand.textPrimary, margin: "0 0 4px", fontWeight: 600 }}>
+          {serviceName}
+        </Text>
+        <Text style={{ ...digestListItemStyle, margin: "0 0 2px" }}>{when}</Text>
+        <Text style={{ ...digestListItemStyle, margin: 0 }}>
+          {[teamName, positionName].filter(Boolean).join(" · ")}
+        </Text>
+      </Section>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={acceptUrl} style={ctaButtonStyle}>Accept invitation</Button>
+        <Button href={declineUrl} style={{ ...ctaButtonStyle, ...declineButtonStyle }}>
+          Decline
+        </Button>
+      </Section>
+      <Text style={finePrint}>
+        Opening either link will not change your schedule. Review the invitation
+        and confirm your response on the next page. It expires 48 hours after it
+        is sent or when the service starts, whichever comes first.
       </Text>
     </WorshipSyncEmailLayout>
   );
@@ -741,6 +831,207 @@ export function ScheduleResponsesDigestEmail({
         You receive these because you can edit this team. Turn them off anytime
         from your account menu in WorshipSync.
       </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type AvailabilityRequestEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+};
+
+export function AvailabilityRequestEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  responseDeadline,
+  memberFirstName,
+  availabilityUrl,
+}: AvailabilityRequestEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  const greeting = memberFirstName.trim() || "there";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`Share your ${periodLabel} availability for ${teamDisplay}`}
+      title="Share your availability"
+    >
+      <Text style={bodyText}>Hi {greeting},</Text>
+      <Text style={bodyText}>
+        Please share your availability for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {periodLabel ? ` for ${periodLabel}` : ""}. Your response is requested by {responseDeadline}.
+      </Text>
+      <Text style={bodyText}>Thank you for serving with {churchDisplay}.</Text>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={availabilityUrl} style={ctaButtonStyle}>
+          Share my availability
+        </Button>
+      </Section>
+      <Text style={finePrint}>
+        If the button does not work, copy and paste this link into your browser:
+      </Text>
+      <Text style={urlText}>
+        <Link href={availabilityUrl} style={{ color: worshipSyncEmailBrand.link }}>
+          {availabilityUrl}
+        </Link>
+      </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type AvailabilityReminderEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+};
+
+export function AvailabilityReminderEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  responseDeadline,
+  memberFirstName,
+  availabilityUrl,
+}: AvailabilityReminderEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  const greeting = memberFirstName.trim() || "there";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`Reminder to share your ${periodLabel} availability`}
+      title="Availability reminder"
+    >
+      <Text style={bodyText}>Hi {greeting},</Text>
+      <Text style={bodyText}>
+        Please share your availability for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {periodLabel ? ` for ${periodLabel}` : ""} by {responseDeadline} so we can prepare the schedule.
+      </Text>
+      <Text style={bodyText}>Thank you for serving with {churchDisplay}.</Text>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={availabilityUrl} style={ctaButtonStyle}>
+          Share my availability
+        </Button>
+      </Section>
+      <Text style={finePrint}>
+        If the button does not work, copy and paste this link into your browser:
+      </Text>
+      <Text style={urlText}>
+        <Link href={availabilityUrl} style={{ color: worshipSyncEmailBrand.link }}>
+          {availabilityUrl}
+        </Link>
+      </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type AvailabilitySummaryEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  volunteersRequested: number;
+  responsesReceived: number;
+  responsesOutstanding: number;
+  responseDeadline: string;
+  preparationDeadline: string;
+  reviewUrl: string;
+};
+
+export function AvailabilitySummaryEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  volunteersRequested,
+  responsesReceived,
+  responsesOutstanding,
+  responseDeadline,
+  preparationDeadline,
+  reviewUrl,
+}: AvailabilitySummaryEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  const countLine = (label: string, count: number) => (
+    <Text key={label} style={digestListItemStyle}>
+      <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{label}:</strong> {count}
+    </Text>
+  );
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`${responsesReceived} of ${volunteersRequested} volunteers responded for ${periodLabel}`}
+      title="Availability update"
+    >
+      <Text style={bodyText}>
+        Availability collection is in progress for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {periodLabel ? ` for ${periodLabel}` : ""} at {churchDisplay}.
+      </Text>
+      <Section style={{ margin: "0 0 18px" }}>
+        {countLine("Volunteers requested", volunteersRequested)}
+        {countLine("Responses received", responsesReceived)}
+        {countLine("Responses outstanding", responsesOutstanding)}
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Response deadline:</strong> {responseDeadline}
+        </Text>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Schedule preparation deadline:</strong> {preparationDeadline}
+        </Text>
+      </Section>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={reviewUrl} style={ctaButtonStyle}>
+          Review availability in WorshipSync
+        </Button>
+      </Section>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type DraftReadyNotificationEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  filledPositions: number;
+  requiredPositions: number;
+  unfilledPositions: number;
+  reviewUrl: string;
+};
+
+export function DraftReadyNotificationEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  filledPositions,
+  requiredPositions,
+  unfilledPositions,
+  reviewUrl,
+}: DraftReadyNotificationEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`${periodLabel} ${teamDisplay} schedule is ready for review`}
+      title="Schedule draft ready"
+    >
+      <Text style={bodyText}>
+        Your {periodLabel} schedule for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {churchDisplay ? ` at ${churchDisplay}` : ""} has been prepared automatically.
+      </Text>
+      <Section style={{ margin: "0 0 18px" }}>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Assignments filled:</strong> {filledPositions} of {requiredPositions}
+        </Text>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Positions still open:</strong> {unfilledPositions}
+        </Text>
+      </Section>
+      <Text style={bodyText}>Review the draft, make any needed changes, and publish when it is ready.</Text>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={reviewUrl} style={ctaButtonStyle}>Review schedule draft</Button>
+      </Section>
     </WorshipSyncEmailLayout>
   );
 }

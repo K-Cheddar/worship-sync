@@ -44,6 +44,7 @@ import ChatLauncher from "../../../chat/ChatLauncher";
 import { useChat } from "../../../chat/ChatContext";
 
 const ACCOUNT_TRIGGER_MAX_W = "max-w-[10rem]";
+const isResponsiveCompactVariant = (variant: string) => variant === "responsiveCompact";
 
 const getInstanceLabel = (instance: Instance) =>
   instance.name?.trim() ||
@@ -294,7 +295,7 @@ const UserSection = ({
           className={accountTriggerClassName}
           aria-label={accountAriaLabel}
         >
-          {variant === "compact" || variant === "toolbarCompact" ? (
+          {variant === "compact" || variant === "responsiveCompact" || variant === "toolbarCompact" ? (
             <div data-testid="toolbar-account-summary" className="flex min-w-0 items-center gap-2 whitespace-nowrap max-md:w-full max-md:max-w-[6.5rem] max-md:flex-col max-md:items-center max-md:gap-0.5 max-md:whitespace-normal">
               <span data-testid="toolbar-sync-summary" className="contents max-md:inline-flex max-md:min-w-[4.5rem] max-md:items-center max-md:justify-center max-md:gap-1 max-md:whitespace-nowrap">
                 {syncPending ? (
@@ -401,7 +402,7 @@ const UserSection = ({
                 {toolbarFirstName || fullDisplayName || "—"}
               </span>
               {churchLine ? (
-                <span className={`w-full truncate text-xs text-gray-300 max-w-28 ${variant === "responsiveCompact" ? "max-lg:hidden" : ""}`}>
+                <span className={`w-full truncate text-xs text-gray-300 max-w-28 ${isResponsiveCompactVariant(variant) ? "max-lg:hidden" : ""}`}>
                   {churchLine}
                 </span>
               ) : null}

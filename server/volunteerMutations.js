@@ -8,7 +8,7 @@ import {
 // callers share these commit-time membership/publication checks.
 export const createVolunteerMutations = ({
   COLLECTIONS, requireFirestore, getDoc, updateDocFields, nowIso, httpError,
-  enqueueSchedule, enqueueMember,
+  enqueueSchedule, enqueueMember, scheduleAssignmentGenerationFor = () => "",
 }) => {
   const nextUpdatedAt = (previous) => {
     const current = nowIso();
@@ -55,16 +55,23 @@ export const createVolunteerMutations = ({
       if (member || actorUid || !(schedule.guests || []).some((guest) => guest.guestId === memberId)) {
         assertMember(member, { churchId, memberId, actorUid });
       }
-      const currentTargets = targets || Object.entries(schedule.assignments || {})
+      const currentTargets = (targets || Object.entries(schedule.assignments || {})
         .flatMap(([occurrenceId, row]) => Object.keys(row || {})
-          .map((cellKey) => ({ occurrenceId, cellKey })));
-      const { responses, applied } = applyAssignmentResponses(schedule, {
+          .map((cellKey) => ({ occurrenceId, cellKey }))))
+        .filter((target) => {
+          if (!target.assignmentGenerationBound) return true;
+          const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[target.occurrenceId]?.[target.cellKey] || "");
+          return scheduleAssignmentGenerationFor(memberId, assignmentCreatedAt) ===
+            String(target.assignmentGeneration || "");
+        });
+      const { responses, applied, changed, changedTargets } = applyAssignmentResponses(schedule, {
         memberId, targets: currentTargets, response,
         respondedAt: nowIso(), readHolder: readAssignmentCellHolderId,
       });
       if (!applied) {
         throw httpError(409, "This assignment changed. Your team lead will be in touch.");
       }
+      if (!changed) return { schedule: { scheduleId, ...schedule }, applied, changed, changedTargets };
       const patch = {
         responses, updatedAt: nextUpdatedAt(schedule.updatedAt),
         ...(actorUid || actorId ? { updatedByUid: actorUid || actorId } : {}),
@@ -72,7 +79,7 @@ export const createVolunteerMutations = ({
       // Replace the field, not a recursive merge of response rows.
       if (transaction) transaction.update(scheduleRef, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
-      return { schedule: { scheduleId, ...schedule, ...patch }, applied };
+      return { schedule: { scheduleId, ...schedule, ...patch }, applied, changed, changedTargets };
     };
     return db
       ? db.runTransaction(mutate)
@@ -110,5 +117,36 @@ export const createVolunteerMutations = ({
       : enqueueMember(memberId, () => mutate(null));
   };
 
-  return { writeAssignmentResponses, saveBlockouts };
+  const saveSchedulingPreferences = async ({
+    churchId, memberId, actorUid, servingFrequency, recurringAvailability,
+    expectedUpdatedAt, authorize, actorId,
+  }) => {
+    const db = requireFirestore();
+    const mutate = async (transaction) => {
+      await authorize?.(transaction);
+      const ref = db?.collection(COLLECTIONS.teamRosterMembers).doc(memberId);
+      const snapshot = transaction ? await transaction.get(ref) : null;
+      const member = transaction
+        ? (snapshot.exists ? snapshot.data() : null)
+        : await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+      assertMember(member, { churchId, memberId, actorUid });
+      if ((member.updatedAt || "") !== expectedUpdatedAt) {
+        throw httpError(409, "Your scheduling preferences changed somewhere else. Review the latest values and save again.");
+      }
+      const patch = {
+        servingFrequency,
+        recurringAvailability,
+        updatedAt: nextUpdatedAt(member.updatedAt),
+        ...(actorUid || actorId ? { updatedByUid: actorUid || actorId } : {}),
+      };
+      if (transaction) transaction.update(ref, patch);
+      else await updateDocFields(COLLECTIONS.teamRosterMembers, memberId, patch);
+      return { member: { memberId, ...member, ...patch } };
+    };
+    return db
+      ? db.runTransaction(mutate)
+      : enqueueMember(memberId, () => mutate(null));
+  };
+
+  return { writeAssignmentResponses, saveBlockouts, saveSchedulingPreferences };
 };

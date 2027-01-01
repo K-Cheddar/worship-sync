@@ -1,16 +1,20 @@
 import crypto from "node:crypto";
 import { normalizeUsPhoneNumber, smsConsentIdForChurchPhone, withSmsConsentMutationLock } from "./smsConsent.js";
+import { isPublicTwilioCallbackUrl, validateTwilioWebhookSignatureForConfiguredTokens } from "./smsProvider.js";
 
 export const TWILIO_INBOUND_PATH = "/api/webhooks/twilio/sms-inbound";
 
 export const resolveTwilioInboundCallbackUrl = ({ env = process.env } = {}) => {
   const configured = String(env.TWILIO_INBOUND_CALLBACK_URL || "").trim();
-  if (configured) return configured;
+  if (configured && isPublicTwilioCallbackUrl(configured)) return configured;
   if (env.NODE_ENV === "production") {
-    const error = new Error("TWILIO_INBOUND_CALLBACK_URL must be set in production.");
+    const error = new Error(configured
+      ? "TWILIO_INBOUND_CALLBACK_URL must be a valid public HTTPS URL in production."
+      : "TWILIO_INBOUND_CALLBACK_URL must be set in production.");
     error.statusCode = 503;
     throw error;
   }
+  if (configured) return configured;
   const baseUrl = String(env.AUTH_APP_BASE_URL || "https://www.worshipsync.net").replace(/\/$/, "");
   return `${baseUrl}${TWILIO_INBOUND_PATH}`;
 };
@@ -57,36 +61,66 @@ export const createSmsInboundWebhookHandler = ({
   requireFirestore,
   setDoc,
   validateSignature,
+  getAuthTokensForAccount,
+  getAuthTokenForAccount,
   getAuthToken,
   getCallbackUrl,
 }) => async (req, res) => {
   try {
-    const valid = validateSignature({
-      authToken: getAuthToken(),
+    const accountSid = String(req.body?.AccountSid || "").trim();
+    const authTokens = typeof getAuthTokensForAccount === "function"
+      ? await getAuthTokensForAccount(accountSid)
+      : typeof getAuthTokenForAccount === "function"
+      ? await getAuthTokenForAccount(accountSid)
+      : getAuthToken?.();
+    const valid = validateTwilioWebhookSignatureForConfiguredTokens({
+      authTokens,
       signature: String(req.headers?.["x-twilio-signature"] || "").trim(),
       url: getCallbackUrl(req),
       params: req.body || {},
+      validateSignature,
     });
     if (!valid) return res.status(403).type("text/plain").send("Invalid webhook signature.");
 
+    if (!/^AC[0-9a-fA-F]{32}$/.test(accountSid)) return res.status(400).type("text/plain").send("Invalid inbound message.");
     const to = normalizeUsPhoneNumber(req.body?.To);
     const from = normalizeUsPhoneNumber(req.body?.From);
     const messageSid = String(req.body?.MessageSid || req.body?.SmsSid || "").trim();
     if (!to || !from || !messageSid) return res.status(400).type("text/plain").send("Invalid inbound message.");
-    const matches = await queryDocs(
-      COLLECTIONS.churchMessagingConfigs,
-      [{ field: "senderPhoneNumber", value: to }],
-      { limit: 2 },
-    );
+    const [currentMatches, legacyMatches] = await Promise.all([
+      queryDocs(
+        COLLECTIONS.churchMessagingConfigs,
+        [
+          { field: "twilioAccountSid", value: accountSid },
+          { field: "senderPhoneNumber", value: to },
+        ],
+        { limit: 2 },
+      ),
+      queryDocs(
+        COLLECTIONS.churchMessagingConfigs,
+        [
+          { field: "providerAccountId", value: accountSid },
+          { field: "senderPhoneNumber", value: to },
+        ],
+        { limit: 2 },
+      ),
+    ]);
+    const matches = [...new Map([...currentMatches, ...legacyMatches]
+      .map((config) => [config.id, config])).values()]
+      .filter((config) => (config.twilioAccountSid || config.providerAccountId) === accountSid);
     if (matches.length !== 1) return asTwiml(res);
 
     const config = matches[0];
     const churchId = String(config.id || "").trim();
-    if (!churchId || config.churchId !== churchId || normalizeUsPhoneNumber(config.senderPhoneNumber) !== to) return asTwiml(res);
+    if (!churchId || config.churchId !== churchId || (config.twilioAccountSid || config.providerAccountId) !== accountSid ||
+        normalizeUsPhoneNumber(config.senderPhoneNumber) !== to) return asTwiml(res);
     const commandId = hashValue(`${churchId}|${messageSid}`);
     const consentId = smsConsentIdForChurchPhone(churchId, from);
     if (!consentId) return asTwiml(res);
-    const keyword = normalizeTwilioSmsKeyword(req.body?.Body);
+    const optOutType = String(req.body?.OptOutType || "").trim().toUpperCase();
+    const keyword = ["STOP", "START", "HELP"].includes(optOutType)
+      ? optOutType
+      : normalizeTwilioSmsKeyword(req.body?.Body);
     const db = requireFirestore();
     const now = nowIso();
 
@@ -120,6 +154,7 @@ export const createSmsInboundWebhookHandler = ({
         transaction.create(commandRef, {
           commandId, churchId, messageSid,
           fromHash: hashValue(from), toHash: hashValue(to), keyword,
+          ...(optOutType ? { optOutType } : {}),
           result: update ? "applied" : "recorded", createdAt: now,
         });
       });
@@ -143,7 +178,9 @@ export const createSmsInboundWebhookHandler = ({
           await setDoc(COLLECTIONS.smsInboundCommands, commandId, {
             commandId, churchId, messageSid,
             fromHash: hashValue(from), toHash: hashValue(to), keyword,
-            result: keyword === "STOP" || keyword === "START" ? "applied" : "recorded",
+            ...(optOutType ? { optOutType } : {}),
+            result: keyword === "STOP" || (keyword === "START" && existing?.status === "opted_out" && hasValidPriorConsentEvidence(existing))
+              ? "applied" : "recorded",
             createdAt: now,
           }, { merge: false });
         }

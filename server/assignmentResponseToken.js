@@ -41,6 +41,7 @@ export const ASSIGNMENT_TOKEN_TTL_MS = 120 * 24 * 60 * 60 * 1000;
  * other member's answers.
  */
 const FIELDS = ["churchId", "scheduleId", "memberId"];
+const SCOPED_FIELDS = [...FIELDS, "operationId"];
 
 const encode = (value) => Buffer.from(String(value ?? "")).toString("base64url");
 const decode = (value) => Buffer.from(String(value ?? ""), "base64url").toString();
@@ -68,7 +69,9 @@ export const createAssignmentResponseToken = (
   payload,
   expiresAtMs,
 ) => {
-  const body = canonical(payload, expiresAtMs);
+  const body = payload?.operationId
+    ? [...SCOPED_FIELDS.map((field) => encode(payload?.[field])), String(expiresAtMs)].join(".")
+    : canonical(payload, expiresAtMs);
   return `${body}.${sign(secret, body)}`;
 };
 
@@ -81,7 +84,8 @@ export const createAssignmentResponseToken = (
  */
 export const readAssignmentResponseToken = (secret, token, nowMs = Date.now()) => {
   const parts = String(token || "").split(".");
-  if (parts.length !== FIELDS.length + 2) {
+  const scoped = parts.length === SCOPED_FIELDS.length + 2;
+  if (!scoped && parts.length !== FIELDS.length + 2) {
     return { valid: false, reason: "malformed" };
   }
   const signature = parts[parts.length - 1];
@@ -96,7 +100,8 @@ export const readAssignmentResponseToken = (secret, token, nowMs = Date.now()) =
     return { valid: false, reason: "signature" };
   }
 
-  const expiresAt = Number(parts[FIELDS.length]);
+  const tokenFields = scoped ? SCOPED_FIELDS : FIELDS;
+  const expiresAt = Number(parts[tokenFields.length]);
   if (!Number.isFinite(expiresAt)) {
     return { valid: false, reason: "malformed" };
   }
@@ -105,7 +110,7 @@ export const readAssignmentResponseToken = (secret, token, nowMs = Date.now()) =
   if (expiresAt <= nowMs) return { valid: false, reason: "expired" };
 
   const payload = {};
-  FIELDS.forEach((field, index) => {
+  tokenFields.forEach((field, index) => {
     payload[field] = decode(parts[index]);
   });
   if (FIELDS.some((field) => !payload[field])) {

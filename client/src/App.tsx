@@ -59,6 +59,7 @@ import {
   shouldShowStartupDiagnosticsPanel,
 } from "./utils/startupDiagnostics";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
+import { VolunteerNavigationGuardProvider } from "./pages/VolunteerNavigationGuard";
 import {
   getPlatformCapabilities,
   shouldKeepTimerMaintenanceForActiveTimer,
@@ -128,6 +129,7 @@ const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"), "app:song-lib
 
 // Planning / people
 const MySchedule = lazyRoute(() => import("./pages/MySchedule"), "app:my-schedule");
+const MyAvailability = lazyRoute(() => import("./pages/MyAvailability"), "app:my-availability");
 const More = lazyRoute(() => import("./pages/More"), "app:more");
 const Account = lazyRoute(() => import("./pages/Account"), "app:account");
 const Resources = lazyRoute(() => import("./pages/Resources"), "app:resources");
@@ -314,7 +316,7 @@ const RouteChunkSplash = ({
   );
 };
 
-export const AppRoutes = () => {
+const AppRoutesContent = () => {
   const context = useContext(GlobalInfoContext);
   const location = useLocation();
   const initialRoutePendingRef = useRef(true);
@@ -536,7 +538,15 @@ export const AppRoutes = () => {
                 path="/my-schedule"
                 element={
                   <AuthGate allowedKinds={["human"]}>
-                    <MySchedule />
+                    <MySchedule navigationGuardProvided />
+                  </AuthGate>
+                }
+              />
+              <Route
+                path="/my-availability"
+                element={
+                  <AuthGate allowedKinds={["human"]}>
+                    <MyAvailability navigationGuardProvided />
                   </AuthGate>
                 }
               />
@@ -786,6 +796,12 @@ const AppGlobalManagers: React.FC<{
     </>
   );
 };
+
+export const AppRoutes = () => (
+  <VolunteerNavigationGuardProvider>
+    <AppRoutesContent />
+  </VolunteerNavigationGuardProvider>
+);
 
 const App: React.FC = () => {
   const isReplicationOnlyDiagnosticMode =

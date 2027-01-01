@@ -122,7 +122,7 @@ function Fixture() {
       >
         <ToastProvider>
           <TeamsNavigationGuardProvider>
-            <main className="flex h-dvh min-h-0 flex-col overflow-hidden bg-gray-950 pb-[57px] text-white">
+            <main className="[--teams-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)] lg:[--teams-bottom-navigation-height:0px] flex h-dvh min-h-0 flex-col overflow-hidden bg-gray-950 text-white">
               <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div
                   data-testid="teams-page-scroll"
@@ -143,7 +143,7 @@ function Fixture() {
               </section>
               <div
                 data-testid="teams-bottom-navigation"
-                className="fixed inset-x-0 bottom-0 z-30 h-[57px] border-t border-gray-800 bg-gray-900"
+                className="fixed inset-x-0 bottom-0 z-30 h-[var(--teams-bottom-navigation-height)] border-t border-gray-800 bg-gray-900"
               />
             </main>
           </TeamsNavigationGuardProvider>

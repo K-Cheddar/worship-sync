@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { createSmsProviderForConfig } from "./smsProvider.js";
+import { createSmsProviderForConfig, getTwilioServerReadiness } from "./smsProvider.js";
+import { isChurchMessagingReady, normalizeChurchMessagingConfig } from "./churchMessagingConfig.js";
 
 export const SMS_CONSENT_VERSION = "2026-09-23-church-scoped";
 
@@ -257,20 +258,14 @@ export const sendSmsConsentVerificationCode = async ({
   if (smsConsentSender) {
     return smsConsentSender({ phoneNumber, code, challengeId });
   }
-
-  const provider = createSmsProviderForConfig({
-    config: {
-      ...config,
-      provider: "twilio",
-      messagingServiceId:
-        config?.messagingServiceId || process.env.TWILIO_MESSAGING_SERVICE_SID,
-      senderPhoneNumber:
-        config?.senderPhoneNumber ||
-        process.env.TWILIO_SMS_FROM_NUMBER ||
-        process.env.TWILIO_FROM_NUMBER ||
-        process.env.TWILIO_PHONE_NUMBER,
-    },
-  });
+  const normalizedConfig = normalizeChurchMessagingConfig(config, config?.churchId);
+  if (!isChurchMessagingReady(normalizedConfig) || !getTwilioServerReadiness({ config: normalizedConfig }).ready) {
+    const error = new Error("SMS messaging is not ready for this church.");
+    error.statusCode = 503;
+    error.code = "sms_provider_not_configured";
+    throw error;
+  }
+  const provider = createSmsProviderForConfig({ config: normalizedConfig });
   await provider.sendMessage({
     to: phoneNumber,
     body: `Your WorshipSync verification code is ${code}. It expires in 10 minutes.`,

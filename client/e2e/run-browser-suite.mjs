@@ -12,6 +12,7 @@ const allowedSuites = new Set([
   "modal-mobile-focus.mjs",
   "schedule-quick-member.mjs",
   "my-schedule-service-cards.mjs",
+  "volunteer-workspace-layout.mjs",
   "lyrics-editor-history.mjs",
   "service-plan-refresh.mjs",
   "unavailable-source-thumbnail-layering.mjs",
@@ -19,6 +20,12 @@ const allowedSuites = new Set([
   "current-service-viewer-layout.mjs",
   "availability-workspace.mjs",
   "team-availability-intake.mjs",
+  "schedule-publication-review.mjs",
+  "schedule-communication-center.mjs",
+  "schedule-replacement-candidates.mjs",
+  "schedule-staffing-filters.mjs",
+  "schedule-change-review.mjs",
+  "schedule-send-workflow.mjs",
 ]);
 if (!allowedSuites.has(suite)) {
   throw new Error(`Unknown browser suite: ${suite || "(missing)"}`);

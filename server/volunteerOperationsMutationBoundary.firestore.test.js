@@ -6,7 +6,7 @@ import { FieldPath, getFirestore } from "firebase-admin/firestore";
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 import { createVolunteerOperations } from "./volunteerOperations.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 
 const fixture = async (run, { beforeCommit, beforeCommitEveryAttempt = false, nowIso = () => new Date().toISOString() } = {}) => {

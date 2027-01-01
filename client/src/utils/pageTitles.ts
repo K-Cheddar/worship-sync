@@ -35,12 +35,15 @@ export const getPageTitle = (pathname: string): string => {
   if (pathname === "/workstation/operator")
     return title("Workstation Operator");
   if (pathname === "/my-schedule") return title("My Schedule");
+  if (pathname === "/my-availability") return title("My Schedule");
   if (pathname.startsWith("/account")) return title("Account");
   if (pathname.startsWith("/teams-and-services")) {
     if (pathname.startsWith("/teams-and-services/messages"))
       return title("Messages");
     if (pathname.startsWith("/teams-and-services/schedules"))
       return title("Schedules");
+    if (pathname.startsWith("/teams-and-services/scheduling"))
+      return title("Scheduling automation");
     if (pathname.startsWith("/teams-and-services/members"))
       return title("Members");
     if (pathname.startsWith("/teams-and-services/positions"))

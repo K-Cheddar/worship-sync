@@ -18,6 +18,7 @@ type AppToolbarProps = {
   toolbarLogos?: ChurchToolbarLogoUrls | null;
   churchName?: string | null;
   actions?: ReactNode;
+  navigation?: ReactNode;
   centerBrand?: ReactNode;
   extraMenuItems?: MenuItemType[];
   mobileNavigation?: (menuItems: MenuItemType[]) => ReactNode;
@@ -38,6 +39,7 @@ const AppToolbar = ({
   toolbarLogos,
   churchName,
   actions,
+  navigation,
   centerBrand,
   extraMenuItems,
   mobileNavigation,
@@ -69,7 +71,7 @@ const AppToolbar = ({
       )}
     >
       <div className="flex min-w-0 items-center gap-1 justify-self-start sm:gap-3">
-        {showNavigation ? (
+        {navigation !== undefined ? navigation : showNavigation ? (
           <HomeToolbarMenu
             extraMenuItems={extraMenuItems}
             mobileMenuRenderer={mobileNavigation}

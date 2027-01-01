@@ -33,7 +33,14 @@ import {
   ensureTeamScheduleForPeriod,
   getNotificationIntents,
   getTeamsBootstrap,
+  getTeamScheduleCommunicationReadiness,
+  getTeamScheduleEmailOperation,
+  getTeamScheduleEmailOperations,
+  authorizeTeamScheduleEmail,
+  getSchedulingAutomation,
+  previewSchedulingCycle,
   listServicePlans,
+  reviewTeamScheduleEmail,
   sendTeamSchedule,
   publishTeamSchedule,
   unpublishTeamSchedule,
@@ -49,8 +56,10 @@ import {
   removeTeamScheduleGuest,
 } from "../../api/auth";
 import type { TeamSchedulePayload } from "../../api/auth";
+import type { ScheduleEmailOperationStatus } from "../../api/auth";
 import type {
   NotificationIntent,
+  PublishedScheduleNotificationStatus,
   TeamRecord,
   TeamSchedule,
   TeamScheduleSummary,
@@ -182,10 +191,69 @@ jest.mock("../../api/auth", () => ({
   updateTeamRosterMemberProfile: jest.fn(),
   manageVolunteerPersonalAccess: jest.fn().mockResolvedValue({ enabled: false }),
   getTeamsBootstrap: jest.fn(),
+  getSchedulingAutomation: jest.fn().mockResolvedValue({ success: true, savedCycle: null, savedActions: [] }),
+  previewSchedulingCycle: jest.fn(),
+  getChurchMessagingStatus: jest.fn().mockResolvedValue({
+    success: true,
+    messaging: {
+      churchId: "church-test",
+      setupStatus: "not_configured",
+      senderPhoneNumber: "",
+      registrationStatus: "not_configured",
+      configurationVerificationStatus: "not_configured",
+      providerReady: false,
+      manualSmsEnabled: false,
+      manualSmsAvailable: false,
+      automaticSmsAuthorized: false,
+      automaticSmsServerGateEnabled: false,
+      automaticSmsAvailable: false,
+      automaticSmsReadinessMessage: "",
+      revision: 0,
+      updatedAt: "",
+      problems: [],
+    },
+  }),
   getTeamScheduleDetail: jest.fn(),
+  getTeamScheduleChangeSummary: jest.fn().mockResolvedValue({
+    success: true,
+    scheduleId: "schedule-test",
+    scheduleRevision: "",
+    state: "ready",
+    summary: {
+      baselineSource: "publication",
+      baselineCreatedAt: "",
+      scheduleRevision: "",
+      changeCount: 0,
+      affectedVolunteerCount: 0,
+      categoryCounts: {
+        newAssignments: 0,
+        removedAssignments: 0,
+        reassignedSlots: 0,
+        positionChanges: 0,
+        positionNameChanges: 0,
+        serviceChanges: 0,
+      },
+    },
+  }),
+  getTeamScheduleChangeDetails: jest.fn().mockResolvedValue({
+    success: true,
+    scheduleId: "schedule-test",
+    scheduleRevision: "",
+    state: "ready",
+    changes: [],
+  }),
   getTeamSchedulePublicLink: jest.fn(),
   getTeamAvailabilityManagementData: jest.fn().mockResolvedValue({ success: true, members: [] }),
   ensureTeamScheduleForPeriod: jest.fn(),
+  reviewTeamScheduleEmail: jest.fn(),
+  getTeamScheduleCommunicationReadiness: jest.fn().mockResolvedValue({
+    success: true, email: { status: "available", message: "Email is configured; a live processor run is required.",
+      processorMode: "live-required", automaticSettingsRequired: false },
+    sms: { status: "requires_setup", message: "Text provider setup is waiting for approval.", automaticSettingsRequired: false },
+  }),
+  getTeamScheduleEmailOperation: jest.fn(),
+  getTeamScheduleEmailOperations: jest.fn().mockResolvedValue({ success: true, operations: [] }),
+  authorizeTeamScheduleEmail: jest.fn(),
   sendTeamSchedule: jest.fn(),
   publishTeamSchedule: jest.fn(),
   unpublishTeamSchedule: jest.fn(),
@@ -251,11 +319,25 @@ jest.mock("../../context/churchServiceTimeZone", () => ({
 }));
 
 const mockGetTeamsBootstrap = jest.mocked(getTeamsBootstrap);
+const mockGetSchedulingAutomation = jest.mocked(getSchedulingAutomation);
+const mockPreviewSchedulingCycle = jest.mocked(previewSchedulingCycle);
 const mockGetTeamScheduleDetail = jest.mocked(getTeamScheduleDetail);
 const mockGetTeamSchedulePublicLink = jest.mocked(getTeamSchedulePublicLink);
 const mockEnsureTeamScheduleForPeriod = jest.mocked(ensureTeamScheduleForPeriod);
 const mockGetNotificationIntents = jest.mocked(getNotificationIntents);
 const mockSendTeamSchedule = jest.mocked(sendTeamSchedule);
+const mockReviewTeamScheduleEmail = jest.mocked(reviewTeamScheduleEmail);
+const mockGetTeamScheduleCommunicationReadiness = jest.mocked(getTeamScheduleCommunicationReadiness);
+const mockAuthorizeTeamScheduleEmail = jest.mocked(authorizeTeamScheduleEmail);
+const mockGetTeamScheduleEmailOperation = jest.mocked(getTeamScheduleEmailOperation);
+const mockGetTeamScheduleEmailOperations = jest.mocked(getTeamScheduleEmailOperations);
+const makeTestScheduleEmailOperation = (): ScheduleEmailOperationStatus => ({
+  operationId: "scheduled-email-test-operation", state: "pending", authorizedAt: "2026-11-04T12:00:00.000Z",
+  updatedAt: "2026-11-04T12:00:00.000Z", completedAt: "", retryAt: "",
+  progress: { total: 1, accepted: 0, alreadyCovered: 0, queued: 1, processing: 0, waitingToRetry: 0,
+    suppressed: 0, failed: 0, needsReview: 0 },
+  recipients: [{ memberId: "member-avery", memberName: "Avery", status: "queued" }],
+});
 const mockPublishTeamSchedule = jest.mocked(publishTeamSchedule);
 const mockUnpublishTeamSchedule = jest.mocked(unpublishTeamSchedule);
 const mockListServicePlans = jest.mocked(listServicePlans);
@@ -280,6 +362,45 @@ const mockCreateTeamRosterMember = jest.mocked(createTeamRosterMember);
 const mockCreateTeamSchedule = jest.mocked(createTeamSchedule);
 const mockAddTeamSchedulePositionSlot = jest.mocked(addTeamSchedulePositionSlot);
 const mockRemoveTeamSchedulePositionSlot = jest.mocked(removeTeamSchedulePositionSlot);
+
+const mockPublicationReviewStatus = (scheduleId: string, scheduleUpdatedAt = "") => {
+  const review = (published: boolean): PublishedScheduleNotificationStatus => ({
+    enabled: true,
+    channels: { email: true, sms: false },
+    effectiveChannel: "email",
+    effectiveChannelSource: "church",
+    emailServerGateEnabled: true,
+    emailProviderReady: true,
+    smsServerGateEnabled: true,
+    smsMessagingReady: true,
+    published,
+    actionState: published ? "pending" : "",
+    publicationReviewRevision: {
+      churchId: "church-1",
+      teamId: "team-main",
+      scheduleId,
+      scheduleUpdatedAt,
+      churchSettingsRevision: 1,
+      teamSettingsRevision: 0,
+      channelSettingsRevision: 1,
+      smsAuthorizationRevision: 0,
+      messagingConfigRevision: 1,
+      reviewedAt: "2026-11-04T12:00:00.000Z",
+      hasExistingAction: published,
+      configuredChannels: { email: true, sms: false },
+      willQueueChannels: { email: !published, sms: false },
+    },
+  });
+  mockGetNotificationIntents.mockImplementation(async () => ({
+    success: true,
+    intents: [],
+    nextCursor: "",
+    limit: 20,
+    publishedScheduleNotification: review(
+      mockPublishTeamSchedule.mock.calls.some(([, id]) => id === scheduleId),
+    ),
+  }));
+};
 const mockUpdateTeam = jest.mocked(updateTeam);
 const lazyRouteTestControl = jest.requireMock("../../utils/lazyRoute")
   .__testControl as {
@@ -402,6 +523,63 @@ const baseBootstrap: TestTeamsBootstrap = {
   services: [],
   schedules: [],
 };
+
+const schedulingSettings = {
+  frequency: "monthly" as const,
+  preparationDay: 24,
+  availabilityRequestLeadDays: 14,
+  followUpAfterDays: 3,
+  leaderSummaryAfterDays: 3,
+  availabilityResponseLeadDays: 3 as const,
+  upcomingServiceReminderAfterDays: 7,
+  localExecutionTime: "09:00",
+  publicationPolicy: "manual" as const,
+};
+
+const schedulingAutomationResponse = (teamId: string | null) => ({
+  success: true,
+  churchId: "church-1",
+  team: teamId ? { teamId, name: teamId === "team-main" ? "Main Team" : "Second Team" } : null,
+  serviceTimeZone: "America/New_York",
+  defaults: {
+    settingsId: "church-defaults",
+    churchId: "church-1",
+    teamId: null,
+    scopeType: "church_defaults",
+    settings: schedulingSettings,
+    revision: 1,
+    availabilityAutomationEnabled: false,
+    availabilityFormCreationEnabled: false,
+    availabilityEmailDeliveryEnabled: false,
+    availabilityRequestNotificationChannel: "off",
+    availabilityFollowUpNotificationChannel: "off",
+    assignmentConfirmationFollowUpNotificationChannel: "off",
+    upcomingServiceReminderNotificationChannel: "off",
+    automaticPublishedScheduleNotificationsEnabled: false,
+    automaticAssignmentConfirmationFollowUpsEnabled: false,
+    automaticUpcomingServiceRemindersEnabled: false,
+    automaticDraftPreparationEnabled: false,
+    automaticSmsDeliveryEnabled: false,
+  },
+  override: teamId ? {
+    settingsId: `override-${teamId}`,
+    churchId: "church-1",
+    teamId,
+    scopeType: "team_override",
+    mode: "inherit",
+    settings: null,
+    revision: 0,
+  } : null,
+  effective: {
+    mode: "inherit",
+    enabled: true,
+    settings: schedulingSettings,
+    configurationRevision: "church:1",
+    source: "church",
+  },
+  savedCycle: null,
+  savedActions: [],
+}) as unknown as Awaited<ReturnType<typeof getSchedulingAutomation>>;
 
 const scheduleBootstrap: TestTeamsBootstrap = {
   success: true,
@@ -729,6 +907,7 @@ describe("Teams", () => {
       import("./pages/TeamsMicrophonesPage"),
       import("./pages/TeamsPlansPage"),
       import("./pages/TeamsSchedulesPage"),
+      import("./pages/SchedulingSettingsPage"),
       import("./pages/TeamsMembersPage"),
       import("./pages/TeamsPositionsPage"),
       import("./pages/TeamsFormsPage"),
@@ -756,6 +935,16 @@ describe("Teams", () => {
     mockGetTeamsBootstrap.mockResolvedValue(
       asTeamsBootstrapResponse(baseBootstrap),
     );
+    mockPreviewSchedulingCycle.mockResolvedValue({
+      success: true,
+      preview: {
+        cycle: { serviceTimeZone: "America/New_York" },
+        actions: [],
+        requestTiming: null,
+      },
+      savedCycle: null,
+      isUnsavedPreview: true,
+    } as unknown as Awaited<ReturnType<typeof previewSchedulingCycle>>);
     mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
     mockGetServicePlanMicrophones.mockResolvedValue({
       success: true,
@@ -769,6 +958,32 @@ describe("Teams", () => {
       nextCursor: "",
       limit: 20,
     });
+    mockGetTeamScheduleCommunicationReadiness.mockResolvedValue({
+      success: true,
+      scheduleId: "schedule-test",
+      email: { status: "available", message: "Email is configured; a live processor run is required.",
+        processorMode: "live-required", automaticSettingsRequired: false },
+      sms: { status: "requires_setup", message: "Text provider setup is waiting for approval.", automaticSettingsRequired: false },
+    });
+    mockAuthorizeTeamScheduleEmail.mockResolvedValue({ success: true, operation: makeTestScheduleEmailOperation() });
+    mockGetTeamScheduleEmailOperation.mockResolvedValue({ success: true, operation: makeTestScheduleEmailOperation() });
+    mockGetTeamScheduleEmailOperations.mockImplementation(async () => ({ success: true,
+      operations: mockAuthorizeTeamScheduleEmail.mock.calls.length ? [makeTestScheduleEmailOperation()] : [] }));
+    mockReviewTeamScheduleEmail.mockImplementation(async (_churchId, _scheduleId, memberIds = []) => ({
+      success: true,
+      channelAvailable: true,
+      unavailableReason: "",
+      recipients: [{ memberId: "member-avery", memberName: "Avery", eligible: true, reason: "",
+        assignmentCount: 1, totalAssignmentCount: 1, responseSummary: { accepted: 0, pending: 1, declined: 0 }, assignments: [] }],
+      selectedMemberIds: memberIds,
+      counts: { assigned: 1, eligible: 1, selected: memberIds.length, selectedAssignments: memberIds.length,
+        alreadyCovered: 0, emailUnavailable: 0, excluded: 0 },
+      reviewToken: memberIds.length ? "review-token" : "",
+      preview: memberIds.length ? { recipientMemberId: memberIds[0], recipientName: "Avery",
+        subject: "You are scheduled", text: "Schedule details and [personal response links]", assignmentCount: 1 } : null,
+      maxRecipientsPerAction: 200,
+      reviewExpiresAt: memberIds.length ? new Date(Date.now() + 5 * 60_000).toISOString() : "",
+    }));
     mockUpdateTeamScheduleAssignmentsBatch.mockImplementation(async (_churchId, _scheduleId, body) => ({
       success: true,
       schedule: {
@@ -1154,6 +1369,145 @@ describe("Teams", () => {
     expect(within(drawer).queryByRole("link", { name: "Services" })).not.toBeInTheDocument();
   });
 
+  it("redirects read-only users away from scheduling settings, including direct URLs", async () => {
+    renderTeams("/teams-and-services/scheduling", {
+      permissions: { teams: "view", services: "none", teamScopes: {} },
+      canEditTeams: false,
+      canEditTeam: jest.fn(() => false),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    await waitForTeamsBootstrap();
+    await waitFor(() => expect(screen.getByTestId("teams-location")).toHaveTextContent(
+      '"pathname":"/teams-and-services/schedules"',
+    ));
+    expect(jest.mocked(getSchedulingAutomation)).not.toHaveBeenCalled();
+  });
+
+  it("does not silently substitute another team for a scoped leader's unavailable team link", async () => {
+    renderTeams("/teams-and-services/scheduling?teamId=team-hidden", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => teamId === "team-main"),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team is unavailable or you don’t have edit access/i);
+    expect(jest.mocked(getSchedulingAutomation)).not.toHaveBeenCalled();
+  });
+
+  it("lets scoped leaders switch among only the teams they can edit", async () => {
+    const user = userEvent.setup();
+    const secondTeam = { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] };
+    const hiddenTeam = { teamId: "team-hidden", churchId: "church-1", name: "Hidden Team", memberIds: [] };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [...baseBootstrap.teams, secondTeam, hiddenTeam],
+    }));
+    mockGetSchedulingAutomation.mockImplementation(async (_churchId, options) =>
+      schedulingAutomationResponse(options?.teamId || null));
+    renderTeams("/teams-and-services/scheduling?teamId=team-main&period=2026-12", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => ["team-main", "team-second"].includes(teamId)),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    const teamSelect = await screen.findByRole("combobox", { name: /^Team/ });
+    await user.click(teamSelect);
+    expect(await screen.findByRole("option", { name: "Main Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Hidden Team" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Second Team" }));
+    await waitFor(() => expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "team-second", periodId: "2026-12", includeActivity: false,
+    }));
+  });
+
+  it("protects unsaved settings when changing the selected team", async () => {
+    const user = userEvent.setup();
+    const secondTeam = { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [...baseBootstrap.teams, secondTeam],
+    }));
+    mockGetSchedulingAutomation.mockImplementation(async (_churchId, options) =>
+      schedulingAutomationResponse(options?.teamId || null));
+    renderTeams("/teams-and-services/scheduling?teamId=team-main&period=2026-12", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    const teamSelect = await screen.findByRole("combobox", { name: /^Team/ });
+    const preparationDay = await screen.findByRole("spinbutton", { name: "Prepare the schedule by day" });
+    await user.clear(preparationDay);
+    await user.type(preparationDay, "20");
+    await user.click(teamSelect);
+    await user.click(await screen.findByRole("option", { name: "Second Team" }));
+
+    const confirmSwitch = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(confirmSwitch).toHaveTextContent(/discard them and leave/i);
+    await user.click(within(confirmSwitch).getByRole("button", { name: "Stay" }));
+    expect(mockGetSchedulingAutomation).not.toHaveBeenCalledWith("church-1", {
+      teamId: "team-second", periodId: "2026-12", includeActivity: false,
+    });
+    expect(screen.getByRole("spinbutton", { name: "Prepare the schedule by day" })).toHaveValue(20);
+  });
+
+  it("does not show a team selector to a leader with one editable team", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [
+        ...baseBootstrap.teams,
+        { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] },
+      ],
+    }));
+    mockGetSchedulingAutomation.mockResolvedValue(schedulingAutomationResponse("team-main"));
+    renderTeams("/teams-and-services/scheduling", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => teamId === "team-main"),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    await waitFor(() => expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "team-main", periodId: expect.any(String), includeActivity: false,
+    }));
+    expect(screen.queryByRole("combobox", { name: "Team" })).not.toBeInTheDocument();
+  });
+
+  it("keeps church defaults available to administrators before any teams exist", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...baseBootstrap, teams: [] }));
+    mockGetSchedulingAutomation.mockResolvedValue(schedulingAutomationResponse(null));
+    renderTeams("/teams-and-services/scheduling", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByText("Church defaults · no teams have been created yet")).toBeInTheDocument();
+    expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "", periodId: expect.any(String), includeActivity: false,
+    });
+    expect(await screen.findByText(/Select a team to calculate its cycle timing preview/)).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "Prepare the schedule by day" })).toBeEnabled();
+  });
+
+  it("rejects an administrator's stale team link instead of loading another team's settings", async () => {
+    renderTeams("/teams-and-services/scheduling?teamId=team-deleted", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team is unavailable/i);
+    expect(mockGetSchedulingAutomation).not.toHaveBeenCalled();
+  });
+
   it(
     "confirms before discarding unsaved microphone changes during sidebar navigation",
     async () => {
@@ -1430,7 +1784,7 @@ describe("Teams", () => {
     await user.keyboard("{Escape}");
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
     expect(mockGetTeamSchedulePublicLink).not.toHaveBeenCalled();
-    const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const cell = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     expect(cell).toBeDefined();
     await user.click(cell);
     await screen.findByRole("combobox", { name: /Vocal/i });
@@ -1579,13 +1933,13 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Range preset: Upcoming" }));
     await user.click(within(screen.getByTestId("range-preset-dropdown-options")).getByRole("button", { name: "Upcoming" }));
     await user.click(screen.getByRole("button", { name: "Next period" }));
-    const cell = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const cell = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     await user.click(cell);
     await screen.findByRole("combobox", { name: /Vocal/i });
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(screen.getAllByRole("button", { name: /Morgan/ }).length).toBeGreaterThan(0);
-    const secondVirtualSlot = (await screen.findAllByRole("button", { name: /Vocal, Empty/i }))[0];
+    const secondVirtualSlot = (await screen.findAllByRole("button", { name: /Vocal, Unassigned/i }))[0];
     await user.click(secondVirtualSlot);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1);
@@ -1775,8 +2129,8 @@ describe("Teams", () => {
 
     await user.click(screen.getByRole("button", { name: "Schedule: Fall Revival" }));
     await user.click(screen.getByRole("button", { name: /Current period/ }));
-    const octoberEmptySlots = await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
-    await user.click(octoberEmptySlots[0]);
+    const octoberUnassignedSlots = await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
+    await user.click(octoberUnassignedSlots[0]);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(mockEnsureTeamScheduleForPeriod.mock.calls[0][1]).toMatchObject({
@@ -1893,7 +2247,7 @@ describe("Teams", () => {
 
     const { unmount } = renderTeams();
     await waitForTeamsBootstrap();
-    const [slot] = await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
+    const [slot] = await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
     expect(slot).toBeDefined();
     await user.click(slot);
     await screen.findByRole("combobox", { name: /Saturday service Vocal/i });
@@ -2008,7 +2362,7 @@ describe("Teams", () => {
     mockEnsureTeamScheduleForPeriod.mockRejectedValue(new Error(message));
     mockUpdateTeamScheduleAssignment.mockResolvedValue({ success: true, schedule });
     renderTeams("/teams-and-services/schedules");
-    await user.click(await screen.findByRole("button", { name: /Existing one-time Vocal, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Existing one-time Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(persisted ? 1 : 0));
     await screen.findByText(persisted ? message : "Couldn't save this assignment. Your choice is still here. Retry the save when ready.");
@@ -2068,7 +2422,7 @@ describe("Teams", () => {
     mockSendTeamSchedule.mockResolvedValue({ success: true, sentAt: "2026-11-03T18:00:00.000Z", notified: 1, alreadyNotified: 0, unreachableMemberIds: [] });
     const view = renderTeams("/teams-and-services/schedules");
     expect(await screen.findByRole("button", { name: /Worship & Study Vocal, Avery/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Book Launch Vocal, Empty/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Book Launch Vocal, Unassigned/i })).toBeInTheDocument();
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
     expect(mockEnsureTeamScheduleForPeriod.mock.calls[0]?.[1]?.operatorSelectedScheduleId).toBe(saved.scheduleId);
     expect(screen.getByText("Nov 1, 2026 – Nov 30, 2026")).toBeInTheDocument();
@@ -2086,7 +2440,9 @@ describe("Teams", () => {
     expect(reconciledSchedule.microphoneAssignments).toEqual(saved.microphoneAssignments);
     expect(saved.assignments[combined.occurrenceId]).toEqual({ "position-vocal::0": { primaryMemberId: "member-avery" } });
     expect(saved.microphoneAssignments?.[combined.occurrenceId]).toEqual({ "position-vocal::0": ["mic-saved"] });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send schedule" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
+    await user.click(await screen.findByRole("button", { name: "Email" }));
     const initialEmailScope = screen.getByRole("status", { name: "Schedule message scope" });
     expect(initialEmailScope).toHaveTextContent(/Only assignments saved in this schedule are included/);
     expect(initialEmailScope).toHaveTextContent(/Sending won’t reconcile services, create assignments, or resolve conflicts/);
@@ -2095,19 +2451,23 @@ describe("Teams", () => {
     expect(excludedDates).not.toHaveTextContent("Book Launch");
     expect(excludedDates).toHaveTextContent("Worship");
     expect(excludedDates).toHaveTextContent("Study");
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: /Change channel/i }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
     await user.click(screen.getByRole("menuitem", { name: "Schedule history" }));
     const scheduleBrowser = await screen.findByRole("dialog", { name: "All schedules" });
     await user.click(within(scheduleBrowser).getByRole("button", { name: /Q4 2026/ }));
     await waitForScheduleGrid();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send schedule" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
+    await user.click(await screen.findByRole("button", { name: "Email" }));
     const historySendScope = screen.getByRole("status", { name: "Schedule message scope" });
     expect(historySendScope).toHaveTextContent(/current service preview/i);
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Worship");
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Study");
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Empty/i }));
+    await user.click(screen.getByRole("button", { name: /Change channel/i }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
+    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(staffingSummary).toHaveTextContent("2 / 3");
@@ -2117,7 +2477,7 @@ describe("Teams", () => {
     view.unmount();
     mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...scheduleBootstrap, schedules: [reconciledSchedule] }));
     renderTeams("/teams-and-services/schedules");
-    await screen.findByRole("button", { name: /Book Launch Vocal, Empty/i });
+    await screen.findByRole("button", { name: /Book Launch Vocal, Unassigned/i });
     await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalled());
     expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("status", { name: "Schedule staffing summary" })).toHaveTextContent("2 / 3");
@@ -2148,18 +2508,22 @@ describe("Teams", () => {
     expect(await screen.findByRole("button", { name: /Worship Vocal, Avery/i })).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/Worship are owned by multiple schedules/i);
     expect(screen.getByRole("button", { name: "Manage schedules" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Empty/i }));
+    await user.click(screen.getByRole("button", { name: /Power Up Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(mockUpdateTeamScheduleAssignment.mock.calls[0][1]).toBe(saved.scheduleId);
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send schedule" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
+    await user.click(await screen.findByRole("button", { name: "Email" }));
     const sendScope = screen.getByRole("status", { name: "Schedule message scope" });
     expect(sendScope).toHaveTextContent(/current service preview/i);
     expect(sendScope).toHaveTextContent("Saved assignments remain eligible to send.");
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Worship");
-    await user.click(screen.getByRole("button", { name: "Yes, send email" }));
-    await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", saved.scheduleId));
+    await user.click(await screen.findByRole("button", { name: "Review email" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
+    await waitFor(() => expect(mockAuthorizeTeamScheduleEmail).toHaveBeenCalledWith("church-1", saved.scheduleId, "review-token"));
+    expect(mockSendTeamSchedule).not.toHaveBeenCalled();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
   });
 
@@ -2255,9 +2619,9 @@ describe("Teams", () => {
     renderTeams();
     await waitForTeamsBootstrap();
 
-    expect(await screen.findByRole("button", { name: /Media Special 1 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Empty)/i })).toHaveLength(7);
+    expect(await screen.findByRole("button", { name: /Media Special 1 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Unassigned)/i })).toHaveLength(7);
     expect(screen.getByText("Oct 1, 2026 – Oct 31, 2026")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Sabbath Service on Oct 10/i })).toBeInTheDocument();
     expect(screen.getAllByText("Up next")).toHaveLength(1);
@@ -2275,17 +2639,17 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent(/7\s*Services/);
     expect(staffingSummary).toHaveTextContent("1 / 7");
     expect(staffingSummary).toHaveTextContent("6Positions open");
-    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Empty)/i })).toHaveLength(7);
-    expect(screen.getByRole("button", { name: /Media Special 1 Camera, Empty/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Empty/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Camera, (?:Morgan|Unassigned)/i })).toHaveLength(7);
+    expect(screen.getByRole("button", { name: /Media Special 1 Camera, Unassigned/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Media Special 2 Camera, Unassigned/i })).toBeInTheDocument();
 
-    const openCameraSlots = await screen.findAllByRole("button", { name: /Sabbath Service Camera, Empty/i });
+    const openCameraSlots = await screen.findAllByRole("button", { name: /Sabbath Service Camera, Unassigned/i });
     await user.click(openCameraSlots[0]);
     await user.click(await screen.findByRole("button", { name: /Assign Morgan/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(staffingSummary).toHaveTextContent("2 / 7");
     expect(staffingSummary).toHaveTextContent("5Positions open");
-    const anotherOpenCameraSlot = (await screen.findAllByRole("button", { name: /Sabbath Service Camera, Empty/i }))[0];
+    const anotherOpenCameraSlot = (await screen.findAllByRole("button", { name: /Sabbath Service Camera, Unassigned/i }))[0];
     await user.click(anotherOpenCameraSlot);
     await user.click(await screen.findByRole("button", { name: "Assign Morgan" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(2));
@@ -2423,7 +2787,7 @@ describe("Teams", () => {
     jest.useRealTimers();
   });
 
-  it("refreshes a changed service time while retaining its legacy key, assignments and equipment", async () => {
+  it("counts an enabled occurrence-added slot while refreshing a changed service time and retaining legacy data", async () => {
     jest.useFakeTimers({ advanceTimers: true });
     jest.setSystemTime(new Date("2026-11-03T12:00:00.000Z"));
     const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
@@ -2449,6 +2813,14 @@ describe("Teams", () => {
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent("1 / 2");
     expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(staffingSummary).toHaveTextContent("1 unassigned");
+    expect(staffingSummary).toHaveTextContent("1 awaiting response");
+    await user.click(screen.getByRole("button", { name: "Assignment filter: All assignments" }));
+    await user.click(await screen.findByRole("menuitem", { name: /Open positions/ }));
+    const additionalVocalSlot = () => screen.getAllByRole("cell").find((cell) =>
+      cell.querySelector(`[data-cell-key='${row.occurrenceId}|position-vocal::1']`),
+    );
+    expect(additionalVocalSlot()).toHaveAttribute("data-assignment-filter-match", "true");
     expect(screen.queryByText("Compare service changes")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Refresh schedule" }));
     await waitFor(() => expect(mockUpdateTeamSchedule).toHaveBeenCalledTimes(1));
@@ -2461,6 +2833,8 @@ describe("Teams", () => {
     expect(await screen.findByText("Schedule updated to match its services.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Worship Vocal 1, Avery/i })).toBeInTheDocument();
     expect(staffingSummary).toHaveTextContent("1 / 2");
+    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(additionalVocalSlot()).toHaveAttribute("data-assignment-filter-match", "true");
     expect(saved.occurrences?.[0]).toEqual(row);
   });
 
@@ -2563,7 +2937,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: /^October 2026 Oct 1/i }));
 
     expect(await screen.findByRole("button", { name: /Worship Experience Vocal, Morgan/i })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /Vocal, (?:Morgan|Empty)/i })).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: /Vocal, (?:Morgan|Unassigned)/i })).toHaveLength(5);
     expect(screen.queryByRole("button", { name: /Sabbath School & Worship Experience/i })).not.toBeInTheDocument();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
   });
@@ -2629,7 +3003,7 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    const emptyCells = await screen.findAllByRole("button", { name: /Worship Experience Vocal, Empty/i });
+    const emptyCells = await screen.findAllByRole("button", { name: /Worship Experience Vocal, Unassigned/i });
     expect(emptyCells).toHaveLength(5);
     await user.click(emptyCells[0]);
     await screen.findByRole("combobox", { name: /Worship Experience Vocal/i });
@@ -2827,14 +3201,14 @@ describe("Teams", () => {
 
     renderTeams();
     await waitForTeamsBootstrap();
-    await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i });
+    await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i });
     await waitFor(() => expect(mockEnsureTeamScheduleForPeriod).toHaveBeenCalledTimes(1));
 
-    await user.click((await screen.findAllByRole("button", { name: /Saturday service Vocal, Empty/i }))[0]);
+    await user.click((await screen.findAllByRole("button", { name: /Saturday service Vocal, Unassigned/i }))[0]);
     await user.click(await screen.findByRole("button", { name: "Assign Morgan" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
-    await user.click((await screen.findAllByRole("button", { name: /Saturday service Keys, Empty/i }))[0]);
+    await user.click((await screen.findAllByRole("button", { name: /Saturday service Keys, Unassigned/i }))[0]);
     await user.click(await screen.findByRole("button", { name: "Assign Avery" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(2));
 
@@ -3036,7 +3410,7 @@ describe("Teams", () => {
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
-    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\)/i });
+    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\)/i });
     await user.click(microphoneSelect);
     await user.click(await screen.findByRole("option", { name: /Lead vocal/i }));
     expect(mockUpdateTeamScheduleAssignmentMicrophones).not.toHaveBeenCalled();
@@ -3078,7 +3452,7 @@ describe("Teams", () => {
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
-    const iemSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\) IEM/i });
+    const iemSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\) IEM/i });
     await user.click(iemSelect);
     await user.click(await screen.findByRole("option", { name: /Stage pack/i }));
     expect(mockUpdateTeamScheduleAssignmentIems).not.toHaveBeenCalled();
@@ -3157,8 +3531,8 @@ describe("Teams", () => {
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
 
     const label = isMicrophone
-      ? /Microphone for Empty \(Vocal 2\)$/i
-      : /Microphone for Empty \(Vocal 2\) IEM$/i;
+      ? /Microphone for Unassigned \(Vocal 2\)$/i
+      : /Microphone for Unassigned \(Vocal 2\) IEM$/i;
     const selector = await screen.findByRole("combobox", { name: label });
     await user.click(selector);
     await waitFor(() => expect(mockGetServiceEquipment).toHaveBeenCalledTimes(isMicrophone ? 0 : 1));
@@ -3173,7 +3547,7 @@ describe("Teams", () => {
       : mockUpdateTeamScheduleAssignmentIems).not.toHaveBeenCalled();
     expect(screen.getByRole("combobox", { name: label })).toHaveTextContent(isMicrophone ? "Lead vocal" : "Stage pack");
 
-    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: "Assign Avery" }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
@@ -3243,7 +3617,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: /Add position/i }));
     await user.click(await screen.findByRole("menuitem", { name: /Add Vocal 2/i }));
     await waitFor(() => expect(mockAddTeamSchedulePositionSlot).toHaveBeenCalledTimes(1));
-    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Empty \(Vocal 2\)/i });
+    const microphoneSelect = await screen.findByRole("combobox", { name: /Microphone for Unassigned \(Vocal 2\)/i });
     await user.click(microphoneSelect);
     await user.click(await screen.findByRole("option", { name: "Lead vocal" }));
     expect(mockUpdateTeamScheduleAssignmentMicrophones).not.toHaveBeenCalled();
@@ -3340,7 +3714,7 @@ describe("Teams", () => {
     });
 
     const vocalMicrophone = await screen.findByRole("combobox", {
-      name: /Microphone for Empty \(Vocal\)/i,
+      name: /Microphone for Unassigned \(Vocal\)/i,
     });
     await user.click(vocalMicrophone);
     await user.click(await screen.findByRole("option", { name: /^Lead vocal$/i }));
@@ -3353,14 +3727,14 @@ describe("Teams", () => {
     });
     expect(
       screen.getByRole("combobox", {
-        name: /Microphone for Empty \(Vocal\)/i,
+        name: /Microphone for Unassigned \(Vocal\)/i,
       }),
     ).toHaveTextContent("Lead vocal");
 
     await act(async () => {
       resolveFirstSave({ success: true, schedule: afterKeysCleared });
     });
-    expect(screen.getByRole("combobox", { name: /Microphone for Empty \(Vocal\)/i })).toHaveTextContent("Lead vocal");
+    expect(screen.getByRole("combobox", { name: /Microphone for Unassigned \(Vocal\)/i })).toHaveTextContent("Lead vocal");
     expect(screen.getByRole("combobox", { name: /Microphone for Avery \(Keys\)/i })).toHaveTextContent("No microphone");
   });
 
@@ -3883,10 +4257,10 @@ describe("Teams", () => {
     ).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /Retry save/i })).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Sunday Vocal, Empty/i }),
+      screen.queryByRole("button", { name: /Sunday Vocal, Unassigned/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Sunday Keys, Empty/i }),
+      screen.queryByRole("button", { name: /Sunday Keys, Unassigned/i }),
     ).not.toBeInTheDocument();
     // outline-cyan-300/40 is only applied while justFilled is true.
     const justFilledCells = screen
@@ -4507,7 +4881,7 @@ describe("Teams", () => {
       await screen.findByRole("button", { name: /Sunday Vocal, Avery/i }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByRole("button", { name: /Sunday Keys, Empty/i }),
+      await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }),
     ).toBeInTheDocument();
   });
 
@@ -4581,7 +4955,7 @@ describe("Teams", () => {
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("button", { name: /Sunday Vocal, Morgan/i })).toBeInTheDocument();
 
-    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     expect(await screen.findByRole("button", { name: /Sunday Keys, Avery/i })).toBeInTheDocument();
     expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1);
@@ -4678,7 +5052,7 @@ describe("Teams", () => {
     expect(await screen.findByRole("heading", { name: /Schedule conflict/i })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
     expect(await screen.findByRole("button", { name: /Sunday Vocal, Avery/i })).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: /Sunday Keys, Empty/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Sunday Keys, Unassigned/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Undo move Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignmentsBatch).toHaveBeenCalledTimes(2));
@@ -5661,6 +6035,8 @@ describe("Teams", () => {
     expect(staffingSummary).toHaveTextContent(/1\s*Service/);
     expect(staffingSummary).toHaveTextContent("1 / 2");
     expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(staffingSummary).toHaveTextContent("1 unassigned");
+    expect(staffingSummary).toHaveTextContent("1 awaiting response");
     expect(screen.getByRole("progressbar", { name: "Staffing completion" })).toHaveAttribute("aria-valuemax", "2");
     expect(screen.getByRole("group", { name: "Schedule actions" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
@@ -5716,7 +6092,7 @@ describe("Teams", () => {
     }));
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent("0 / 2");
     expect(staffingSummary).toHaveTextContent("2Positions open");
@@ -5740,6 +6116,7 @@ describe("Teams", () => {
   });
 
   it("updates staffing totals from an incoming schedule SSE event", async () => {
+    const user = userEvent.setup();
     const occurrence = {
       occurrenceId: sundayOccurrenceId,
       serviceId: "service-sunday",
@@ -5763,27 +6140,55 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [schedule],
     }));
-
     renderTeams();
     await waitForScheduleGrid();
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
     expect(staffingSummary).toHaveTextContent("0 / 2");
+    await user.click(screen.getByRole("button", { name: "Assignment filter: All assignments" }));
+    await user.click(await screen.findByRole("menuitem", { name: /Open positions/ }));
+    const matchingCells = () => screen.getAllByRole("cell").filter(
+      (cell) => cell.getAttribute("data-assignment-filter-match") === "true",
+    );
+    expect(matchingCells()).toHaveLength(2);
     let scheduleStream: (typeof mockTeamsSseConnections)[number] | undefined;
     await waitFor(() => {
       scheduleStream = mockTeamsSseConnections.find(({ path }) => path.endsWith("/teams/stream"));
       expect(scheduleStream).toBeDefined();
     });
 
-    const incomingSchedule: TeamSchedule = {
+    const declinedSchedule: TeamSchedule = {
       ...schedule,
       assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-morgan" } } },
+      responses: { [sundayOccurrenceId]: { "position-vocal::0": { memberId: "member-morgan", response: "declined" } } },
     };
     act(() => {
-      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: incomingSchedule }));
+      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: declinedSchedule }));
     });
 
+    expect(staffingSummary).toHaveTextContent("0 / 2");
+    expect(staffingSummary).toHaveTextContent("2Positions open");
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 declined"));
+    expect(matchingCells()).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: "Show 1 declined" }));
+    expect(screen.getByRole("button", { name: "Assignment filter: Declined" })).toBeInTheDocument();
+    expect(matchingCells()).toHaveLength(1);
+
+    const acceptedSchedule: TeamSchedule = {
+      ...declinedSchedule,
+      responses: { [sundayOccurrenceId]: { "position-vocal::0": { memberId: "member-morgan", response: "accepted" } } },
+    };
+    act(() => {
+      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: acceptedSchedule }));
+    });
+
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 accepted"));
     expect(staffingSummary).toHaveTextContent("1 / 2");
-    expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(matchingCells()).toHaveLength(0);
+    expect(screen.getByText("No assignments match this filter. Select All assignments to clear it.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show 1 accepted" }));
+    expect(screen.getByRole("button", { name: "Assignment filter: Accepted" })).toBeInTheDocument();
+    expect(matchingCells()).toHaveLength(1);
   });
 
   it("publishes a Draft before opening send choices and keeps sending explicit", async () => {
@@ -5794,14 +6199,34 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
-    mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
+    mockPublishTeamSchedule.mockResolvedValue({
+      success: true,
+      schedule: published,
+      publicationOutcome: {
+        queued: true,
+        existing: false,
+        effectiveChannel: "email",
+        source: "church",
+        channels: { email: true, sms: false },
+        actionState: "pending",
+        reason: "queued",
+      },
+    });
     mockUnpublishTeamSchedule.mockResolvedValue({ success: true, schedule: draft });
     mockSendTeamSchedule.mockResolvedValue({
       success: true,
       sentAt: "2026-11-04T12:00:00.000Z",
       notified: 1,
       alreadyNotified: 0,
-      unreachableMemberIds: [],
+      alreadyNotifiedRecipientCount: 1,
+      eligibleRecipientCount: 3,
+      preferenceSkippedRecipientCount: 1,
+      pendingCount: 1,
+      failedCount: 1,
+      reviewRequiredCount: 1,
+      manualDeliveryReconciliationRequired: true,
+      unreachableMemberIds: ["member-unreachable"],
     });
 
     renderTeams();
@@ -5809,26 +6234,59 @@ describe("Teams", () => {
 
     expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
-    expect(screen.getByText(/Publish this Draft to make it visible to teammates/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Publish & Continue" })).toBeInTheDocument();
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Publish & Continue" }));
-    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
-    expect(await screen.findByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Published");
-    expect(await screen.findByText(/Email 1 person on this schedule\?/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Review volunteers for text messages/i })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
+    expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
+    await user.click(within(screen.getByRole("dialog", { name: "Review before publishing" }))
+      .getByRole("button", { name: "Publish & Continue" }));
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith(
+      "church-1", draft.scheduleId, expect.objectContaining({ reviewedAt: "2026-11-04T12:00:00.000Z" }),
+    ));
+    expect(await screen.findByRole("button", { name: "Email" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Text message" })).toBeInTheDocument();
+    expect(screen.getAllByText(/Schedule published\. Automatic email notifications were queued/i)).toHaveLength(2);
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Send schedule" }));
-    await user.click(screen.getByRole("button", { name: "Yes, send email" }));
-    await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
+    await user.click(screen.getByRole("button", { name: "Email" }));
+    await user.click(await screen.findByRole("button", { name: "Review email" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
+    await waitFor(() => expect(mockAuthorizeTeamScheduleEmail).toHaveBeenCalledWith("church-1", draft.scheduleId, "review-token"));
+    expect(mockSendTeamSchedule).not.toHaveBeenCalled();
+    expect(screen.getByText("Recipient status (1)")).toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", { name: "Unpublish" }));
+    expect(await screen.findByRole("dialog", { name: "Unpublish schedule?" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Unpublish schedule" }));
     await waitFor(() => expect(mockUnpublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
     expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
+  });
+
+  it("closes a publication review if the active church changes with the same schedule id", async () => {
+    const user = userEvent.setup();
+    const draft = { ...scheduleBootstrap.schedules[0], published: false };
+    const contextOverrides = { churchId: "church-1" };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      schedules: [draft],
+    }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
+
+    const view = renderTeams("/teams-and-services/schedules", contextOverrides);
+    await waitForScheduleGrid();
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
+
+    contextOverrides.churchId = "church-2";
+    view.rerenderWithCurrentTestState();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Review before publishing" })).not.toBeInTheDocument());
+    expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
   });
 
   it("offers Publish & Copy Link for a Draft and mints the link only after publishing", async () => {
@@ -5840,6 +6298,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
     mockGetTeamSchedulePublicLink.mockResolvedValue({
       success: true,
@@ -5851,7 +6310,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     await user.click(screen.getByRole("menuitem", { name: "Copy view-only link" }));
 
-    expect(await screen.findByRole("dialog", { name: "Publish schedule?" })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Publish & Copy Link" })).toBeInTheDocument();
     expect(mockGetTeamSchedulePublicLink).not.toHaveBeenCalled();
     const publishAndCopyButton = screen.getByRole("button", { name: "Publish & Copy Link" });
@@ -5862,7 +6321,9 @@ describe("Teams", () => {
     });
     fireEvent.click(publishAndCopyButton);
 
-    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith(
+      "church-1", draft.scheduleId, expect.objectContaining({ reviewedAt: "2026-11-04T12:00:00.000Z" }),
+    ));
     await waitFor(() => expect(mockGetTeamSchedulePublicLink).toHaveBeenCalledWith("church-1", draft.scheduleId));
     await expect(mockGetTeamSchedulePublicLink.mock.results[0]?.value).resolves.toMatchObject({
       publicToken: "published-schedule-token",
@@ -5886,6 +6347,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
     mockGetTeamSchedulePublicLink.mockResolvedValue({
       success: true,
@@ -5974,6 +6436,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [schedule],
     }));
+    if (action === "publish") mockPublicationReviewStatus(schedule.scheduleId, schedule.updatedAt || "");
     mockUpdateTeamScheduleAssignment.mockImplementationOnce(() => new Promise((resolve) => {
       finishAssignment = resolve;
     }));
@@ -5987,24 +6450,31 @@ describe("Teams", () => {
     });
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
-    const actionRequest = action === "publish" ? mockPublishTeamSchedule : mockSendTeamSchedule;
+    const actionRequest = action === "publish" ? mockPublishTeamSchedule : mockAuthorizeTeamScheduleEmail;
     if (action === "publish") {
-      await user.click(screen.getByRole("button", { name: "Publish" }));
-      await screen.findByRole("button", { name: "Publishing…" });
+      await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+      await screen.findByRole("dialog", { name: "Review before publishing" });
     } else {
       await user.click(screen.getByRole("button", { name: "Send schedule" }));
-      await user.click(screen.getByRole("button", { name: "Yes, send email" }));
+      const sendScheduleButton = screen.getByRole("button", { name: "Send schedule" }) as HTMLButtonElement;
       await waitFor(() => {
-        if (!(screen.getByRole("button", { name: "Yes, send email" }) as HTMLButtonElement).disabled) {
-          throw new Error("The email action has not entered its pending state.");
-        }
+        if (!sendScheduleButton.disabled) throw new Error("Send schedule stays disabled until the assignment save completes.");
       });
     }
     expect(actionRequest).not.toHaveBeenCalled();
+    const blockedControls = action === "publish"
+      ? [within(screen.getByRole("dialog", { name: "Review before publishing" }))
+        .getByRole("button", { name: "Checking settings…" })]
+      : [
+        screen.getAllByRole("combobox")[0],
+        screen.getByRole("button", { name: /Range preset:/ }),
+        screen.getByRole("button", { name: "More schedule actions" }),
+      ];
+    expect(blockedControls.every((control) => (control as HTMLButtonElement).disabled)).toBe(true);
     expect(screen.getAllByRole("combobox")[0]).toBeDisabled();
     expect(screen.getByRole("button", { name: /Range preset:/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: "More schedule actions" })).toBeDisabled();
@@ -6012,7 +6482,26 @@ describe("Teams", () => {
     await act(async () => {
       finishAssignment({ success: true, schedule: savedSchedule });
     });
-    await waitFor(() => expect(actionRequest).toHaveBeenCalledWith("church-1", schedule.scheduleId));
+    const confirmPublish = action === "publish"
+      ? await screen.findByRole("button", { name: "Publish & queue email" })
+      : null;
+    if (confirmPublish) await user.click(confirmPublish);
+    if (action === "send") {
+      await user.click(await screen.findByRole("button", { name: "Email" }));
+      await user.click(await screen.findByRole("button", { name: "Review email" }));
+      await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
+    }
+    const requestCalls = action === "publish"
+      ? mockPublishTeamSchedule.mock.calls
+      : mockAuthorizeTeamScheduleEmail.mock.calls;
+    await waitFor(() => expect(requestCalls).toHaveLength(1));
+    const requestArguments: unknown[] = [...requestCalls[0]];
+    expect(requestArguments[0]).toBe("church-1");
+    expect(requestArguments[1]).toBe(schedule.scheduleId);
+    const thirdArgumentMatches = action === "publish"
+      ? (requestArguments[2] as { reviewedAt?: string } | undefined)?.reviewedAt === "2026-11-04T12:00:00.000Z"
+      : requestArguments[2] === "review-token";
+    expect(thirdArgumentMatches).toBe(true);
   });
 
   it("blocks publication when an assignment save failed and explains what to resolve", async () => {
@@ -6029,10 +6518,10 @@ describe("Teams", () => {
     mockUpdateTeamScheduleAssignment.mockRejectedValueOnce(new Error("Network unavailable."));
 
     renderTeams();
-    await openVocalSlot(user, /Sunday Vocal, Empty/i);
+    await openVocalSlot(user, /Sunday Vocal, Unassigned/i);
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole("button", { name: "Publish" }));
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
 
     expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
     expect(await screen.findByText(/schedule changes haven't saved/i)).toBeInTheDocument();
@@ -6045,16 +6534,19 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockRejectedValue(new Error("The Team is archived."));
 
     renderTeams();
     await waitForScheduleGrid();
-    await user.click(screen.getByRole("button", { name: "Publish" }));
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+    await user.click(await screen.findByRole("button", { name: "Publish & queue email" }));
 
-    await screen.findByRole("status", { name: "Schedule lifecycle status" });
-    expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
-    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalled());
     expect(await screen.findByText("The Team is archived.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
+    expect(screen.getByRole("button", { name: "Review & Publish" })).toBeEnabled();
   });
 
   it("keeps New schedule and Send schedule actions available with send confirmation", async () => {
@@ -6083,10 +6575,12 @@ describe("Teams", () => {
     expect(await screen.findByRole("heading", { name: "New schedule" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Close" }));
     await waitForScheduleGrid();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send schedule" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
-    expect(await screen.findByText(/Email 1 person on this schedule\?/i)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Email" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Text message" })).toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "Schedule message scope" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
@@ -6130,7 +6624,7 @@ describe("Teams", () => {
     expect(within(membersDrawer).getByText(/Vocal.*Jul 5, 2026/i)).toBeInTheDocument();
   });
 
-  it("shows unique message attention counts and delivery status in the toolbar", async () => {
+  it("shows person-level communication counts in the toolbar and delivery details in the drawer", async () => {
     const user = userEvent.setup();
     const baseIntent: NotificationIntent = {
       intentId: "intent-pending",
@@ -6178,7 +6672,9 @@ describe("Teams", () => {
     await waitForScheduleGrid();
 
     await user.click(screen.getByRole("button", { name: /More schedule actions/i }));
-    expect(screen.getByRole("menuitem", { name: /Messages 2.*1 pending · 1 delivered · 1 failed/i })).toBeInTheDocument();
+    const messagesMenuItem = screen.getByRole("menuitem", { name: /Messages/i });
+    expect(messagesMenuItem).toHaveTextContent(/1 assigned person · contact status needs refresh/);
+    expect(messagesMenuItem).toHaveTextContent(/1 pending · 1 delivered · 1 failed/);
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("Needs a status check 1")).toBeInTheDocument();
     expect(screen.getByText("We couldn't confirm whether this text was sent · Volunteer: waiting")).toBeInTheDocument();
@@ -6337,7 +6833,7 @@ describe("Teams", () => {
     });
     retainedShadowRetry = undefined;
     renderTeams("/teams-and-services", {}, true);
-    await user.click(await screen.findByRole("button", { name: /Sunday Vocal, Empty/i }));
+    await user.click(await screen.findByRole("button", { name: /Sunday Vocal, Unassigned/i }));
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await openVocalSlot(user, /Sunday Vocal, Avery/i, "Add shadow");
     await user.click(screen.getByRole("option", { name: /^Morgan$/i }));
@@ -6381,7 +6877,7 @@ describe("Teams", () => {
     // Occupy the existing save queue before staging a shadow.
     if (scenario === "queued") {
       await waitForScheduleGrid();
-      await user.click(screen.getByRole("button", { name: /Sunday Keys, Empty/i }));
+      await user.click(screen.getByRole("button", { name: /Sunday Keys, Unassigned/i }));
       await user.click(await screen.findByRole("button", { name: /Assign Jordan/i }));
     }
     await openVocalSlot(user, /Sunday Vocal/i, "Add shadow");

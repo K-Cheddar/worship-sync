@@ -434,7 +434,11 @@ for (const firestore of [false, true]) {
   });
 }
 
-test("Firestore occurrence ownership transactions serialize overlapping creates and reject the loser", async (t) => {
+test("Firestore occurrence ownership transactions serialize overlapping creates and reject the loser", {
+  skip: process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator"
+    ? "uses a transaction simulator; the Firestore-backed ownership cases live in the emulator suite"
+    : false,
+}, async (t) => {
   const startsAt = "2026-10-10T12:00:00.000Z";
   const fixture = await createFixture("overlap", [service("combined", startsAt)]);
   t.after(() => setServerFirestoreForTests(null));

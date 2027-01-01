@@ -331,6 +331,11 @@ const ScheduleInitialSmsSendFlow = ({
       ) : null}
       {!loading && !loadError && schedule.published !== false ? (
         <>
+          {!dispatchEnabled && !visibleBatch ? (
+            <p role="status" className="rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100">
+              {dispatchReadinessMessage}
+            </p>
+          ) : null}
           <div className="flex flex-col gap-3 sm:flex-row">
             <SearchInput label="Search volunteers" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search by name" disabled={busy} />
             <p className="self-end pb-2 text-sm text-gray-400">Team scope: {teamName}</p>

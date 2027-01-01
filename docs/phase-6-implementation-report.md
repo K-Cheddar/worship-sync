@@ -1,7 +1,7 @@
 # Phase 6 implementation report
 
-**Branch:** `in-progress`  
-**Baseline:** `99b9a62`  
+**Branch:** `in-progress`
+**Baseline:** `99b9a62`
 **Status:** Implementation complete; targeted verification passed. The exhaustive failure, replica, and UI matrices requested for Phase 6E were not all run; see limitations below.
 
 ## Phase 6A — Focused Phase 5 stabilization

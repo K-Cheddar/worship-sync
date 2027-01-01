@@ -23,6 +23,7 @@ export interface DrawerProps {
   contentClassName?: string;
   /** Parent dialog surface for nested drawers; defaults to the controller root. */
   portalContainer?: HTMLElement | null;
+  onCloseAutoFocus?: React.ComponentProps<typeof SheetContent>["onCloseAutoFocus"];
 }
 
 const sizeClasses = {
@@ -72,6 +73,7 @@ const Drawer: React.FC<DrawerProps> = ({
   className,
   contentClassName = "overflow-auto flex-1 min-h-0",
   portalContainer,
+  onCloseAutoFocus,
 }) => {
   const overlayPortalContainer = useOverlayPortalContainer();
   useEffect(() => {
@@ -119,6 +121,7 @@ const Drawer: React.FC<DrawerProps> = ({
         onEscapeKeyDown={(e) => {
           if (!closeOnEscape) e.preventDefault();
         }}
+        onCloseAutoFocus={onCloseAutoFocus}
         aria-describedby={undefined}
       >
         {title || showCloseButton ? (

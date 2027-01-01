@@ -6,7 +6,7 @@ import type {
 import {
   compareTeamRosterMembersByScheduleDisplay,
   memberMatchesScheduleQuery,
-} from "../teamsUtils";
+} from "./scheduleRoster";
 import type { MemberAssignmentActionIssues } from "./MemberAssignmentSubmenu";
 
 export type ScheduleMemberPickerMember = {
@@ -284,6 +284,7 @@ export const buildScheduleMemberPickerMembers = ({
   getAssignmentActionIssues,
   getWarning,
   recommendationStats,
+  includeUnqualifiedMembers = false,
   filterByQuery = true,
 }: {
   members: TeamRosterMember[];
@@ -298,6 +299,8 @@ export const buildScheduleMemberPickerMembers = ({
   ) => MemberAssignmentActionIssues;
   getWarning?: (memberId: string) => string;
   recommendationStats?: Map<string, ScheduleMemberRecommendationStats>;
+  /** Include position-unqualified rows so an advisory review can explain exclusions. */
+  includeUnqualifiedMembers?: boolean;
   filterByQuery?: boolean;
 }): ScheduleMemberPickerMember[] => {
   const trimmedQuery = assignmentQuery.trim();
@@ -317,7 +320,7 @@ export const buildScheduleMemberPickerMembers = ({
 
   const filteredMembers = members
     .filter(
-      (member) => submenuMode || memberQualifiesForPosition(member, positionId),
+      (member) => includeUnqualifiedMembers || submenuMode || memberQualifiesForPosition(member, positionId),
     )
     .filter((member) => member.memberId !== currentPrimaryMemberId)
     .filter((member) => {

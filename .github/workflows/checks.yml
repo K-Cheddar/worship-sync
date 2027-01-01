@@ -142,6 +142,9 @@ jobs:
       - name: Run unauthenticated schedule quick-member browser fixture
         run: npm run test:e2e:schedule-quick-member --prefix client
 
+      - name: Run unified volunteer workspace browser fixture
+        run: npm run test:e2e:volunteer-workspace --prefix client
+
       - name: Build client for server browser integration
         env:
           # The fixture serves the API and built client from one HTTPS origin.
@@ -155,7 +158,7 @@ jobs:
         run: openssl req -x509 -newkey rsa:2048 -nodes -keyout client/local.worshipsync.net-key.pem -out client/local.worshipsync.net.pem -days 1 -subj "/CN=127.0.0.1"
 
       - name: Run server tests with Firestore emulator integration
-        run: npx --yes firebase-tools@15.13.0 emulators:exec --only firestore --project demo-worshipsync "npm run test:server"
+        run: npx --yes firebase-tools@15.13.0 emulators:exec --only firestore --project demo-worshipsync "npm run test:server:emulator"
 
   lint_typecheck:
     name: Client ESLint and TypeScript

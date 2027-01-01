@@ -66,7 +66,7 @@
     "jspdf-autotable": "^5.0.8",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.52.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^6.2.108",
     "postcss": "^8.5.28",
     "pouchdb-adapter-cordova-sqlite": "2.0.8",
     "pouchdb-browser": "^9.0.0",
@@ -97,6 +97,9 @@
   "overrides": {
     "resolve-url-loader": "5.0.0",
     "esbuild": "$esbuild",
+    "@grpc/grpc-js": "1.14.5",
+    "tar": "8.1.2",
+    "dompurify": "3.5.2",
     "electron-updater": {
       "semver": "7.8.6"
     }
@@ -142,6 +145,7 @@
     "test:e2e:modal-mobile-focus": "node e2e/run-browser-suite.mjs modal-mobile-focus.mjs",
     "test:e2e:schedule-quick-member": "node e2e/run-browser-suite.mjs schedule-quick-member.mjs",
     "test:e2e:my-schedule-cards": "node e2e/run-browser-suite.mjs my-schedule-service-cards.mjs",
+    "test:e2e:volunteer-workspace": "node e2e/run-browser-suite.mjs volunteer-workspace-layout.mjs",
     "test:e2e:lyrics-editor-history": "node e2e/run-browser-suite.mjs lyrics-editor-history.mjs",
     "test:e2e:service-plan-refresh": "node e2e/run-browser-suite.mjs service-plan-refresh.mjs",
     "test:e2e:song-library-responsive": "node e2e/song-library-responsive.mjs",
@@ -151,6 +155,12 @@
     "test:e2e:current-service-viewer-layout": "node e2e/run-browser-suite.mjs current-service-viewer-layout.mjs",
     "test:e2e:availability-workspace": "node e2e/run-browser-suite.mjs availability-workspace.mjs",
     "test:e2e:team-availability-intake": "node e2e/run-browser-suite.mjs team-availability-intake.mjs",
+    "test:e2e:schedule-publication-review": "node e2e/run-browser-suite.mjs schedule-publication-review.mjs",
+    "test:e2e:schedule-communication-center": "node e2e/run-browser-suite.mjs schedule-communication-center.mjs",
+    "test:e2e:schedule-replacement-candidates": "node e2e/run-browser-suite.mjs schedule-replacement-candidates.mjs",
+    "test:e2e:schedule-staffing-filters": "node e2e/run-browser-suite.mjs schedule-staffing-filters.mjs",
+    "test:e2e:schedule-change-review": "node e2e/run-browser-suite.mjs schedule-change-review.mjs",
+    "test:e2e:schedule-send-workflow": "node e2e/run-browser-suite.mjs schedule-send-workflow.mjs",
     "test:e2e:schedule-shadow-chip-layout": "node e2e/schedule-shadow-chip-layout.mjs",
     "test:e2e:resources-responsive": "node e2e/resources-responsive.mjs",
     "test:e2e:teams-responsive-navigation": "node --import tsx e2e/responsive-navigation.mjs",

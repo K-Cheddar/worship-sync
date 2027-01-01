@@ -1455,6 +1455,7 @@ export const useTeamsPageState = (
   const canViewServices = Boolean(context?.canViewServices);
   const canManageTeamAvailability =
     canEditTeams || pageData.teams.some((team) => canEditTeam(team.teamId));
+  const canManageScheduling = canManageTeamAvailability;
   const availableNavSections = useMemo(
     () =>
       getAvailableTeamsNavSections({
@@ -1462,8 +1463,9 @@ export const useTeamsPageState = (
         hasBroadTeamsReadAccess,
         canViewServices,
         canManageTeamAvailability,
+        canManageScheduling,
       }),
-    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability],
+    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability, canManageScheduling],
   );
 
   return useMemo(() => ({
@@ -1483,6 +1485,7 @@ export const useTeamsPageState = (
     canEditAnyTeam,
     canEditTeam,
     canManageTeamAvailability,
+    canManageScheduling,
     pageData,
     candidateRosterDataReady,
     candidateRosterScopeKey: identityScopeKey,
@@ -1525,6 +1528,7 @@ export const useTeamsPageState = (
     canEditAnyTeam,
     canEditTeam,
     canManageTeamAvailability,
+    canManageScheduling,
     pageData,
     candidateRosterDataReady,
     identityScopeKey,
