@@ -1,3 +1,16 @@
+## [2.60.1](https://github.com/K-Cheddar/worship-sync/compare/v2.60.0...v2.60.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **android:** restore branded launch and APK discovery ([1fa6ac4](https://github.com/K-Cheddar/worship-sync/commit/1fa6ac4f723aceb0ef1e34b43b630bdd779ee5bf))
+* close controller recovery and Bible permission gaps ([c710c6c](https://github.com/K-Cheddar/worship-sync/commit/c710c6c3c377d2e4b73ada0c1d8551b9aa48838c))
+* **controller:** preserve safe areas and recovery actions ([b40c58b](https://github.com/K-Cheddar/worship-sync/commit/b40c58b336a4ca901a89501ddb6f2d2e3bdcb5e9))
+* **email:** lead sign-in messages with code ([06f5885](https://github.com/K-Cheddar/worship-sync/commit/06f588552e4a09323f3c2f7cc009169f348e2db0))
+* harden sync recovery and mobile navigation ([6d5e621](https://github.com/K-Cheddar/worship-sync/commit/6d5e621a5ee3fc4c96724bf715c6c84e78ae276f))
+* improve database auth recovery banner ([09de511](https://github.com/K-Cheddar/worship-sync/commit/09de511c211c3a2702567e4ce95ce6833fcb89b3))
+* **sync:** recover bidirectional content replication ([46c34db](https://github.com/K-Cheddar/worship-sync/commit/46c34db93c99edfc4bd8875534da7dab18e0946e))
+
 # [2.60.0](https://github.com/K-Cheddar/worship-sync/compare/v2.59.2...v2.60.0) (2026-12-31)
 
 
