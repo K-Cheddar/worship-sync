@@ -1443,7 +1443,7 @@ const TeamsPlansCalendarPage = () => {
             effectiveOrganizeMode === "byDate" ? (
               <Button
                 type="button"
-                variant="primary"
+                variant="secondary"
                 svg={FilePlus}
                 iconSize="sm"
                 className="shrink-0"
@@ -1623,7 +1623,7 @@ const TeamsPlansCalendarPage = () => {
                         <div className="flex w-full justify-end md:w-auto md:shrink-0">
                           <Button
                             type="button"
-                            variant="primary"
+                            variant="secondary"
                             svg={FilePlus}
                             iconSize="sm"
                             className="shrink-0"
