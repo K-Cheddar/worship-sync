@@ -98,6 +98,7 @@ describe("subscribeToNativeRecovery", () => {
       window.dispatchEvent(new Event("pageshow"));
       window.dispatchEvent(new Event("focus"));
       nativeStateListener?.({ isActive: true });
+      jest.advanceTimersByTime(15_000);
     });
 
     expect(recover).toHaveBeenCalledTimes(1);
@@ -199,6 +200,53 @@ describe("subscribeToNativeRecovery", () => {
     });
 
     expect(recover).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it("waits for a bounded foreground grace period before asking sync to recover", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    jest.mocked(App.addListener).mockImplementation(
+      (() => Promise.resolve({ remove: jest.fn() } as never)) as typeof App.addListener,
+    );
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      jest.advanceTimersByTime(10_000);
+      window.dispatchEvent(new Event("pageshow"));
+      jest.advanceTimersByTime(14_999);
+    });
+
+    expect(recover).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+    expect(recover).toHaveBeenCalledWith({
+      reason: "foreground",
+      interruptedAt: expect.any(Number),
+      native: true,
+    });
+    unsubscribe();
+  });
+
+  it("preserves immediate browser foreground recovery", () => {
+    const recover = jest.fn();
+    const unsubscribe = subscribeToNativeRecovery(recover);
+
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      jest.advanceTimersByTime(10_000);
+      window.dispatchEvent(new Event("pageshow"));
+    });
+
+    expect(recover).toHaveBeenCalledWith({
+      reason: "foreground",
+      interruptedAt: expect.any(Number),
+      native: false,
+    });
     unsubscribe();
   });
 });

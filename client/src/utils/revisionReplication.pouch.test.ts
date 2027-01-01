@@ -1,6 +1,10 @@
 import "core-js/stable/structured-clone";
 import "fake-indexeddb/auto";
 import PouchDB from "pouchdb-browser";
+import {
+  getDeniedContentRecoveryState,
+  recordDeniedContentRecoveryNeeded,
+} from "./deniedContentReplication";
 import { installBoundedRevisionWrites } from "./revisionReplication";
 
 type PouchDatabaseWithQueue = PouchDB.Database & {
@@ -139,5 +143,77 @@ describe("bounded revision writes with PouchDB 9 IndexedDB", () => {
     expect(storedChanges.results).toHaveLength(9);
     expect(storedChanges.results.every((row) => row.doc?._deleted)).toBe(true);
     writer.restore();
+  });
+
+  it("resumes the same replication checkpoint after the source handle is recreated with the same pair and selector", async () => {
+    const source = database();
+    const target = database();
+    const localEdit = await target.put({
+      _id: "unsynced-local-edit",
+      type: "local-edit",
+      title: "Keep this change on the device",
+    });
+    await recordDeniedContentRecoveryNeeded(target);
+    await source.bulkDocs(Array.from({ length: 9 }, (_, index) => ({
+      _id: `checkpointed-${index}`,
+      type: "fixture",
+      title: `Checkpointed document ${index}`,
+    })));
+    const options = {
+      retry: false,
+      batch_size: 3,
+      selector: { type: "fixture" },
+    };
+    let cancelInterruptedReplication: () => void = () => {};
+    let committedCheckpoints = 0;
+    const interruptedReplication = source.replicate.to(target, options);
+    cancelInterruptedReplication = () => { interruptedReplication.cancel(); };
+    interruptedReplication.on(
+      "checkpoint" as any,
+      (event: { checkpoint?: unknown }) => {
+        if (!Object.prototype.hasOwnProperty.call(event, "checkpoint")) return;
+        committedCheckpoints += 1;
+        if (committedCheckpoints === 1) cancelInterruptedReplication();
+      },
+    );
+    await interruptedReplication;
+
+    const storedAfterInterruption = await target.allDocs();
+    const checkpointedRowsAfterInterruption = storedAfterInterruption.rows.filter(({ id }) =>
+      id.startsWith("checkpointed-"),
+    );
+    expect(committedCheckpoints).toBeGreaterThan(0);
+    expect(checkpointedRowsAfterInterruption.length).toBeGreaterThan(0);
+    expect(checkpointedRowsAfterInterruption.length).toBeLessThan(9);
+    const sourceName = source.name;
+    const targetName = target.name;
+    for (const closed of [source, target]) {
+      const index = databases.indexOf(closed);
+      if (index >= 0) databases.splice(index, 1);
+      await closed.close();
+    }
+
+    const renewedSource = new PouchDB(sourceName, { adapter: "idb" });
+    const reopenedTarget = new PouchDB(targetName, { adapter: "idb" });
+    databases.push(renewedSource, reopenedTarget);
+    const resumedResult = await renewedSource.replicate.to(reopenedTarget, options);
+    const storedAfterResume = await reopenedTarget.allDocs();
+    const checkpointedRowsAfterResume = storedAfterResume.rows.filter(({ id }) =>
+      id.startsWith("checkpointed-"),
+    );
+
+    expect(resumedResult.docs_written).toBeLessThan(9);
+    expect(checkpointedRowsAfterResume).toHaveLength(9);
+    expect(checkpointedRowsAfterResume.map(({ id }) => id).sort()).toEqual(
+      Array.from({ length: 9 }, (_, index) => `checkpointed-${index}`).sort(),
+    );
+    await expect(reopenedTarget.get("unsynced-local-edit")).resolves.toMatchObject({
+      _rev: localEdit.rev,
+      title: "Keep this change on the device",
+    });
+    await expect(getDeniedContentRecoveryState(reopenedTarget)).resolves.toMatchObject({
+      needsAudit: true,
+      auditSince: 0,
+    });
   });
 });

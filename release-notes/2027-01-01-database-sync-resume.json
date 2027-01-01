@@ -1,0 +1,7 @@
+{
+  "id": "database-sync-resume-recovery",
+  "date": "2027-01-01",
+  "type": "improved",
+  "title": "Resume database sync more reliably",
+  "description": "Healthy syncs keep running when you return, and interrupted pulls resume from saved checkpoints without restarting progress from zero."
+}

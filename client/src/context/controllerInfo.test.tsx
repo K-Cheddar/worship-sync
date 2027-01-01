@@ -38,6 +38,8 @@ import {
 } from "../utils/deniedContentReplication";
 import AppEntry from "../pages/AppEntry";
 
+const mockNativeRecoveryListeners: Array<(event: any) => void> = [];
+
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
   return {
@@ -52,6 +54,27 @@ jest.mock("../utils/startupDiagnostics", () => {
     })),
   };
 });
+
+jest.mock("../utils/nativeLifecycle", () => ({
+  subscribeToNativeRecovery: jest.fn((recover: (event: any) => void) => {
+    mockNativeRecoveryListeners.push(recover);
+    let wasOffline = false;
+    const onOffline = () => { wasOffline = true; };
+    const onOnline = () => {
+      if (!wasOffline) return;
+      wasOffline = false;
+      recover({ reason: "connectivity", interruptedAt: null });
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      const index = mockNativeRecoveryListeners.indexOf(recover);
+      if (index >= 0) mockNativeRecoveryListeners.splice(index, 1);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }),
+}));
 
 jest.mock("../utils/contentDatabaseRecovery", () => ({
   ...jest.requireActual("../utils/contentDatabaseRecovery"),
@@ -420,6 +443,7 @@ describe("ControllerInfoProvider", () => {
     recovery.setContentDatabaseRecoveryDeferred.mockReset();
     recovery.tryAcquireContentRecoveryLock.mockReset().mockResolvedValue(null);
     jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    mockNativeRecoveryListeners.length = 0;
     jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
@@ -663,6 +687,65 @@ describe("ControllerInfoProvider", () => {
     expect(reopenedDatabase.allDocs).toHaveBeenCalled();
     expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
     view.unmount();
+  });
+
+  it("continues initial pull progress across credential renewal and leaves a healthy resumed live sync alone", async () => {
+    completeInitialPullAutomatically = false;
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    act(() => {
+      initialPullHandles[0].emit("change", { pending: 10, docs: [{ _id: "first-batch" }] });
+      initialPullHandles[0].emit("change", { pending: 6, docs: [{ _id: "second-batch" }] });
+    });
+    expect(screen.getByTestId("progress")).toHaveTextContent("40");
+
+    await act(async () => {
+      initialPullHandles[0].emit("error", { status: 401, name: "unauthorized" });
+    });
+    await waitFor(() => expect(initialPullHandles).toHaveLength(2));
+    expect(screen.getByTestId("progress")).toHaveTextContent("40");
+    act(() => initialPullHandles[1].emit("change", {
+      pending: 5,
+      docs: [{ _id: "third-batch" }],
+    }));
+    expect(screen.getByTestId("progress")).toHaveTextContent("50");
+
+    const contentPulls = replicationCalls.filter(({ options }) =>
+      JSON.stringify(options?.selector) === JSON.stringify({ _id: { $ne: "media" } }),
+    );
+    expect(contentPulls).toHaveLength(2);
+    expect(contentPulls[1]).toMatchObject({
+      name: contentPulls[0].name,
+      targetName: contentPulls[0].targetName,
+      options: contentPulls[0].options,
+    });
+
+    await act(async () => initialPullHandles[1].emit("complete", { ok: true }));
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    act(() => liveSyncHandles[0].emit("paused"));
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({ reason: "foreground", interruptedAt: Date.now() - 15_000, native: true }));
+    expect(liveSyncHandles).toHaveLength(1);
+    expect(liveSyncHandles[0].cancel).not.toHaveBeenCalled();
+  });
+
+  it("shows an indeterminate resuming state when saved data makes a fresh progress baseline unreliable", async () => {
+    completeInitialPullAutomatically = false;
+    mockLocalItemDocs = [{ _id: "saved-local-document", type: "song" }];
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    expect(screen.getByTestId("progress")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent("resuming-database-content");
+    act(() => initialPullHandles[0].emit("change", {
+      pending: 20,
+      docs: [{ _id: "more-remote-data" }],
+    }));
+    expect(screen.getByTestId("progress")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent("resuming-database-content");
   });
 
   it("sets up guest mode from the bundled seed without a server session", async () => {
