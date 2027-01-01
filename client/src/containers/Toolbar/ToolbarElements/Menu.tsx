@@ -306,7 +306,7 @@ const ToolbarMenu = ({
           Home
         </div>
       ),
-      to: isGuest ? "/home" : "/",
+      to: "/home",
     },
     ...(isGuest
       ? [

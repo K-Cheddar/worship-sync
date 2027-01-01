@@ -5,51 +5,70 @@ export type BulkTemplatePreviewEntry = {
   serviceId: string;
 };
 
-export const calculateBulkTemplatePreview = ({
+/**
+ * Preview the exact occurrence set that can be sent to the create-only API.
+ * Default resolution deliberately follows the occurrence's primary service,
+ * which is also the service the server uses for a combined occurrence.
+ */
+export const calculateBulkTemplatePreview = <T extends BulkTemplatePreviewEntry>({
   entries,
   existingPlanKeys,
   services,
   useServiceDefaults,
+  templateId,
   availableTemplateIds,
-  templatesLoaded,
+  templatesReady,
 }: {
-  entries: BulkTemplatePreviewEntry[];
+  entries: T[];
   existingPlanKeys: ReadonlySet<string>;
   services: TeamService[];
   useServiceDefaults: boolean;
+  templateId?: string;
   availableTemplateIds: ReadonlySet<string>;
-  templatesLoaded: boolean;
+  templatesReady: boolean;
 }) => {
   const servicesById = new Map(services.map((service) => [service.serviceId, service]));
+  const eligibleEntries: Array<T & { templateId: string }> = [];
   let existing = 0;
   let noDefault = 0;
   let unavailableDefault = 0;
   let awaitingTemplateList = 0;
+
   for (const entry of entries) {
     if (existingPlanKeys.has(entry.planKey)) {
       existing += 1;
       continue;
     }
-    if (!useServiceDefaults) continue;
-    const templateId = servicesById.get(entry.serviceId)?.defaultPlanTemplateId?.trim();
-    if (!templateId) {
-      noDefault += 1;
-    } else if (!templatesLoaded) {
+    if (!templatesReady) {
       awaitingTemplateList += 1;
-    } else if (!availableTemplateIds.has(templateId)) {
-      unavailableDefault += 1;
+      continue;
     }
+
+    if (useServiceDefaults) {
+      const assignedTemplateId = servicesById.get(entry.serviceId)?.defaultPlanTemplateId?.trim();
+      if (!assignedTemplateId) {
+        noDefault += 1;
+        continue;
+      }
+      if (!availableTemplateIds.has(assignedTemplateId)) {
+        unavailableDefault += 1;
+        continue;
+      }
+      eligibleEntries.push({ ...entry, templateId: assignedTemplateId });
+      continue;
+    }
+
+    if (!templateId || !availableTemplateIds.has(templateId)) continue;
+    eligibleEntries.push({ ...entry, templateId });
   }
-  const available = entries.length - existing - noDefault - unavailableDefault;
-  const willCreate = useServiceDefaults && !templatesLoaded
-    ? Math.max(0, available - awaitingTemplateList)
-    : available;
+
   return {
     total: entries.length,
     existing,
     noDefault,
     unavailableDefault,
     awaitingTemplateList,
-    willCreate,
+    eligibleEntries,
+    willCreate: eligibleEntries.length,
   };
 };

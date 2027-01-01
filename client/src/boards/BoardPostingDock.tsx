@@ -104,7 +104,7 @@ export const BoardPostingDock = ({
         "z-10 shrink-0 bg-gray-950",
         !showBoardPost && !showYouTubeChat && "hidden",
         isCompact
-          ? "border-t border-gray-700 px-2 pt-1.5 pb-[max(0.5rem,var(--app-safe-area-bottom))]"
+          ? "border-t border-gray-700 px-2 pt-1.5 pb-2"
           : "border-t-0 px-3 py-0 shadow-[inset_0_1px_0_#374151]",
       )}
     >

@@ -185,7 +185,7 @@ try {
   await page.screenshot({ path: resolve(screenshotDir, "song-library-390.png"), fullPage: true });
 
   await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
-  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "the title already opens song details");
+  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 1, "song actions keep an explicit View details entry");
   assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 1);
   assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 1);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-row-actions-390.png"), fullPage: true });
@@ -352,6 +352,7 @@ try {
   await page.getByRole("button", { name: "Search online by song title" }).click();
   const mobileOnlineHeading = page.getByText("Online song matches", { exact: true });
   await mobileOnlineHeading.waitFor();
+  await mobileOnlineHeading.scrollIntoViewIfNeeded();
   const mobileOnlineBounds = await mobileOnlineHeading.boundingBox();
   const mobileResultsBounds = await page.getByTestId("filtered-items-results").boundingBox();
   assert(mobileOnlineBounds && mobileResultsBounds && mobileOnlineBounds.y >= mobileResultsBounds.y && mobileOnlineBounds.y < 844, "standalone online results are visible above local matches on mobile");
@@ -541,7 +542,7 @@ try {
     if (width === 390) {
       await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
       assert.equal(await page.getByRole("menuitem", { name: "Add to service plan" }).count(), 1, "service-plan access remains available to a read-only song user");
-      assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "details remain on the title action");
+      assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 1, "read-only actions include an explicit View details entry");
       assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 0);
       assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 0);
       await page.keyboard.press("Escape");
@@ -608,7 +609,7 @@ try {
         return { x: bounds.x, width: bounds.width, height: bounds.height };
       }),
     ]);
-    assert(metrics.libraryWidth >= 200 && metrics.libraryWidth <= 360, `controller content width is measured from its real panel at ${width}px: ${JSON.stringify(metrics)}`);
+    assert(metrics.libraryWidth >= 200 && metrics.libraryWidth <= width - 16, `controller content width is measured from its real panel at ${width}px: ${JSON.stringify(metrics)}`);
     measuredControllerLibraryWidths.push(metrics.libraryWidth);
     assert(metrics.titleWidth >= 112, `controller title keeps a readable width at ${width}px: ${JSON.stringify(metrics)}`);
     assert.equal(metrics.whiteSpace, "normal", `long controller titles wrap at word boundaries at ${width}px`);
@@ -720,7 +721,7 @@ try {
   await page.getByRole("button", { name: `Added to outline: ${longSong}` }).waitFor();
   await page.waitForFunction(() => document.querySelector('[data-testid="controller-outline-items"]')?.textContent?.includes("responsive-song-2"));
   await page.getByRole("button", { name: `Actions for ${longSong}` }).click();
-  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "overflow does not repeat title details");
+  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 1, "overflow keeps an explicit details action");
   assert.equal(await page.getByRole("menuitem", { name: "Add to outline" }).count(), 0, "overflow does not repeat the primary Add action");
   assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 1);
   assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 1);

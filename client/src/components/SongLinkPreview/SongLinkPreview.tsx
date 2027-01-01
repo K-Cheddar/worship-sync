@@ -12,16 +12,22 @@ import {
   formatYouTubeTimestamp,
   getYouTubeVideoReference,
 } from "../../utils/youtube";
+import { openExternalUrl } from "../../utils/openExternalUrl";
 import Button from "../Button/Button";
 import Modal from "../Modal/Modal";
+import { useRehearsalPlayback } from "../RehearsalPlayer/RehearsalPlaybackContext";
+import { buildYouTubePlaybackSource } from "../RehearsalPlayer/youtubePlaybackSource";
 
 type SongLinkPreviewProps = {
   link: SongLink;
   compact?: boolean;
+  songId?: string;
+  artist?: string;
 };
 
 const PREVIEW_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_PREVIEW_CACHE_ENTRIES = 200;
+let nextYouTubeRequestId = 0;
 const previewCache = new Map<
   string,
   { value: RichLinkPreview; expiresAt: number }
@@ -74,31 +80,13 @@ const segmentTimeLabel = (segment: SongLinkSegment) => {
     : `${start}–${formatYouTubeTimestamp(segment.endSeconds)}`;
 };
 
-const segmentDisplayLabel = (segment: SongLinkSegment) =>
-  segment.label?.trim() || segmentTimeLabel(segment);
-
 const segmentControlLabel = (segment: SongLinkSegment) => {
   const label = segment.label?.trim();
   return label ? `${label} · ${segmentTimeLabel(segment)}` : segmentTimeLabel(segment);
 };
 
-const buildYouTubePlayerUrl = (
-  embedUrl: string,
-  segment: SongLinkSegment | null,
-  fallbackStartSeconds?: number,
-) => {
-  const url = new URL(embedUrl);
-  url.searchParams.set("autoplay", "1");
-  url.searchParams.set("rel", "0");
-  const startSeconds = segment?.startSeconds ?? fallbackStartSeconds;
-  if (startSeconds) url.searchParams.set("start", String(startSeconds));
-  if (segment?.endSeconds !== undefined) {
-    url.searchParams.set("end", String(segment.endSeconds));
-  }
-  return url.toString();
-};
-
-const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
+const SongLinkPreview = ({ link, compact = false, songId, artist }: SongLinkPreviewProps) => {
+  const { playEntry } = useRehearsalPlayback();
   const reference = useMemo(() => getRichLinkReference(link.url), [link.url]);
   const youtube = useMemo(() => getYouTubeVideoReference(link.url), [link.url]);
   const [preview, setPreview] = useState<RichLinkPreview | null>(() =>
@@ -106,7 +94,6 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
   );
   const [previewFailed, setPreviewFailed] = useState(false);
   const [isPlayerOpen, setIsPlayerOpen] = useState(false);
-  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
 
   const segments = useMemo(
     () =>
@@ -171,20 +158,25 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
   const thumbnailUrl = preview?.thumbnailUrl || youtube?.thumbnailUrl;
   const canonicalUrl = preview?.canonicalUrl || youtube?.watchUrl || link.url;
   const embedUrl = preview?.embedUrl || youtube?.embedUrl;
-  const selectedSegment =
-    segments.find((segment) => segment.id === selectedSegmentId) ?? null;
-  const fullVideoStart = segments.length ? undefined : youtube?.startSeconds;
-  const playerUrl = embedUrl
-    ? isYouTube
-      ? buildYouTubePlayerUrl(embedUrl, selectedSegment, fullVideoStart)
-      : embedUrl
-    : "";
-  const modalTitle = selectedSegment
-    ? `${title} — ${segmentDisplayLabel(selectedSegment)}`
-    : title;
+  const playerUrl = isYouTube ? "" : embedUrl || "";
+  const modalTitle = title;
+  const externalUrl = isYouTube ? link.url : canonicalUrl;
   const openPlayer = (segmentId: string | null) => {
     if (!embedUrl) return;
-    setSelectedSegmentId(segmentId);
+    if (isYouTube) {
+      const source = buildYouTubePlaybackSource(link, { segmentId });
+      if (!source) return;
+      nextYouTubeRequestId += 1;
+      const entryKey = `song-link:${songId || link.id}:${link.id}:${nextYouTubeRequestId}`;
+      playEntry([{
+        entryKey,
+        songId: songId || link.id,
+        title,
+        ...(artist?.trim() ? { artist: artist.trim() } : preview?.creator ? { artist: preview.creator } : {}),
+        source,
+      }], entryKey);
+      return;
+    }
     setIsPlayerOpen(true);
   };
   const ProviderIcon = isYouTube ? Video : Music2;
@@ -311,9 +303,14 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
               </Button>
             ) : null}
             <a
-              href={canonicalUrl}
+              href={externalUrl}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(event) => {
+                if (!isYouTube) return;
+                event.preventDefault();
+                void openExternalUrl(externalUrl, { allowArbitraryHttps: true });
+              }}
               className="mt-0.5 inline-flex w-fit items-center gap-1 text-xs text-cyan-200 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
             >
               Open on {providerName}
@@ -350,7 +347,7 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
       )}
 
       <Modal
-        isOpen={isPlayerOpen}
+        isOpen={!isYouTube && isPlayerOpen}
         onClose={() => setIsPlayerOpen(false)}
         title={modalTitle}
         description={`${providerName} player for ${modalTitle}`}
@@ -360,12 +357,8 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
       >
         {playerUrl ? (
           <div
-            className={cn("w-full bg-black", isYouTube && "aspect-video min-h-[200px]")}
-            style={
-              isYouTube
-                ? undefined
-                : { height: `${preview?.embedHeight || 352}px`, minHeight: "152px" }
-            }
+            className="w-full bg-black"
+            style={{ height: `${preview?.embedHeight || 352}px`, minHeight: "152px" }}
           >
             <iframe
               key={playerUrl}
@@ -378,46 +371,19 @@ const SongLinkPreview = ({ link, compact = false }: SongLinkPreviewProps) => {
             />
           </div>
         ) : null}
-        {segments.length ? (
-          <div
-            className="flex flex-wrap gap-1.5 border-t border-gray-700 px-3 py-2"
-            aria-label="Choose a reference segment"
-          >
-            <Button
-              type="button"
-              variant="tertiary"
-              padding="px-2 py-1"
-              className="text-xs max-md:min-h-0"
-              isSelected={!selectedSegment}
-              onClick={() => setSelectedSegmentId(null)}
-            >
-              Full video
-            </Button>
-            {segments.map((segment) => (
-              <Button
-                key={segment.id}
-                type="button"
-                variant="tertiary"
-                padding="px-2 py-1"
-                className="max-w-full text-xs max-md:min-h-0"
-                isSelected={selectedSegment?.id === segment.id}
-                onClick={() => setSelectedSegmentId(segment.id)}
-              >
-                <span className="truncate">{segmentControlLabel(segment)}</span>
-              </Button>
-            ))}
-          </div>
-        ) : null}
         <div className="flex items-center justify-between gap-3 p-3">
           <p className="min-w-0 truncate text-xs text-gray-400">
-            {selectedSegment
-              ? segmentTimeLabel(selectedSegment)
-              : preview?.creator || link.label || providerName}
+            {preview?.creator || link.label || providerName}
           </p>
           <a
-            href={canonicalUrl}
+            href={externalUrl}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(event) => {
+              if (!isYouTube) return;
+              event.preventDefault();
+              void openExternalUrl(externalUrl, { allowArbitraryHttps: true });
+            }}
             className="inline-flex shrink-0 items-center gap-1 text-sm text-cyan-200 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             Open on {providerName}

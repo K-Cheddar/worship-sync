@@ -67,8 +67,10 @@ let mockState: {
 const renderOverlay = ({
   access = "full" as const,
   overlayPanel = "overlays" as const,
+  contentReady = true,
 }: {
   access?: "full" | "music" | "view";
+  contentReady?: boolean;
   overlayPanel?:
     | "overlays"
     | "boardPosts"
@@ -98,6 +100,7 @@ const renderOverlay = ({
       <ToolbarOverlay
         quickLinksDrawerOpen={false}
         onQuickLinksOpenChange={jest.fn()}
+        contentReady={contentReady}
       />
     </GlobalInfoContext.Provider>,
   );
@@ -191,6 +194,20 @@ describe("ToolbarOverlay", () => {
     expect(
       screen.getByRole("button", { name: "Generate Credits" }),
     ).toBeDisabled();
+  });
+
+  it("disables synchronized overlay actions while keeping display settings available", () => {
+    renderOverlay({ access: "full", overlayPanel: "credits", contentReady: false });
+
+    expect(screen.getByRole("button", { name: "Generate Credits" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Credits settings" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Quick Links" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Displays" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Overlays" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Board Posts" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Credits Editor" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Service Times" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open service plan" })).toBeDisabled();
   });
 
   it("dispatches setOverlayControllerPanel when switching tabs", () => {

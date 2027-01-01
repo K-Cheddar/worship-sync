@@ -3,5 +3,5 @@
   "date": "2026-12-31",
   "type": "improved",
   "title": "Reuse plan templates across services",
-  "description": "Set any church plan template as a service default and apply it to standalone or combined service plans."
+  "description": "Create plans in bulk from service defaults or any church template across standalone and combined services, while keeping existing plans unchanged."
 }

@@ -8,6 +8,7 @@ import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
 import { GlobalInfoContext } from "../context/globalInfo";
 
 const mockCredentialListeners: Array<(update: any) => void> = [];
+const mockNativeRecoveryListeners: Array<(event: any) => void> = [];
 
 jest.mock("../context/globalInfo", () => {
   const ReactModule = jest.requireActual("react");
@@ -20,6 +21,16 @@ jest.mock("../utils/environment", () => ({
   isCapacitorNative: () => (globalThis as any).__worshipSyncNative === true,
   usesHumanBearerAuthentication: () => false,
   isPackagedElectronRenderer: () => false,
+}));
+
+jest.mock("../utils/nativeLifecycle", () => ({
+  subscribeToNativeRecovery: jest.fn((recover: (event: any) => void) => {
+    mockNativeRecoveryListeners.push(recover);
+    return () => {
+      const index = mockNativeRecoveryListeners.indexOf(recover);
+      if (index >= 0) mockNativeRecoveryListeners.splice(index, 1);
+    };
+  }),
 }));
 
 jest.mock("../utils/couchDbCredentials", () => {
@@ -85,15 +96,17 @@ type MockPouchEvent = {
 };
 
 const createMockPouchEvent = (): MockPouchEvent => {
-  const listeners = new Map<string, (payload?: unknown) => void>();
+  const listeners = new Map<string, Array<(payload?: unknown) => void>>();
   const event: MockPouchEvent = {
     on: jest.fn(),
     cancel: jest.fn(),
-    emit: (eventName, payload) => listeners.get(eventName)?.(payload),
+    emit: (eventName, payload) => listeners.get(eventName)?.forEach((listener) => listener(payload)),
   };
   event.on.mockImplementation(
     (eventName: string, listener: (payload?: unknown) => void) => {
-      listeners.set(eventName, listener);
+      const current = listeners.get(eventName) ?? [];
+      current.push(listener);
+      listeners.set(eventName, current);
       return event;
     },
   );
@@ -159,6 +172,7 @@ describe("BoardSyncProvider auth gating", () => {
     (globalThis as any).__worshipSyncNative = false;
     (globalThis as any).__worshipSyncScopedCouchDbAuth = false;
     mockCredentialListeners.length = 0;
+    mockNativeRecoveryListeners.length = 0;
     mockPouchDB.mockReset();
     mockPouchDB.mockImplementation(() => ({
       info: jest.fn(async () => ({ update_seq: 0 })),
@@ -327,6 +341,208 @@ describe("BoardSyncProvider auth gating", () => {
     await act(async () => initialPulls[1].emit("complete"));
     await waitFor(() => expect(liveSyncs).toHaveLength(2));
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("requires a fresh post-resume board state and restarts an unfinished initial pull", async () => {
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        return {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+      }
+      const localDb = {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0, doc_count: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const live = createMockPouchEvent();
+          liveSyncs.push(live);
+          return live;
+        }),
+      };
+      localDbs.push(localDb);
+      return localDb;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "user-1",
+      loginState: "success",
+    });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+    await act(async () => initialPulls[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    act(() => liveSyncs[0].emit("paused"));
+
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+    await waitFor(() => expect(initialPulls).toHaveLength(2));
+    expect(liveSyncs[0].cancel).toHaveBeenCalledTimes(1);
+    expect(localDbs[0].close).toHaveBeenCalled();
+
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    const resumedAt = performance.now() - 1;
+    act(() => liveSyncs[1].emit("paused"));
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: resumedAt - 15_000,
+      resumedAt,
+      native: true,
+    }));
+    expect(initialPulls).toHaveLength(2);
+    view.unmount();
+  });
+
+  it("restarts a board pull interrupted before the initial replication reports activity", async () => {
+    const initialPulls: MockPouchEvent[] = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        return {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+      }
+      return {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0, doc_count: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => createMockPouchEvent()),
+      };
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "user-1",
+      loginState: "success",
+    });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+    const recover = mockNativeRecoveryListeners.at(-1)!;
+    act(() => recover({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+
+    await waitFor(() => expect(initialPulls).toHaveLength(2));
+    view.unmount();
+  });
+
+  it("keeps a progressing initial board pull when the connection is still connecting", async () => {
+    const initialPulls: MockPouchEvent[] = [];
+    mockPouchDB.mockImplementation((_name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        return {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+      }
+      return {
+        name: "worship-sync-boards-church-db",
+        info: jest.fn(async () => ({ update_seq: 0, doc_count: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => createMockPouchEvent()),
+      };
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "user-1",
+      loginState: "success",
+    });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+
+    const resumedAt = performance.now() - 1;
+    act(() => {
+      initialPulls[0].emit("active");
+      mockNativeRecoveryListeners.at(-1)?.({
+        reason: "foreground",
+        interruptedAt: Date.now() - 15_000,
+        resumedAt,
+        native: true,
+      });
+    });
+
+    expect(screen.getByTestId("status")).toHaveTextContent("connecting");
+    expect(initialPulls).toHaveLength(1);
+    view.unmount();
+  });
+
+  it("restarts a live board replication that is still starting after foreground return", async () => {
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        return {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+      }
+      const localDb = {
+        name,
+        info: jest.fn(async () => ({ update_seq: 0, doc_count: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const live = createMockPouchEvent();
+          liveSyncs.push(live);
+          return live;
+        }),
+      };
+      localDbs.push(localDb);
+      return localDb;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    const view = renderProvider({
+      database: "church-db",
+      churchId: "church-1",
+      userId: "user-1",
+      loginState: "success",
+    });
+    await waitFor(() => expect(initialPulls).toHaveLength(1));
+    await act(async () => initialPulls[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+
+    act(() => mockNativeRecoveryListeners.at(-1)?.({
+      reason: "foreground",
+      interruptedAt: Date.now() - 15_000,
+      resumedAt: performance.now() + 1,
+      native: true,
+    }));
+
+    await waitFor(() => expect(initialPulls).toHaveLength(2));
+    expect(liveSyncs[0].cancel).toHaveBeenCalledTimes(1);
+    expect(localDbs[0].close).toHaveBeenCalled();
+    view.unmount();
   });
 
   it("waits for the initial pull to stop before closing the board database", async () => {

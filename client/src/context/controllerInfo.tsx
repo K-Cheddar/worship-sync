@@ -52,6 +52,7 @@ import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import { getLocalDatabaseFailureMessage } from "../utils/startupMessages";
 import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
+import type { NativeRecoveryEvent } from "../utils/nativeLifecycle";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
   MAX_INITIAL_SESSION_RETRIES,
@@ -182,6 +183,7 @@ export type ControllerStartupInfo = {
     | "connecting-to-server"
     | "preparing-database-sync"
     | "synchronizing-database-content"
+    | "resuming-database-content"
     | "optimizing-offline-content"
     | "finalizing-initialization"
     | "reconnecting"
@@ -513,7 +515,23 @@ type StartupReplicationPhase =
   | "waiting"
   | "preparing"
   | "synchronizing"
+  | "resuming"
   | "finalizing";
+
+type ReplicationRecoverySignal = {
+  sessionKey: string;
+  databaseName: string;
+  state: "starting" | "active" | "idle" | "retrying" | "failed" | "complete";
+  lastStateAt: number;
+};
+
+type InitialPullProgressState = {
+  key: string;
+  maxPending: number | null;
+  hasDownloadedDocuments: boolean;
+  indeterminate: boolean;
+  lastProgress: number | null;
+};
 
 const sanitizeStartupDiagnostic = (error: unknown): string => {
   if (!error || typeof error !== "object") return "Unexpected error";
@@ -597,6 +615,8 @@ const ControllerInfoProvider = ({ children }: any) => {
     status: "connecting",
     retryCount: 0,
   });
+  const connectionStatusRef = useRef(connectionStatus);
+  connectionStatusRef.current = connectionStatus;
 
   const location = useLocation();
   const dispatch = useDispatch();
@@ -936,6 +956,11 @@ const ControllerInfoProvider = ({ children }: any) => {
   useEffect(() => {
     dbProgressSessionRef.current = databaseSessionKey;
     bibleProgressSessionRef.current = databaseSessionKey;
+    liveSyncRecoverySignalRef.current = null;
+    contentLiveSetupGenerationRef.current = null;
+    initialPullRecoverySignalRef.current = null;
+    initialPullAuthRecoveryRef.current = false;
+    initialPullProgressRef.current = null;
     bibleDbSessionRef.current = null;
     setDbProgress(null);
     setBibleDbProgress(null);
@@ -1281,6 +1306,11 @@ const ControllerInfoProvider = ({ children }: any) => {
   const syncGenerationRef = useRef(0);
   const contentReconnectRequestRef = useRef<Promise<void> | null>(null);
   const contentReconnectRequestedAgainRef = useRef(false);
+  const liveSyncRecoverySignalRef = useRef<ReplicationRecoverySignal | null>(null);
+  const contentLiveSetupGenerationRef = useRef<number | null>(null);
+  const initialPullRecoverySignalRef = useRef<ReplicationRecoverySignal | null>(null);
+  const initialPullAuthRecoveryRef = useRef(false);
+  const initialPullProgressRef = useRef<InitialPullProgressState | null>(null);
   const syncBatchSizeRef = useRef<number>(
     getReplicationOptions(isCapacitorNative()).contentLive.batch_size,
   );
@@ -1533,6 +1563,20 @@ const cancelInitialContentReplication = useCallback(async () => {
         activeContentRecovery.status === "deferred"
       ) return;
       const generation = ++syncGenerationRef.current;
+      const liveSignal: ReplicationRecoverySignal = {
+        sessionKey: databaseSessionKey,
+        databaseName: localDb.name,
+        state: "starting",
+        lastStateAt: 0,
+      };
+      liveSyncRecoverySignalRef.current = liveSignal;
+      const updateLiveSignal = (
+        state: ReplicationRecoverySignal["state"],
+      ) => {
+        if (liveSyncRecoverySignalRef.current !== liveSignal) return;
+        liveSignal.state = state;
+        liveSignal.lastStateAt = performance.now();
+      };
       const previousActivity = contentSyncActivityRef.current;
       const syncActivity = trackContentReplication(localDb.name);
       contentSyncActivityRef.current = syncActivity;
@@ -1615,6 +1659,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       const startLiveSync = () => {
         if (!isCurrentSyncGeneration()) return;
         if (startAttempt) return;
+        contentLiveSetupGenerationRef.current = generation;
         startAttempt = (async () => {
           let queueState = await getDeniedContentRecoveryState(localDb);
           if (!isCurrentSyncGeneration()) return;
@@ -1843,6 +1888,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           const recoveryGatedRemoteDb = createDeniedContentRecoveryTarget(remoteDb, localDb);
           const liveSync = localDb.sync(recoveryGatedRemoteDb, syncOptions);
           syncRef.current = liveSync;
+          updateLiveSignal("starting");
           const isCurrentAttempt = () =>
             generation === syncGenerationRef.current &&
             activeDatabaseKeyRef.current === churchKey &&
@@ -1898,6 +1944,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             if (!isCurrentAttempt()) return;
             const changeDocs = (event as { change?: { docs?: unknown[] } })
               ?.change?.docs;
+            updateLiveSignal("active");
             diagnosticRun.recordBatch(changeDocs?.length ?? 0);
             if (event.direction === "pull") {
               updater.current.dispatchEvent(
@@ -1916,8 +1963,14 @@ const cancelInitialContentReplication = useCallback(async () => {
               }
             }
           })
+          .on("checkpoint" as any, () => {
+            if (!isCurrentAttempt()) return;
+            updateLiveSignal("active");
+          })
           .on("active", () => {
             if (!isCurrentAttempt()) return;
+            updateLiveSignal("active");
+            syncRetryRef.current = 0;
             setContentLiveSyncActiveScope(JSON.stringify([databaseSessionKey, localDb.name]));
             recordStartupDiagnostic("content", "live-sync.active");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
@@ -1935,6 +1988,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           })
           .on("paused", (error?: unknown) => {
             if (!isCurrentAttempt()) return;
+            updateLiveSignal(error ? "retrying" : "idle");
             if (error) {
               diagnosticRun.recordRetry((error as { status?: number }).status);
               contentDatabaseSessionRef.current?.invalidateLiveReplication();
@@ -1968,16 +2022,19 @@ const cancelInitialContentReplication = useCallback(async () => {
             }
           })
           .on("denied", (error: any) => {
+            updateLiveSignal("failed");
             acceptDeniedEvent(error);
           })
           .on("error", (error: any) => {
             if (!isCurrentAttempt()) return;
+            updateLiveSignal("retrying");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             void handleSyncError(error, liveSync);
           })
           .on("complete", () => {
             if (!isCurrentAttempt()) return;
+            updateLiveSignal("complete");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             diagnosticRun.finish("complete");
             if (contentLiveSyncDiagnosticRunRef.current === diagnosticRun) {
@@ -1990,6 +2047,7 @@ const cancelInitialContentReplication = useCallback(async () => {
             }
           });
         })().catch(async (error) => {
+          updateLiveSignal("failed");
           if (
             generation === syncGenerationRef.current &&
             activeDatabaseKeyRef.current === churchKey
@@ -2041,6 +2099,9 @@ const cancelInitialContentReplication = useCallback(async () => {
           }
         }).finally(() => {
           startAttempt = null;
+          if (contentLiveSetupGenerationRef.current === generation) {
+            contentLiveSetupGenerationRef.current = null;
+          }
           if (restartAfterAttempt && isCurrentSyncGeneration()) {
             restartAfterAttempt = false;
             startLiveSync();
@@ -2227,7 +2288,70 @@ const cancelInitialContentReplication = useCallback(async () => {
     manualContentPullRef.current = pull;
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
-  const recoverContentReplication = useCallback(() => {
+  const recoverContentReplication = useCallback((event?: NativeRecoveryEvent) => {
+    if (event?.reason === "foreground" && event.native) {
+      const status = connectionStatusRef.current;
+      if (
+        initialPullAuthRecoveryRef.current ||
+        contentLiveSetupGenerationRef.current === syncGenerationRef.current
+      ) {
+        return Promise.resolve();
+      }
+
+      const localDb = db;
+      const initialSignal = initialPullRecoverySignalRef.current;
+      if (
+        localDb &&
+        replicateRef.current &&
+        initialRemoteDatabaseRef.current !== localDb &&
+        initialSignal?.sessionKey === databaseSessionKey &&
+        initialSignal.databaseName === localDb.name
+      ) {
+        const hasFreshState = initialSignal.lastStateAt > event.resumedAt;
+        const healthyInitialPull =
+          status.status === "connected" &&
+          hasFreshState &&
+          (initialSignal.state === "idle" || initialSignal.state === "active");
+        if (healthyInitialPull) {
+          return Promise.resolve();
+        }
+        if (
+          status.failureReason === "authentication" ||
+          status.message === CONTENT_ACCESS_DENIED_MESSAGE
+        ) {
+          return Promise.resolve();
+        }
+        setConnectionStatus({
+          status: "retrying",
+          retryCount: syncRetryRef.current,
+        });
+        setInitialPullRestartVersion((current) => current + 1);
+        return Promise.resolve();
+      }
+
+      const liveSignal = liveSyncRecoverySignalRef.current;
+      const healthyLiveSync =
+        syncRef.current &&
+        status.status === "connected" &&
+        liveSignal?.sessionKey === databaseSessionKey &&
+        liveSignal.databaseName === db?.name &&
+        liveSignal.lastStateAt > event.resumedAt &&
+        (liveSignal.state === "idle" || liveSignal.state === "active");
+      if (healthyLiveSync) {
+        return Promise.resolve();
+      }
+      if (
+        status.failureReason === "authentication" ||
+        status.failureReason === "push-too-large" ||
+        status.message === CONTENT_ACCESS_DENIED_MESSAGE ||
+        contentLiveSetupGenerationRef.current === syncGenerationRef.current ||
+        syncRetryRef.current >= MAX_REPLICATION_AUTH_RETRIES
+      ) {
+        return Promise.resolve();
+      }
+      syncRetryRef.current += 1;
+    }
+
     if (contentReconnectRequestRef.current) {
       if (navigator.onLine !== false) contentReconnectRequestedAgainRef.current = true;
       return contentReconnectRequestRef.current;
@@ -2342,8 +2466,8 @@ const cancelInitialContentReplication = useCallback(async () => {
 
   useEffect(() => {
     if (!isAuthenticatedSession || isGuestSession) return;
-    return subscribeToNativeRecovery(() => {
-      void recoverContentReplication();
+    return subscribeToNativeRecovery((event) => {
+      void recoverContentReplication(event);
     });
   }, [isAuthenticatedSession, isGuestSession, recoverContentReplication]);
 
@@ -3190,6 +3314,9 @@ const cancelInitialContentReplication = useCallback(async () => {
     if (activeContentRecovery.status === "optimizing") return "optimizing-offline-content";
     if (activeStartupMetadata.failure) return "failed";
     if (bootstrapReady) return "completed";
+    if (activeReplicationPhase === "resuming") {
+      return "resuming-database-content";
+    }
     if (connectionStatus.status === "retrying") {
       return localDatabaseReady
         ? "reconnecting"
@@ -3484,6 +3611,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       let authRecovery: Promise<void> | null = null;
       const recoverInitialReplicationSession = () => {
         if (authRecovery) return authRecovery;
+        initialPullAuthRecoveryRef.current = true;
         authRecovery = (async () => {
           let lastFailureKind: NonNullable<CouchSessionResult["failureKind"]> =
             "authentication";
@@ -3546,6 +3674,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           initialPullDiagnosticRun?.finish("cancelled");
           await cancelInitialContentReplication();
         })().finally(() => {
+          initialPullAuthRecoveryRef.current = false;
           authRecovery = null;
         });
         return authRecovery;
@@ -3554,6 +3683,46 @@ const cancelInitialContentReplication = useCallback(async () => {
         const remoteSourceDbName = `worship-sync-${
           isGuestSession ? DEMO_DATABASE_KEY : activeDatabaseKey
         }`;
+        const progressKey = JSON.stringify([
+          sessionAtStart,
+          localDb.name,
+          remoteSourceDbName,
+        ]);
+        if (initialPullProgressRef.current?.key !== progressKey) {
+          initialPullProgressRef.current = {
+            key: progressKey,
+            maxPending: null,
+            hasDownloadedDocuments: false,
+            indeterminate: false,
+            lastProgress: null,
+          };
+        }
+        const progressState = initialPullProgressRef.current!;
+        if (
+          progressState.maxPending === null &&
+          !progressState.hasDownloadedDocuments
+        ) {
+          const [localInfo, hasCompletedPull] = await Promise.all([
+            localDb.info(),
+            hasVerifiedInitialContentReplication(localDb, remoteSourceDbName)
+              .catch(() => false),
+          ]);
+          if (!isActivePull()) return;
+          if (!hasCompletedPull && localInfo.doc_count > 0) {
+            progressState.hasDownloadedDocuments = true;
+            progressState.indeterminate = true;
+          }
+        }
+        if (progressState.indeterminate) {
+          setDbProgress(null);
+          setReplicationPhase(sessionAtStart, "resuming");
+        } else if (progressState.lastProgress !== null) {
+          setDbProgress(progressState.lastProgress);
+          setReplicationPhase(sessionAtStart, "synchronizing");
+        } else {
+          setDbProgress(null);
+          setReplicationPhase(sessionAtStart, "preparing");
+        }
         const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${remoteSourceDbName}`;
         let remoteDb: PouchDB.Database;
         try {
@@ -3788,9 +3957,18 @@ const cancelInitialContentReplication = useCallback(async () => {
         const activePullActivity = trackContentReplication(localDb.name);
         pullActivity = activePullActivity;
         initialContentReplicationActivityRef.current = activePullActivity;
-        setReplicationPhase(sessionAtStart, "preparing");
+        setReplicationPhase(
+          sessionAtStart,
+          progressState.indeterminate
+            ? "resuming"
+            : progressState.lastProgress === null
+              ? "preparing"
+              : "synchronizing",
+        );
         noteStartupActivity(sessionAtStart, true);
-        const progressForThisReplication = createReplicationProgressTracker();
+        const progressForThisReplication = createReplicationProgressTracker(
+          progressState.maxPending,
+        );
         let lastObservedPendingChangeRows: number | null = null;
         const replicationOptions = getReplicationOptions(isCapacitorNative()).content;
         initialPullDiagnosticRun = beginStartupReplication("content", {
@@ -3911,20 +4089,53 @@ const cancelInitialContentReplication = useCallback(async () => {
           ...replicationOptions,
           selector: { _id: { $ne: "media" } },
         });
+        const pullSignal: ReplicationRecoverySignal = {
+          sessionKey: sessionAtStart,
+          databaseName: localDb.name,
+          state: "starting",
+          lastStateAt: 0,
+        };
+        initialPullRecoverySignalRef.current = pullSignal;
         replicateRef.current = initialReplication
           .on("change", (info) => {
             if (!isActivePull()) return;
             const change = info as { pending?: unknown; docs?: unknown[] };
+            const downloadedDocuments = change.docs?.length ?? 0;
+            pullSignal.state = "active";
+            pullSignal.lastStateAt = performance.now();
+            if (downloadedDocuments > 0) {
+              progressState.hasDownloadedDocuments = true;
+            }
             lastObservedPendingChangeRows = Number.isFinite(change.pending)
               ? Number(change.pending)
               : null;
-            initialPullDiagnosticRun?.recordBatch(change.docs?.length ?? 0);
+            initialPullDiagnosticRun?.recordBatch(downloadedDocuments);
             noteStartupActivity(sessionAtStart);
-            if (Array.isArray(change.docs) && change.docs.length > 0) {
+            if (downloadedDocuments > 0) {
               setReplicationPhase(sessionAtStart, "synchronizing");
             }
             const progress = progressForThisReplication(change.pending);
+            const previousMaxPending = progressState.maxPending;
+            const currentMaxPending = progressForThisReplication.getMaxPending();
+            if (
+              previousMaxPending !== null &&
+              currentMaxPending !== null &&
+              currentMaxPending > previousMaxPending &&
+              progressState.lastProgress !== null
+            ) {
+              // New remote writes changed the pending baseline after a partial
+              // pull; keep the UI indeterminate instead of inventing a ratio.
+              progressState.indeterminate = true;
+            }
+            progressState.maxPending = currentMaxPending;
+            if (progressState.indeterminate) {
+              setDbProgress(null);
+              setReplicationPhase(sessionAtStart, "resuming");
+              return;
+            }
             if (progress === null) return;
+            progressState.lastProgress = progress;
+            setReplicationPhase(sessionAtStart, "synchronizing");
             setDbProgress((current) => {
               if (
                 !isActivePull() ||
@@ -3940,8 +4151,12 @@ const cancelInitialContentReplication = useCallback(async () => {
           })
           .on("active", () => {
             if (!isActivePull()) return;
+            pullSignal.state = "active";
+            pullSignal.lastStateAt = performance.now();
             recordStartupDiagnostic("content", "replication.active");
-            setReplicationPhase(sessionAtStart, "synchronizing");
+            if (!progressState.indeterminate) {
+              setReplicationPhase(sessionAtStart, "synchronizing");
+            }
             noteStartupActivity(sessionAtStart);
             setConnectionStatus((current) =>
               current.status === "retrying"
@@ -3972,6 +4187,8 @@ const cancelInitialContentReplication = useCallback(async () => {
               }
               if (!Object.prototype.hasOwnProperty.call(info, "checkpoint"))
                 return;
+              pullSignal.state = "active";
+              pullSignal.lastStateAt = performance.now();
               const checkpointKey = sequenceKey(info.checkpoint);
               const checkpointedBatch =
                 checkpointTokensBySequence.get(checkpointKey);
@@ -3988,6 +4205,8 @@ const cancelInitialContentReplication = useCallback(async () => {
           )
           .on("paused", (error?: unknown) => {
             if (!isActivePull()) return;
+            pullSignal.state = error ? "retrying" : "idle";
+            pullSignal.lastStateAt = performance.now();
             if (error) {
               const status = (error as { status?: number })?.status;
               initialPullDiagnosticRun?.recordRetry(status);
@@ -4013,6 +4232,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           })
           .on("error", async (error: any) => {
             if (!isActivePull()) return;
+            pullSignal.state = error?.status === 401 ? "retrying" : "failed";
             initialPullDiagnosticRun?.finish("error");
             settlePendingCheckpointTokens("failure");
             if (initialContentRevisionWritesRef.current === revisionWrites) {
@@ -4085,6 +4305,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               last_seq?: unknown;
             }) => {
               if (!isActivePull()) return;
+              pullSignal.state = "complete";
               initialPullDiagnosticRun?.finish(
                 result?.status === "cancelled" ? "cancelled" : "complete",
               );

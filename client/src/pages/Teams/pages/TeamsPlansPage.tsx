@@ -338,6 +338,9 @@ const TeamsPlansCalendarPage = () => {
     data: templates,
     ensureLoaded: ensureTemplatesLoaded,
     loaded: templatesLoaded,
+    loading: templatesLoading,
+    error: templatesError,
+    refresh: refreshTemplates,
   } = templateResource;
   const { showToast } = useToast();
   const navigate = useNavigate();
@@ -386,16 +389,19 @@ const TeamsPlansCalendarPage = () => {
   const windowEnd = selectedRange.end;
   const [planKeysWithPlans, setPlanKeysWithPlans] = useState<Set<string>>(new Set());
   const [bulkApplyOpen, setBulkApplyOpen] = useState(false);
-  const [bulkTemplatesLoaded, setBulkTemplatesLoaded] = useState(false);
   const [bulkTemplateId, setBulkTemplateId] = useState("");
   const bulkTemplateChurchIdRef = useRef(churchId);
-  const [bulkServiceIds, setBulkServiceIds] = useState<string[]>([]);
-  const [bulkUseDefaults, setBulkUseDefaults] = useState(false);
+  const [bulkRowKeys, setBulkRowKeys] = useState<string[]>([]);
+  const [bulkTemplateMode, setBulkTemplateMode] = useState<"defaults" | "specific">("specific");
+  const bulkTemplateModeInitializedRef = useRef(false);
   const [bulkApplying, setBulkApplying] = useState(false);
   const [bulkApplyRevision, setBulkApplyRevision] = useState(0);
+  const [planStatusError, setPlanStatusError] = useState(false);
+  const [planStatusRequestRevision, setPlanStatusRequestRevision] = useState(0);
   // Mild placeholders for planned chips / progress / checks until listServicePlans
   // resolves. Stays false on revision refreshes so badges do not flash.
   const [planStatusLoading, setPlanStatusLoading] = useState(Boolean(churchId));
+  const [planStatusRequestPending, setPlanStatusRequestPending] = useState(Boolean(churchId));
   const [microphones, setMicrophones] = useState<ServicePlanMicrophone[]>([]);
   const [iemEquipment, setIemEquipment] = useState<ServiceEquipment[]>([]);
   const [savingMicrophoneSlot, setSavingMicrophoneSlot] = useState<string | null>(null);
@@ -605,6 +611,8 @@ const TeamsPlansCalendarPage = () => {
       planStatusChurchIdRef.current = null;
       setPlanKeysWithPlans(new Set());
       setPlanStatusLoading(false);
+      setPlanStatusRequestPending(false);
+      setPlanStatusError(false);
       return;
     }
     let cancelled = false;
@@ -616,6 +624,7 @@ const TeamsPlansCalendarPage = () => {
         setPlanKeysWithPlans(new Set());
       }
     }
+    setPlanStatusRequestPending(true);
     listServicePlans(churchId)
       .then((res) => {
         if (cancelled) return;
@@ -623,21 +632,27 @@ const TeamsPlansCalendarPage = () => {
           new Set(res.servicePlans.map((plan) => plan.planKey)),
         );
         planStatusChurchIdRef.current = churchId;
+        setPlanStatusError(false);
       })
       .catch(() => {
         if (cancelled) return;
-        // Settle without badges rather than spinning forever.
+        // Preserve the Plans page's existing badge behavior while letting the
+        // bulk modal distinguish this from a confirmed empty plan list.
         planStatusChurchIdRef.current = churchId;
+        setPlanStatusError(true);
       })
       .finally(() => {
-        if (!cancelled) setPlanStatusLoading(false);
+        if (!cancelled) {
+          setPlanStatusLoading(false);
+          setPlanStatusRequestPending(false);
+        }
       });
     return () => {
       cancelled = true;
     };
     // servicePlansRevision changes when another admin saves/deletes a plan, so
     // the "Add plan"/"Open plan" badges refresh instead of going stale.
-  }, [bulkApplyRevision, churchId, servicePlansRevision]);
+  }, [bulkApplyRevision, churchId, planStatusRequestRevision, servicePlansRevision]);
 
   useEffect(() => {
     if (!churchId || filtersHydratedForChurchId !== churchId) return;
@@ -766,78 +781,83 @@ const TeamsPlansCalendarPage = () => {
     [chronologicalEntries, planKeysWithPlans],
   );
 
-  const bulkApplyEntries = useMemo(
-    () => groups.flatMap((group) => group.occurrences.map((occurrence) => ({
-      service: group.service,
-      serviceName: group.name,
-      occurrence,
-    }))).filter((entry) =>
-      bulkServiceIds.length > 0 && (
-        entry.occurrence.serviceIds?.some((id) => bulkServiceIds.includes(id)) ||
-        bulkServiceIds.includes(entry.occurrence.serviceId)
-      ),
-    ),
-    [bulkServiceIds, groups],
+  const bulkRows = useMemo(() => {
+    const activeServiceIds = new Set(activeServices.map((service) => service.serviceId));
+    // The server rejects combined targets containing archived services. Keep
+    // each canonical occurrence whole instead of filtering its members. Group
+    // membership can vary by date, so validate every occurrence independently.
+    return groups.flatMap((group) => {
+      const occurrences = group.occurrences.filter((occurrence) =>
+        (occurrence.serviceIds || [occurrence.serviceId]).every((id) => activeServiceIds.has(id)),
+      );
+      if (!occurrences.length) return [];
+      const serviceIds = [...new Set(occurrences.flatMap((occurrence) =>
+        occurrence.serviceIds || [occurrence.serviceId],
+      ))];
+      return [{ ...group, occurrences, serviceIds }];
+    });
+  }, [activeServices, groups]);
+  const selectedBulkRows = bulkRows.filter((row) => bulkRowKeys.includes(row.key));
+  const bulkApplyEntries = selectedBulkRows.flatMap((row) => row.occurrences.map((occurrence) => ({
+    rowKey: row.key,
+    occurrence,
+    planKey: getServicePlanKey(occurrence),
+    serviceId: occurrence.serviceId,
+  })));
+  const bulkTemplate = templates.find((template) => template.templateId === bulkTemplateId);
+  const bulkTemplatesReady = templatesLoaded && !templatesLoading && !templatesError;
+  const bulkPlanStatusLoading = planStatusLoading || planStatusRequestPending;
+  const availableTemplateIds = useMemo(
+    () => new Set(templates.map((template) => template.templateId)),
+    [templates],
   );
-  const bulkTemplates = templates;
-  const bulkTemplate = bulkTemplates.find((template) => template.templateId === bulkTemplateId);
-  const allBulkServicesSelected =
-    activeServices.length > 0 &&
-    activeServices.every((service) => bulkServiceIds.includes(service.serviceId));
+  const allBulkRowsSelected =
+    bulkRows.length > 0 && bulkRows.every((row) => bulkRowKeys.includes(row.key));
+  const bulkCalculationReady = bulkTemplatesReady && !bulkPlanStatusLoading && !planStatusError;
   const bulkPreview = calculateBulkTemplatePreview({
-    entries: bulkApplyEntries.map(({ occurrence }) => ({
-      planKey: getServicePlanKey(occurrence),
-      serviceId: occurrence.serviceId,
-    })),
+    entries: bulkApplyEntries,
     existingPlanKeys: planKeysWithPlans,
     services: activeServices,
-    useServiceDefaults: bulkUseDefaults,
-    availableTemplateIds: new Set(bulkTemplates.map((template) => template.templateId)),
-    templatesLoaded: bulkTemplatesLoaded,
+    useServiceDefaults: bulkTemplateMode === "defaults",
+    templateId: bulkTemplateId,
+    availableTemplateIds,
+    templatesReady: bulkCalculationReady,
   });
   const bulkApplyEligibleCount = bulkPreview.willCreate;
-  const bulkApplyButtonLabel = (() => {
-    if (bulkApplying) return "Applying…";
-    if (planStatusLoading || (bulkUseDefaults && !bulkTemplatesLoaded)) return "Checking…";
-    return `Apply to ${bulkApplyEligibleCount} dates`;
-  })();
+  const bulkTargetLimitExceeded = bulkApplyEligibleCount > 100;
 
   useEffect(() => {
     if (bulkTemplateChurchIdRef.current !== churchId) {
       bulkTemplateChurchIdRef.current = churchId;
       setBulkTemplateId("");
-      setBulkTemplatesLoaded(false);
       setBulkApplyOpen(false);
-      setBulkServiceIds([]);
-      setBulkUseDefaults(false);
+      setBulkRowKeys([]);
+      setBulkTemplateMode("specific");
+      bulkTemplateModeInitializedRef.current = false;
+      setPlanStatusError(false);
     }
   }, [churchId]);
 
   useEffect(() => {
     if (!bulkApplyOpen || !churchId) return undefined;
-    let cancelled = false;
-    if (templatesLoaded) {
-      setBulkTemplatesLoaded(true);
-      setBulkTemplateId((current) =>
-        templates.some((template) => template.templateId === current)
-          ? current
-          : templates[0]?.templateId || "",
-      );
-      return undefined;
-    }
-    setBulkTemplatesLoaded(false);
-    ensureTemplatesLoaded()
-      .then(() => {
-        if (!cancelled) setBulkTemplatesLoaded(true);
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setBulkTemplatesLoaded(true);
-          showApiErrorToast(showToast, error, "Could not load service plan templates.");
-        }
-      });
-    return () => { cancelled = true; };
-  }, [bulkApplyOpen, churchId, ensureTemplatesLoaded, showToast, templates, templatesLoaded]);
+    if (templatesLoaded || templatesLoading || templatesError) return undefined;
+    void ensureTemplatesLoaded().catch(() => undefined);
+    return undefined;
+  }, [bulkApplyOpen, churchId, ensureTemplatesLoaded, templatesError, templatesLoaded, templatesLoading]);
+
+  useEffect(() => {
+    if (!bulkApplyOpen || !bulkTemplatesReady || bulkTemplateModeInitializedRef.current) return;
+    const hasAvailableAssignedDefault = bulkApplyEntries.some((entry) => {
+      const templateId = activeServices.find((service) => service.serviceId === entry.serviceId)
+        ?.defaultPlanTemplateId?.trim();
+      return Boolean(templateId && availableTemplateIds.has(templateId));
+    });
+    setBulkTemplateMode(hasAvailableAssignedDefault ? "defaults" : "specific");
+    setBulkTemplateId((current) =>
+      availableTemplateIds.has(current) ? current : templates[0]?.templateId || "",
+    );
+    bulkTemplateModeInitializedRef.current = true;
+  }, [activeServices, availableTemplateIds, bulkApplyEntries, bulkApplyOpen, bulkTemplatesReady, templates]);
 
   const openBulkApply = (serviceIds?: string[]) => {
     const requestedServiceIds = serviceIds ?? (
@@ -845,53 +865,53 @@ const TeamsPlansCalendarPage = () => {
         ? selectedServiceIds
         : activeServices.map((service) => service.serviceId)
     );
-    setBulkServiceIds(requestedServiceIds.filter((id) =>
-      activeServices.some((service) => service.serviceId === id),
-    ));
-    setBulkUseDefaults(false);
-    setBulkTemplatesLoaded(templatesLoaded);
+    const requestedIds = new Set(requestedServiceIds);
+    setBulkRowKeys(bulkRows
+      .filter((row) => row.serviceIds.some((id) => requestedIds.has(id)))
+      .map((row) => row.key));
+    bulkTemplateModeInitializedRef.current = false;
+    setBulkTemplateMode("specific");
     setBulkApplyOpen(true);
   };
 
+  const retryPlanStatus = () => {
+    setPlanStatusError(false);
+    setPlanStatusRequestPending(true);
+    setPlanStatusRequestRevision((revision) => revision + 1);
+  };
+
   const applyBulkTemplate = async () => {
-    if (!churchId || !canEditServices || bulkApplying || planStatusLoading || bulkApplyEligibleCount === 0 || (bulkUseDefaults && !bulkTemplatesLoaded) || (!bulkUseDefaults && !bulkTemplate)) return;
+    if (!churchId || !canEditServices || bulkApplying || bulkPlanStatusLoading || planStatusError || !bulkTemplatesReady || bulkApplyEligibleCount === 0 || bulkTargetLimitExceeded || (bulkTemplateMode === "specific" && !bulkTemplate)) return;
     setBulkApplying(true);
     try {
-      const activeServiceIds = new Set(activeServices.map((service) => service.serviceId));
-      const targets = bulkApplyEntries
-        .filter((entry) => !planKeysWithPlans.has(getServicePlanKey(entry.occurrence)))
-        .map(({ occurrence }) => {
-          const serviceIds = (occurrence.serviceIds || [occurrence.serviceId])
-            .filter((serviceId) => activeServiceIds.has(serviceId));
-          const serviceId = serviceIds.includes(occurrence.serviceId)
-            ? occurrence.serviceId
-            : serviceIds[0] || occurrence.serviceId;
-          return {
-            serviceId,
-            serviceIds,
-            ...(occurrence.groupId ? { groupId: occurrence.groupId } : {}),
-            ...(occurrence.logicalOccurrenceId
-              ? { logicalOccurrenceId: occurrence.logicalOccurrenceId }
-              : {}),
-            occurrenceId: occurrence.occurrenceId,
-            startsAt: occurrence.startsAt,
-            date: getOccurrenceDate(occurrence, serviceTimeZone),
-          };
-        });
+      const targets = bulkPreview.eligibleEntries.map(({ occurrence }) => {
+        const serviceIds = occurrence.serviceIds || [occurrence.serviceId];
+        return {
+          serviceId: occurrence.serviceId,
+          serviceIds,
+          ...(occurrence.groupId ? { groupId: occurrence.groupId } : {}),
+          ...(occurrence.logicalOccurrenceId
+            ? { logicalOccurrenceId: occurrence.logicalOccurrenceId }
+            : {}),
+          occurrenceId: occurrence.occurrenceId,
+          startsAt: occurrence.startsAt,
+          date: getOccurrenceDate(occurrence, serviceTimeZone),
+        };
+      });
       const response = await trackTeamsSave(applyServicePlanTemplateBulk(churchId, {
-        ...(bulkUseDefaults ? { useServiceDefaults: true } : { templateId: bulkTemplateId }),
+        ...(bulkTemplateMode === "defaults" ? { useServiceDefaults: true } : { templateId: bulkTemplateId }),
         timeZone: serviceTimeZone,
         targets,
         existingPlanMode: "skip",
       }));
       setBulkApplyRevision((revision) => revision + 1);
       showToast(
-        `Applied templates to ${response.created.length} service ${response.created.length === 1 ? "date" : "dates"}.${response.skippedExisting.length ? ` ${response.skippedExisting.length} existing ${response.skippedExisting.length === 1 ? "plan was" : "plans were"} skipped.` : ""}${response.skippedNoTemplate.length ? ` ${response.skippedNoTemplate.length} without a default template were skipped.` : ""}${response.failed.length ? ` ${response.failed.length} could not be created.` : ""}`,
+        `Created ${response.created.length} service ${response.created.length === 1 ? "plan" : "plans"}.${response.skippedExisting.length ? ` ${response.skippedExisting.length} existing ${response.skippedExisting.length === 1 ? "plan was" : "plans were"} skipped.` : ""}${response.skippedNoTemplate.length ? ` ${response.skippedNoTemplate.length} plan${response.skippedNoTemplate.length === 1 ? " was" : "s were"} skipped because a template was unavailable.` : ""}${response.failed.length ? ` ${response.failed.length} could not be created.` : ""}`,
         response.failed.length ? "neutral" : "success",
       );
       setBulkApplyOpen(false);
     } catch (error) {
-      showApiErrorToast(showToast, error, "Could not apply the service plan template.");
+      showApiErrorToast(showToast, error, "Could not create service plans from templates.");
     } finally {
       setBulkApplying(false);
     }
@@ -1698,88 +1718,142 @@ const TeamsPlansCalendarPage = () => {
       <Modal
         isOpen={bulkApplyOpen}
         onClose={() => { if (!bulkApplying) setBulkApplyOpen(false); }}
-        title="Apply plan templates"
-        description="Apply a template to empty service plans in the selected date range. Existing plans are skipped."
-        size="lg"
+        title="Create plans from templates"
+        description="Create new unpublished service plans from service defaults or a selected church template. Existing plans will not be changed."
+        size="md"
+        busy={bulkApplying}
       >
         <div className="space-y-4">
-          <Checkbox
-            label="Apply each service's default template"
-            checked={bulkUseDefaults}
-            onCheckedChange={() => setBulkUseDefaults((current) => !current)}
+          <section className="rounded-md border border-cyan-500/30 bg-cyan-950/30 px-3 py-2.5">
+            <p className="text-xs font-semibold uppercase tracking-wide text-cyan-200">Date range</p>
+            <p className="mt-0.5 text-base font-semibold text-white">
+              {formatResolvedDateRange({ start: windowStart, end: windowEnd })}
+            </p>
+          </section>
+          <SegmentedControl
+            ariaLabel="Template source"
+            value={bulkTemplateMode}
+            onChange={(mode) => {
+              bulkTemplateModeInitializedRef.current = true;
+              setBulkTemplateMode(mode);
+            }}
+            options={[
+              { label: "Service defaults", value: "defaults" },
+              { label: "Specific template", value: "specific" },
+            ]}
+            fullWidth
+            disabled={bulkApplying}
           />
-          {!bulkUseDefaults ? (
+          {bulkTemplateMode === "specific" ? (
             <Select
               label="Template"
               labelClassName="text-gray-100"
               value={bulkTemplateId}
-              options={bulkTemplates.map((template) => ({ label: template.name, value: template.templateId }))}
+              options={templates.map((template) => ({ label: template.name, value: template.templateId }))}
               onChange={setBulkTemplateId}
+              disabled={bulkApplying || !bulkTemplatesReady}
             />
           ) : null}
           <fieldset className="space-y-1">
             <legend className="mb-2 flex items-center justify-between gap-2 text-sm font-semibold text-gray-100">
-              <span>Services</span>
+              <span>Services and occurrences</span>
               <SelectAllButton
-                allSelected={allBulkServicesSelected}
+                allSelected={allBulkRowsSelected}
                 selectLabel="Select all"
                 clearLabel="Deselect all"
-                disabled={bulkApplying || activeServices.length === 0}
-                onClick={() => setBulkServiceIds(
-                  allBulkServicesSelected
-                    ? []
-                    : activeServices.map((service) => service.serviceId),
+                disabled={bulkApplying || bulkRows.length === 0}
+                onClick={() => setBulkRowKeys(
+                  allBulkRowsSelected ? [] : bulkRows.map((row) => row.key),
                 )}
               />
             </legend>
-            {activeServices.map((service) => (
-              <Checkbox
-                key={service.serviceId}
-                label={service.name}
-                checked={bulkServiceIds.includes(service.serviceId)}
-                onCheckedChange={() => setBulkServiceIds((current) =>
-                  current.includes(service.serviceId)
-                    ? current.filter((id) => id !== service.serviceId)
-                    : [...current, service.serviceId],
-                )}
-              />
-            ))}
+            <div className="max-h-56 space-y-1 overflow-y-auto rounded-md border border-gray-700 bg-gray-950/40 p-1.5">
+              {bulkRows.length ? bulkRows.map((row) => {
+                const rowUnplannedCount = row.occurrences.filter((occurrence) =>
+                  !planKeysWithPlans.has(getServicePlanKey(occurrence)),
+                ).length;
+                const rowDefaults = [...new Set(row.occurrences.map((occurrence) => {
+                  const defaultId = activeServices.find((service) => service.serviceId === occurrence.serviceId)
+                    ?.defaultPlanTemplateId?.trim();
+                  if (!defaultId) return "No default template";
+                  const resolved = templates.find((template) => template.templateId === defaultId);
+                  return resolved?.name || "Unavailable default";
+                }))];
+                return (
+                  <Checkbox
+                    key={row.key}
+                    label={(
+                      <span className="block min-w-0 py-1">
+                        <span className="block truncate font-medium">{row.name}</span>
+                        <span className="block text-xs text-gray-400">
+                          {row.occurrences.length} {row.occurrences.length === 1 ? "occurrence" : "occurrences"}
+                          {bulkPlanStatusLoading ? " · checking plans" : planStatusError ? " · plan status unavailable" : ` · ${rowUnplannedCount} unplanned`}
+                        </span>
+                        <span className="block truncate text-xs text-gray-400">
+                          {bulkTemplatesReady ? rowDefaults.join(", ") : "Assigned defaults are being checked"}
+                        </span>
+                      </span>
+                    )}
+                    checked={bulkRowKeys.includes(row.key)}
+                    disabled={bulkApplying}
+                    onCheckedChange={() => setBulkRowKeys((current) =>
+                      current.includes(row.key)
+                        ? current.filter((key) => key !== row.key)
+                        : [...current, row.key],
+                    )}
+                  />
+                );
+              }) : (
+                <p className="px-2 py-3 text-sm text-gray-400">No active services have occurrences in this date range.</p>
+              )}
+            </div>
           </fieldset>
           <section className="rounded-md border border-gray-700 bg-gray-950/60 p-3" aria-live="polite">
-            <p className="font-medium text-white">
-              {bulkUseDefaults ? "Each service’s default template" : bulkTemplate?.name || "Choose a template"}
-            </p>
-            <p className="mt-1 text-sm text-gray-300">
-              {bulkServiceIds.length
-                ? activeServices.filter((service) => bulkServiceIds.includes(service.serviceId)).map((service) => service.name).join(", ")
-                : "No services selected"}
-              {" · "}{formatResolvedDateRange({ start: windowStart, end: windowEnd })}
-            </p>
-            <p className="mt-2 text-sm text-gray-200">
-              {planStatusLoading
-                ? "Checking saved plans…"
-                : `${bulkPreview.total} service ${bulkPreview.total === 1 ? "date" : "dates"}; ${bulkPreview.existing} already have plans.`}
-            </p>
-            {bulkUseDefaults ? (
-              <p className="mt-1 text-sm text-gray-400">
-                {bulkTemplatesLoaded
-                  ? `${bulkPreview.noDefault + bulkPreview.unavailableDefault} have no available default template; ${bulkApplyEligibleCount} will be created.`
-                  : "Checking service defaults…"}
-              </p>
+            <p className="font-semibold text-white">New plans to create: {bulkApplyEligibleCount}</p>
+            {bulkPlanStatusLoading ? (
+              <p className="mt-1 text-sm text-gray-300">Checking existing plans…</p>
+            ) : planStatusError ? (
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-amber-200">
+                <span role="alert">Could not check existing plans. Creation is paused until plan status is available.</span>
+                <Button variant="textLink" disabled={bulkApplying} onClick={retryPlanStatus}>Retry plan check</Button>
+              </div>
             ) : (
-              <p className="mt-1 text-sm text-gray-400">
-                {bulkApplyEligibleCount} empty {bulkApplyEligibleCount === 1 ? "plan" : "plans"} will be created.
-              </p>
+              <p className="mt-1 text-sm text-gray-300">Existing plans skipped: {bulkPreview.existing}</p>
             )}
+            {bulkTemplateMode === "defaults" && bulkTemplatesReady && bulkPreview.noDefault + bulkPreview.unavailableDefault > 0 ? (
+              <p className="mt-1 text-sm text-gray-300">
+                Dates skipped because of missing or unavailable defaults: {bulkPreview.noDefault + bulkPreview.unavailableDefault}
+              </p>
+            ) : null}
+            <p className="mt-2 text-sm font-medium text-gray-200">Existing plans will not be changed.</p>
+            {bulkTargetLimitExceeded ? (
+              <p role="alert" className="mt-2 text-sm text-amber-200">
+                This selection has {bulkApplyEligibleCount} eligible plans; the limit is 100. Narrow the date range or service selection.
+              </p>
+            ) : null}
           </section>
+          {!templatesLoaded && templatesLoading ? (
+            <p role="status" className="text-sm text-gray-300">Loading service plan templates…</p>
+          ) : null}
+          {templatesError ? (
+            <div className="flex flex-wrap items-center gap-2 text-sm text-amber-200">
+              <span role="alert">Could not load service plan templates. Retry to check defaults and continue.</span>
+              <Button variant="textLink" disabled={bulkApplying || templatesLoading} onClick={() => { void refreshTemplates().catch(() => undefined); }}>
+                Retry template loading
+              </Button>
+            </div>
+          ) : null}
           <div className="flex justify-end gap-2">
             <Button variant="tertiary" disabled={bulkApplying} onClick={() => setBulkApplyOpen(false)}>Cancel</Button>
             <Button
               variant="cta"
-              disabled={bulkApplying || planStatusLoading || !bulkServiceIds.length || (!bulkUseDefaults && !bulkTemplate) || (bulkUseDefaults && !bulkTemplatesLoaded) || bulkApplyEligibleCount === 0}
+              svg={FilePlus}
+              iconSize="sm"
+              isLoading={bulkApplying}
+              disabled={bulkApplying || bulkPlanStatusLoading || planStatusError || !bulkTemplatesReady || !bulkRowKeys.length || (bulkTemplateMode === "specific" && !bulkTemplate) || bulkApplyEligibleCount === 0 || bulkTargetLimitExceeded}
               onClick={() => void applyBulkTemplate()}
             >
-              {bulkApplyButtonLabel}
+              {bulkApplying ? "Creating…" : !bulkCalculationReady ? "Checking…" : `Create ${bulkApplyEligibleCount} ${bulkApplyEligibleCount === 1 ? "plan" : "plans"}`}
             </Button>
           </div>
         </div>

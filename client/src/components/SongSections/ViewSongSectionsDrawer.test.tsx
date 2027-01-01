@@ -23,6 +23,7 @@ import { deleteSongAudioWithRetry, uploadSongAudio } from "../../api/auth";
 import * as songPersistence from "../../utils/songPersistence";
 import * as appStore from "../../store/store";
 import type LyricsEditor from "../../containers/ItemEditor/LyricsEditor";
+import { RehearsalPlaybackProvider } from "../RehearsalPlayer/RehearsalPlaybackContext";
 import ServicePlanSongDetailsPanel from "../../pages/Services/ServicePlanSongDetailsPanel";
 import ViewSongSectionsDrawer from "./ViewSongSectionsDrawer";
 
@@ -183,11 +184,13 @@ const renderDrawer = ({
         <GlobalInfoContext.Provider
           value={createMockGlobalContext({ access }) as never}
         >
-        <StoreBackedDrawer
-          song={drawerSong}
-          standaloneLibrary={standaloneLibrary}
-          onAddToServicePlan={onAddToServicePlan}
-        />
+          <RehearsalPlaybackProvider>
+            <StoreBackedDrawer
+              song={drawerSong}
+              standaloneLibrary={standaloneLibrary}
+              onAddToServicePlan={onAddToServicePlan}
+            />
+          </RehearsalPlaybackProvider>
         </GlobalInfoContext.Provider>
       </ControllerInfoContext.Provider>
     </Provider>,
@@ -229,9 +232,11 @@ describe("ViewSongSectionsDrawer", () => {
         <Provider store={store}>
           <ControllerInfoContext.Provider value={createMockControllerContext({ db: activeDb }) as never}>
             <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId, access: "full" }) as never}>
-              {entry === "drawer" ? (
-                <ViewSongSectionsDrawer song={activeSong} isOpen onClose={jest.fn()} />
-              ) : <ServicePlanSongDetailsPanel song={activeSong} canEdit />}
+              <RehearsalPlaybackProvider>
+                {entry === "drawer" ? (
+                  <ViewSongSectionsDrawer song={activeSong} isOpen onClose={jest.fn()} />
+                ) : <ServicePlanSongDetailsPanel song={activeSong} canEdit />}
+              </RehearsalPlaybackProvider>
             </GlobalInfoContext.Provider>
           </ControllerInfoContext.Provider>
         </Provider>
@@ -301,6 +306,55 @@ describe("ViewSongSectionsDrawer", () => {
     );
     expect(screen.getByText("Lyrics and arrangements")).toBeInTheDocument();
     expect(screen.getByText("Verse 1")).toBeInTheDocument();
+  });
+
+  it("keeps arrangement browsing local while open, resets from the active song on reopen, and clamps deleted arrangements", async () => {
+    const user = userEvent.setup();
+    const db = createMockPouchDB();
+    activateContentDatabase(db);
+    const store = configureStore({
+      reducer: { allDocs: allDocsReducer, itemLibraryUi: itemLibraryUiReducer },
+    });
+    const arrangedSong: DBItem = {
+      ...song,
+      arrangements: [
+        { id: "default", name: "Default", formattedLyrics: [{ id: "d", type: "Verse", name: "Default verse", words: "Default words", slideSpan: 1 }], songOrder: [], slides: [] },
+        { id: "acoustic", name: "Acoustic", formattedLyrics: [{ id: "a", type: "Verse", name: "Acoustic verse", words: "Acoustic words", slideSpan: 1 }], songOrder: [], slides: [] },
+        { id: "live", name: "Live", formattedLyrics: [{ id: "l", type: "Verse", name: "Live verse", words: "Live words", slideSpan: 1 }], songOrder: [], slides: [] },
+      ],
+    };
+    const drawerView = (activeSong: DBItem, isOpen: boolean) => (
+      <Provider store={store}>
+        <ControllerInfoContext.Provider value={createMockControllerContext({ db }) as never}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext({ access: "full" }) as never}>
+            <RehearsalPlaybackProvider>
+              <ViewSongSectionsDrawer song={activeSong} isOpen={isOpen} onClose={jest.fn()} />
+            </RehearsalPlaybackProvider>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(drawerView(arrangedSong, true));
+
+    const arrangementSelect = () => screen.getByRole("combobox");
+    await user.click(arrangementSelect());
+    await user.click(screen.getByRole("option", { name: "Acoustic" }));
+    expect(screen.getByText("Acoustic words")).toBeInTheDocument();
+
+    const controllerChangedSong = { ...arrangedSong, selectedArrangement: 2 };
+    view.rerender(drawerView(controllerChangedSong, true));
+    expect(arrangementSelect()).toHaveTextContent("Acoustic");
+    expect(screen.getByText("Acoustic words")).toBeInTheDocument();
+
+    const reducedSong = { ...controllerChangedSong, arrangements: [arrangedSong.arrangements[0]] };
+    view.rerender(drawerView(reducedSong, true));
+    expect(arrangementSelect()).toHaveTextContent("Default");
+    expect(screen.getByText("Default words")).toBeInTheDocument();
+
+    view.rerender(drawerView(controllerChangedSong, false));
+    view.rerender(drawerView(controllerChangedSong, true));
+    expect(arrangementSelect()).toHaveTextContent("Live");
+    expect(screen.getByText("Live words")).toBeInTheDocument();
   });
 
   it("shows focused Lyrics, Resources, and Details tabs with an independent plan action", async () => {

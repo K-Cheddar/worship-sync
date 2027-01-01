@@ -114,13 +114,14 @@ const OverlayControllerContent = () => {
         toolbarVariant="overlay"
         onRootClick={handleElementClick}
         layoutRef={layoutRef}
-        mobilePanelNavigation={
+        mobilePanelNavigation={(contentReady) => (
           <ControllerPanelNavigation
             activePanel={activeSidePanel}
             items={panelNavigationItems}
             onToggle={togglePanel}
+            disabled={!contentReady}
           />
-        }
+        )}
       >
         {/*
         Stacked absolute layers share one box.

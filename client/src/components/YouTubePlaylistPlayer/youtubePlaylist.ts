@@ -1,5 +1,6 @@
 import { getYouTubeVideoReference } from "../../utils/youtube";
-import type { DBItem, SongLinkSegment } from "../../types";
+import type { DBItem } from "../../types";
+import { buildYouTubePlaybackSource } from "../RehearsalPlayer/youtubePlaybackSource";
 
 export type YouTubePlaybackRange = {
   startSeconds?: number;
@@ -16,32 +17,6 @@ export type YouTubePlaylistEntry = {
   durationSeconds?: number;
 };
 
-const isValidSegment = (segment: SongLinkSegment) =>
-  Number.isSafeInteger(segment.startSeconds) &&
-  segment.startSeconds >= 0 &&
-  (segment.endSeconds === undefined ||
-    (Number.isSafeInteger(segment.endSeconds) &&
-      segment.endSeconds > segment.startSeconds));
-
-const getEffectiveDuration = (
-  ranges: YouTubePlaybackRange[],
-  fullDurationSeconds?: number,
-) => {
-  let total = 0;
-  for (const range of ranges) {
-    if (range.endSeconds !== undefined) {
-      total += range.endSeconds - (range.startSeconds ?? 0);
-    } else if (fullDurationSeconds !== undefined) {
-      const remaining = fullDurationSeconds - (range.startSeconds ?? 0);
-      if (remaining < 0) return undefined;
-      total += remaining;
-    } else {
-      return undefined;
-    }
-  }
-  return total;
-};
-
 export const getFirstYouTubeLink = (song?: DBItem) =>
   song?.songLinks?.find((link) => getYouTubeVideoReference(link.url)) ?? null;
 
@@ -51,30 +26,19 @@ export const buildYouTubePlaylistQueue = (
   entries.flatMap(({ key, song }) => {
     if (!song) return [];
     const link = getFirstYouTubeLink(song);
-    const video = link ? getYouTubeVideoReference(link.url) : null;
-    if (!link || !video) return [];
-    const segments = (link.segments ?? []).filter(isValidSegment);
-    const playbackRanges: YouTubePlaybackRange[] = segments.length
-      ? segments.map(({ startSeconds, endSeconds }) => ({
-          startSeconds,
-          ...(endSeconds === undefined ? {} : { endSeconds }),
-        }))
-      : [{ ...(video.startSeconds === undefined ? {} : { startSeconds: video.startSeconds }) }];
-    const durationSeconds = getEffectiveDuration(
-      playbackRanges,
-      link.durationSeconds,
-    );
+    const source = link ? buildYouTubePlaybackSource(link, { includeSavedSegments: true }) : null;
+    if (!link || !source) return [];
     return [
       {
         entryKey: key,
         songId: song._id,
         title: song.name,
         artist: song.songMetadata?.artistName?.trim() || "",
-        videoId: video.videoId,
-        playbackRanges,
-        ...(durationSeconds === undefined
+        videoId: source.videoId,
+        playbackRanges: source.ranges,
+        ...(source.durationSeconds === undefined
           ? {}
-          : { durationSeconds }),
+          : { durationSeconds: source.durationSeconds }),
       },
     ];
   });

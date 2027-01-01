@@ -1,13 +1,16 @@
-import { LoaderCircle, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
-import type { ReactNode } from "react";
+import { ExternalLink, LoaderCircle, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import Button from "../Button/Button";
 import FloatingWindow from "../FloatingWindow/FloatingWindow";
+import type { FloatingWindowHandle } from "../FloatingWindow/FloatingWindow";
 import { cn } from "../../utils/cnHelper";
 import { formatYouTubeDuration } from "../../utils/youtubeSearch";
+import { openExternalUrl } from "../../utils/openExternalUrl";
 import { useRehearsalPlayback } from "./RehearsalPlaybackContext";
 
-const RehearsalPlayerWindow = ({ youtubeEngine }: { youtubeEngine: ReactNode }) => {
+const RehearsalPlayerWindow = ({ youtubeEngine, focusVersion = 0 }: { youtubeEngine: ReactNode; focusVersion?: number }) => {
+  const windowRef = useRef<FloatingWindowHandle>(null);
   const {
     currentEntry,
     closeRequested,
@@ -27,9 +30,17 @@ const RehearsalPlayerWindow = ({ youtubeEngine }: { youtubeEngine: ReactNode }) 
     seek,
     stop,
   } = useRehearsalPlayback();
+
+  useEffect(() => {
+    if (focusVersion > 0) windowRef.current?.focus();
+  }, [focusVersion]);
+
   if (!currentEntry) return null;
 
   const progressDuration = Math.max(duration, currentEntry.source.durationSeconds ?? 0);
+  const youtubeExternalUrl = currentEntry.source.kind === "youtube"
+    ? currentEntry.source.externalUrl || `https://www.youtube.com/watch?v=${currentEntry.source.videoId}`
+    : "";
   let PlaybackIcon = Play;
   let playbackLabel = "Play rehearsal";
   if (isLoading) {
@@ -41,8 +52,9 @@ const RehearsalPlayerWindow = ({ youtubeEngine }: { youtubeEngine: ReactNode }) 
   }
   return (
     <FloatingWindow
-      title="Rehearsal"
-      label="Rehearsal"
+      ref={windowRef}
+      title="Player"
+      label="Player"
       defaultWidth={460}
       defaultHeight={470}
       defaultPosition={{
@@ -134,7 +146,23 @@ const RehearsalPlayerWindow = ({ youtubeEngine }: { youtubeEngine: ReactNode }) 
             className="min-w-0 flex-1 accent-cyan-400"
           />
         </div>
-        {error ? <p role="alert" className="text-sm text-red-300">{error} Try again or choose another song.</p> : null}
+        {error ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p role="alert" className="min-w-0 flex-1 text-sm text-red-300">{error}</p>
+            {youtubeExternalUrl ? (
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={ExternalLink}
+                padding="px-2 py-1"
+                className="shrink-0 text-xs max-md:min-h-0"
+                onClick={() => void openExternalUrl(youtubeExternalUrl, { allowArbitraryHttps: true })}
+              >
+                Open on YouTube
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </FloatingWindow>
   );

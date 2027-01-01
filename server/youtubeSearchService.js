@@ -1,3 +1,5 @@
+import { decode } from "html-entities";
+
 const DEFAULT_CACHE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_RESULTS = 10;
 const DEFAULT_MAX_CACHE_ENTRIES = 500;
@@ -9,6 +11,8 @@ export class YouTubeSearchUpstreamError extends Error {}
 
 const cleanText = (value, maxLength = MAX_QUERY_LENGTH) =>
   typeof value === "string" ? value.trim().replace(/\s+/g, " ").slice(0, maxLength) : "";
+const cleanMetadataText = (value, maxLength) =>
+  typeof value === "string" ? cleanText(decode(value), maxLength) : "";
 
 export const buildYouTubeSearchQuery = ({ title, artist, album } = {}) => {
   const cleanTitle = cleanText(title);
@@ -49,10 +53,10 @@ const normalizeResult = (item, details) => {
   const durationSeconds = parseIsoDuration(details?.contentDetails?.duration);
   return {
     videoId,
-    title: cleanText(snippet.title, 300),
-    channelName: cleanText(snippet.channelTitle, 200),
+    title: cleanMetadataText(snippet.title, 300),
+    channelName: cleanMetadataText(snippet.channelTitle, 200),
     thumbnail: thumbnailFor(snippet),
-    description: cleanText(snippet.description, 500),
+    description: cleanMetadataText(snippet.description, 500),
     publishedAt:
       typeof snippet.publishedAt === "string" ? snippet.publishedAt : undefined,
     ...(durationSeconds === undefined ? {} : { durationSeconds }),

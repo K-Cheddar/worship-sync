@@ -1,7 +1,8 @@
-import type { DBItem, SongAudio, SongLinkSegment } from "../../types";
+import type { DBItem, SongAudio } from "../../types";
 import { getServicePlanSongRefLabel } from "../../integrations/servicePlanning/formatSongTitleWithKey";
 import { getYouTubeVideoReference } from "../../utils/youtube";
 import type { ServicePlanSongReference } from "../../types/servicePlan";
+import { buildYouTubePlaybackSource } from "./youtubePlaybackSource";
 
 export type PlaybackRange = {
   startSeconds?: number;
@@ -20,6 +21,7 @@ export type RehearsalPlaybackEntry = {
         videoId: string;
         ranges: PlaybackRange[];
         durationSeconds?: number;
+        externalUrl?: string;
       }
     | {
         kind: "audio";
@@ -37,52 +39,11 @@ type RehearsalSongInput = {
   song?: DBItem;
 };
 
-const isValidSegment = (segment: SongLinkSegment) =>
-  Number.isSafeInteger(segment.startSeconds) &&
-  segment.startSeconds >= 0 &&
-  (segment.endSeconds === undefined ||
-    (Number.isSafeInteger(segment.endSeconds) &&
-      segment.endSeconds > segment.startSeconds));
-
-const getEffectiveDuration = (
-  ranges: PlaybackRange[],
-  fullDurationSeconds?: number,
-) => {
-  let total = 0;
-  for (const range of ranges) {
-    if (range.endSeconds !== undefined) {
-      total += range.endSeconds - (range.startSeconds ?? 0);
-    } else if (fullDurationSeconds !== undefined) {
-      const remaining = fullDurationSeconds - (range.startSeconds ?? 0);
-      if (remaining < 0) return undefined;
-      total += remaining;
-    } else {
-      return undefined;
-    }
-  }
-  return total;
-};
-
 const getYouTubeSource = (song?: DBItem): RehearsalPlaybackEntry["source"] | null => {
   const link = song?.songLinks?.find((candidate) =>
     getYouTubeVideoReference(candidate.url),
   );
-  const video = link ? getYouTubeVideoReference(link.url) : null;
-  if (!link || !video) return null;
-  const segments = (link.segments ?? []).filter(isValidSegment);
-  const ranges: PlaybackRange[] = segments.length
-    ? segments.map(({ startSeconds, endSeconds }) => ({
-        startSeconds,
-        ...(endSeconds === undefined ? {} : { endSeconds }),
-      }))
-    : [{ ...(video.startSeconds === undefined ? {} : { startSeconds: video.startSeconds }) }];
-  const durationSeconds = getEffectiveDuration(ranges, link.durationSeconds);
-  return {
-    kind: "youtube",
-    videoId: video.videoId,
-    ranges,
-    ...(durationSeconds === undefined ? {} : { durationSeconds }),
-  };
+  return link ? buildYouTubePlaybackSource(link, { includeSavedSegments: true }) : null;
 };
 
 /** YouTube stays the default rehearsal source; an explicit row MP3 request can override it. */

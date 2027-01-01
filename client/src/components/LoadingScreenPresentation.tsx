@@ -11,7 +11,6 @@ const MESSAGE_ROTATION_INTERVAL_MS = 4500;
 export const BOOTSTRAP_LOADING_MESSAGES = [
   "Preparing your workspace…",
   "Getting everything in place…",
-  "Making sure everything is ready…",
 ] as const;
 
 const LOGO_REVEAL_DURATION_MS = 1500;
