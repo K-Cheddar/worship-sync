@@ -8,9 +8,11 @@ import { getSendTargetRestriction } from "../../../utils/sendTargets";
 const SendRoutingIndicator = ({
   isOpen,
   onClick,
+  disabled = false,
 }: {
   isOpen: boolean;
   onClick: () => void;
+  disabled?: boolean;
 }) => {
   const type = useSelector((state) => state.undoable.present.item.type);
   const shouldSendTo = useSelector(
@@ -38,6 +40,7 @@ const SendRoutingIndicator = ({
       aria-haspopup="dialog"
       aria-expanded={isOpen}
       title={restriction.tooltip}
+      disabled={disabled}
       onClick={onClick}
     >
       <span className="truncate text-xs">{restriction.label}</span>

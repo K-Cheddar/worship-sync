@@ -223,6 +223,16 @@ describe("CreditsEditor", () => {
     expect(screen.getByTestId("credits-preview")).toBeInTheDocument();
   });
 
+  it("navigates directly to Home from the menu", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<CreditsEditor />);
+
+    await user.click(screen.getByRole("button", { name: /open menu/i }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home" }));
+
+    expect(window.location.pathname).toBe("/home");
+  });
+
   it("shows loading state when dbProgress is not 100", () => {
     const contextWithLoading = {
       ...mockControllerContext,
@@ -257,7 +267,7 @@ describe("CreditsEditor", () => {
     expect(screen.getByRole("img", { name: "WorshipSync" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Getting WorshipSync ready" }))
       .toBeInTheDocument();
-    expect(loadingOverlay).toHaveTextContent("Database sync: 50%");
+    expect(loadingOverlay).toHaveTextContent("50% complete");
   });
 
   it("offers retry during a slow Credits Editor startup", () => {
@@ -299,7 +309,7 @@ describe("CreditsEditor", () => {
 
       expect(screen.getByText(/reported progress for a while/)).toBeInTheDocument();
       expect(screen.getByRole("img", { name: "WorshipSync" })).toBeInTheDocument();
-      expect(screen.getByText("Database sync: 7%")).toBeInTheDocument();
+      expect(screen.getByText("7% complete")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Retry startup" })).toBeInTheDocument();
     } finally {
       jest.useRealTimers();

@@ -20,6 +20,7 @@ import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
 import { ThumbnailPreviewModeProvider } from "../../context/thumbnailPreviewMode";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { FocusedLyricsEditorContext } from "./FocusedLyricsEditorContext";
+import { isControllerStartupBlockingContent } from "../../utils/controllerStartupReadiness";
 
 type ControllerPageShellProps = {
   children: ReactNode;
@@ -35,7 +36,7 @@ type ControllerPageShellProps = {
   onRootClick?: MouseEventHandler<HTMLDivElement>;
   mainClassName?: string;
   layoutRef?: Ref<HTMLDivElement>;
-  mobilePanelNavigation?: ReactNode;
+  mobilePanelNavigation?: ReactNode | ((contentReady: boolean) => ReactNode);
 };
 
 const ControllerPageShell = ({
@@ -56,10 +57,11 @@ const ControllerPageShell = ({
 }: ControllerPageShellProps) => {
   const controllerInfo = useContext(ControllerInfoContext);
   const recovery = controllerInfo?.contentDatabaseRecovery;
-  const isStartupLoading =
-    (dbProgress !== 100 && !recovery?.savedContentAvailable) ||
-    (recovery?.status === "deferred" && !recovery.savedContentAvailable) ||
-    startupInfo?.stage === "optimizing-offline-content";
+  const isStartupLoading = isControllerStartupBlockingContent({
+    dbProgress,
+    recovery,
+    startupInfo,
+  });
   const [focusedLyricsEditors, setFocusedLyricsEditors] = useState<Set<string>>(
     () => new Set(),
   );
@@ -77,6 +79,10 @@ const ControllerPageShell = ({
     [setEditorOpen],
   );
   const toolbarIsHidden = hideToolbar || focusedLyricsEditors.size > 0;
+  const renderedMobilePanelNavigation =
+    typeof mobilePanelNavigation === "function"
+      ? mobilePanelNavigation(!isStartupLoading)
+      : mobilePanelNavigation;
 
   return (
     <ThumbnailPreviewModeProvider>
@@ -90,35 +96,36 @@ const ControllerPageShell = ({
           } as CSSProperties
         }
       >
-        <ControllerLoadingOverlay
-          dbProgress={dbProgress}
-          connectionStatus={connectionStatus}
-          startupInfo={startupInfo}
-          subscribeToStartupActivity={subscribeToStartupActivity}
-          user={user}
-          churchName={churchName}
-        />
         <FocusedLyricsEditorContext.Provider value={focusedLyricsEditorContextValue}>
           <div
-            data-testid="controller-interaction-layer"
-            inert={isStartupLoading}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            data-testid="controller-toolbar-region"
+            aria-hidden={toolbarIsHidden || undefined}
+            className={toolbarIsHidden ? "hidden" : undefined}
           >
+            <Toolbar
+              variant={toolbarVariant}
+              contentReady={!isStartupLoading}
+              className="flex shrink-0 overflow-y-hidden border-b-2 border-gray-500 bg-homepage-canvas text-sm"
+            />
+          </div>
+          <div id="controller-main" className={`${mainClassName} relative`} ref={layoutRef}>
             <div
-              data-testid="controller-toolbar-region"
-              aria-hidden={toolbarIsHidden || undefined}
-              className={toolbarIsHidden ? "hidden" : undefined}
+              data-testid="controller-interaction-layer"
+              inert={isStartupLoading}
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
             >
-              <Toolbar
-                variant={toolbarVariant}
-                className="flex shrink-0 overflow-y-hidden border-b-2 border-gray-500 bg-homepage-canvas text-sm"
-              />
-            </div>
-            <div id="controller-main" className={mainClassName} ref={layoutRef}>
               {children}
             </div>
-            {!toolbarIsHidden ? mobilePanelNavigation : null}
+            <ControllerLoadingOverlay
+              dbProgress={dbProgress}
+              connectionStatus={connectionStatus}
+              startupInfo={startupInfo}
+              subscribeToStartupActivity={subscribeToStartupActivity}
+              user={user}
+              churchName={churchName}
+            />
           </div>
+          {!toolbarIsHidden ? renderedMobilePanelNavigation : null}
         </FocusedLyricsEditorContext.Provider>
       </div>
     </ThumbnailPreviewModeProvider>

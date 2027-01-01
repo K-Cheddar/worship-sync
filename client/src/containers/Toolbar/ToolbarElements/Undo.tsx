@@ -10,10 +10,12 @@ export const UndoButton = ({
   color,
   className,
   variant,
+  disabled = false,
 }: {
   color?: string;
   className?: string;
   variant?: "primary" | "secondary" | "tertiary" | "none";
+  disabled?: boolean;
 }) => {
   const dispatch = useDispatch();
   const past = useSelector((state) => state.undoable.past);
@@ -21,7 +23,7 @@ export const UndoButton = ({
     <Button
       svg={Undo2}
       color={color}
-      disabled={!past.length}
+      disabled={disabled || !past.length}
       variant={variant || "tertiary"}
       onClick={() => dispatch(ActionCreators.undo())}
       className={cn(toolbarTabClassName(false, false), "p-1", className)}
@@ -34,10 +36,12 @@ export const RedoButton = ({
   color,
   className,
   variant,
+  disabled = false,
 }: {
   color?: string;
   className?: string;
   variant?: "primary" | "secondary" | "tertiary" | "none";
+  disabled?: boolean;
 }) => {
   const dispatch = useDispatch();
   const future = useSelector((state) => state.undoable.future);
@@ -45,7 +49,7 @@ export const RedoButton = ({
     <Button
       svg={Redo2}
       color={color}
-      disabled={!future.length}
+      disabled={disabled || !future.length}
       variant={variant || "tertiary"}
       onClick={() => dispatch(ActionCreators.redo())}
       className={cn(toolbarTabClassName(false, false), "p-1", className)}
@@ -54,7 +58,7 @@ export const RedoButton = ({
   );
 };
 
-const Undo = () => {
+const Undo = ({ disabled = false }: { disabled?: boolean }) => {
   const dispatch = useDispatch();
   const isLyricsEditorOpen = useSelector((state) => state.undoable.present.item.isLyricsEditorOpen);
 
@@ -63,7 +67,8 @@ const Undo = () => {
       if (
         (event.target as HTMLElement)?.getAttribute("data-ignore-undo") ===
           "true" ||
-        isLyricsEditorOpen
+        isLyricsEditorOpen ||
+        disabled
       )
         return;
       if (
@@ -88,12 +93,12 @@ const Undo = () => {
     return () => {
       document.removeEventListener("keydown", handleKeyPress);
     };
-  }, [dispatch, isLyricsEditorOpen]);
+  }, [dispatch, disabled, isLyricsEditorOpen]);
 
   return (
     <div className="flex gap-0">
-      <UndoButton />
-      <RedoButton />
+      <UndoButton disabled={disabled} />
+      <RedoButton disabled={disabled} />
     </div>
   );
 };

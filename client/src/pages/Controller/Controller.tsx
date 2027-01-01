@@ -133,13 +133,14 @@ const Controller = () => {
       hideToolbar={isLyricsEditorOpen}
       onRootClick={handleElementClick}
       layoutRef={layoutRef}
-      mobilePanelNavigation={
+      mobilePanelNavigation={(contentReady) => (
         <ControllerPanelNavigation
           activePanel={activePanel}
           items={panelNavigationItems}
           onToggle={togglePanel}
+          disabled={!contentReady}
         />
-      }
+      )}
     >
       <ControllerItemInitialization />
       <ControllerMediaPreparationPublisher />

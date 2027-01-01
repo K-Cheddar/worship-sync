@@ -138,7 +138,7 @@ describe("ControllerPageShell thumbnail preview state", () => {
     ).toBe(toolbar);
   });
 
-  it("mounts the translucent startup overlay and disables controller interaction until the database is ready", () => {
+  it("scopes startup blocking to controller content and leaves toolbar actions available", () => {
     const { rerender } = render(
       <ControllerPageShell
         dbProgress={47}
@@ -149,12 +149,16 @@ describe("ControllerPageShell thumbnail preview state", () => {
     );
 
     const overlay = screen.getByTestId("controller-loading-overlay");
-    expect(overlay).toHaveClass("fixed", "inset-0", "z-[60]", "bg-homepage-canvas/85");
+    expect(overlay).toHaveClass("absolute", "inset-0", "z-[60]", "bg-homepage-canvas/85");
     expect(screen.getByTestId("controller-page-content")).toBeInTheDocument();
-    expect(screen.getByText("Database sync: 47%")).toBeInTheDocument();
+    expect(screen.getByText("47% complete")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Church content sync progress" }))
+      .toHaveAttribute("aria-valuenow", "47");
 
     const interactionLayer = screen.getByTestId("controller-interaction-layer");
     expect(interactionLayer).toHaveAttribute("inert");
+    const toolbarButton = screen.getByRole("button", { name: "Select Stream from toolbar" });
+    expect(toolbarButton).toBeEnabled();
 
     rerender(
       <ControllerPageShell
@@ -184,6 +188,18 @@ describe("ControllerPageShell thumbnail preview state", () => {
     );
 
     expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+  });
+
+  it("uses indeterminate startup progress when replication progress is unavailable", () => {
+    render(
+      <ControllerPageShell dbProgress={null}>
+        <div>Controller content</div>
+      </ControllerPageShell>,
+    );
+
+    expect(screen.getByRole("progressbar", { name: "Church content sync progress" }))
+      .not.toHaveAttribute("aria-valuenow");
+    expect(screen.getByText("Syncing your church’s content…")).toBeInTheDocument();
   });
 
   it("keeps the selected saved content interactive under a nonblocking deferred banner", () => {
@@ -235,6 +251,22 @@ describe("ControllerPageShell thumbnail preview state", () => {
     fireEvent.click(homeButton);
     fireEvent.click(toolbarButton);
     expect(homeAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Home and toolbar controls available during routine reconnection without a banner", () => {
+    const connectionStatus = { status: "retrying" as const, retryCount: 1 };
+    render(
+      <ControllerInfoContext.Provider value={{ connectionStatus } as never}>
+        <ControllerPageShell dbProgress={100} connectionStatus={connectionStatus}>
+          <button type="button">Home</button>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.queryByTestId("database-connection-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveAttribute("inert");
+    expect(screen.getByRole("button", { name: "Home" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Select Stream from toolbar" })).toBeEnabled();
   });
 
   it.each(["connection", "database-recovery"] as const)(

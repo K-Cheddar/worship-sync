@@ -62,7 +62,7 @@ describe("BootstrapLoadingScreen", () => {
       ),
     ).toBe("-1500ms");
     act(() => jest.advanceTimersByTime(4500));
-    expect(screen.getByText("Making sure everything is ready…")).toBeInTheDocument();
+    expect(screen.queryByText("Making sure everything is ready…")).toBeNull();
     unmountAfterRemount();
   });
 });
